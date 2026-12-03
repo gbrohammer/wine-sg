@@ -1,0 +1,436 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winegstreamer, avicap32: List cameras as Windows does.
+
+A USB camera with a Windows Hello infrared function (Sandberg 134-40,
+0c45:6366: interfaces 0 and 2 are both UVC video) was listed twice by Media
+Foundation and DirectShow, both times under V4L2's card name cut to 31
+characters ("Sandberg 134-40: Sandberg 134-4"), with the Unix node
+(/dev/video1) as its symbolic link. Windows 11 lists one camera.
+
+- A capture node whose formats are all greyscale or depth images is left
+  out: Windows registers such a function only as a sensor camera
+  (KSCATEGORY_SENSOR_CAMERA), not as a video camera.
+- A camera is named after its USB interface string, else its product
+  string (the bus-reported description Windows uses), else the card name.
+- Media Foundation's symbolic link is a Windows interface path,
+  \\?\usb#vid_XXXX&pid_XXXX&mi_XX#<instance>#{e5323777-...}\global, with an
+  instance id from the USB port, so it stays when /dev numbers change; a
+  saved /dev/video* link still opens the camera.
+
+A new mf test checks the link's form and opens each camera by it; it passes
+on Windows 11 (with the camera passed through) and on Wine.
+---
+diff --git a/dlls/avicap32/v4l.c b/dlls/avicap32/v4l.c
+index 4f3a162..5f78fbc 100644
+--- a/dlls/avicap32/v4l.c
++++ b/dlls/avicap32/v4l.c
+@@ -27,6 +27,7 @@
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
+ #include <sys/ioctl.h>
+@@ -57,6 +58,79 @@ static int xioctl(int fd, int request, void *arg)
+     return ret;
+ }
+ 
++/* A capture node whose formats are all greyscale or depth images is an
++ * infrared or depth sensor, such as the second function of a Windows Hello
++ * camera: Windows registers it as a sensor camera (KSCATEGORY_SENSOR_CAMERA),
++ * not as a video capture source. */
++static int is_sensor_camera(int fd)
++{
++    static const unsigned int sensor_formats[] =
++    {
++        V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_Y10, V4L2_PIX_FMT_Y12, V4L2_PIX_FMT_Y16,
++#ifdef V4L2_PIX_FMT_Y16_BE
++        V4L2_PIX_FMT_Y16_BE,
++#endif
++#ifdef V4L2_PIX_FMT_Y10BPACK
++        V4L2_PIX_FMT_Y10BPACK,
++#endif
++#ifdef V4L2_PIX_FMT_Y8I
++        V4L2_PIX_FMT_Y8I,
++#endif
++#ifdef V4L2_PIX_FMT_Y12I
++        V4L2_PIX_FMT_Y12I,
++#endif
++#ifdef V4L2_PIX_FMT_Z16
++        V4L2_PIX_FMT_Z16,
++#endif
++    };
++    struct v4l2_fmtdesc desc;
++    unsigned int i, j;
++
++    for (i = 0;; ++i)
++    {
++        memset(&desc, 0, sizeof(desc));
++        desc.index = i;
++        desc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++        if (ioctl(fd, VIDIOC_ENUM_FMT, &desc)) break;
++        for (j = 0; j < ARRAY_SIZE(sensor_formats); ++j)
++            if (desc.pixelformat == sensor_formats[j]) break;
++        if (j == ARRAY_SIZE(sensor_formats)) return 0;
++    }
++    return i > 0;
++}
++
++/* The name Windows gives a USB camera: the string of its video interface (the
++ * bus-reported description), else the device's product string; the V4L2 card
++ * name for other devices. */
++static void camera_name(const char *path, const char *card, char *name, size_t size)
++{
++    static const char *const files[] = { "device/interface", "device/../product" };
++    const char *node = strrchr(path, '/');
++    char sys[128], buf[128];
++    unsigned int i;
++    size_t len;
++    FILE *f;
++
++    for (i = 0; node && i < ARRAY_SIZE(files); ++i)
++    {
++        snprintf(sys, sizeof(sys), "/sys/class/video4linux/%s/%s", node + 1, files[i]);
++        if (!(f = fopen(sys, "r"))) continue;
++        if (fgets(buf, sizeof(buf), f))
++        {
++            len = strlen(buf);
++            while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' ')) buf[--len] = 0;
++            if (len)
++            {
++                fclose(f);
++                snprintf(name, size, "%s", buf);
++                return;
++            }
++        }
++        fclose(f);
++    }
++    snprintf(name, size, "%s", card);
++}
++
+ static void v4l_umbstowcs(const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen)
+ {
+     DWORD ret = ntdll_umbstowcs(src, srclen, dst, dstlen - 1);
+@@ -102,13 +176,18 @@ static NTSTATUS get_device_desc(void *args)
+         else
+ #endif
+             is_capture_device = caps.capabilities & V4L2_CAP_VIDEO_CAPTURE;
++        if (is_capture_device && is_sensor_camera(fd))
++        {
++            TRACE("%s is a sensor camera, not a video capture device.\n", device);
++            is_capture_device = FALSE;
++        }
+         if (is_capture_device)
+         {
+-            char version[CAP_DESC_MAX];
++            char version[CAP_DESC_MAX], name[CAP_DESC_MAX];
+             int ret;
+ 
+-            v4l_umbstowcs((char *)caps.card, strlen((char *)caps.card),
+-                    params->name, ARRAY_SIZE(params->name));
++            camera_name(device, (char *)caps.card, name, sizeof(name));
++            v4l_umbstowcs(name, strlen(name), params->name, ARRAY_SIZE(params->name));
+ 
+             ret = snprintf(version, ARRAY_SIZE(version), "%s v%u.%u.%u", (char *)caps.driver,
+                     (caps.version >> 16) & 0xff, (caps.version >> 8) & 0xff, caps.version & 0xff);
+diff --git a/dlls/mf/tests/mf.c b/dlls/mf/tests/mf.c
+index 1e45a72..1064325 100644
+--- a/dlls/mf/tests/mf.c
++++ b/dlls/mf/tests/mf.c
+@@ -6583,6 +6583,66 @@ done:
+     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+ }
+ 
++/* a camera's symbolic link is its video camera interface's path (USB cameras:
++ * \\?\usb#vid_...#{e5323777-...}\global), and opens it */
++static void test_video_capture_links(void)
++{
++    static const WCHAR category[] = L"{e5323777-f976-4f5b-9b55-b94699c46e44}\\global";
++    IMFMediaSource *source;
++    IMFActivate **sources;
++    IMFAttributes *attrs;
++    UINT32 i, count, len;
++    WCHAR *link, *name;
++    HRESULT hr;
++
++    CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = MFCreateAttributes(&attrs, 2);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IMFAttributes_SetGUID(attrs, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = MFEnumDeviceSources(attrs, &sources, &count);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    if (hr != S_OK || !count)
++    {
++        skip("No camera.\n");
++        IMFAttributes_Release(attrs);
++        goto done;
++    }
++    for (i = 0; i < count; ++i)
++    {
++        hr = IMFActivate_GetAllocatedString(sources[i], &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        hr = IMFActivate_GetAllocatedString(sources[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link, &len);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        trace("camera %u: %s %s\n", i, debugstr_w(name), debugstr_w(link));
++        ok(!wcsncmp(link, L"\\\\?\\", 4), "got link %s.\n", debugstr_w(link));
++        ok(len > wcslen(category) && !wcsicmp(link + len - wcslen(category), category),
++                "got link %s.\n", debugstr_w(link));
++        if (!wcsnicmp(link, L"\\\\?\\usb#", 8))
++            ok(!wcsnicmp(link + 8, L"vid_", 4) && wcsstr(link, L"&pid_"), "got link %s.\n", debugstr_w(link));
++
++        hr = IMFAttributes_SetString(attrs, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, link);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        hr = MFCreateDeviceSource(attrs, &source);
++        ok(hr == S_OK, "MFCreateDeviceSource(%s) returned %#lx.\n", debugstr_w(link), hr);
++        if (hr == S_OK)
++        {
++            IMFMediaSource_Shutdown(source);
++            IMFMediaSource_Release(source);
++        }
++        CoTaskMemFree(link);
++        CoTaskMemFree(name);
++        IMFActivate_Release(sources[i]);
++    }
++    CoTaskMemFree(sources);
++    IMFAttributes_Release(attrs);
++done:
++    MFShutdown();
++    CoUninitialize();
++}
++
+ static void test_MFEnumDeviceSources(void)
+ {
+     static const WCHAR devinterface_audio_capture_wstr[] = L"{2eef81be-33fa-4800-9670-1cd474972c3f}";
+@@ -6782,6 +6842,8 @@ START_TEST(mf)
+         return;
+     }
+ 
++    test_video_capture_links();
++
+     test_MFGetService();
+     test_sequencer_source();
+     test_media_session();
+diff --git a/dlls/mf/vidcap.c b/dlls/mf/vidcap.c
+index 0115544..edee5b5 100644
+--- a/dlls/mf/vidcap.c
++++ b/dlls/mf/vidcap.c
+@@ -38,8 +38,9 @@ DEFINE_GUID(vidcap_category_capture, 0x65e8773d, 0x8f56, 0x11d0, 0xa3, 0xb9, 0x0
+ /* the two functions winegstreamer exports for the cameras */
+ struct vidcap_device
+ {
+-    WCHAR link[64];
++    WCHAR link[256];
+     WCHAR name[128];
++    WCHAR path[64];   /* winegstreamer's; not used here */
+ };
+ 
+ typedef HRESULT (WINAPI *enum_devices_func)(struct vidcap_device **devices, UINT32 *count);
+diff --git a/dlls/winegstreamer/capture_source.c b/dlls/winegstreamer/capture_source.c
+index b16eb8a..0c7a3b3 100644
+--- a/dlls/winegstreamer/capture_source.c
++++ b/dlls/winegstreamer/capture_source.c
+@@ -33,8 +33,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
+ /* shared with mf.dll's MFEnumDeviceSources */
+ struct sg_vidcap_device
+ {
+-    WCHAR link[64];
++    WCHAR link[256];
+     WCHAR name[128];
++    WCHAR path[64];   /* the Unix device; links /dev/video* opened by earlier versions still open */
+ };
+ 
+ enum capture_state
+@@ -133,7 +134,8 @@ HRESULT WINAPI winegstreamer_enum_video_capture_devices(struct sg_vidcap_device
+     memset(*devices, 0, params.count * sizeof(**devices));
+     for (i = 0; i < params.count; ++i)
+     {
+-        MultiByteToWideChar(CP_UTF8, 0, params.devices[i].path, -1, (*devices)[i].link, ARRAY_SIZE((*devices)[i].link));
++        MultiByteToWideChar(CP_UTF8, 0, params.devices[i].link, -1, (*devices)[i].link, ARRAY_SIZE((*devices)[i].link));
++        MultiByteToWideChar(CP_UTF8, 0, params.devices[i].path, -1, (*devices)[i].path, ARRAY_SIZE((*devices)[i].path));
+         MultiByteToWideChar(CP_UTF8, 0, params.devices[i].name, -1, (*devices)[i].name, ARRAY_SIZE((*devices)[i].name));
+     }
+     *count = params.count;
+@@ -894,7 +896,7 @@ HRESULT WINAPI winegstreamer_create_video_capture_source(const WCHAR *link, IMFA
+     if (FAILED(hr = winegstreamer_enum_video_capture_devices(&devices, &count)))
+         return hr;
+     for (i = 0; i < count; ++i)
+-        if (!wcscmp(devices[i].link, link))
++        if (!wcsicmp(devices[i].link, link) || !wcscmp(devices[i].path, link))
+             break;
+     if (i == count)
+     {
+@@ -902,7 +904,7 @@ HRESULT WINAPI winegstreamer_create_video_capture_source(const WCHAR *link, IMFA
+         return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+     }
+     name = wcsdup(devices[i].name);
+-    WideCharToMultiByte(CP_UTF8, 0, devices[i].link, -1, params.path, sizeof(params.path), NULL, NULL);
++    WideCharToMultiByte(CP_UTF8, 0, devices[i].path, -1, params.path, sizeof(params.path), NULL, NULL);
+     CoTaskMemFree(devices);
+ 
+     if (FAILED(hr = capture_call(unix_wg_capture_get_formats, &params)))
+diff --git a/dlls/winegstreamer/unixlib.h b/dlls/winegstreamer/unixlib.h
+index c917af6..e9e10f2 100644
+--- a/dlls/winegstreamer/unixlib.h
++++ b/dlls/winegstreamer/unixlib.h
+@@ -436,6 +436,7 @@ struct wg_capture_device
+ {
+     char path[64];
+     char name[128];
++    char link[256];   /* the symbolic link Windows would give it */
+ };
+ 
+ struct wg_capture_enum_params
+diff --git a/dlls/winegstreamer/wg_capture.c b/dlls/winegstreamer/wg_capture.c
+index 1216a6c..a32b88b 100644
+--- a/dlls/winegstreamer/wg_capture.c
++++ b/dlls/winegstreamer/wg_capture.c
+@@ -28,6 +28,8 @@
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
+ #include <pthread.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -82,6 +84,112 @@ struct wg_capture
+     uint32_t frame_size;
+ };
+ 
++#ifdef V4L2_CAP_VIDEO_CAPTURE
++/* A capture node whose formats are all greyscale or depth images is an
++ * infrared or depth sensor, such as the second function of a Windows Hello
++ * camera: Windows registers it as a sensor camera (KSCATEGORY_SENSOR_CAMERA),
++ * not as a video capture source. */
++static int is_sensor_camera(int fd)
++{
++    static const unsigned int sensor_formats[] =
++    {
++        V4L2_PIX_FMT_GREY, V4L2_PIX_FMT_Y10, V4L2_PIX_FMT_Y12, V4L2_PIX_FMT_Y16,
++#ifdef V4L2_PIX_FMT_Y16_BE
++        V4L2_PIX_FMT_Y16_BE,
++#endif
++#ifdef V4L2_PIX_FMT_Y10BPACK
++        V4L2_PIX_FMT_Y10BPACK,
++#endif
++#ifdef V4L2_PIX_FMT_Y8I
++        V4L2_PIX_FMT_Y8I,
++#endif
++#ifdef V4L2_PIX_FMT_Y12I
++        V4L2_PIX_FMT_Y12I,
++#endif
++#ifdef V4L2_PIX_FMT_Z16
++        V4L2_PIX_FMT_Z16,
++#endif
++    };
++    struct v4l2_fmtdesc desc;
++    unsigned int i, j;
++
++    for (i = 0;; ++i)
++    {
++        memset(&desc, 0, sizeof(desc));
++        desc.index = i;
++        desc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++        if (ioctl(fd, VIDIOC_ENUM_FMT, &desc)) break;
++        for (j = 0; j < ARRAY_SIZE(sensor_formats); ++j)
++            if (desc.pixelformat == sensor_formats[j]) break;
++        if (j == ARRAY_SIZE(sensor_formats)) return 0;
++    }
++    return i > 0;
++}
++
++/* a line of a camera node's sysfs file, without the line end */
++static int read_sysfs(const char *path, const char *file, char *buf, size_t size)
++{
++    const char *node = strrchr(path, '/');
++    char sys[128];
++    size_t len;
++    FILE *f;
++
++    if (!node) return 0;
++    snprintf(sys, sizeof(sys), "/sys/class/video4linux/%s/%s", node + 1, file);
++    if (!(f = fopen(sys, "r"))) return 0;
++    if (!fgets(buf, size, f)) *buf = 0;
++    fclose(f);
++    len = strlen(buf);
++    while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' ')) buf[--len] = 0;
++    return len > 0;
++}
++
++/* The name Windows gives a USB camera: the string of its video interface (the
++ * bus-reported description), else the device's product string; the V4L2 card
++ * name for other devices. */
++static void camera_name(const char *path, const char *card, char *name, size_t size)
++{
++    char buf[128];
++
++    if (read_sysfs(path, "device/interface", buf, sizeof(buf)) ||
++            read_sysfs(path, "device/../product", buf, sizeof(buf)))
++        snprintf(name, size, "%s", buf);
++    else
++        snprintf(name, size, "%s", card);
++}
++
++/* The symbolic link Windows would give the camera's video camera interface
++ * (KSCATEGORY_VIDEO_CAMERA): for a USB camera its vendor, product and
++ * interface numbers and an instance id from the port it is plugged into, so
++ * it stays the same when the /dev/video numbers change; a software
++ * camera's from its node number. */
++static void camera_link(const char *path, char *link, size_t size)
++{
++    static const char category[] = "{e5323777-f976-4f5b-9b55-b94699c46e44}\\global";
++    char vid[16], pid[16], mi[16], sys[128], port[PATH_MAX];
++    const char *node = strrchr(path, '/');
++    unsigned int hash = 2166136261u, number;
++    const char *c;
++
++    snprintf(sys, sizeof(sys), "/sys/class/video4linux/%s/device/..", node ? node + 1 : "");
++    if (read_sysfs(path, "device/../idVendor", vid, sizeof(vid)) &&
++            read_sysfs(path, "device/../idProduct", pid, sizeof(pid)) &&
++            read_sysfs(path, "device/bInterfaceNumber", mi, sizeof(mi)) && realpath(sys, port))
++    {
++        for (c = port; *c; ++c) hash = (hash ^ (unsigned char)*c) * 16777619u;
++        number = strtoul(mi, NULL, 16);
++        snprintf(link, size, "\\\\?\\usb#vid_%s&pid_%s&mi_%02x#8&%08x&0&%04x#%s", vid, pid, number, hash,
++                number, category);
++        for (c = link; *c; ++c) if (*c >= 'A' && *c <= 'F') *(char *)c += 'a' - 'A';
++    }
++    else
++    {
++        number = node && !strncmp(node + 1, "video", 5) ? strtoul(node + 6, NULL, 10) : 0;
++        snprintf(link, size, "\\\\?\\root#camera#%04u#%s", number, category);
++    }
++}
++#endif
++
+ static struct wg_capture *get_capture(wg_capture_t capture)
+ {
+     return (struct wg_capture *)(ULONG_PTR)capture;
+@@ -130,6 +238,7 @@ NTSTATUS wg_capture_enum(void *args)
+                     FAKE_PREFIX "%.8s%u", tok, index);
+             snprintf(params->devices[count].name, sizeof(params->devices[count].name),
+                     "Fake %s camera %u", tok, index);
++            strcpy(params->devices[count].link, params->devices[count].path);
+             ++count;
+         }
+         free(list);
+@@ -160,11 +269,12 @@ NTSTATUS wg_capture_enum(void *args)
+                     {
+                         caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+                         /* uvc cameras have a second node for metadata: only nodes that capture video */
+-                        if (caps & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE))
++                        if ((caps & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE)) && !is_sensor_camera(fd))
+                         {
+                             strcpy(params->devices[count].path, path);
+-                            snprintf(params->devices[count].name, sizeof(params->devices[count].name),
+-                                    "%s", (const char *)cap.card);
++                            camera_name(path, (const char *)cap.card, params->devices[count].name,
++                                    sizeof(params->devices[count].name));
++                            camera_link(path, params->devices[count].link, sizeof(params->devices[count].link));
+                             ++count;
+                         }
+                     }
