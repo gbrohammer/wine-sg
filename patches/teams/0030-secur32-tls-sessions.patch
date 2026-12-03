@@ -1,0 +1,1065 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] secur32, winhttp, wininet: Resume TLS sessions and report connections as Windows.
+
+Teams' calling engine queries schannel's SECPKG_ATTR_SESSION_INFO (0x5d),
+which Wine did not know. Compared with Windows 11 (probes against
+www.microsoft.com and local servers with and without session tickets):
+
+- A client resumes a TLS session to the same target through the same
+  credential handle, and SESSION_INFO reports SSL_SESSION_RECONNECT. Wine
+  never resumed. Schannel now keeps the session data per credential handle
+  and target and offers it to the next session. SESSION_INFO gives the
+  session ID only for stateful TLS 1.2 sessions, as Windows does (none with a
+  ticket or TLS 1.3).
+- No context attribute is answered before the handshake completes
+  (SEC_E_INVALID_HANDLE).
+- TLS 1.3 is used only with SCH_CREDENTIALS: SCHANNEL_CRED or no credentials
+  structure get TLS 1.2 at most, and SCHANNEL_CRED asking for TLS 1.3 alone
+  fails with SEC_E_ALGORITHM_MISMATCH. WinHTTP and WinINet now use
+  SCH_CREDENTIALS, so they keep TLS 1.3, as on Windows.
+- SECPKG_ATTR_CIPHER_INFO sets dwVersion and, for TLS 1.3, reports the TLS
+  1.3 suite (e.g. 0x1302 TLS_AES_256_GCM_SHA384) without key exchange or
+  certificate. The client offers X25519 first, as Windows does.
+- WinHTTP gains WINHTTP_OPTION_SECURITY_INFO and WinINet
+  INTERNET_OPTION_SECURITY_CONNECTION_INFO. A WinINet request reports its
+  server's last TLS connection after the connection went back to the pool.
+  Request-only WinHTTP options on a session handle fail with
+  ERROR_WINHTTP_INCORRECT_HANDLE_TYPE. A successful InternetQueryOptionW
+  sets the last error to 0.
+
+The probes give the same output on Windows 11 and Wine; new secur32
+schannel, winhttp and wininet internet tests pass on both.
+---
+diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
+index 55a3549..e0e5e2e 100644
+--- a/dlls/secur32/schannel.c
++++ b/dlls/secur32/schannel.c
+@@ -36,6 +36,7 @@
+ 
+ #include "wine/unixlib.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ #include "secur32_priv.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(secur32);
+@@ -69,8 +70,119 @@ struct schan_context
+     DWORD sg_cred_flags;  /* Stained Glass OS: the credentials' dwFlags */
+     WCHAR *sg_target;     /* the server's name the caller gave (pszTargetName) */
+     BOOL sg_verified;     /* the server's certificate was checked */
++    BOOL client;
++    BOOL complete;        /* the handshake has finished */
++    struct schan_credentials *cred; /* the credentials it was made with (may be freed since) */
++    ULONG_PTR cred_handle;
++    BOOL ticket;          /* it resumes a session that had a ticket */
+ };
+ 
++/* As Windows' Schannel, a client resumes a TLS session to the same server through the same
++ * credentials: each credential handle keeps the data that resumes its last session per target. */
++struct session_cache_entry
++{
++    struct list entry;
++    struct schan_credentials *cred;
++    WCHAR *target;
++    BOOL ticket;     /* the session was resumable from a ticket, it has no ID */
++    ULONG size;
++    BYTE data[];
++};
++
++static void *schan_get_object(ULONG_PTR handle_idx, enum schan_handle_type type);
++
++static struct list session_cache = LIST_INIT( session_cache );
++static unsigned int session_cache_count;
++static CRITICAL_SECTION session_cache_cs;
++static CRITICAL_SECTION_DEBUG session_cache_cs_debug =
++{
++    0, 0, &session_cache_cs,
++    { &session_cache_cs_debug.ProcessLocksList, &session_cache_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": session_cache_cs") }
++};
++static CRITICAL_SECTION session_cache_cs = { &session_cache_cs_debug, -1, 0, 0, 0, 0 };
++
++#define SESSION_CACHE_MAX 256
++
++static struct session_cache_entry *find_cached_session( struct schan_credentials *cred, const WCHAR *target )
++{
++    struct session_cache_entry *entry;
++    LIST_FOR_EACH_ENTRY( entry, &session_cache, struct session_cache_entry, entry )
++        if (entry->cred == cred && !wcsicmp( entry->target, target )) return entry;
++    return NULL;
++}
++
++static void remove_cached_session( struct session_cache_entry *entry )
++{
++    list_remove( &entry->entry );
++    session_cache_count--;
++    free( entry->target );
++    free( entry );
++}
++
++/* offer a new client session the data of the last one to its target */
++static void resume_cached_session( struct schan_context *ctx )
++{
++    struct session_cache_entry *entry;
++
++    if (!ctx->client || !ctx->sg_target) return;
++    EnterCriticalSection( &session_cache_cs );
++    if ((entry = find_cached_session( ctx->cred, ctx->sg_target )))
++    {
++        struct session_data_params params = { ctx->session, entry->data, &entry->size };
++        if (GNUTLS_CALL( set_session_data, &params )) remove_cached_session( entry );
++        else ctx->ticket = entry->ticket;
++    }
++    LeaveCriticalSection( &session_cache_cs );
++}
++
++/* keep the data that resumes a finished client session, while its credentials exist */
++static void cache_session( struct schan_context *ctx )
++{
++    struct session_cache_entry *entry, *old;
++    ULONG size = 0;
++
++    if (!ctx->client || !ctx->complete || !ctx->sg_target) return;
++    if (schan_get_object( ctx->cred_handle, SCHAN_HANDLE_CRED ) != ctx->cred) return;
++    {
++        struct session_data_params params = { ctx->session, NULL, &size };
++        if (GNUTLS_CALL( get_session_data, &params ) != SEC_E_BUFFER_TOO_SMALL || !size) return;
++    }
++    if (!(entry = malloc( offsetof( struct session_cache_entry, data[size] ) ))) return;
++    entry->size = size;
++    {
++        struct session_data_params params = { ctx->session, entry->data, &entry->size };
++        if (GNUTLS_CALL( get_session_data, &params ) || !(entry->target = wcsdup( ctx->sg_target )))
++        {
++            free( entry );
++            return;
++        }
++    }
++    entry->cred = ctx->cred;
++    {
++        SecPkgContext_SessionInfo info;
++        struct get_session_info_params params = { ctx->session, &info };
++        entry->ticket = GNUTLS_CALL( get_session_info, &params ) || !info.cbSessionId || ctx->ticket;
++    }
++    EnterCriticalSection( &session_cache_cs );
++    if ((old = find_cached_session( ctx->cred, ctx->sg_target ))) remove_cached_session( old );
++    if (session_cache_count >= SESSION_CACHE_MAX)
++        remove_cached_session( LIST_ENTRY( list_tail( &session_cache ), struct session_cache_entry, entry ) );
++    list_add_head( &session_cache, &entry->entry );
++    session_cache_count++;
++    LeaveCriticalSection( &session_cache_cs );
++}
++
++static void drop_cached_sessions( struct schan_credentials *cred )
++{
++    struct session_cache_entry *entry, *next;
++
++    EnterCriticalSection( &session_cache_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( entry, next, &session_cache, struct session_cache_entry, entry )
++        if (entry->cred == cred) remove_cached_session( entry );
++    LeaveCriticalSection( &session_cache_cs );
++}
++
+ static struct schan_handle *schan_handle_table;
+ static struct schan_handle *schan_free_handles;
+ static SIZE_T schan_handle_table_size;
+@@ -695,6 +807,10 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
+     else
+         enabled_protocols = config_enabled_protocols & ~config_default_disabled_protocols;
+     if (schanCred) enabled_protocols &= ~get_disabled_protocols(schanCred);
++    /* as Windows, TLS 1.3 only through SCH_CREDENTIALS: SCHANNEL_CRED asking for it alone fails,
++     * and no credentials structure gets TLS 1.2 at most */
++    if (!schanCred || ((const SCH_CREDENTIALS *)schanCred)->dwVersion != SCH_CREDENTIALS_VERSION)
++        enabled_protocols &= ~(SP_PROT_TLS1_3_CLIENT | SP_PROT_TLS1_3_SERVER);
+     if (!(fCredentialUse & SECPKG_CRED_OUTBOUND))
+         enabled_protocols &= ~SP_PROT_X_CLIENTS;
+     if (!(fCredentialUse & SECPKG_CRED_INBOUND))
+@@ -792,6 +908,7 @@ static SECURITY_STATUS SEC_ENTRY schan_FreeCredentialsHandle(
+         struct free_certificate_credentials_params params = { creds };
+         GNUTLS_CALL( free_certificate_credentials, &params );
+     }
++    drop_cached_sessions(creds);
+     free(creds);
+     return SEC_E_OK;
+ }
+@@ -981,6 +1098,9 @@ static SECURITY_STATUS establish_context(
+ 
+         ctx->sg_cred_flags = cred->sg_cred_flags;
+         if (pszTargetName && *pszTargetName) ctx->sg_target = wcsdup(pszTargetName);
++        ctx->client = !bIsServer;
++        ctx->cred = cred;
++        ctx->cred_handle = phCredential->dwLower;
+ 
+         if (cred->enabled_protocols & SP_PROT_DTLS1_X)
+             ctx->header_size = HEADER_SIZE_DTLS;
+@@ -1000,6 +1120,7 @@ static SECURITY_STATUS establish_context(
+                 free( target );
+             }
+         }
++        resume_cached_session( ctx );
+ 
+         if (pInput && (idx = schan_find_sec_buffer_idx(pInput, 0, SECBUFFER_APPLICATION_PROTOCOLS)) != -1)
+         {
+@@ -1162,6 +1283,11 @@ static SECURITY_STATUS establish_context(
+         if (!(fContextReq & ISC_REQ_MANUAL_CRED_VALIDATION) && !(ctx->sg_cred_flags & SCH_CRED_MANUAL_CRED_VALIDATION))
+             ret = verify_server_certificate(ctx);
+     }
++    if (ret == SEC_E_OK && !ctx->complete)
++    {
++        ctx->complete = TRUE;
++        cache_session( ctx );
++    }
+ 
+     if (bIsServer)
+     {
+@@ -1334,6 +1460,8 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
+ 
+     if (!context_handle || !(ctx = schan_get_object(context_handle->dwLower, SCHAN_HANDLE_CTX)))
+         return SEC_E_INVALID_HANDLE;
++    /* as on Windows, a context answers only once its handshake is done */
++    if (!ctx->complete) return SEC_E_INVALID_HANDLE;
+ 
+     switch (attribute)
+     {
+@@ -1475,6 +1603,14 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
+         struct get_cipher_info_params params = { ctx->session, info };
+         return GNUTLS_CALL( get_cipher_info, &params );
+     }
++    case SECPKG_ATTR_SESSION_INFO:
++    {
++        SecPkgContext_SessionInfo *info = buffer;
++        struct get_session_info_params params = { ctx->session, info };
++        if ((status = GNUTLS_CALL( get_session_info, &params ))) return status;
++        if (ctx->ticket && (info->dwFlags & SSL_SESSION_RECONNECT)) info->cbSessionId = 0;
++        return SEC_E_OK;
++    }
+     default:
+         FIXME("Unhandled attribute %#lx\n", attribute);
+         return SEC_E_UNSUPPORTED_FUNCTION;
+@@ -1506,6 +1642,7 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesA(
+     case SECPKG_ATTR_UNIQUE_BINDINGS:
+     case SECPKG_ATTR_APPLICATION_PROTOCOL:
+     case SECPKG_ATTR_CIPHER_INFO:
++    case SECPKG_ATTR_SESSION_INFO:
+         return schan_QueryContextAttributesW(context_handle, attribute, buffer);
+ 
+     default:
+@@ -1762,6 +1899,7 @@ static SECURITY_STATUS SEC_ENTRY schan_DeleteSecurityContext(PCtxtHandle context
+     if (!ctx) return SEC_E_INVALID_HANDLE;
+ 
+     if (ctx->cert) CertFreeCertificateContext(ctx->cert);
++    cache_session( ctx );  /* again: a TLS 1.3 server sends its ticket after the handshake */
+     params.session = ctx->session;
+     GNUTLS_CALL( dispose_session, &params );
+     free(ctx->sg_target);
+diff --git a/dlls/secur32/schannel_gnutls.c b/dlls/secur32/schannel_gnutls.c
+index 1508798..1df43f0 100644
+--- a/dlls/secur32/schannel_gnutls.c
++++ b/dlls/secur32/schannel_gnutls.c
+@@ -114,6 +114,11 @@ MAKE_FUNCPTR(gnutls_record_recv);
+ MAKE_FUNCPTR(gnutls_record_send);
+ MAKE_FUNCPTR(gnutls_server_name_set);
+ MAKE_FUNCPTR(gnutls_session_channel_binding);
++MAKE_FUNCPTR(gnutls_session_get_data2);
++MAKE_FUNCPTR(gnutls_session_set_data);
++MAKE_FUNCPTR(gnutls_session_get_id);
++MAKE_FUNCPTR(gnutls_session_is_resumed);
++MAKE_FUNCPTR(gnutls_session_get_flags);
+ MAKE_FUNCPTR(gnutls_set_default_priority);
+ MAKE_FUNCPTR(gnutls_transport_get_ptr);
+ MAKE_FUNCPTR(gnutls_transport_set_errno);
+@@ -441,7 +446,9 @@ static NTSTATUS set_priority(schan_credentials *cred, gnutls_session_t session)
+      * for which there is no ALG_ID: a connection that chose it reported
+      * cipher 0 and no MAC (Opera's installer, "unknown algorithm 23"), and
+      * programs that check a connection's strength refused it */
+-    char priority[256] = "NORMAL:%LATEST_RECORD_VERSION:-CHACHA20-POLY1305", *p;
++    /* and the key exchange groups in Windows' order, X25519 first */
++    char priority[256] = "NORMAL:%LATEST_RECORD_VERSION:-CHACHA20-POLY1305"
++                         ":-GROUP-ALL:+GROUP-X25519:+GROUP-SECP256R1:+GROUP-SECP384R1", *p;
+ #else
+     char priority[256] = "NORMAL:%LATEST_RECORD_VERSION", *p;
+ #endif
+@@ -1060,7 +1067,42 @@ static NTSTATUS schan_get_cipher_info( void *args )
+     const WCHAR *hash;
+     int len;
+ 
++    info->dwVersion = SECPKGCONTEXT_CIPHERINFO_V1;
+     info->dwProtocol = get_protocol_version( session );
++    if (pgnutls_protocol_get_version( session ) == GNUTLS_TLS1_3)
++    {
++        /* as Windows: a TLS 1.3 suite names no key exchange or certificate */
++        static const struct { gnutls_cipher_algorithm_t cipher; DWORD id; const WCHAR *name; } suites[] =
++        {
++            { GNUTLS_CIPHER_AES_128_GCM, 0x1301, (const WCHAR *)u"TLS_AES_128_GCM_SHA256" },
++            { GNUTLS_CIPHER_AES_256_GCM, 0x1302, (const WCHAR *)u"TLS_AES_256_GCM_SHA384" },
++            { GNUTLS_CIPHER_CHACHA20_POLY1305, 0x1303, (const WCHAR *)u"TLS_CHACHA20_POLY1305_SHA256" },
++            { GNUTLS_CIPHER_AES_128_CCM, 0x1304, (const WCHAR *)u"TLS_AES_128_CCM_SHA256" },
++        };
++        gnutls_cipher_algorithm_t cipher = pgnutls_cipher_get( session );
++        unsigned int i;
++
++        info->dwCipherSuite = 0;
++        info->szCipherSuite[0] = 0;
++        for (i = 0; i < ARRAYSIZE(suites); i++)
++            if (suites[i].cipher == cipher)
++            {
++                info->dwCipherSuite = suites[i].id;
++                wcscpy( info->szCipherSuite, suites[i].name );
++            }
++        info->dwBaseCipherSuite = info->dwCipherSuite;
++        wcscpy( info->szCipher, get_cipher_str( session ) );
++        info->dwCipherLen = get_cipher_len( session );
++        info->dwCipherBlockLen = get_cipher_block_len( session );
++        wcscpy( info->szHash, get_hash_str( session, TRUE ) );
++        info->dwHashLen = get_hash_len( session );
++        info->szExchange[0] = 0;
++        info->dwMinExchangeLen = 0;
++        info->dwMaxExchangeLen = 0;
++        info->szCertificate[0] = 0;
++        info->dwKeyType = get_group_id( session );
++        return SEC_E_OK;
++    }
+ #ifdef SG_MUTANT_SCH_SUITE
+     info->dwCipherSuite = 0;
+ #else
+@@ -1123,6 +1165,66 @@ static NTSTATUS schan_get_unique_channel_binding( void *args )
+     return ret;
+ }
+ 
++/* SECPKG_ATTR_SESSION_INFO: whether the session was resumed, and its ID */
++static NTSTATUS schan_get_session_info( void *args )
++{
++    const struct get_session_info_params *params = args;
++    gnutls_session_t s = session_from_handle(params->session);
++    size_t size = sizeof(params->info->rgbSessionId);
++
++    params->info->dwFlags = pgnutls_session_is_resumed(s) ? SSL_SESSION_RECONNECT : 0;
++    /* as Windows, only the ID of a stateful TLS 1.2 (or older) session: none with a ticket or TLS 1.3 */
++    if (pgnutls_protocol_get_version(s) == GNUTLS_TLS1_3 || (pgnutls_session_get_flags(s) & GNUTLS_SFLAGS_SESSION_TICKET) ||
++        pgnutls_session_get_id(s, params->info->rgbSessionId, &size) != GNUTLS_E_SUCCESS)
++        size = 0;
++    params->info->cbSessionId = size;
++    return SEC_E_OK;
++}
++
++static NTSTATUS schan_get_session_data( void *args )
++{
++    const struct session_data_params *params = args;
++    gnutls_session_t s = session_from_handle(params->session);
++    struct schan_transport *t = (struct schan_transport *)pgnutls_transport_get_ptr(s);
++    gnutls_datum_t datum;
++    SECURITY_STATUS ret;
++    int err;
++
++    /* a TLS 1.3 session resumes only from a ticket the server sent after the handshake; without
++     * one gnutls would try to read it */
++    if (pgnutls_protocol_get_version(s) == GNUTLS_TLS1_3 && !(pgnutls_session_get_flags(s) & GNUTLS_SFLAGS_SESSION_TICKET))
++        return SEC_E_UNSUPPORTED_FUNCTION;
++    init_schan_buffers(&t->in, NULL);
++    if ((err = pgnutls_session_get_data2(s, &datum)) != GNUTLS_E_SUCCESS)
++    {
++        TRACE("no session data: %d\n", err);
++        return SEC_E_UNSUPPORTED_FUNCTION;
++    }
++    if (params->buffer && *params->size >= datum.size)
++    {
++        memcpy(params->buffer, datum.data, datum.size);
++        ret = SEC_E_OK;
++    }
++    else ret = SEC_E_BUFFER_TOO_SMALL;
++    *params->size = datum.size;
++    free(datum.data);  /* as for the other gnutls data here */
++    return ret;
++}
++
++static NTSTATUS schan_set_session_data( void *args )
++{
++    const struct session_data_params *params = args;
++    gnutls_session_t s = session_from_handle(params->session);
++    int err;
++
++    if ((err = pgnutls_session_set_data(s, params->buffer, *params->size)) != GNUTLS_E_SUCCESS)
++    {
++        TRACE("session data not taken: %d\n", err);
++        return SEC_E_INTERNAL_ERROR;
++    }
++    return SEC_E_OK;
++}
++
+ static NTSTATUS schan_get_key_signature_algorithm( void *args )
+ {
+     const struct session_params *params = args;
+@@ -1581,6 +1683,11 @@ static NTSTATUS process_attach( void *args )
+     LOAD_FUNCPTR(gnutls_record_send);
+     LOAD_FUNCPTR(gnutls_server_name_set)
+     LOAD_FUNCPTR(gnutls_session_channel_binding)
++    LOAD_FUNCPTR(gnutls_session_get_data2)
++    LOAD_FUNCPTR(gnutls_session_set_data)
++    LOAD_FUNCPTR(gnutls_session_get_id)
++    LOAD_FUNCPTR(gnutls_session_is_resumed)
++    LOAD_FUNCPTR(gnutls_session_get_flags)
+     LOAD_FUNCPTR(gnutls_set_default_priority)
+     LOAD_FUNCPTR(gnutls_transport_get_ptr)
+     LOAD_FUNCPTR(gnutls_transport_set_errno)
+@@ -1691,6 +1798,9 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     schan_set_dtls_mtu,
+     schan_set_session_target,
+     schan_set_dtls_timeouts,
++    schan_get_session_info,
++    schan_get_session_data,
++    schan_set_session_data,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
+@@ -2002,6 +2112,48 @@ static NTSTATUS wow64_schan_set_session_target( void *args )
+     return schan_set_session_target(&params);
+ }
+ 
++static NTSTATUS wow64_schan_get_session_info( void *args )
++{
++    struct
++    {
++        schan_session session;
++        PTR32 info;
++    } const *params32 = args;
++    struct get_session_info_params params =
++    {
++        params32->session,
++        ULongToPtr(params32->info),
++    };
++    return schan_get_session_info(&params);
++}
++
++static NTSTATUS wow64_schan_session_data( void *args, NTSTATUS (*func)( void * ) )
++{
++    struct
++    {
++        schan_session session;
++        PTR32 buffer;
++        PTR32 size;
++    } const *params32 = args;
++    struct session_data_params params =
++    {
++        params32->session,
++        ULongToPtr(params32->buffer),
++        ULongToPtr(params32->size),
++    };
++    return func(&params);
++}
++
++static NTSTATUS wow64_schan_get_session_data( void *args )
++{
++    return wow64_schan_session_data( args, schan_get_session_data );
++}
++
++static NTSTATUS wow64_schan_set_session_data( void *args )
++{
++    return wow64_schan_session_data( args, schan_set_session_data );
++}
++
+ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ {
+     process_attach,
+@@ -2026,6 +2178,9 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     schan_set_dtls_mtu,
+     wow64_schan_set_session_target,
+     schan_set_dtls_timeouts,
++    wow64_schan_get_session_info,
++    wow64_schan_get_session_data,
++    wow64_schan_set_session_data,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count);
+diff --git a/dlls/secur32/secur32_priv.h b/dlls/secur32/secur32_priv.h
+index c311960..bb32f2b 100644
+--- a/dlls/secur32/secur32_priv.h
++++ b/dlls/secur32/secur32_priv.h
+@@ -216,6 +216,21 @@ struct set_dtls_timeouts_params
+     unsigned int total_timeout;
+ };
+ 
++struct get_session_info_params
++{
++    schan_session session;
++    SecPkgContext_SessionInfo *info;
++};
++
++/* the data that resumes a client's session: get_session_data fills buffer (or gives the size it
++ * needs, SEC_E_BUFFER_TOO_SMALL); set_session_data offers it to a new session before its handshake */
++struct session_data_params
++{
++    schan_session session;
++    void *buffer;
++    ULONG *size;
++};
++
+ enum schan_funcs
+ {
+     unix_process_attach,
+@@ -240,6 +255,9 @@ enum schan_funcs
+     unix_set_dtls_mtu,
+     unix_set_session_target,
+     unix_set_dtls_timeouts,
++    unix_get_session_info,
++    unix_get_session_data,
++    unix_set_session_data,
+     unix_funcs_count,
+ };
+ 
+diff --git a/dlls/secur32/tests/schannel.c b/dlls/secur32/tests/schannel.c
+index 75ade57..e464fdb 100644
+--- a/dlls/secur32/tests/schannel.c
++++ b/dlls/secur32/tests/schannel.c
+@@ -1298,6 +1298,21 @@ static void test_communication(void)
+            broken(!cipher.dwKeyType) /* <= win8 */, "got %#lx\n", cipher.dwKeyType);
+     }
+ 
++    /* schannel sets the structure's version */
++    memset(&cipher, 0, sizeof(cipher));
++    status = QueryContextAttributesA(&context, SECPKG_ATTR_CIPHER_INFO, &cipher);
++    ok(status == SEC_E_OK, "got %08lx\n", status);
++    ok(cipher.dwVersion == SECPKGCONTEXT_CIPHERINFO_V1, "got %lu\n", cipher.dwVersion);
++    {
++        SecPkgContext_SessionInfo session;
++
++        memset(&session, 0xcc, sizeof(session));
++        status = QueryContextAttributesA(&context, SECPKG_ATTR_SESSION_INFO, &session);
++        ok(status == SEC_E_OK, "got %08lx\n", status);
++        ok(!(session.dwFlags & ~SSL_SESSION_RECONNECT), "got flags %#lx\n", session.dwFlags);
++        ok(session.cbSessionId <= sizeof(session.rgbSessionId), "got %lu\n", session.cbSessionId);
++    }
++
+     status = QueryContextAttributesA(&context, SECPKG_ATTR_KEY_INFO, &key_info);
+     ok(status == SEC_E_OK, "QueryContextAttributesW(SECPKG_ATTR_KEY_INFO) failed: %08lx\n", status);
+     if(status == SEC_E_OK) {
+@@ -2044,12 +2059,64 @@ static void test_connection_shutdown(void)
+     FreeCredentialsHandle( &cred_handle );
+ }
+ 
++/* a context answers no query before its handshake is done; TLS 1.3 needs SCH_CREDENTIALS */
++static void test_incomplete_context(void)
++{
++    static const ULONG attrs[] =
++    {
++        SECPKG_ATTR_STREAM_SIZES, SECPKG_ATTR_CONNECTION_INFO, SECPKG_ATTR_KEY_INFO, SECPKG_ATTR_CIPHER_INFO,
++        SECPKG_ATTR_SESSION_INFO, SECPKG_ATTR_APPLICATION_PROTOCOL, SECPKG_ATTR_REMOTE_CERT_CONTEXT,
++        SECPKG_ATTR_UNIQUE_BINDINGS, SECPKG_ATTR_ENDPOINT_BINDINGS,
++    };
++    static BYTE buffer[4096];
++    SecBufferDesc buffers[2];
++    SECURITY_STATUS status;
++    CredHandle cred_handle;
++    CtxtHandle context;
++    SCHANNEL_CRED cred;
++    unsigned int i;
++    ULONG flags;
++
++    init_cred(&cred);
++    cred.grbitEnabledProtocols = SP_PROT_TLS1_3_CLIENT;
++    status = AcquireCredentialsHandleA( NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL,
++                                        &cred, NULL, NULL, &cred_handle, NULL );
++    ok( status == SEC_E_ALGORITHM_MISMATCH, "got %08lx\n", status );
++    if (status == SEC_E_OK) FreeCredentialsHandle( &cred_handle );
++
++    init_cred(&cred);
++    cred.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
++    cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
++    status = AcquireCredentialsHandleA( NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL,
++                                        &cred, NULL, NULL, &cred_handle, NULL );
++    ok( status == SEC_E_OK, "got %08lx\n", status );
++
++    init_buffers( &buffers[0], 1, 1000 );
++    init_buffers( &buffers[1], 1, 4000 );
++    buffers[0].pBuffers[0].BufferType = SECBUFFER_EMPTY;
++    buffers[1].pBuffers[0].BufferType = SECBUFFER_TOKEN;
++    status = InitializeSecurityContextA( &cred_handle, NULL, (SEC_CHAR *)"localhost",
++                                         ISC_REQ_CONFIDENTIALITY | ISC_REQ_STREAM,
++                                         0, 0, NULL, 0, &context, &buffers[1], &flags, NULL );
++    ok( status == SEC_I_CONTINUE_NEEDED, "got %08lx\n", status );
++    for (i = 0; i < ARRAY_SIZE(attrs); i++)
++    {
++        status = QueryContextAttributesA( &context, attrs[i], buffer );
++        ok( status == SEC_E_INVALID_HANDLE, "attribute %#lx: got %08lx\n", attrs[i], status );
++    }
++    DeleteSecurityContext( &context );
++    free_buffers( &buffers[0] );
++    free_buffers( &buffers[1] );
++    FreeCredentialsHandle( &cred_handle );
++}
++
+ START_TEST(schannel)
+ {
+     WSADATA wsa_data;
+ 
+     WSAStartup(0x0202, &wsa_data);
+ 
++    test_incomplete_context();
+     test_cread_attrs();
+     testAcquireSecurityContext();
+     test_InitializeSecurityContext();
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index 7d9fb6d..b27d57d 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -31,6 +31,8 @@
+ #include "initguid.h"
+ #include "httprequest.h"
+ #include "httprequestid.h"
++#define SCHANNEL_USE_BLACKLISTS  /* SCH_CREDENTIALS */
++#include "winternl.h"
+ #include "schannel.h"
+ #include "winhttp.h"
+ #include "ntsecapi.h"
+@@ -1623,10 +1625,19 @@ static DWORD ensure_cred_handle( struct request *request )
+ 
+     if (!request->cred_handle_initialized)
+     {
+-        SCHANNEL_CRED cred;
++        /* SCH_CREDENTIALS: as on Windows, SCHANNEL_CRED would leave out TLS 1.3 */
++        SCH_CREDENTIALS cred;
++        TLS_PARAMETERS params;
++        DWORD enabled = map_secure_protocols( request->connect->session->secure_protocols );
+         memset( &cred, 0, sizeof(cred) );
+-        cred.dwVersion             = SCHANNEL_CRED_VERSION;
+-        cred.grbitEnabledProtocols = map_secure_protocols( request->connect->session->secure_protocols );
++        memset( &params, 0, sizeof(params) );
++        cred.dwVersion = SCH_CREDENTIALS_VERSION;
++        if (enabled)
++        {
++            params.grbitDisabledProtocols = SP_PROT_X_CLIENTS & ~enabled;
++            cred.cTlsParameters = 1;
++            cred.pTlsParameters = &params;
++        }
+         if (request->client_cert)
+         {
+             cred.paCred = &request->client_cert;
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index 466f826..e838e27 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -23,6 +23,9 @@
+ #include "winsock2.h"
+ #include "ws2ipdef.h"
+ #include "ws2tcpip.h"
++#include "wincrypt.h"
++#include "sspi.h"
++#include "schannel.h"
+ #include "winhttp.h"
+ #include "winreg.h"
+ #include "winternl.h"
+@@ -105,7 +108,7 @@ static BOOL is_known_option( DWORD option )
+         { 1, 7 }, { 9, 9 }, { 12, 13 }, { 21, 21 }, { 24, 24 }, { 31, 32 }, { 34, 34 }, { 36, 36 }, { 38, 39 },
+         { 41, 41 }, { 45, 45 }, { 47, 47 }, { 58, 59 }, { 63, 63 }, { 68, 68 }, { 73, 74 }, { 77, 94 }, { 96, 101 },
+         { 103, 104 }, { 106, 108 }, { 110, 111 }, { 114, 116 }, { 118, 118 }, { 122, 123 }, { 128, 128 },
+-        { 131, 131 }, { 133, 134 }, { 136, 136 }, { 138, 147 },
++        { 131, 131 }, { 133, 134 }, { 136, 136 }, { 138, 147 }, { 151, 151 },
+     };
+     unsigned int i;
+ 
+@@ -500,7 +503,7 @@ static BOOL session_query_option( struct object_header *hdr, DWORD option, void
+         ret = query_dword_option( &session->opts, OPT_SESSION, option, buffer, buflen, &handled );
+         if (handled) return ret;
+         WARN( "option %lu cannot be queried on a session\n", option );
+-        SetLastError( ERROR_INVALID_PARAMETER );
++        set_option_error( option, FALSE );  /* a request's option: ERROR_WINHTTP_INCORRECT_HANDLE_TYPE */
+         return FALSE;
+     }
+     }
+@@ -1308,6 +1311,25 @@ static BOOL request_query_option( struct object_header *hdr, DWORD option, void
+         *buflen = sizeof(*ci);
+         return TRUE;
+     }
++    case WINHTTP_OPTION_SECURITY_INFO:
++    {
++        WINHTTP_SECURITY_INFO *info = buffer;
++
++        /* as on Windows: zeros without a TLS connection, and the length as it was given */
++        if (!buffer || *buflen < sizeof(*info))
++        {
++            *buflen = sizeof(*info);
++            SetLastError( ERROR_INSUFFICIENT_BUFFER );
++            return FALSE;
++        }
++        memset( info, 0, sizeof(*info) );
++        if (request->netconn && request->netconn->secure)
++        {
++            QueryContextAttributesW( &request->netconn->ssl_ctx, SECPKG_ATTR_CONNECTION_INFO, &info->ConnectionInfo );
++            QueryContextAttributesW( &request->netconn->ssl_ctx, SECPKG_ATTR_CIPHER_INFO, &info->CipherInfo );
++        }
++        return TRUE;
++    }
+     case WINHTTP_OPTION_SECURITY_KEY_BITNESS:
+     {
+         if (!validate_buffer( buffer, buflen, sizeof(DWORD) )) return FALSE;
+diff --git a/dlls/winhttp/tests/winhttp.c b/dlls/winhttp/tests/winhttp.c
+index 0be7b08..05c2845 100644
+--- a/dlls/winhttp/tests/winhttp.c
++++ b/dlls/winhttp/tests/winhttp.c
+@@ -24,8 +24,10 @@
+ #include <windef.h>
+ #include <winsock2.h>
+ #include <ws2tcpip.h>
+-#include <winhttp.h>
+ #include <wincrypt.h>
++#include <sspi.h>
++#include <schannel.h>
++#include <winhttp.h>
+ #include <winreg.h>
+ #include <initguid.h>
+ #include <httprequest.h>
+@@ -1175,6 +1177,18 @@ static void test_secure_connection(void)
+     ret = WinHttpQueryOption(req, WINHTTP_OPTION_SECURITY_KEY_BITNESS, &bitness, &size );
+     ok(ret, "failed to retrieve key bitness %lu\n", GetLastError());
+ 
++    {
++        WINHTTP_SECURITY_INFO security;
++
++        memset(&security, 0, sizeof(security));
++        size = sizeof(security);
++        ret = WinHttpQueryOption(req, WINHTTP_OPTION_SECURITY_INFO, &security, &size );
++        ok(ret, "failed to retrieve security info %lu\n", GetLastError());
++        ok(security.ConnectionInfo.dwProtocol, "no protocol\n");
++        ok(security.CipherInfo.dwVersion == SECPKGCONTEXT_CIPHERINFO_V1, "got %lu\n", security.CipherInfo.dwVersion);
++        ok(security.CipherInfo.dwCipherSuite, "no cipher suite\n");
++    }
++
+     size = sizeof(info);
+     ret = WinHttpQueryOption(req, WINHTTP_OPTION_SECURITY_CERTIFICATE_STRUCT, &info, &size );
+     ok(ret, "failed to retrieve certificate info %lu\n", GetLastError());
+@@ -6226,6 +6240,57 @@ static void test_connection_cache(int port)
+     WinHttpCloseHandle(ses);
+ }
+ 
++/* WINHTTP_OPTION_SECURITY_INFO: on a request only; zeros without a TLS connection */
++static void test_security_info(void)
++{
++    WINHTTP_SECURITY_INFO info;
++    HINTERNET ses, con, req;
++    DWORD size;
++    BOOL ret;
++
++    ses = WinHttpOpen(L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
++    ok(ses != NULL, "got %lu\n", GetLastError());
++    con = WinHttpConnect(ses, L"localhost", 443, 0);
++    ok(con != NULL, "got %lu\n", GetLastError());
++    req = WinHttpOpenRequest(con, L"GET", L"/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
++    ok(req != NULL, "got %lu\n", GetLastError());
++
++    size = sizeof(info);
++    SetLastError(0xdeadbeef);
++    ret = WinHttpQueryOption(ses, WINHTTP_OPTION_SECURITY_INFO, &info, &size);
++    ok(!ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %d, error %lu\n", ret, GetLastError());
++    SetLastError(0xdeadbeef);
++    ret = WinHttpQueryOption(con, WINHTTP_OPTION_SECURITY_INFO, &info, &size);
++    ok(!ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %d, error %lu\n", ret, GetLastError());
++    SetLastError(0xdeadbeef);
++    ret = WinHttpQueryOption(ses, WINHTTP_OPTION_SECURITY_FLAGS, &info, &size);
++    ok(!ret && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %d, error %lu\n", ret, GetLastError());
++
++    size = sizeof(info) - 1;
++    SetLastError(0xdeadbeef);
++    ret = WinHttpQueryOption(req, WINHTTP_OPTION_SECURITY_INFO, &info, &size);
++    ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError());
++    ok(size == sizeof(info), "got %lu\n", size);
++    size = 0;
++    SetLastError(0xdeadbeef);
++    ret = WinHttpQueryOption(req, WINHTTP_OPTION_SECURITY_INFO, NULL, &size);
++    ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError());
++    ok(size == sizeof(info), "got %lu\n", size);
++
++    memset(&info, 0xcc, sizeof(info));
++    size = sizeof(info) + 8;
++    ret = WinHttpQueryOption(req, WINHTTP_OPTION_SECURITY_INFO, &info, &size);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(size == sizeof(info) + 8, "got %lu\n", size);
++    ok(!info.ConnectionInfo.dwProtocol && !info.CipherInfo.dwVersion && !info.CipherInfo.dwCipherSuite,
++       "got protocol %#lx, version %lu, suite %#lx\n", info.ConnectionInfo.dwProtocol, info.CipherInfo.dwVersion,
++       info.CipherInfo.dwCipherSuite);
++
++    WinHttpCloseHandle(req);
++    WinHttpCloseHandle(con);
++    WinHttpCloseHandle(ses);
++}
++
+ START_TEST (winhttp)
+ {
+     struct server_info si;
+@@ -6240,6 +6305,7 @@ START_TEST (winhttp)
+     pWinHttpWebSocketShutdown = (void *)GetProcAddress(mod, "WinHttpWebSocketShutdown");
+     pWinHttpWebSocketReceive = (void *)GetProcAddress(mod, "WinHttpWebSocketReceive");
+ 
++    test_security_info();
+     test_WinHttpOpenRequest();
+     test_WinHttpSendRequest();
+     test_connect_error();
+diff --git a/dlls/wininet/http.c b/dlls/wininet/http.c
+index b4fb214..1a66e63 100644
+--- a/dlls/wininet/http.c
++++ b/dlls/wininet/http.c
+@@ -38,6 +38,9 @@
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "wincrypt.h"
++#include "sspi.h"
++#include "schannel.h"
+ #include "wininet.h"
+ #include "winerror.h"
+ #include "winternl.h"
+@@ -2227,6 +2230,30 @@ static DWORD HTTPREQ_QueryOption(object_header_t *hdr, DWORD option, void *buffe
+         }
+     }
+ 
++    case INTERNET_OPTION_SECURITY_CONNECTION_INFO: {
++        INTERNET_SECURITY_CONNECTION_INFO *info = buffer;
++
++        if (*size < sizeof(*info)) {
++            *size = sizeof(*info);
++            return ERROR_INSUFFICIENT_BUFFER;
++        }
++        /* as on Windows: dwSize need not be set, the rest is left as it was without TLS, and a
++         * request without a connection reports its server's last one */
++        info->dwSize = sizeof(*info);
++        info->fSecure = FALSE;
++        if (req->netconn && req->netconn->secure) {
++            info->fSecure = TRUE;
++            QueryContextAttributesW(&req->netconn->ssl_ctx, SECPKG_ATTR_CONNECTION_INFO, &info->connectionInfo);
++            QueryContextAttributesW(&req->netconn->ssl_ctx, SECPKG_ATTR_CIPHER_INFO, &info->cipherInfo);
++        } else if (req->server && req->server->is_https && req->server->have_security_info) {
++            info->fSecure = TRUE;
++            info->connectionInfo = req->server->connection_info;
++            info->cipherInfo = req->server->cipher_info;
++        }
++        *size = sizeof(*info);
++        return ERROR_SUCCESS;
++    }
++
+     case INTERNET_OPTION_SECURITY_CERTIFICATE_STRUCT: {
+         if(!req->netconn)
+             return ERROR_INTERNET_INVALID_OPERATION;
+diff --git a/dlls/wininet/internet.c b/dlls/wininet/internet.c
+index 88d9fb4..a6930d1 100644
+--- a/dlls/wininet/internet.c
++++ b/dlls/wininet/internet.c
+@@ -3494,8 +3494,7 @@ BOOL WINAPI InternetQueryOptionW(HINTERNET hInternet, DWORD dwOption,
+         res = query_global_option(dwOption, lpBuffer, lpdwBufferLength, TRUE);
+     }
+ 
+-    if(res != ERROR_SUCCESS)
+-        SetLastError(res);
++    SetLastError(res);  /* as on Windows, also ERROR_SUCCESS */
+     return res == ERROR_SUCCESS;
+ }
+ 
+diff --git a/dlls/wininet/internet.h b/dlls/wininet/internet.h
+index 33f8d82..cf7fc56 100644
+--- a/dlls/wininet/internet.h
++++ b/dlls/wininet/internet.h
+@@ -48,6 +48,12 @@ typedef struct {
+     DWORD security_flags;
+     const CERT_CHAIN_CONTEXT *cert_chain;
+ 
++    /* the last TLS connection's protocol and cipher, which Windows reports for any request to
++     * the server (INTERNET_OPTION_SECURITY_CONNECTION_INFO), also once it went back to the pool */
++    BOOL have_security_info;
++    SecPkgContext_ConnectionInfo connection_info;
++    SecPkgContext_CipherInfo cipher_info;
++
+     struct list entry;
+     struct list conn_pool;
+ } server_t;
+diff --git a/dlls/wininet/netconnection.c b/dlls/wininet/netconnection.c
+index fa01683..4fe659a 100644
+--- a/dlls/wininet/netconnection.c
++++ b/dlls/wininet/netconnection.c
+@@ -32,6 +32,9 @@
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
++#define SCHANNEL_USE_BLACKLISTS  /* SCH_CREDENTIALS */
++#include "schannel.h"
+ #include "wininet.h"
+ #include "winerror.h"
+ 
+@@ -228,10 +231,12 @@ static BOOL ensure_cred_handle(void)
+     EnterCriticalSection(&init_sechandle_cs);
+ 
+     if(!cred_handle_initialized) {
++        /* SCH_CREDENTIALS: as on Windows, SCHANNEL_CRED would leave out TLS 1.3 */
++        SCH_CREDENTIALS sch_cred = {SCH_CREDENTIALS_VERSION};
+         SCHANNEL_CRED cred = {SCHANNEL_CRED_VERSION};
+         SecPkgCred_SupportedProtocols prots;
+ 
+-        res = AcquireCredentialsHandleW(NULL, (WCHAR*)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &cred,
++        res = AcquireCredentialsHandleW(NULL, (WCHAR*)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sch_cred,
+                 NULL, NULL, &cred_handle, NULL);
+         if(res == SEC_E_OK) {
+             res = QueryCredentialsAttributesA(&cred_handle, SECPKG_ATTR_SUPPORTED_PROTOCOLS, &prots);
+@@ -645,7 +650,7 @@ DWORD NETCON_secure_connect(netconn_t *connection, server_t *server)
+     /* connect with given TLS options */
+     res = netcon_secure_connect_setup(connection, FALSE);
+     if (res == ERROR_SUCCESS)
+-        return res;
++        goto done;
+ 
+     /* FIXME: when got version alert and FIN from server */
+     /* fallback to connect without TLSv1.1/TLSv1.2        */
+@@ -657,6 +662,11 @@ DWORD NETCON_secure_connect(netconn_t *connection, server_t *server)
+             return res;
+         res = netcon_secure_connect_setup(connection, TRUE);
+     }
++done:
++    if (res == ERROR_SUCCESS &&
++        QueryContextAttributesW(&connection->ssl_ctx, SECPKG_ATTR_CONNECTION_INFO, &server->connection_info) == SEC_E_OK &&
++        QueryContextAttributesW(&connection->ssl_ctx, SECPKG_ATTR_CIPHER_INFO, &server->cipher_info) == SEC_E_OK)
++        server->have_security_info = TRUE;
+     return res;
+ }
+ 
+diff --git a/dlls/wininet/tests/internet.c b/dlls/wininet/tests/internet.c
+index 8363788..94cb5e8 100644
+--- a/dlls/wininet/tests/internet.c
++++ b/dlls/wininet/tests/internet.c
+@@ -24,6 +24,9 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winuser.h"
++#include "wincrypt.h"
++#include "sspi.h"
++#include "schannel.h"
+ #include "wininet.h"
+ #include "winineti.h"
+ #include "winerror.h"
+@@ -2034,6 +2037,53 @@ static void test_format_message(HMODULE hdll)
+ 
+ /* ############################### */
+ 
++/* INTERNET_OPTION_SECURITY_CONNECTION_INFO on a request; a successful query sets the last error 0 */
++static void test_security_connection_info(void)
++{
++    INTERNET_SECURITY_CONNECTION_INFO info;
++    HINTERNET ses, con, req;
++    DWORD size, value;
++    BOOL ret;
++
++    ses = InternetOpenA("winetest", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
++    ok(ses != NULL, "got %lu\n", GetLastError());
++    size = sizeof(value);
++    SetLastError(0xdeadbeef);
++    ret = InternetQueryOptionW(ses, INTERNET_OPTION_CONNECT_TIMEOUT, &value, &size);
++    ok(ret && GetLastError() == ERROR_SUCCESS, "got %d, error %lu\n", ret, GetLastError());
++
++    con = InternetConnectA(ses, "localhost", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
++    ok(con != NULL, "got %lu\n", GetLastError());
++    req = HttpOpenRequestA(con, "GET", "/", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
++    ok(req != NULL, "got %lu\n", GetLastError());
++
++    size = sizeof(info);
++    SetLastError(0xdeadbeef);
++    ret = InternetQueryOptionW(con, INTERNET_OPTION_SECURITY_CONNECTION_INFO, &info, &size);
++    ok(!ret && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_TYPE, "got %d, error %lu\n", ret, GetLastError());
++
++    size = sizeof(info) - 1;
++    SetLastError(0xdeadbeef);
++    ret = InternetQueryOptionW(req, INTERNET_OPTION_SECURITY_CONNECTION_INFO, &info, &size);
++    ok(!ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError());
++    ok(size == sizeof(info), "got %lu\n", size);
++
++    memset(&info, 0xcc, sizeof(info));
++    info.dwSize = 0;
++    size = sizeof(info) + 8;
++    SetLastError(0xdeadbeef);
++    ret = InternetQueryOptionW(req, INTERNET_OPTION_SECURITY_CONNECTION_INFO, &info, &size);
++    ok(ret && GetLastError() == ERROR_SUCCESS, "got %d, error %lu\n", ret, GetLastError());
++    ok(size == sizeof(info), "got %lu\n", size);
++    ok(info.dwSize == sizeof(info), "got %lu\n", info.dwSize);
++    ok(!info.fSecure, "got %d\n", info.fSecure);
++    ok(info.connectionInfo.dwProtocol == 0xcccccccc, "got %#lx\n", info.connectionInfo.dwProtocol);
++
++    InternetCloseHandle(req);
++    InternetCloseHandle(con);
++    InternetCloseHandle(ses);
++}
++
+ START_TEST(internet)
+ {
+     HMODULE hdll;
+@@ -2047,6 +2097,8 @@ START_TEST(internet)
+     pInternetTimeToSystemTimeW = (void*)GetProcAddress(hdll, "InternetTimeToSystemTimeW");
+     pIsDomainLegalCookieDomainW = (void*)GetProcAddress(hdll, (LPCSTR)117);
+     pPrivacyGetZonePreferenceW = (void*)GetProcAddress(hdll, "PrivacyGetZonePreferenceW");
++
++    test_security_connection_info();
+     pPrivacySetZonePreferenceW = (void*)GetProcAddress(hdll, "PrivacySetZonePreferenceW");
+     pInternetGetCookieExA = (void*)GetProcAddress(hdll, "InternetGetCookieExA");
+     pInternetGetCookieExW = (void*)GetProcAddress(hdll, "InternetGetCookieExW");
+diff --git a/include/schannel.h b/include/schannel.h
+index cbe1a13..e6bea11 100644
+--- a/include/schannel.h
++++ b/include/schannel.h
+@@ -324,6 +324,15 @@ typedef struct _SecPkgContext_ConnectionInfo
+ #define SECPKGCONTEXT_CIPHERINFO_V1 1
+ #define SZ_ALG_MAX_SIZE 64
+ 
++#define SSL_SESSION_RECONNECT 1
++
++typedef struct _SecPkgContext_SessionInfo
++{
++    DWORD dwFlags;
++    DWORD cbSessionId;
++    BYTE  rgbSessionId[32];
++} SecPkgContext_SessionInfo, *PSecPkgContext_SessionInfo;
++
+ typedef struct _SecPkgContext_CipherInfo
+ {
+     DWORD dwVersion;
+diff --git a/include/winhttp.h b/include/winhttp.h
+index 1043076..8d9283e 100644
+--- a/include/winhttp.h
++++ b/include/winhttp.h
+@@ -683,6 +683,16 @@ typedef struct
+ } WINHTTP_CONNECTION_INFO;
+ #endif
+ 
++#define WINHTTP_OPTION_SECURITY_INFO                 151
++
++#ifdef SECPKG_ATTR_CIPHER_INFO
++typedef struct _WINHTTP_SECURITY_INFO
++{
++    SecPkgContext_ConnectionInfo ConnectionInfo;
++    SecPkgContext_CipherInfo CipherInfo;
++} WINHTTP_SECURITY_INFO, *PWINHTTP_SECURITY_INFO;
++#endif
++
+ typedef enum _WINHTTP_REQUEST_TIME_ENTRY
+ {
+     WinHttpProxyDetectionStart = 0,
+diff --git a/include/wininet.h b/include/wininet.h
+index 1db0a96..b3cb53b 100644
+--- a/include/wininet.h
++++ b/include/wininet.h
+@@ -390,6 +390,16 @@ typedef struct _INTERNET_DIAGNOSTIC_SOCKET_INFO
+     DWORD     Flags;
+ } INTERNET_DIAGNOSTIC_SOCKET_INFO, *LPINTERNET_DIAGNOSTIC_SOCKET_INFO;
+ 
++#ifdef SECPKG_ATTR_CIPHER_INFO
++typedef struct
++{
++    DWORD dwSize;
++    BOOL fSecure;
++    SecPkgContext_ConnectionInfo connectionInfo;
++    SecPkgContext_CipherInfo cipherInfo;
++} INTERNET_SECURITY_CONNECTION_INFO, *LPINTERNET_SECURITY_CONNECTION_INFO;
++#endif
++
+ #define IDSI_FLAG_KEEP_ALIVE 0x00000001
+ #define IDSI_FLAG_SECURE     0x00000002
+ #define IDSI_FLAG_PROXY      0x00000004
+@@ -566,6 +576,7 @@ BOOLAPI InternetUnlockRequestFile(HANDLE);
+ #define INTERNET_OPTION_FROM_CACHE_TIMEOUT      63
+ #define INTERNET_OPTION_BYPASS_EDITED_ENTRY     64
+ #define INTERNET_OPTION_HTTP_DECODING           65
++#define INTERNET_OPTION_SECURITY_CONNECTION_INFO 66
+ #define INTERNET_OPTION_DIAGNOSTIC_SOCKET_INFO  67
+ #define INTERNET_OPTION_CODEPAGE                68
+ #define INTERNET_OPTION_CACHE_TIMESTAMPS        69
