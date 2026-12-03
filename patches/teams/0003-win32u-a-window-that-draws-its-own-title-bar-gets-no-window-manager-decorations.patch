@@ -1,0 +1,50 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: a window that draws its own title bar gets no window manager decorations
+
+Teams (MSTeams 26304.1207.5384.858) keeps WS_OVERLAPPEDWINDOW on its
+main window but removes the caption with WM_NCCALCSIZE and draws its own
+title bar and caption buttons, keeping only the resize borders (window
+2961x1666, client 2951x1661, top inset 0). Wine left out window manager
+decorations only when the client area is the whole window, so KDE drew
+its title bar above Teams' own: two title bars. The only way out was a
+per-program Decorated=N setting.
+
+A window with a caption style whose client area starts no lower than a
+frame without a caption would put it now gets the window rectangle as
+its visible rectangle, as a window whose client area is the whole window
+does, so winex11 asks for no decorations. Chromium, Electron and WinUI
+windows with their own title bars do the same thing on Windows. Windows
+whose client area starts below their caption are unchanged, and
+Decorated=N still turns decorations off for every window of a program.
+Dragging the custom title bar and resizing at the borders keep working
+through WM_NCHITTEST, as with Decorated=N.
+---
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2142,6 +2142,26 @@
+     if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
+     if (!NtUserAdjustWindowRect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask, dpi )) return rects->window;
+ 
++    /* A window with a caption style whose client area starts no lower than
++     * a frame without a caption would put it has removed its caption with
++     * WM_NCCALCSIZE and draws its own title bar, as Chromium, Electron,
++     * WinUI and Teams do, keeping only the resize borders. Like a window
++     * whose client area is the whole window, it gets no decorations from
++     * the window manager, so it does not show two title bars. */
++    if ((style & style_mask & WS_CAPTION) == WS_CAPTION)
++    {
++        RECT frame = {0};
++
++        if (NtUserAdjustWindowRect( &frame, style & style_mask & ~WS_CAPTION, FALSE,
++                                    ex_style & ex_style_mask, dpi ) &&
++            rects->client.top - rects->window.top <= -frame.top)
++        {
++            TRACE( "hwnd %p, rects %s: client area covers the caption, no decorations\n",
++                   hwnd, debugstr_window_rects( rects ) );
++            return rects->window;
++        }
++    }
++
+     visible_rect = rects->window;
+     visible_rect.left   -= rect.left;
+     visible_rect.right  -= rect.right;
