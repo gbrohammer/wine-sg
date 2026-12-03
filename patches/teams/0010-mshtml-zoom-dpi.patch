@@ -1,0 +1,153 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mshtml: Take IE's zoom as the whole scale, without Gecko's DPI scale on top.
+
+Gecko already lays out at the window's DPI in a DPI-aware process, while
+Internet Explorer's zoom (OLECMDID_OPTICAL_ZOOM) is the whole scale from
+document pixel to screen pixel: IE scales for DPI by zooming, a host with
+DOCHOSTUIFLAG_DPI_AWARE gets its DPI as the default zoom, others 100%.
+Teams' sign-in window (DPI_AWARE, zoom 169 at 163 DPI) showed the Microsoft
+account page at 2.9 times its size, overlapping and cut off. Keep IE's zoom
+and divide Gecko's own DPI scale out of the full zoom; follow DPI changes.
+---
+diff --git a/dlls/mshtml/mshtml_private.h b/dlls/mshtml/mshtml_private.h
+index 657f443..28f6410 100644
+--- a/dlls/mshtml/mshtml_private.h
++++ b/dlls/mshtml/mshtml_private.h
+@@ -1048,6 +1048,7 @@ struct GeckoBrowser {
+     HWND hwnd;
+     SCRIPTMODE script_mode;
+     USERMODE usermode;
++    float zoom; /* IE's zoom (OLECMDID_OPTICAL_ZOOM) as the host set it, 0 for the default */
+ 
+     struct list document_nodes;
+     struct list outer_windows;
+@@ -1316,6 +1317,7 @@ void release_nsio(void);
+ BOOL is_gecko_path(const char*);
+ void set_viewer_zoom(GeckoBrowser*,float);
+ float get_viewer_zoom(GeckoBrowser*);
++void update_viewer_zoom(GeckoBrowser*);
+ 
+ void init_dispex_cc(void);
+ void init_window_cc(void);
+diff --git a/dlls/mshtml/nsembed.c b/dlls/mshtml/nsembed.c
+index cf278cb..ae75958 100644
+--- a/dlls/mshtml/nsembed.c
++++ b/dlls/mshtml/nsembed.c
+@@ -372,6 +372,11 @@ static LRESULT WINAPI nsembed_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
+             WARN("SetSize failed: %08lx\n", nsres);
+         break;
+ 
++    case WM_DPICHANGED_AFTERPARENT:
++        TRACE("(%p)->(WM_DPICHANGED_AFTERPARENT)\n", This);
++        update_viewer_zoom(This);
++        break;
++
+     case WM_PARENTNOTIFY:
+         TRACE("WM_PARENTNOTIFY %x\n", (unsigned)wParam);
+ 
+@@ -1305,14 +1310,37 @@ BOOL is_gecko_path(const char *path)
+     return ret;
+ }
+ 
+-void set_viewer_zoom(GeckoBrowser *browser, float factor)
++/* Gecko lays out in CSS pixels of 1/96 inch: in a DPI-aware process its own
++ * scale is already the window's DPI. Internet Explorer's zoom (the optical
++ * zoom, OLECMDID_OPTICAL_ZOOM) is the whole scale from document pixel to
++ * screen pixel: IE scales for DPI by zooming, so a host asking for 96 DPI
++ * pixels (DOCHOSTUIFLAG_DPI_AWARE) gets a default zoom of its DPI, others
++ * 100%, and a host that sets the zoom itself sends the DPI's percentage
++ * (Teams' sign-in window: DPI_AWARE and 169 at 163 DPI). Gecko's full zoom
++ * divides its own DPI scale back out. */
++static float gecko_dpi_scale(GeckoBrowser *browser)
++{
++    UINT dpi;
++
++    if(!browser->hwnd || !(dpi = GetDpiForWindow(browser->hwnd)))
++        return 1.0f;
++    return (float)dpi / USER_DEFAULT_SCREEN_DPI;
++}
++
++/* the zoom IE uses until the host sets one */
++static float default_zoom(GeckoBrowser *browser)
++{
++    if(browser->doc && (browser->doc->hostinfo.dwFlags & DOCHOSTUIFLAG_DPI_AWARE))
++        return gecko_dpi_scale(browser);
++    return 1.0f;
++}
++
++static void set_gecko_zoom(GeckoBrowser *browser, float factor)
+ {
+     nsIContentViewer *content_viewer;
+     nsIDocShell *doc_shell;
+     nsresult nsres;
+ 
+-    TRACE("Setting to %f\n", factor);
+-
+     nsres = get_nsinterface((nsISupports*)browser->navigation, &IID_nsIDocShell, (void**)&doc_shell);
+     assert(nsres == NS_OK);
+ 
+@@ -1327,27 +1355,35 @@ void set_viewer_zoom(GeckoBrowser *browser, float factor)
+     nsIContentViewer_Release(content_viewer);
+ }
+ 
+-float get_viewer_zoom(GeckoBrowser *browser)
++static void apply_zoom(GeckoBrowser *browser)
+ {
+-    nsIContentViewer *content_viewer;
+-    nsIDocShell *doc_shell;
+-    nsresult nsres;
+-    float factor;
++    float zoom = browser->zoom ? browser->zoom : default_zoom(browser), scale = gecko_dpi_scale(browser);
+ 
+-    nsres = get_nsinterface((nsISupports*)browser->navigation, &IID_nsIDocShell, (void**)&doc_shell);
+-    assert(nsres == NS_OK);
++    TRACE("zoom %f: Gecko full zoom %f (host flags %08lx, DPI scale %f)\n", zoom, zoom / scale,
++          browser->doc ? browser->doc->hostinfo.dwFlags : 0, scale);
++    set_gecko_zoom(browser, zoom / scale);
++}
+ 
+-    nsres = nsIDocShell_GetContentViewer(doc_shell, &content_viewer);
+-    assert(nsres == NS_OK && content_viewer);
+-    nsIDocShell_Release(doc_shell);
++void set_viewer_zoom(GeckoBrowser *browser, float factor)
++{
++    TRACE("Setting to %f\n", factor);
++    browser->zoom = factor;
++    apply_zoom(browser);
++}
+ 
+-    nsres = nsIContentViewer_GetFullZoom(content_viewer, &factor);
+-    if(NS_FAILED(nsres))
+-        ERR("GetFullZoom failed: %08lx\n", nsres);
+-    TRACE("Got %f\n", factor);
++/* the host's DPI flag or the window's DPI changed */
++void update_viewer_zoom(GeckoBrowser *browser)
++{
++    if(browser->navigation)
++        apply_zoom(browser);
++}
+ 
+-    nsIContentViewer_Release(content_viewer);
+-    return factor;
++float get_viewer_zoom(GeckoBrowser *browser)
++{
++    float zoom = browser->zoom ? browser->zoom : default_zoom(browser);
++
++    TRACE("Got %f\n", zoom);
++    return zoom;
+ }
+ 
+ struct nsWeakReference {
+diff --git a/dlls/mshtml/oleobj.c b/dlls/mshtml/oleobj.c
+index 88fcd97..2bd5ac9 100644
+--- a/dlls/mshtml/oleobj.c
++++ b/dlls/mshtml/oleobj.c
+@@ -500,6 +500,8 @@ static HRESULT WINAPI DocObjOleObject_SetClientSite(IOleObject *iface, IOleClien
+                     debugstr_w(hostinfo.pchHostCss), debugstr_w(hostinfo.pchHostNS));
+             update_hostinfo(This, &hostinfo);
+             This->hostinfo = hostinfo;
++            if(This->nscontainer)
++                update_viewer_zoom(This->nscontainer);
+         }
+ 
+         if(!hostui_setup) {
