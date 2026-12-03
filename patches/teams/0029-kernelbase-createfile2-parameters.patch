@@ -1,0 +1,408 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] kernelbase: Use CreateFile2's size and security QoS parameters.
+
+Teams calls CreateFile2 with extended parameters, which Wine reported as
+ignored. On Windows 11 a dwSize smaller than the structure fails with
+ERROR_INVALID_PARAMETER, and dwSecurityQosFlags sets the impersonation level a
+named pipe server gets (identification, delegation, or an anonymous token that
+OpenThreadToken refuses); QoS bits in dwFileFlags do nothing, since there
+SECURITY_SQOS_PRESENT is FILE_FLAG_OPEN_NO_RECALL. Wine dropped
+dwSecurityQosFlags, and its named pipes always gave the server an
+impersonation-level token, also for CreateFileW clients with QoS flags (as
+Chromium's mojo pipes use).
+
+CreateFile2 now checks dwSize and passes the QoS flags separately from the
+file flags; open_file_object carries the opener's QoS level to wineserver
+(protocol 886), and a named pipe captures and impersonates its client at that
+level. A probe and the new kernel32 file test give the same results on Windows
+11 and Wine.
+---
+diff --git a/dlls/kernel32/tests/file.c b/dlls/kernel32/tests/file.c
+index c4b473b..2f66395 100644
+--- a/dlls/kernel32/tests/file.c
++++ b/dlls/kernel32/tests/file.c
+@@ -6262,6 +6262,100 @@ static void test_eof(void)
+     ok(ret, "failed to delete %s, error %lu\n", debugstr_a(filename), GetLastError());
+ }
+ 
++/* which impersonation level a pipe server gets from a client's security QoS */
++static int pipe_client_level(BOOL file2, DWORD flags, DWORD qos)
++{
++    static const WCHAR name[] = L"\\\\.\\pipe\\wine_test_qos";
++    CREATEFILE2_EXTENDED_PARAMETERS params = {sizeof(params)};
++    SECURITY_IMPERSONATION_LEVEL level = -1;
++    HANDLE server, client, token;
++    DWORD size;
++    char c = 'x';
++    BOOL ret;
++
++    server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 64, 64, 0, NULL);
++    ok(server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed, error %lu\n", GetLastError());
++    params.dwFileFlags = flags;
++    params.dwSecurityQosFlags = qos;
++    if (file2) client = pCreateFile2(name, GENERIC_READ | GENERIC_WRITE, 0, OPEN_EXISTING, &params);
++    else client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, flags | qos, NULL);
++    ok(client != INVALID_HANDLE_VALUE, "open failed, error %lu\n", GetLastError());
++    ret = WriteFile(client, &c, 1, &size, NULL);
++    ok(ret, "WriteFile failed, error %lu\n", GetLastError());
++    ret = ReadFile(server, &c, 1, &size, NULL);
++    ok(ret, "ReadFile failed, error %lu\n", GetLastError());
++    ret = ImpersonateNamedPipeClient(server);
++    ok(ret, "ImpersonateNamedPipeClient failed, error %lu\n", GetLastError());
++    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
++    {
++        GetTokenInformation(token, TokenImpersonationLevel, &level, sizeof(level), &size);
++        CloseHandle(token);
++    }
++    else
++    {
++        ok(GetLastError() == ERROR_CANT_OPEN_ANONYMOUS, "OpenThreadToken failed, error %lu\n", GetLastError());
++        level = SecurityAnonymous;
++    }
++    RevertToSelf();
++    CloseHandle(client);
++    CloseHandle(server);
++    return level;
++}
++
++static void test_CreateFile2_parameters(void)
++{
++    CREATEFILE2_EXTENDED_PARAMETERS params = {0};
++    WCHAR path[MAX_PATH];
++    HANDLE file;
++    int level;
++
++    if (!pCreateFile2)
++    {
++        win_skip("CreateFile2 is missing\n");
++        return;
++    }
++    GetTempPathW(MAX_PATH, path);
++    lstrcatW(path, L"wine_cf2_params.tmp");
++
++    /* dwSize must cover the structure */
++    params.dwSize = sizeof(params) - 1;
++    SetLastError(0xdeadbeef);
++    file = pCreateFile2(path, GENERIC_WRITE, 0, CREATE_ALWAYS, &params);
++    ok(file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER,
++       "got %p, error %lu\n", file, GetLastError());
++    params.dwSize = 0;
++    file = pCreateFile2(path, GENERIC_WRITE, 0, CREATE_ALWAYS, &params);
++    ok(file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER,
++       "got %p, error %lu\n", file, GetLastError());
++    params.dwSize = sizeof(params) + 8;
++    file = pCreateFile2(path, GENERIC_WRITE, 0, CREATE_ALWAYS, &params);
++    ok(file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());
++    CloseHandle(file);
++    DeleteFileW(path);
++
++    /* the impersonation level comes from dwSecurityQosFlags only; in dwFileFlags, the bit of
++     * SECURITY_SQOS_PRESENT is FILE_FLAG_OPEN_NO_RECALL */
++    level = pipe_client_level(TRUE, 0, 0);
++    ok(level == SecurityImpersonation, "got level %d\n", level);
++    level = pipe_client_level(TRUE, 0, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
++    ok(level == SecurityIdentification, "got level %d\n", level);
++    level = pipe_client_level(TRUE, 0, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS);
++    ok(level == SecurityAnonymous, "got level %d\n", level);
++    level = pipe_client_level(TRUE, 0, SECURITY_SQOS_PRESENT | SECURITY_DELEGATION);
++    ok(level == SecurityDelegation, "got level %d\n", level);
++    level = pipe_client_level(TRUE, 0, SECURITY_IDENTIFICATION);
++    ok(level == SecurityImpersonation, "got level %d\n", level);
++    level = pipe_client_level(TRUE, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, 0);
++    ok(level == SecurityImpersonation, "got level %d\n", level);
++    level = pipe_client_level(TRUE, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT | SECURITY_DELEGATION);
++    ok(level == SecurityDelegation, "got level %d\n", level);
++    /* CreateFileW takes them with the file flags */
++    level = pipe_client_level(FALSE, 0, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
++    ok(level == SecurityIdentification, "got level %d\n", level);
++    level = pipe_client_level(FALSE, 0, 0);
++    ok(level == SecurityImpersonation, "got level %d\n", level);
++}
++
+ START_TEST(file)
+ {
+     char temp_path[MAX_PATH];
+@@ -6269,6 +6363,8 @@ START_TEST(file)
+ 
+     InitFunctionPointers();
+ 
++    test_CreateFile2_parameters();
++
+     ret = GetTempPathA(MAX_PATH, temp_path);
+     ok(ret != 0, "GetTempPath error %lu\n", GetLastError());
+     ret = GetTempFileNameA(temp_path, "tmp", 0, filename);
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+index 172f9ef..eb25cc4 100644
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -856,6 +856,9 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateDirectoryExW( LPCWSTR template, LPCWSTR path
+ /*************************************************************************
+  *	CreateFile2   (kernelbase.@)
+  */
++static HANDLE create_file( LPCWSTR filename, DWORD access, DWORD sharing, LPSECURITY_ATTRIBUTES sa,
++                           DWORD creation, DWORD attributes, HANDLE template, DWORD qos_flags );
++
+ HANDLE WINAPI DECLSPEC_HOTPATCH CreateFile2( LPCWSTR name, DWORD access, DWORD sharing, DWORD creation,
+                                              CREATEFILE2_EXTENDED_PARAMETERS *params )
+ {
+@@ -883,16 +886,21 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateFile2( LPCWSTR name, DWORD access, DWORD s
+     HANDLE template = params ? params->hTemplateFile : NULL;
+     DWORD attributes = params ? params->dwFileAttributes : 0;
+     DWORD flags = params ? params->dwFileFlags : 0;
++    DWORD qos = params ? params->dwSecurityQosFlags : 0;
+ 
+-    TRACE( "%s %#lx %#lx %#lx %p", debugstr_w(name), access, sharing, creation, params );
+-    if (params) FIXME( "Ignoring extended parameters %p\n", params );
++    TRACE( "%s %#lx %#lx %#lx %p\n", debugstr_w(name), access, sharing, creation, params );
+ 
+-    if (attributes & ~attributes_mask) FIXME( "unsupported attributes %#lx\n", attributes );
+-    if (flags & ~flags_mask) FIXME( "unsupported flags %#lx\n", flags );
++    if (params && params->dwSize < sizeof(*params))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return INVALID_HANDLE_VALUE;
++    }
++    if (attributes & ~attributes_mask) WARN( "ignoring attributes %#lx\n", attributes & ~attributes_mask );
++    if (flags & ~flags_mask) WARN( "ignoring flags %#lx\n", flags & ~flags_mask );
+     attributes &= attributes_mask;
+     flags &= flags_mask;
+-
+-    return CreateFileW( name, access, sharing, sa, creation, flags | attributes, template );
++    /* the impersonation level comes only from dwSecurityQosFlags, as on Windows */
++    return create_file( name, access, sharing, sa, creation, flags | attributes, template, qos );
+ }
+ 
+ 
+@@ -947,12 +955,10 @@ static BOOL is_console_device_name( const WCHAR *filename )
+ #endif
+ }
+ 
+-/*************************************************************************
+- *	CreateFileW   (kernelbase.@)
+- */
+-HANDLE WINAPI DECLSPEC_HOTPATCH CreateFileW( LPCWSTR filename, DWORD access, DWORD sharing,
+-                                             LPSECURITY_ATTRIBUTES sa, DWORD creation,
+-                                             DWORD attributes, HANDLE template )
++/* CreateFileW and CreateFile2: the security QoS flags are separate from the file flags, which
++ * share their bits (SECURITY_SQOS_PRESENT is FILE_FLAG_OPEN_NO_RECALL) */
++static HANDLE create_file( LPCWSTR filename, DWORD access, DWORD sharing, LPSECURITY_ATTRIBUTES sa,
++                           DWORD creation, DWORD attributes, HANDLE template, DWORD qos_flags )
+ {
+     NTSTATUS status;
+     OBJECT_ATTRIBUTES attr;
+@@ -1040,12 +1046,12 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateFileW( LPCWSTR filename, DWORD access, DWO
+     attr.Attributes = OBJ_CASE_INSENSITIVE;
+     attr.ObjectName = &nameW;
+     attr.SecurityDescriptor = sa ? sa->lpSecurityDescriptor : NULL;
+-    if (attributes & SECURITY_SQOS_PRESENT)
++    if (qos_flags & SECURITY_SQOS_PRESENT)
+     {
+         qos.Length = sizeof(qos);
+-        qos.ImpersonationLevel = (attributes >> 16) & 0x3;
+-        qos.ContextTrackingMode = attributes & SECURITY_CONTEXT_TRACKING ? SECURITY_DYNAMIC_TRACKING : SECURITY_STATIC_TRACKING;
+-        qos.EffectiveOnly = (attributes & SECURITY_EFFECTIVE_ONLY) != 0;
++        qos.ImpersonationLevel = (qos_flags >> 16) & 0x3;
++        qos.ContextTrackingMode = qos_flags & SECURITY_CONTEXT_TRACKING ? SECURITY_DYNAMIC_TRACKING : SECURITY_STATIC_TRACKING;
++        qos.EffectiveOnly = (qos_flags & SECURITY_EFFECTIVE_ONLY) != 0;
+         attr.SecurityQualityOfService = &qos;
+     }
+     else
+@@ -1108,6 +1114,17 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateFileW( LPCWSTR filename, DWORD access, DWO
+ }
+ 
+ 
++/*************************************************************************
++ *	CreateFileW   (kernelbase.@)
++ */
++HANDLE WINAPI DECLSPEC_HOTPATCH CreateFileW( LPCWSTR filename, DWORD access, DWORD sharing,
++                                             LPSECURITY_ATTRIBUTES sa, DWORD creation,
++                                             DWORD attributes, HANDLE template )
++{
++    return create_file( filename, access, sharing, sa, creation, attributes, template, attributes );
++}
++
++
+ /*************************************************************************
+  *	CreateHardLinkA   (kernelbase.@)
+  */
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index a5c0b26..d67e5a8 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2420,6 +2420,8 @@ static unsigned int server_open_file_object( HANDLE *handle, ACCESS_MASK access,
+         req->sharing    = sharing;
+         req->options    = options;
+         req->unix_fd    = unix_fd;
++        req->impersonation_level = attr->SecurityQualityOfService ?
++            ((SECURITY_QUALITY_OF_SERVICE *)attr->SecurityQualityOfService)->ImpersonationLevel : -1;
+         if (attr->RootDirectory && attr->ObjectName->Length && attr->ObjectName->Buffer[0] == '\\')
+             /* a path below a device's open file: its name without the separator */
+             wine_server_add_data( req, attr->ObjectName->Buffer + 1, attr->ObjectName->Length - sizeof(WCHAR) );
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 1a2bc50..aa04179 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1898,8 +1898,8 @@ struct open_file_object_request
+     unsigned int sharing;
+     unsigned int options;
+     int          unix_fd;
++    int          impersonation_level;
+     /* VARARG(filename,unicode_str); */
+-    char __pad_36[4];
+ };
+ struct open_file_object_reply
+ {
+@@ -5532,7 +5532,9 @@ struct logon_ticket_token_reply
+ };
+ 
+ 
+-
++/* Stained Glass OS (1711): a launch ticket for running a program as a token's account.
++ * (i1010) The request may carry data: the handles the program inherits (the values, or ~0 alone
++ * for every inheritable one); it is not declared as a VARARG so that the protocol stays as it is. */
+ struct make_launch_ticket_request
+ {
+     struct request_header __header;
+@@ -7572,6 +7574,6 @@ union generic_reply
+     struct get_hive_file_reply get_hive_file_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 885
++#define SERVER_PROTOCOL_VERSION 886
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/fd.c b/server/fd.c
+index 42bd8c5..d11f7f3 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -1084,6 +1084,9 @@ static uid_t sg_requester_uid(void)
+ /* Stained Glass OS (ADR 0013): during an open_file_object request, the fd a
+  * client opened itself to reopen a file (see file_open_file), or -1 */
+ int sg_reopen_client_fd = -1;
++/* the security QoS impersonation level of an open_file_object request, or -1; a named pipe
++ * captures its client's token at this level */
++int open_impersonation_level = -1;
+ 
+ /* Deletions due when a close_handle request ends, which the closing client
+  * performs (see unlink_closed_fd). */
+@@ -3360,11 +3363,13 @@ DECL_HANDLER(open_file_object)
+     if (root) release_object( root );
+     if (!obj) goto done;
+ 
++    open_impersonation_level = req->impersonation_level;
+     if ((result = obj->ops->open_file( obj, req->access, req->sharing, req->options )))
+     {
+         reply->handle = alloc_handle( current->process, result, req->access, req->attributes );
+         release_object( result );
+     }
++    open_impersonation_level = -1;
+     release_object( obj );
+ done:
+     /* not taken by file_open_file */
+diff --git a/server/file.h b/server/file.h
+index 638b5b4..6ddd45d 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -82,6 +82,7 @@ struct fd_ops
+ extern struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *user,
+                                    unsigned int options );
+ extern int sg_reopen_client_fd;
++extern int open_impersonation_level;
+ extern int sg_fd_is_same_file( struct fd *fd, int unix_fd );
+ extern void sg_note_client_create( dev_t dev, ino_t ino );
+ extern int sg_take_client_create( dev_t dev, ino_t ino );
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index 292e683..45882d2 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -76,6 +76,7 @@ struct pipe_server
+     unsigned int         options;    /* pipe options */
+     struct async_queue   listen_q;   /* listen queue */
+     struct token        *client_token; /* the connected client's security context */
++    int                  client_level; /* the impersonation level the client allowed */
+ };
+ 
+ struct named_pipe
+@@ -1413,7 +1414,8 @@ static void pipe_server_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
+         {
+             struct token *src = server->client_token ? server->client_token : current->process->token;
+             struct token *token;
+-            if (!(token = token_duplicate( src, 0, SecurityImpersonation, NULL, NULL, 0, NULL, 0 )))
++            if (!(token = token_duplicate( src, 0, server->client_token ? server->client_level : SecurityImpersonation,
++                                           NULL, NULL, 0, NULL, 0 )))
+                 return;
+             if (current->token) release_object( current->token );
+             current->token = token;
+@@ -1464,6 +1466,7 @@ static struct pipe_server *create_pipe_server( struct named_pipe *pipe, unsigned
+ 
+     server->options = options;
+     server->client_token = NULL;
++    server->client_level = SecurityImpersonation;
+     init_pipe_end( &server->pipe_end, pipe, pipe_flags, pipe->insize );
+     server->pipe_end.state = FILE_PIPE_LISTENING_STATE;
+     server->pipe_end.server_pid = get_process_id( current->process );
+@@ -1554,14 +1557,18 @@ static struct object *named_pipe_open_file( struct object *obj, unsigned int acc
+          * process's primary token, for FSCTL_PIPE_IMPERSONATE */
+         if (server->client_token) release_object( server->client_token );
+         server->client_token = NULL;
++        /* at the level the client's security QoS allows (impersonation without one) */
++        server->client_level = open_impersonation_level >= SecurityAnonymous &&
++                               open_impersonation_level <= SecurityDelegation ?
++                               open_impersonation_level : SecurityImpersonation;
+         {
+             struct token *src = current->token ? current->token : current->process->token;
+             if (src)
+             {
+                 unsigned int err = get_error();
+-                server->client_token = token_duplicate( src, 0, SecurityImpersonation, NULL, NULL, 0, NULL, 0 );
++                server->client_token = token_duplicate( src, 0, server->client_level, NULL, NULL, 0, NULL, 0 );
+                 if (!server->client_token && src != current->process->token && current->process->token)
+-                    server->client_token = token_duplicate( current->process->token, 0, SecurityImpersonation,
++                    server->client_token = token_duplicate( current->process->token, 0, server->client_level,
+                                                             NULL, NULL, 0, NULL, 0 );
+                 set_error( err );
+             }
+diff --git a/server/protocol.def b/server/protocol.def
+index 2f99d23..19c85d6 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1616,6 +1616,7 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
+     unsigned int sharing;       /* sharing flags */
+     unsigned int options;       /* file options */
+     int          unix_fd;       /* reopening a file: fd the client opened itself, or -1 */
++    int          impersonation_level; /* the opener's security QoS level (a pipe client's), or -1 */
+     VARARG(filename,unicode_str); /* file name */
+ @REPLY
+     obj_handle_t handle;        /* handle to the file */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index e6f1816..181b5ef 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -1035,6 +1035,7 @@ C_ASSERT( offsetof(struct open_file_object_request, rootdir) == 20 );
+ C_ASSERT( offsetof(struct open_file_object_request, sharing) == 24 );
+ C_ASSERT( offsetof(struct open_file_object_request, options) == 28 );
+ C_ASSERT( offsetof(struct open_file_object_request, unix_fd) == 32 );
++C_ASSERT( offsetof(struct open_file_object_request, impersonation_level) == 36 );
+ C_ASSERT( sizeof(struct open_file_object_request) == 40 );
+ C_ASSERT( offsetof(struct open_file_object_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct open_file_object_reply) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index bdc52e8..247d84f 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -678,6 +678,7 @@ static void dump_open_file_object_request( const struct open_file_object_request
+     fprintf( stderr, ", sharing=%08x", req->sharing );
+     fprintf( stderr, ", options=%08x", req->options );
+     fprintf( stderr, ", unix_fd=%d", req->unix_fd );
++    fprintf( stderr, ", impersonation_level=%d", req->impersonation_level );
+     dump_varargs_unicode_str( ", filename=", cur_size );
+ }
+ 
+@@ -4864,6 +4865,7 @@ static const struct
+     { "INVALID_PORT_HANDLE",         STATUS_INVALID_PORT_HANDLE },
+     { "INVALID_READ_MODE",           STATUS_INVALID_READ_MODE },
+     { "INVALID_SECURITY_DESCR",      STATUS_INVALID_SECURITY_DESCR },
++    { "IO_REPARSE_TAG_NOT_HANDLED",  STATUS_IO_REPARSE_TAG_NOT_HANDLED },
+     { "IO_TIMEOUT",                  STATUS_IO_TIMEOUT },
+     { "KERNEL_APC",                  STATUS_KERNEL_APC },
+     { "KEY_DELETED",                 STATUS_KEY_DELETED },
