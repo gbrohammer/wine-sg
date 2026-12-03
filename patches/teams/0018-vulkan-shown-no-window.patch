@@ -1,0 +1,55 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Do not remember a frame shown on no X window.
+
+A Vulkan surface whose top-level has no X window (another process's
+hidden window: Teams' hidden WebView host, whose child window Chromium's
+GPU process presents into) was remembered as shown on window None.
+shown_on doubles as "in shown_surfaces", so the next present added the
+surface a second time; its list entry then pointed to itself, and the
+next walk of the list (vulkan_surfaces_window_changed, from
+CreateWindowEx in the GPU process's window owner thread) never ended.
+Chromium's GPU main thread waited on that thread until its watchdog
+killed the GPU process: Teams stayed black for about a minute, at start
+or when the call window opened, until a new GPU process took over.
+
+Such a surface is now forgotten, and its present stops before drawing
+to nothing. Checked: the hang caught with eu-stack (window owner thread
+in vulkan_surfaces_window_changed; in gdb, one list entry with next and
+prev on itself and shown_on 0), then three cold starts of Teams with one
+GPU process each and the window rendered.
+---
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index 061313c..b9e7271 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -162,6 +162,14 @@ static void surface_remember_shown( HWND hwnd, struct x11drv_vulkan_surface *sur
+     XRectangle *clip = NULL;
+     int count = 0, depth = 0;
+ 
++    /* shown_on also says the surface is in shown_surfaces: storing None would
++     * add it again next time, and the list would loop on itself */
++    if (!window)
++    {
++        surface_forget_shown( surface );
++        return;
++    }
++
+     while ((parent = NtUserGetAncestor( parent, GA_PARENT )) && parent != desktop) depth++;
+ 
+     if (region)
+@@ -677,7 +685,14 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+ 
+     if (!surface->offscreen) return;
+     if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) return;
+-    window = X11DRV_get_whole_window( toplevel );
++    /* a top-level without an X window (another process's hidden one, such as
++     * a hidden WebView host): nothing shows the frame */
++    if (!(window = X11DRV_get_whole_window( toplevel )))
++    {
++        surface_forget_shown( surface );
++        NtUserReleaseDC( hwnd, hdc );
++        return;
++    }
+     region = get_dc_monitor_region( hwnd, hdc );
+     if (region) exclude_flip_layers_above( hwnd, region );
+ 
