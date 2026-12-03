@@ -1,0 +1,175 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ieframe, mshtml: Let the page have Enter in a container's dialog, UI-activating on a click.
+
+Teams' sign-in window only in-place activates the WebBrowser and offers every
+message to its IOleInPlaceActiveObject::TranslateAccelerator before its dialog
+manager, which turns Enter into the dialog's default button: Enter in the
+Microsoft account page's email field did nothing (Next worked). Internet
+Explorer takes Enter aimed at the page in TranslateAccelerator, so do that.
+As IE does, a click in the page UI-activates an in-place active document, and
+the WebBrowser then becomes UI active in its container (OnUIActivate,
+SetActiveObject) once the container allows it (RequestUIActivate).
+---
+diff --git a/dlls/ieframe/ieframe.h b/dlls/ieframe/ieframe.h
+index 65db7f3..8528a47 100644
+--- a/dlls/ieframe/ieframe.h
++++ b/dlls/ieframe/ieframe.h
+@@ -291,6 +291,7 @@ struct InternetExplorer {
+     struct list entry;
+ };
+ 
++void ui_activate_in_container(WebBrowser*);
+ void WebBrowser_OleObject_Init(WebBrowser*);
+ void WebBrowser_ViewObject_Init(WebBrowser*);
+ void WebBrowser_Persist_Init(WebBrowser*);
+diff --git a/dlls/ieframe/oleobject.c b/dlls/ieframe/oleobject.c
+index 69277fd..251a834 100644
+--- a/dlls/ieframe/oleobject.c
++++ b/dlls/ieframe/oleobject.c
+@@ -197,13 +197,32 @@ static HRESULT activate_inplace(WebBrowser *This, IOleClientSite *active_site)
+     return S_OK;
+ }
+ 
++/* the container's side of UI activation: it learns that the browser is UI active and
++ * gets its IOleInPlaceActiveObject, which its message loop offers the key presses to */
++void ui_activate_in_container(WebBrowser *This)
++{
++    static const WCHAR wszitem[] = {'i','t','e','m',0};
++
++    TRACE("(%p)\n", This);
++
++    IOleInPlaceSiteEx_OnUIActivate(This->inplace);
++
++    if(This->doc_host.frame)
++        IOleInPlaceFrame_SetActiveObject(This->doc_host.frame, &This->IOleInPlaceActiveObject_iface, wszitem);
++    if(This->uiwindow)
++        IOleInPlaceUIWindow_SetActiveObject(This->uiwindow, &This->IOleInPlaceActiveObject_iface, wszitem);
++
++    if(This->doc_host.frame)
++        IOleInPlaceFrame_SetMenu(This->doc_host.frame, NULL, NULL, This->shell_embedding_hwnd);
++
++    This->ui_activated = TRUE;
++}
++
+ static HRESULT activate_ui(WebBrowser *This, IOleClientSite *active_site)
+ {
+     HRESULT hres;
+ 
+-    static const WCHAR wszitem[] = {'i','t','e','m',0};
+-
+-    if(This->inplace)
++        if(This->inplace)
+     {
+         if(This->shell_embedding_hwnd)
+             ShowWindow(This->shell_embedding_hwnd, SW_SHOW);
+@@ -217,15 +236,7 @@ static HRESULT activate_ui(WebBrowser *This, IOleClientSite *active_site)
+     if(This->ui_activated)
+         return S_OK;
+ 
+-    IOleInPlaceSiteEx_OnUIActivate(This->inplace);
+-
+-    if(This->doc_host.frame)
+-        IOleInPlaceFrame_SetActiveObject(This->doc_host.frame, &This->IOleInPlaceActiveObject_iface, wszitem);
+-    if(This->uiwindow)
+-        IOleInPlaceUIWindow_SetActiveObject(This->uiwindow, &This->IOleInPlaceActiveObject_iface, wszitem);
+-
+-    if(This->doc_host.frame)
+-        IOleInPlaceFrame_SetMenu(This->doc_host.frame, NULL, NULL, This->shell_embedding_hwnd);
++    ui_activate_in_container(This);
+ 
+     SetFocus(This->shell_embedding_hwnd);
+     notify_on_focus(This, TRUE);
+@@ -1213,7 +1224,9 @@ static HRESULT WINAPI InPlaceActiveObject_TranslateAccelerator(IOleInPlaceActive
+     IOleInPlaceActiveObject *activeobj;
+     HRESULT hr = S_FALSE;
+ 
+-    TRACE("(%p)->(%p)\n", This, lpmsg);
++    if(lpmsg && lpmsg->message >= WM_KEYFIRST && lpmsg->message <= WM_KEYLAST)
++        TRACE("(%p)->(%p) msg %04x key %#Ix hwnd %p document %p\n", This, lpmsg, lpmsg->message, lpmsg->wParam,
++              lpmsg->hwnd, This->doc_host.document);
+ 
+     if(This->doc_host.document) {
+         if(SUCCEEDED(IUnknown_QueryInterface(This->doc_host.document,
+diff --git a/dlls/ieframe/webbrowser.c b/dlls/ieframe/webbrowser.c
+index 7d7b02b..cb60f81 100644
+--- a/dlls/ieframe/webbrowser.c
++++ b/dlls/ieframe/webbrowser.c
+@@ -1354,10 +1354,16 @@ static void DocHostContainer_on_ui_activate(DocHost *iface)
+     WebBrowser *This = impl_from_DocHost(iface);
+     IOleInPlaceSiteEx *site;
+ 
++    HRESULT hres = S_OK;
++
+     if(This->inplace && SUCCEEDED(IOleInPlaceSiteEx_QueryInterface(This->inplace, &IID_IOleInPlaceSiteEx, (void**)&site))) {
+-        IOleInPlaceSiteEx_RequestUIActivate(site);
++        hres = IOleInPlaceSiteEx_RequestUIActivate(site);
+         IOleInPlaceSiteEx_Release(site);
+     }
++    /* the container agreed: the browser becomes UI active in it (a browser that was only
++     * in-place activated, as Teams' sign-in window does, until the page took the focus) */
++    if(hres == S_OK && This->inplace && !This->ui_activated)
++        ui_activate_in_container(This);
+     notify_on_focus(This, FALSE);
+ }
+ 
+diff --git a/dlls/mshtml/nsembed.c b/dlls/mshtml/nsembed.c
+index ae75958..27751a4 100644
+--- a/dlls/mshtml/nsembed.c
++++ b/dlls/mshtml/nsembed.c
+@@ -384,6 +384,10 @@ static LRESULT WINAPI nsembed_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
+         case WM_LBUTTONDOWN:
+         case WM_RBUTTONDOWN:
+             nsIWebBrowserFocus_Activate(This->focus);
++            /* a click in the page UI-activates a document that is only in-place active,
++             * as Internet Explorer does: the container then routes the keys to it */
++            if(This->doc && !This->doc->ui_active && This->doc->ipsite)
++                IOleDocumentView_UIActivate(&This->doc->IOleDocumentView_iface, TRUE);
+         }
+     }
+ 
+diff --git a/dlls/mshtml/oleobj.c b/dlls/mshtml/oleobj.c
+index 2bd5ac9..19c31ce 100644
+--- a/dlls/mshtml/oleobj.c
++++ b/dlls/mshtml/oleobj.c
+@@ -1702,6 +1702,21 @@ static HRESULT WINAPI DocObjOleInPlaceActiveObject_ContextSensitiveHelp(IOleInPl
+ #define KEYMOD_CONTROL 0x2
+ #define KEYMOD_ALT     0x4
+ 
++/* Enter in the page belongs to the page (it submits a form): Internet Explorer takes
++ * it in TranslateAccelerator, so a container's dialog manager (IsDialogMessage, as in
++ * Teams' sign-in window) does not turn it into its default button */
++static HRESULT key_for_document(HTMLDocumentObj *This, MSG *msg)
++{
++    if(msg->message != WM_KEYDOWN || msg->wParam != VK_RETURN || !This->hwnd
++       || (msg->hwnd != This->hwnd && !IsChild(This->hwnd, msg->hwnd)))
++        return S_FALSE;
++
++    TRACE("(%p) Enter for the page\n", This);
++    TranslateMessage(msg);
++    DispatchMessageW(msg);
++    return S_OK;
++}
++
+ static HRESULT WINAPI DocObjOleInPlaceActiveObject_TranslateAccelerator(IOleInPlaceActiveObject *iface, LPMSG lpmsg)
+ {
+     HTMLDocumentObj *This = HTMLDocumentObj_from_IOleInPlaceActiveObject(iface);
+@@ -1716,7 +1731,7 @@ static HRESULT WINAPI DocObjOleInPlaceActiveObject_TranslateAccelerator(IOleInPl
+ 
+     /* only the UI active document takes part in the accelerators, and only key presses are accelerators */
+     if(!This->ui_active || (lpmsg->message != WM_KEYDOWN && lpmsg->message != WM_SYSKEYDOWN))
+-        return S_FALSE;
++        return key_for_document(This, lpmsg);
+ 
+     if(lpmsg->wParam == VK_F5)
+         cmd = IDM_REFRESH;
+@@ -1743,7 +1758,9 @@ static HRESULT WINAPI DocObjOleInPlaceActiveObject_TranslateAccelerator(IOleInPl
+         modifiers |= KEYMOD_ALT;
+     hres = IOleControlSite_TranslateAccelerator(site, lpmsg, modifiers);
+     IOleControlSite_Release(site);
+-    return SUCCEEDED(hres) ? hres : S_FALSE;
++    if(hres == S_OK)
++        return S_OK;
++    return key_for_document(This, lpmsg);
+ }
+ 
+ static HRESULT WINAPI DocObjOleInPlaceActiveObject_OnFrameWindowActivate(IOleInPlaceActiveObject *iface,
