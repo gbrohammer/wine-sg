@@ -1,0 +1,171 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: I/O on a completion port that ends at once with a warning is pending, and its packet is always queued
+
+On Windows, NtReadFile on a handle bound to a completion port returns
+STATUS_PENDING when the read ends at once with a warning (a message-mode pipe
+read into a smaller buffer: STATUS_BUFFER_OVERFLOW); the IOSB holds the warning
+and the result arrives through the port (ReadFile: ERROR_IO_PENDING, then
+GetQueuedCompletionStatus: ERROR_MORE_DATA). The packet is queued even with
+FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, since a warning is no success. Wine
+returned the warning (ReadFile: ERROR_MORE_DATA) and, in skip mode, queued
+nothing, so a program waiting on its port for the rest of the message waited
+forever.
+
+New kernel32 pipe test (test_partial_message_completion) for this and for
+ReadFileEx on a partial message (teams/0014). On Windows 11 the whole pipe
+test passes; on Wine it passes with this change and fails the completion-port
+cases without it. Wine's kernel32 pipe and ntdll pipe and file tests show no
+other change. Found while fixing Teams' SlimCore pipe; checked with a probe on
+both systems (identical output).
+---
+diff --git a/dlls/kernel32/tests/pipe.c b/dlls/kernel32/tests/pipe.c
+index 8eafa46..cf1206f 100644
+--- a/dlls/kernel32/tests/pipe.c
++++ b/dlls/kernel32/tests/pipe.c
+@@ -4307,6 +4307,109 @@ static void test_CancelSynchronousIo(void)
+     CloseHandle(pipe);
+ }
+ 
++static DWORD partial_routine_error, partial_routine_bytes;
++static int partial_routine_calls;
++
++static void CALLBACK partial_message_routine(DWORD error, DWORD bytes, OVERLAPPED *overlapped)
++{
++    partial_routine_error = error;
++    partial_routine_bytes = bytes;
++    partial_routine_calls++;
++}
++
++static OVERLAPPED partial_write_ov;
++
++/* the message is bigger than the pipe's buffer: the write completes once it is read */
++static void write_partial_message(HANDLE server, const char *message, DWORD size)
++{
++    BOOL ret;
++
++    memset(&partial_write_ov, 0, sizeof(partial_write_ov));
++    ret = WriteFile(server, message, size, NULL, &partial_write_ov);
++    ok(ret || GetLastError() == ERROR_IO_PENDING, "WriteFile failed: %lu\n", GetLastError());
++}
++
++static void create_partial_message_pipe(HANDLE *server, HANDLE *client)
++{
++    DWORD mode = PIPE_READMODE_MESSAGE;
++    BOOL ret;
++
++    *server = CreateNamedPipeA(PIPENAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
++                               PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 1024, 1024, 0, NULL);
++    ok(*server != INVALID_HANDLE_VALUE, "CreateNamedPipe failed: %lu\n", GetLastError());
++    *client = CreateFileA(PIPENAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
++    ok(*client != INVALID_HANDLE_VALUE, "CreateFile failed: %lu\n", GetLastError());
++    ret = SetNamedPipeHandleState(*client, &mode, NULL, NULL);
++    ok(ret, "SetNamedPipeHandleState failed: %lu\n", GetLastError());
++}
++
++/* a read that returns part of a message ends with a warning (STATUS_BUFFER_OVERFLOW):
++ * it is reported as an error only where the caller gets the status itself */
++static void test_partial_message_completion(void)
++{
++    char message[3000], buf[1000];
++    HANDLE server, client, port;
++    OVERLAPPED ov, *pov;
++    ULONG_PTR key;
++    DWORD n, i;
++    BOOL ret;
++
++    memset(message, 'x', sizeof(message));
++
++    /* ReadFileEx: the routine gets no error, with the message already waiting or not */
++    create_partial_message_pipe(&server, &client);
++    memset(&ov, 0, sizeof(ov));
++    partial_routine_calls = 0;
++    ret = ReadFileEx(client, buf, sizeof(buf), &ov, partial_message_routine);
++    ok(ret, "ReadFileEx failed: %lu\n", GetLastError());
++    write_partial_message(server, message, sizeof(message));
++    SleepEx(0, TRUE);
++    ok(partial_routine_calls == 1, "routine called %d times\n", partial_routine_calls);
++    ok(!partial_routine_error, "routine got error %lu\n", partial_routine_error);
++    ok(partial_routine_bytes == sizeof(buf), "routine got %lu bytes\n", partial_routine_bytes);
++    for (i = 0; i < 2; i++)
++    {
++        memset(&ov, 0, sizeof(ov));
++        partial_routine_calls = 0;
++        SetLastError(0xdeadbeef);
++        ret = ReadFileEx(client, buf, sizeof(buf), &ov, partial_message_routine);
++        ok(ret, "%lu: ReadFileEx failed: %lu\n", i, GetLastError());
++        ok((NTSTATUS)ov.Internal == (i ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW), "%lu: status %Ix\n", i, ov.Internal);
++        SleepEx(0, TRUE);
++        ok(partial_routine_calls == 1, "%lu: routine called %d times\n", i, partial_routine_calls);
++        ok(!partial_routine_error, "%lu: routine got error %lu\n", i, partial_routine_error);
++    }
++    CloseHandle(client);
++    CloseHandle(server);
++
++    /* a completion port: an immediate partial read is pending, its packet carries the error,
++     * and it is queued even when completions of successful immediate I/O are skipped */
++    for (i = 0; i < 2; i++)
++    {
++        create_partial_message_pipe(&server, &client);
++        port = CreateIoCompletionPort(client, NULL, 1, 0);
++        ok(port != NULL, "CreateIoCompletionPort failed: %lu\n", GetLastError());
++        if (i) SetFileCompletionNotificationModes(client, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS);
++        write_partial_message(server, message, sizeof(message));
++        memset(&ov, 0, sizeof(ov));
++        SetLastError(0xdeadbeef);
++        ret = ReadFile(client, buf, sizeof(buf), NULL, &ov);
++        ok(!ret && GetLastError() == ERROR_IO_PENDING, "%lu: ReadFile returned %d, error %lu\n", i, ret, GetLastError());
++        ok((NTSTATUS)ov.Internal == STATUS_BUFFER_OVERFLOW, "%lu: status %Ix\n", i, ov.Internal);
++        ok(ov.InternalHigh == sizeof(buf), "%lu: got %Iu bytes\n", i, ov.InternalHigh);
++        pov = NULL;
++        SetLastError(0xdeadbeef);
++        ret = GetQueuedCompletionStatus(port, &n, &key, &pov, 1000);
++        ok(!ret && GetLastError() == ERROR_MORE_DATA, "%lu: GetQueuedCompletionStatus returned %d, error %lu\n",
++           i, ret, GetLastError());
++        ok(pov == &ov, "%lu: got overlapped %p\n", i, pov);
++        ok(n == sizeof(buf), "%lu: got %lu bytes\n", i, n);
++        CloseHandle(client);
++        CloseHandle(server);
++        CloseHandle(port);
++    }
++}
++
+ START_TEST(pipe)
+ {
+     char **argv;
+@@ -4376,6 +4479,7 @@ START_TEST(pipe)
+     test_NamedPipeHandleState();
+     test_GetNamedPipeInfo();
+     test_readfileex_pending();
++    test_partial_message_completion();
+     test_overlapped_transport(TRUE, FALSE);
+     test_overlapped_transport(TRUE, TRUE);
+     test_overlapped_transport(FALSE, FALSE);
+diff --git a/server/async.c b/server/async.c
+index ec9fa56..7530de0 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -411,6 +411,13 @@ obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_
+         }
+     }
+     async->initial_status = async->iosb->status;
++    /* I/O on a file with a completion port that ends at once with a warning returns
++     * STATUS_PENDING on Windows: the result (in the IOSB) is delivered through the port */
++    if (!async->blocking && NT_WARNING( async->iosb->status ) && async->data.apc_context && !async->data.apc)
++    {
++        if (async->fd && !async->completion) async->completion = fd_get_completion( async->fd, &async->comp_key );
++        if (async->completion) async->initial_status = STATUS_PENDING;
++    }
+     set_error( async->iosb->status );
+     return async->wait_handle;
+ }
+@@ -524,7 +531,9 @@ void async_set_result( struct object *obj, unsigned int status, apc_param_t tota
+                 data.user.args[2] = 0;
+                 thread_queue_apc( NULL, async->thread, NULL, &data );
+             }
+-            else if (async->data.apc_context && (async->pending ||
++            /* a warning (part of a pipe message) is no success: Windows queues it even when
++             * completions of successful immediate I/O are skipped */
++            else if (async->data.apc_context && (async->pending || NT_WARNING( status ) ||
+                      !(async->comp_flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)))
+             {
+                 add_async_completion( async, async->data.apc_context, status, total );
