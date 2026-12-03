@@ -1,0 +1,1044 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] twinapi.appcore: AnalyticsInfo answers GetSystemPropertiesAsync
+
+Teams (MSTeams 26304.1207.5384.858) signed in with a personal Microsoft
+account ended a fraction of a second after every later start, exit
+code 3: its main thread asked AnalyticsInfo's factory for
+IAnalyticsInfoStatics2 ({101704ea-a7f9-46d2-ab94-016865afdb25}), got
+E_NOINTERFACE, and the hresult_no_interface C++/WinRT threw for it was
+caught by nothing. Signed out, it does not ask.
+
+The factory now answers IAnalyticsInfoStatics2, whose
+GetSystemPropertiesAsync gives a completed operation with a map of the
+names asked for that Windows knows, and leaves out the others, as
+Windows 11 does (checked on Windows 11 build 26300, asking App, AppVer,
+DeviceFamily, FlightRing, OSVersionFull and an unknown name):
+
+  App            the program's file name            (powershell.exe)
+  AppVer         its file version                   (10.0.26100.9818)
+  DeviceFamily   Windows.Desktop
+  FlightRing     Retail
+  OSVersionFull  major.minor.build.UBR.<BuildLabEx after its first two parts>
+                 (10.0.26300.9974.amd64fre.ge_release.240331-1435)
+
+A prefix has no BuildLabEx; the build lab is then the one Windows
+shipped for the reported build (19045: vb_release.191206-1406), after
+<arch>fre.
+---
+diff -ruN a/dlls/twinapi.appcore/analytics_info.c b/dlls/twinapi.appcore/analytics_info.c
+--- a/dlls/twinapi.appcore/analytics_info.c	2026-12-03 12:35:01.276969836 +0100
++++ b/dlls/twinapi.appcore/analytics_info.c	2026-12-03 12:37:29.738987775 +0100
+@@ -132,6 +132,7 @@
+ {
+     IActivationFactory IActivationFactory_iface;
+     IAnalyticsInfoStatics IAnalyticsInfoStatics_iface;
++    IAnalyticsInfoStatics2 IAnalyticsInfoStatics2_iface;
+     LONG ref;
+ };
+ 
+@@ -161,6 +162,12 @@
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID( iid, &IID_IAnalyticsInfoStatics2 ))
++    {
++        IAnalyticsInfoStatics2_AddRef( (*out = &impl->IAnalyticsInfoStatics2_iface) );
++        return S_OK;
++    }
++
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -184,7 +191,7 @@
+ 
+ static HRESULT WINAPI activation_factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
+ {
+-    INSPECTABLE_IIDS( iid_count, iids, &IID_IAnalyticsInfoStatics );
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IAnalyticsInfoStatics, &IID_IAnalyticsInfoStatics2 );
+ }
+ 
+ static HRESULT WINAPI activation_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
+@@ -256,10 +263,33 @@
+     statics_get_DeviceForm,
+ };
+ 
++DEFINE_IINSPECTABLE( statics2, IAnalyticsInfoStatics2, struct analytics_info_factory, IActivationFactory_iface );
++
++static HRESULT WINAPI statics2_GetSystemPropertiesAsync( IAnalyticsInfoStatics2 *iface, IIterable_HSTRING *attributes,
++                                                         IAsyncOperation_IMapView_HSTRING_HSTRING **operation )
++{
++    TRACE( "iface %p, attributes %p, operation %p.\n", iface, attributes, operation );
++    return system_properties_async( attributes, operation );
++}
++
++static const struct IAnalyticsInfoStatics2Vtbl statics2_vtbl =
++{
++    statics2_QueryInterface,
++    statics2_AddRef,
++    statics2_Release,
++    /* IInspectable methods */
++    statics2_GetIids,
++    statics2_GetRuntimeClassName,
++    statics2_GetTrustLevel,
++    /* IAnalyticsInfoStatics2 methods */
++    statics2_GetSystemPropertiesAsync,
++};
++
+ static struct analytics_info_factory factory =
+ {
+     {&activation_factory_vtbl},
+     {&statics_vtbl},
++    {&statics2_vtbl},
+     1,
+ };
+ 
+diff -ruN a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in	2026-12-03 12:35:01.276999862 +0100
++++ b/dlls/twinapi.appcore/Makefile.in	2026-12-03 12:37:29.739046886 +0100
+@@ -1,6 +1,6 @@
+ EXTRADEFS = -D_CONTRACT_GEN
+ MODULE    = twinapi.appcore.dll
+-IMPORTS   = combase advapi32 user32
++IMPORTS   = combase advapi32 user32 version
+ 
+ SOURCES = \
+ 	advertising_manager.c \
+@@ -9,4 +9,5 @@
+ 	client_device_information.c \
+ 	main.c \
+ 	privacy_settings.c \
+-	system_identification.c
++	system_identification.c \
++	system_properties.c
+diff -ruN a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h	2026-12-03 12:35:01.277021532 +0100
++++ b/dlls/twinapi.appcore/private.h	2026-12-03 12:37:29.739014956 +0100
+@@ -62,6 +62,9 @@
+ extern IActivationFactory *integrity_policy_factory;
+ extern IActivationFactory *interactive_session_factory;
+ 
++/* AnalyticsInfo.GetSystemPropertiesAsync (system_properties.c) */
++HRESULT system_properties_async( IIterable_HSTRING *attributes, IAsyncOperation_IMapView_HSTRING_HSTRING **operation );
++
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+     {                                                                                              \
+diff -ruN a/dlls/twinapi.appcore/system_properties.c b/dlls/twinapi.appcore/system_properties.c
+--- a/dlls/twinapi.appcore/system_properties.c	1970-01-01 01:00:00.000000000 +0100
++++ b/dlls/twinapi.appcore/system_properties.c	2026-12-03 12:37:08.663320872 +0100
+@@ -0,0 +1,878 @@
++/*
++ * Windows.System.Profile.AnalyticsInfo.GetSystemPropertiesAsync
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "winternl.h"
++#include "winver.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++/* Windows answers the attribute names it knows and leaves the others out:
++ * App, AppVer, DeviceFamily, FlightRing and OSVersionFull. */
++
++#define MAX_PROPERTIES 8
++
++struct properties
++{
++    IMapView_HSTRING_HSTRING IMapView_HSTRING_HSTRING_iface;
++    IIterable_IKeyValuePair_HSTRING_HSTRING IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
++    LONG ref;
++    UINT32 count;
++    HSTRING keys[MAX_PROPERTIES];
++    HSTRING values[MAX_PROPERTIES];
++};
++
++/* a key and value pair */
++
++struct pair
++{
++    IKeyValuePair_HSTRING_HSTRING IKeyValuePair_HSTRING_HSTRING_iface;
++    LONG ref;
++    HSTRING key, value;
++};
++
++static inline struct pair *impl_from_IKeyValuePair_HSTRING_HSTRING( IKeyValuePair_HSTRING_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct pair, IKeyValuePair_HSTRING_HSTRING_iface );
++}
++
++static HRESULT WINAPI pair_QueryInterface( IKeyValuePair_HSTRING_HSTRING *iface, REFIID iid, void **out )
++{
++    struct pair *impl = impl_from_IKeyValuePair_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IKeyValuePair_HSTRING_HSTRING ))
++    {
++        IKeyValuePair_HSTRING_HSTRING_AddRef( (*out = &impl->IKeyValuePair_HSTRING_HSTRING_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI pair_AddRef( IKeyValuePair_HSTRING_HSTRING *iface )
++{
++    struct pair *impl = impl_from_IKeyValuePair_HSTRING_HSTRING( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI pair_Release( IKeyValuePair_HSTRING_HSTRING *iface )
++{
++    struct pair *impl = impl_from_IKeyValuePair_HSTRING_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->key );
++        WindowsDeleteString( impl->value );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI pair_GetIids( IKeyValuePair_HSTRING_HSTRING *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IKeyValuePair_HSTRING_HSTRING );
++}
++
++static HRESULT WINAPI pair_GetRuntimeClassName( IKeyValuePair_HSTRING_HSTRING *iface, HSTRING *class_name )
++{
++    return inspectable_name( L"Windows.Foundation.Collections.IKeyValuePair`2<String, String>", class_name );
++}
++
++static HRESULT WINAPI pair_GetTrustLevel( IKeyValuePair_HSTRING_HSTRING *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI pair_get_Key( IKeyValuePair_HSTRING_HSTRING *iface, HSTRING *key )
++{
++    struct pair *impl = impl_from_IKeyValuePair_HSTRING_HSTRING( iface );
++    if (!key) return E_POINTER;
++    return WindowsDuplicateString( impl->key, key );
++}
++
++static HRESULT WINAPI pair_get_Value( IKeyValuePair_HSTRING_HSTRING *iface, HSTRING *value )
++{
++    struct pair *impl = impl_from_IKeyValuePair_HSTRING_HSTRING( iface );
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString( impl->value, value );
++}
++
++static const IKeyValuePair_HSTRING_HSTRINGVtbl pair_vtbl =
++{
++    pair_QueryInterface,
++    pair_AddRef,
++    pair_Release,
++    /* IInspectable methods */
++    pair_GetIids,
++    pair_GetRuntimeClassName,
++    pair_GetTrustLevel,
++    /* IKeyValuePair<HSTRING, HSTRING> methods */
++    pair_get_Key,
++    pair_get_Value,
++};
++
++static HRESULT pair_create( HSTRING key, HSTRING value, IKeyValuePair_HSTRING_HSTRING **out )
++{
++    struct pair *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IKeyValuePair_HSTRING_HSTRING_iface.lpVtbl = &pair_vtbl;
++    impl->ref = 1;
++    if (FAILED(hr = WindowsDuplicateString( key, &impl->key )) ||
++        FAILED(hr = WindowsDuplicateString( value, &impl->value )))
++    {
++        IKeyValuePair_HSTRING_HSTRING_Release( &impl->IKeyValuePair_HSTRING_HSTRING_iface );
++        return hr;
++    }
++    *out = &impl->IKeyValuePair_HSTRING_HSTRING_iface;
++    return S_OK;
++}
++
++/* an iterator over the properties */
++
++struct iterator
++{
++    IIterator_IKeyValuePair_HSTRING_HSTRING IIterator_IKeyValuePair_HSTRING_HSTRING_iface;
++    LONG ref;
++    struct properties *properties;
++    UINT32 index;
++};
++
++static inline struct iterator *impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( IIterator_IKeyValuePair_HSTRING_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct iterator, IIterator_IKeyValuePair_HSTRING_HSTRING_iface );
++}
++
++static HRESULT WINAPI iterator_QueryInterface( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, REFIID iid, void **out )
++{
++    struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_IKeyValuePair_HSTRING_HSTRING ))
++    {
++        IIterator_IKeyValuePair_HSTRING_HSTRING_AddRef( (*out = &impl->IIterator_IKeyValuePair_HSTRING_HSTRING_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_AddRef( IIterator_IKeyValuePair_HSTRING_HSTRING *iface )
++{
++    struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI iterator_Release( IIterator_IKeyValuePair_HSTRING_HSTRING *iface )
++{
++    struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IMapView_HSTRING_HSTRING_Release( &impl->properties->IMapView_HSTRING_HSTRING_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetIids( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IIterator_IKeyValuePair_HSTRING_HSTRING );
++}
++
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, HSTRING *class_name )
++{
++    return inspectable_name( L"Windows.Foundation.Collections.IIterator`1<Windows.Foundation.Collections.IKeyValuePair`2<String, String>>",
++                             class_name );
++}
++
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_Current( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, IKeyValuePair_HSTRING_HSTRING **value )
++{
++    struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( iface );
++    struct properties *properties = impl->properties;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (impl->index >= properties->count) return E_BOUNDS;
++    return pair_create( properties->keys[impl->index], properties->values[impl->index], value );
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, boolean *value )
++{
++    struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl->index < impl->properties->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, boolean *value )
++{
++    struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (impl->index < impl->properties->count) impl->index++;
++    return IIterator_IKeyValuePair_HSTRING_HSTRING_get_HasCurrent( iface, value );
++}
++
++static HRESULT WINAPI iterator_GetMany( IIterator_IKeyValuePair_HSTRING_HSTRING *iface, UINT32 items_size,
++                                        IKeyValuePair_HSTRING_HSTRING **items, UINT32 *count )
++{
++    struct iterator *impl = impl_from_IIterator_IKeyValuePair_HSTRING_HSTRING( iface );
++    struct properties *properties = impl->properties;
++    UINT32 i = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, items_size %u, items %p, count %p.\n", iface, items_size, items, count );
++
++    if (!count) return E_POINTER;
++    for (; i < items_size && impl->index + i < properties->count; i++)
++    {
++        if (FAILED(hr = pair_create( properties->keys[impl->index + i], properties->values[impl->index + i], items + i )))
++        {
++            while (i) IKeyValuePair_HSTRING_HSTRING_Release( items[--i] );
++            *count = 0;
++            return hr;
++        }
++    }
++    *count = i;
++    return S_OK;
++}
++
++static const IIterator_IKeyValuePair_HSTRING_HSTRINGVtbl iterator_vtbl =
++{
++    iterator_QueryInterface,
++    iterator_AddRef,
++    iterator_Release,
++    /* IInspectable methods */
++    iterator_GetIids,
++    iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel,
++    /* IIterator<IKeyValuePair<HSTRING, HSTRING>*> methods */
++    iterator_get_Current,
++    iterator_get_HasCurrent,
++    iterator_MoveNext,
++    iterator_GetMany,
++};
++
++/* the properties: IMapView<HSTRING, HSTRING> and IIterable<IKeyValuePair<HSTRING, HSTRING>*> */
++
++static inline struct properties *impl_from_IMapView_HSTRING_HSTRING( IMapView_HSTRING_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct properties, IMapView_HSTRING_HSTRING_iface );
++}
++
++static HRESULT WINAPI properties_QueryInterface( IMapView_HSTRING_HSTRING *iface, REFIID iid, void **out )
++{
++    struct properties *impl = impl_from_IMapView_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMapView_HSTRING_HSTRING ))
++    {
++        IMapView_HSTRING_HSTRING_AddRef( (*out = &impl->IMapView_HSTRING_HSTRING_iface) );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING ))
++    {
++        IIterable_IKeyValuePair_HSTRING_HSTRING_AddRef( (*out = &impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI properties_AddRef( IMapView_HSTRING_HSTRING *iface )
++{
++    struct properties *impl = impl_from_IMapView_HSTRING_HSTRING( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI properties_Release( IMapView_HSTRING_HSTRING *iface )
++{
++    struct properties *impl = impl_from_IMapView_HSTRING_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->count; i++)
++        {
++            WindowsDeleteString( impl->keys[i] );
++            WindowsDeleteString( impl->values[i] );
++        }
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI properties_GetIids( IMapView_HSTRING_HSTRING *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IMapView_HSTRING_HSTRING, &IID_IIterable_IKeyValuePair_HSTRING_HSTRING );
++}
++
++static HRESULT WINAPI properties_GetRuntimeClassName( IMapView_HSTRING_HSTRING *iface, HSTRING *class_name )
++{
++    return inspectable_name( L"Windows.Foundation.Collections.IMapView`2<String, String>", class_name );
++}
++
++static HRESULT WINAPI properties_GetTrustLevel( IMapView_HSTRING_HSTRING *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static BOOL properties_find( struct properties *impl, HSTRING key, UINT32 *index )
++{
++    INT32 order;
++    UINT32 i;
++
++    for (i = 0; i < impl->count; i++)
++    {
++        if (SUCCEEDED(WindowsCompareStringOrdinal( impl->keys[i], key, &order )) && !order)
++        {
++            *index = i;
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static HRESULT WINAPI properties_Lookup( IMapView_HSTRING_HSTRING *iface, HSTRING key, HSTRING *value )
++{
++    struct properties *impl = impl_from_IMapView_HSTRING_HSTRING( iface );
++    UINT32 index;
++
++    TRACE( "iface %p, key %s, value %p.\n", iface, debugstr_hstring( key ), value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!properties_find( impl, key, &index )) return E_BOUNDS;
++    return WindowsDuplicateString( impl->values[index], value );
++}
++
++static HRESULT WINAPI properties_get_Size( IMapView_HSTRING_HSTRING *iface, UINT32 *size )
++{
++    struct properties *impl = impl_from_IMapView_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, size %p.\n", iface, size );
++
++    if (!size) return E_POINTER;
++    *size = impl->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI properties_HasKey( IMapView_HSTRING_HSTRING *iface, HSTRING key, boolean *found )
++{
++    struct properties *impl = impl_from_IMapView_HSTRING_HSTRING( iface );
++    UINT32 index;
++
++    TRACE( "iface %p, key %s, found %p.\n", iface, debugstr_hstring( key ), found );
++
++    if (!found) return E_POINTER;
++    *found = properties_find( impl, key, &index );
++    return S_OK;
++}
++
++static HRESULT WINAPI properties_Split( IMapView_HSTRING_HSTRING *iface, IMapView_HSTRING_HSTRING **first,
++                                        IMapView_HSTRING_HSTRING **second )
++{
++    TRACE( "iface %p, first %p, second %p.\n", iface, first, second );
++
++    /* a view this small is not split: both halves are null, as the interface allows */
++    if (!first || !second) return E_POINTER;
++    *first = *second = NULL;
++    return S_OK;
++}
++
++static const IMapView_HSTRING_HSTRINGVtbl properties_vtbl =
++{
++    properties_QueryInterface,
++    properties_AddRef,
++    properties_Release,
++    /* IInspectable methods */
++    properties_GetIids,
++    properties_GetRuntimeClassName,
++    properties_GetTrustLevel,
++    /* IMapView<HSTRING, HSTRING> methods */
++    properties_Lookup,
++    properties_get_Size,
++    properties_HasKey,
++    properties_Split,
++};
++
++DEFINE_IINSPECTABLE_( properties_iterable, IIterable_IKeyValuePair_HSTRING_HSTRING, struct properties,
++                      properties_from_IIterable, IIterable_IKeyValuePair_HSTRING_HSTRING_iface,
++                      &impl->IMapView_HSTRING_HSTRING_iface )
++
++static HRESULT WINAPI properties_iterable_First( IIterable_IKeyValuePair_HSTRING_HSTRING *iface,
++                                                 IIterator_IKeyValuePair_HSTRING_HSTRING **value )
++{
++    struct properties *impl = properties_from_IIterable( iface );
++    struct iterator *iterator;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if (!(iterator = calloc( 1, sizeof(*iterator) ))) return E_OUTOFMEMORY;
++    iterator->IIterator_IKeyValuePair_HSTRING_HSTRING_iface.lpVtbl = &iterator_vtbl;
++    iterator->ref = 1;
++    iterator->properties = impl;
++    IMapView_HSTRING_HSTRING_AddRef( &impl->IMapView_HSTRING_HSTRING_iface );
++
++    *value = &iterator->IIterator_IKeyValuePair_HSTRING_HSTRING_iface;
++    return S_OK;
++}
++
++static const IIterable_IKeyValuePair_HSTRING_HSTRINGVtbl properties_iterable_vtbl =
++{
++    properties_iterable_QueryInterface,
++    properties_iterable_AddRef,
++    properties_iterable_Release,
++    /* IInspectable methods */
++    properties_iterable_GetIids,
++    properties_iterable_GetRuntimeClassName,
++    properties_iterable_GetTrustLevel,
++    /* IIterable<IKeyValuePair<HSTRING, HSTRING>*> methods */
++    properties_iterable_First,
++};
++
++/* the values */
++
++/* the build lab Windows names in OSVersionFull ("amd64fre.<lab>"), for the releases Wine reports */
++static const WCHAR *build_lab( DWORD build )
++{
++    if (build >= 26100) return L"ge_release.240331-1435";
++    if (build >= 22621) return L"ni_release.220506-1250";
++    if (build >= 22000) return L"co_release.210604-1628";
++    if (build >= 19041) return L"vb_release.191206-1406";
++    if (build >= 18362) return L"19h1_release.190318-1202";
++    if (build >= 17763) return L"rs5_release.180914-1434";
++    return NULL;
++}
++
++static HRESULT os_version_full( HSTRING *value )
++{
++    WCHAR buffer[160], lab[128];
++    DWORD revision, size = sizeof(revision);
++    const WCHAR *tail = NULL, *known;
++    SYSTEM_INFO info;
++    int len;
++
++    if (RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"UBR",
++                      RRF_RT_REG_DWORD, NULL, &revision, &size ))
++        revision = 0;
++
++    /* BuildLabEx is "<build>.<revision>.<arch>fre.<lab>": Windows puts what follows the first two parts there */
++    size = sizeof(lab);
++    if (!RegGetValueW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"BuildLabEx",
++                       RRF_RT_REG_SZ, NULL, lab, &size ))
++    {
++        WCHAR *dot = wcschr( lab, '.' );
++        if (dot && (dot = wcschr( dot + 1, '.' )) && dot[1]) tail = dot + 1;
++    }
++
++    len = swprintf( buffer, ARRAY_SIZE(buffer), L"%u.%u.%u.%u", NtCurrentTeb()->Peb->OSMajorVersion,
++                    NtCurrentTeb()->Peb->OSMinorVersion, NtCurrentTeb()->Peb->OSBuildNumber, revision );
++    if (tail)
++        len += swprintf( buffer + len, ARRAY_SIZE(buffer) - len, L".%s", tail );
++    else
++    {
++        GetNativeSystemInfo( &info );
++        len += swprintf( buffer + len, ARRAY_SIZE(buffer) - len, L".%s",
++                         info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? L"amd64fre" :
++                         info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? L"arm64fre" : L"x86fre" );
++        if ((known = build_lab( NtCurrentTeb()->Peb->OSBuildNumber )))
++            len += swprintf( buffer + len, ARRAY_SIZE(buffer) - len, L".%s", known );
++    }
++    return WindowsCreateString( buffer, len, value );
++}
++
++static HRESULT app_name( HSTRING *value )
++{
++    WCHAR path[MAX_PATH];
++    const WCHAR *name;
++    DWORD len;
++
++    if (!(len = GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) )) || len == ARRAY_SIZE(path)) return E_FAIL;
++    if ((name = wcsrchr( path, '\\' ))) name++;
++    else name = path;
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++static HRESULT app_version( HSTRING *value )
++{
++    VS_FIXEDFILEINFO *info;
++    WCHAR path[MAX_PATH], buffer[64];
++    void *data = NULL;
++    UINT info_size;
++    DWORD size, len;
++    HRESULT hr = E_FAIL;
++
++    if (!(len = GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) )) || len == ARRAY_SIZE(path)) return E_FAIL;
++    if (!(size = GetFileVersionInfoSizeW( path, NULL ))) return E_FAIL;
++    if (!(data = malloc( size ))) return E_OUTOFMEMORY;
++    if (GetFileVersionInfoW( path, 0, size, data ) &&
++        VerQueryValueW( data, L"\\", (void **)&info, &info_size ) && info_size >= sizeof(*info))
++    {
++        len = swprintf( buffer, ARRAY_SIZE(buffer), L"%u.%u.%u.%u",
++                        HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
++                        HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS) );
++        hr = WindowsCreateString( buffer, len, value );
++    }
++    free( data );
++    return hr;
++}
++
++/* the value of an attribute Windows knows; S_FALSE for one it does not */
++static HRESULT property_value( const WCHAR *name, HSTRING *value )
++{
++    *value = NULL;
++    if (!wcscmp( name, L"DeviceFamily" )) return WindowsCreateString( L"Windows.Desktop", 15, value );
++    if (!wcscmp( name, L"FlightRing" )) return WindowsCreateString( L"Retail", 6, value );
++    if (!wcscmp( name, L"OSVersionFull" )) return os_version_full( value );
++    if (!wcscmp( name, L"App" )) return app_name( value );
++    if (!wcscmp( name, L"AppVer" )) return app_version( value );
++    return S_FALSE;
++}
++
++static HRESULT properties_create( IIterable_HSTRING *attributes, struct properties **out )
++{
++    IIterator_HSTRING *iterator;
++    struct properties *impl;
++    boolean has_current;
++    HSTRING name, value;
++    UINT32 index;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IMapView_HSTRING_HSTRING_iface.lpVtbl = &properties_vtbl;
++    impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface.lpVtbl = &properties_iterable_vtbl;
++    impl->ref = 1;
++
++    if (FAILED(hr = IIterable_HSTRING_First( attributes, &iterator )))
++    {
++        IMapView_HSTRING_HSTRING_Release( &impl->IMapView_HSTRING_HSTRING_iface );
++        return hr;
++    }
++    hr = IIterator_HSTRING_get_HasCurrent( iterator, &has_current );
++    while (SUCCEEDED(hr) && has_current)
++    {
++        if (FAILED(hr = IIterator_HSTRING_get_Current( iterator, &name ))) break;
++        TRACE( "attribute %s.\n", debugstr_hstring( name ) );
++
++        if (!properties_find( impl, name, &index ) && impl->count < MAX_PROPERTIES &&
++            property_value( WindowsGetStringRawBuffer( name, NULL ), &value ) == S_OK)
++        {
++            impl->keys[impl->count] = name;
++            impl->values[impl->count++] = value;
++        }
++        else WindowsDeleteString( name );
++
++        hr = IIterator_HSTRING_MoveNext( iterator, &has_current );
++    }
++    IIterator_HSTRING_Release( iterator );
++
++    if (FAILED(hr))
++    {
++        IMapView_HSTRING_HSTRING_Release( &impl->IMapView_HSTRING_HSTRING_iface );
++        return hr;
++    }
++    *out = impl;
++    return S_OK;
++}
++
++/* the operation, which has completed by the time the caller sees it */
++
++struct operation
++{
++    IAsyncOperation_IMapView_HSTRING_HSTRING IAsyncOperation_IMapView_HSTRING_HSTRING_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    struct properties *result;
++    IAsyncOperationCompletedHandler_IMapView_HSTRING_HSTRING *handler;
++    BOOL closed;
++};
++
++static inline struct operation *impl_from_IAsyncOperation_IMapView_HSTRING_HSTRING( IAsyncOperation_IMapView_HSTRING_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct operation, IAsyncOperation_IMapView_HSTRING_HSTRING_iface );
++}
++
++static HRESULT WINAPI operation_QueryInterface( IAsyncOperation_IMapView_HSTRING_HSTRING *iface, REFIID iid, void **out )
++{
++    struct operation *impl = impl_from_IAsyncOperation_IMapView_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAsyncOperation_IMapView_HSTRING_HSTRING ))
++    {
++        IAsyncOperation_IMapView_HSTRING_HSTRING_AddRef( (*out = &impl->IAsyncOperation_IMapView_HSTRING_HSTRING_iface) );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++    {
++        IAsyncInfo_AddRef( (*out = &impl->IAsyncInfo_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI operation_AddRef( IAsyncOperation_IMapView_HSTRING_HSTRING *iface )
++{
++    struct operation *impl = impl_from_IAsyncOperation_IMapView_HSTRING_HSTRING( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI operation_Release( IAsyncOperation_IMapView_HSTRING_HSTRING *iface )
++{
++    struct operation *impl = impl_from_IAsyncOperation_IMapView_HSTRING_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        if (impl->handler) IAsyncOperationCompletedHandler_IMapView_HSTRING_HSTRING_Release( impl->handler );
++        if (impl->result) IMapView_HSTRING_HSTRING_Release( &impl->result->IMapView_HSTRING_HSTRING_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI operation_GetIids( IAsyncOperation_IMapView_HSTRING_HSTRING *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IAsyncOperation_IMapView_HSTRING_HSTRING, &IID_IAsyncInfo );
++}
++
++static HRESULT WINAPI operation_GetRuntimeClassName( IAsyncOperation_IMapView_HSTRING_HSTRING *iface, HSTRING *class_name )
++{
++    return inspectable_name( L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IMapView`2<String, String>>",
++                             class_name );
++}
++
++static HRESULT WINAPI operation_GetTrustLevel( IAsyncOperation_IMapView_HSTRING_HSTRING *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_put_Completed( IAsyncOperation_IMapView_HSTRING_HSTRING *iface,
++                                               IAsyncOperationCompletedHandler_IMapView_HSTRING_HSTRING *handler )
++{
++    struct operation *impl = impl_from_IAsyncOperation_IMapView_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if (impl->handler) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    if (!handler) return E_POINTER;
++
++    /* the operation has completed: the handler is called at once, as Windows does */
++    IAsyncOperationCompletedHandler_IMapView_HSTRING_HSTRING_AddRef( (impl->handler = handler) );
++    IAsyncOperationCompletedHandler_IMapView_HSTRING_HSTRING_Invoke( handler, iface, Completed );
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_get_Completed( IAsyncOperation_IMapView_HSTRING_HSTRING *iface,
++                                               IAsyncOperationCompletedHandler_IMapView_HSTRING_HSTRING **handler )
++{
++    struct operation *impl = impl_from_IAsyncOperation_IMapView_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (!handler) return E_POINTER;
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if ((*handler = impl->handler)) IAsyncOperationCompletedHandler_IMapView_HSTRING_HSTRING_AddRef( *handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_GetResults( IAsyncOperation_IMapView_HSTRING_HSTRING *iface, IMapView_HSTRING_HSTRING **results )
++{
++    struct operation *impl = impl_from_IAsyncOperation_IMapView_HSTRING_HSTRING( iface );
++
++    TRACE( "iface %p, results %p.\n", iface, results );
++
++    if (!results) return E_POINTER;
++    *results = NULL;
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    IMapView_HSTRING_HSTRING_AddRef( (*results = &impl->result->IMapView_HSTRING_HSTRING_iface) );
++    return S_OK;
++}
++
++static const IAsyncOperation_IMapView_HSTRING_HSTRINGVtbl operation_vtbl =
++{
++    operation_QueryInterface,
++    operation_AddRef,
++    operation_Release,
++    /* IInspectable methods */
++    operation_GetIids,
++    operation_GetRuntimeClassName,
++    operation_GetTrustLevel,
++    /* IAsyncOperation<IMapView<HSTRING, HSTRING>*> methods */
++    operation_put_Completed,
++    operation_get_Completed,
++    operation_GetResults,
++};
++
++DEFINE_IINSPECTABLE( operation_info, IAsyncInfo, struct operation, IAsyncOperation_IMapView_HSTRING_HSTRING_iface )
++
++static HRESULT WINAPI operation_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    TRACE( "iface %p, id %p.\n", iface, id );
++    if (!id) return E_POINTER;
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct operation *impl = impl_from_IAsyncInfo( iface );
++
++    TRACE( "iface %p, status %p.\n", iface, status );
++
++    if (!status) return E_POINTER;
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    *status = Completed;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error_code )
++{
++    struct operation *impl = impl_from_IAsyncInfo( iface );
++
++    TRACE( "iface %p, error_code %p.\n", iface, error_code );
++
++    if (!error_code) return E_POINTER;
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    *error_code = S_OK;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_info_Cancel( IAsyncInfo *iface )
++{
++    struct operation *impl = impl_from_IAsyncInfo( iface );
++
++    TRACE( "iface %p.\n", iface );
++
++    /* nothing to cancel: it has completed */
++    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++}
++
++static HRESULT WINAPI operation_info_Close( IAsyncInfo *iface )
++{
++    struct operation *impl = impl_from_IAsyncInfo( iface );
++
++    TRACE( "iface %p.\n", iface );
++
++    impl->closed = TRUE;
++    return S_OK;
++}
++
++static const IAsyncInfoVtbl operation_info_vtbl =
++{
++    operation_info_QueryInterface,
++    operation_info_AddRef,
++    operation_info_Release,
++    /* IInspectable methods */
++    operation_info_GetIids,
++    operation_info_GetRuntimeClassName,
++    operation_info_GetTrustLevel,
++    /* IAsyncInfo methods */
++    operation_info_get_Id,
++    operation_info_get_Status,
++    operation_info_get_ErrorCode,
++    operation_info_Cancel,
++    operation_info_Close,
++};
++
++HRESULT system_properties_async( IIterable_HSTRING *attributes, IAsyncOperation_IMapView_HSTRING_HSTRING **operation )
++{
++    struct operation *impl;
++    HRESULT hr;
++
++    TRACE( "attributes %p, operation %p.\n", attributes, operation );
++
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (!attributes) return E_INVALIDARG;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAsyncOperation_IMapView_HSTRING_HSTRING_iface.lpVtbl = &operation_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &operation_info_vtbl;
++    impl->ref = 1;
++
++    if (FAILED(hr = properties_create( attributes, &impl->result )))
++    {
++        free( impl );
++        return hr;
++    }
++
++    *operation = &impl->IAsyncOperation_IMapView_HSTRING_HSTRING_iface;
++    return S_OK;
++}
+diff -ruN a/include/windows.system.profile.idl b/include/windows.system.profile.idl
+--- a/include/windows.system.profile.idl	2026-12-03 12:35:01.276029747 +0100
++++ b/include/windows.system.profile.idl	2026-12-03 12:40:17.699686422 +0100
+@@ -60,6 +60,15 @@
+         Full     = 3
+     };
+ 
++    declare {
++        interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
++        interface Windows.Foundation.Collections.IMapView<HSTRING, HSTRING>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IMapView<HSTRING, HSTRING> *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IMapView<HSTRING, HSTRING> *>;
++    }
++
+     typedef enum SystemIdentificationSource SystemIdentificationSource;
+ 
+     interface ISystemIdentificationInfo;
+@@ -90,6 +99,17 @@
+     }
+ 
+     [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.System.Profile.AnalyticsInfo),
++        uuid(101704ea-a7f9-46d2-ab94-016865afdb25)
++    ]
++    interface IAnalyticsInfoStatics2 : IInspectable
++    {
++        HRESULT GetSystemPropertiesAsync([in] Windows.Foundation.Collections.IIterable<HSTRING> *attributes,
++                [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IMapView<HSTRING, HSTRING> *> **operation);
++    }
++
++    [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.System.Profile.AnalyticsVersionInfo),
+         uuid(926130b8-9955-4c74-bdc1-7cd0decf9b03)
