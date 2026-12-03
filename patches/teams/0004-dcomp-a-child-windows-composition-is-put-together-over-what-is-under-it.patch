@@ -1,0 +1,90 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: a child window's composition is put together over what is under it
+
+Teams (MSTeams 26304.1207.5384.858) draws its caption buttons' glyphs
+into TeamsOverlay, a child window over its title bar with
+WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP and a desktop window target of
+its own. On Windows the desktop window manager puts that tree together
+over the main window, whose SystemBackdrop (#ebebeb in light mode) shows
+around the glyphs. Every target here started from opaque black and was
+put on its window as it was, so the caption buttons sat on black.
+
+A target whose window has an ancestor with a target in the same
+compositor now starts from the ancestor's picture where the child is
+(both are drawn on the compositor's device) instead of black, and a
+commit draws such targets after the others. Swap chains under the child
+are not in that picture. Top-level targets are unchanged.
+
+Checked in Teams: the caption-button area is #ebebeb with dark glyphs,
+as in the native Windows reference, instead of black.
+---
+--- a/dlls/dcomp/composition.c
++++ b/dlls/dcomp/composition.c
+@@ -3633,12 +3633,25 @@
+     ID2D1Bitmap1_Unmap( target->readback );
+ }
+ 
++/* the target of the nearest ancestor window that has one in this compositor, if any */
++static struct desktop_target *target_under( struct desktop_target *target )
++{
++    struct desktop_target *other;
++    HWND hwnd = target->hwnd, desktop = GetDesktopWindow();
++
++    while ((hwnd = GetAncestor( hwnd, GA_PARENT )) && hwnd != desktop)
++        LIST_FOR_EACH_ENTRY( other, &target->compositor->targets, struct desktop_target, entry )
++            if (other->hwnd == hwnd) return other;
++    return NULL;
++}
++
+ static void target_render( struct desktop_target *target )
+ {
+     static const D2D1_MATRIX_3X2_F identity = {{{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }}};
+     static const D2D1_COLOR_F black = { 0.0f, 0.0f, 0.0f, 1.0f };
+     struct swapchain_place places[64];
+     unsigned int count = 0, i;
++    struct desktop_target *under;
+     HRESULT hr;
+ 
+     if (!target->root || !IsWindow( target->hwnd ) || !IsWindowVisible( target->hwnd )) return;
+@@ -3649,7 +3662,27 @@
+     }
+     ID2D1DeviceContext_SetTarget( target->context, (ID2D1Image *)target->bitmap );
+     ID2D1DeviceContext_BeginDraw( target->context );
+-    ID2D1DeviceContext_Clear( target->context, &black );
++    /* A child window's tree is put together over what is under it, as the
++     * desktop window manager does on Windows: Teams draws only its caption
++     * buttons' glyphs into a layered child window over its title bar, and the
++     * main window's backdrop shows around them. The ancestor's target was
++     * drawn first in this commit; its picture where the child is starts the
++     * child's (its own swap chains are not in it). */
++    if ((under = target_under( target )) && under->bitmap && under->d2d_device == target->d2d_device)
++    {
++        static const D2D1_COLOR_F clear = { 0.0f, 0.0f, 0.0f, 0.0f };
++        POINT origin = { 0, 0 };
++        D2D1_RECT_F src;
++
++        MapWindowPoints( target->hwnd, under->hwnd, &origin, 1 );
++        src = (D2D1_RECT_F){ origin.x, origin.y, origin.x + target->width, origin.y + target->height };
++        ID2D1DeviceContext_Clear( target->context, &clear );
++        ID2D1DeviceContext_DrawBitmap( target->context, (ID2D1Bitmap *)under->bitmap,
++                &(D2D1_RECT_F){ 0, 0, target->width, target->height }, 1.0f,
++                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src, NULL );
++    }
++    else
++        ID2D1DeviceContext_Clear( target->context, &black );
+     {
+         RECT client;
+         GetClientRect( target->hwnd, &client );
+@@ -3692,8 +3725,11 @@
+     EnterCriticalSection( &compositor->cs );
+     compositor->dirty = FALSE;
+     compositor->notified = FALSE;
++    /* windows before the child windows in them, which are put together over them */
++    LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_target, entry )
++        if (!target_under( target )) target_render( target );
+     LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_target, entry )
+-        target_render( target );
++        if (target_under( target )) target_render( target );
+     animations_committed( compositor );
+     LeaveCriticalSection( &compositor->cs );
+     if (commit_callback) commit_callback();
