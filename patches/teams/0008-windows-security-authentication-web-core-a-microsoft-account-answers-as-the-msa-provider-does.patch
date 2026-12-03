@@ -1,0 +1,190 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.security.authentication.web.core: a Microsoft account answers as the Windows broker's MSA provider does
+
+Teams (MSTeams 26304.1207.5384.858) never got past its account list with a
+personal Microsoft account: the helper answered its silent token request
+with a token, and OneAuth still failed it with code 1001, tag 9yzy9 ("An
+unexpected error occurred"), and showed the list again. The interactive
+request failed the same way, after the browser sign-in had succeeded,
+in an "Enter Password to Microsoft Teams" window.
+
+MSAL, inside OneAuth, takes a Microsoft account from its WebAccount's id
+(Teams then iterates the response's properties and reads the token, and
+gives up). The Windows broker's MSA provider makes that id the account's
+PUID, sixteen upper-case hex digits: Teams' OneAuth account record on
+Windows maps each client ID to the PUID. Ours was MSAL's home account id,
+"<oid>.<tenant>". The helper (sg-wam-msal) now names a personal account's
+PUID, the puid claim of its id tokens, as wam_account_id, and that is the
+WebAccount's id; a work account keeps its home account id.
+
+The MSA provider's token is not the access token alone but the token endpoint's
+answer as form pairs, access_token=..&id_token=..&client_info=..&
+token_type=..&scope=..&expires_in=.. (form-encoded, as WwwFormUrlDecoder
+reads them). MSAL reads them from it, and with the bare token failed with
+"Bad token format, expected '=' separated pair" (its verbose log, turned
+on by Teams' configuration.json "auth/verboseLoggingEnabled"). A request on
+the consumers authority is now answered that way.
+
+The account also gets SafeCustomerId, its CID, as the Windows broker's
+MSA accounts carry it beside OID: the last 16 hex digits of the consumers
+tenant's object ID (00000000-0000-0000-xxxx-xxxxxxxxxxxx).
+---
+--- a/dlls/windows.security.authentication.web.core/broker.c
++++ b/dlls/windows.security.authentication.web.core/broker.c
+@@ -45,6 +45,8 @@
+ 
+ #define RESULT_MARKER "SGWAM-RESULT:"
+ #define DEFAULT_CLIENT L"d3590ed6-52b3-4102-aeff-aad2292ab01c"
++/* the tenant of personal Microsoft accounts */
++#define MSA_TENANT "9188040d-6c67-4c5b-b112-36a304b66dad"
+ #define SILENT_TIMEOUT 60000
+ #define INTERACTIVE_TIMEOUT (15 * 60 * 1000)
+ 
+@@ -476,6 +478,18 @@
+         map_put( props, L"TenantId", tenant );
+     }
+     if (object[0]) map_put( props, L"OID", object );
++    /* A Microsoft account's: its CID, which the Windows broker's MSA accounts carry as SafeCustomerId
++     * and without which MSAL builds no account from the answer ("MSAL account cannot be created
++     * without a valid MSA CID"). The consumers tenant's object ID is the CID padded to a GUID:
++     * 00000000-0000-0000-xxxx-xxxxxxxxxxxx. */
++    if ((!_stricmp( tenant, MSA_TENANT ) || !_stricmp( tenant, "consumers" )) && strlen( object ) == 36 &&
++        !strncmp( object, "00000000-0000-0000-", 19 ) && object[23] == '-')
++    {
++        char cid[17];
++
++        snprintf( cid, sizeof(cid), "%.4s%.12s", object + 19, object + 24 );
++        map_put( props, L"SafeCustomerId", cid );
++    }
+     if (user && user[0])
+     {
+         map_put( props, L"UPN", user );
+@@ -485,6 +499,15 @@
+     }
+ }
+ 
++/* A WebAccount's id: what the Windows broker gives that account. A personal Microsoft account's is
++ * its PUID (the helper's wam_account_id), which MSAL in OneAuth takes the account from; a work
++ * account's is MSAL's home account id, "<oid>.<tenant>". */
++static const char *web_account_id( const struct json *acc )
++{
++    const char *id = json_str( acc, "wam_account_id" );
++    return id && id[0] ? id : json_str( acc, "home_account_id" );
++}
++
+ static HRESULT make_result( WebTokenRequestStatus status, const WCHAR *message, UINT32 code, IInspectable **result )
+ {
+     IWebProviderError *error = NULL;
+@@ -499,9 +522,63 @@
+     return hr;
+ }
+ 
+-static HRESULT success_result( IWebAccountProvider *provider, const struct json *res, IInspectable **result )
++/* text in application/x-www-form-urlencoded form: what Windows.Foundation.WwwFormUrlDecoder reads */
++static void sb_form( struct sbuf *sb, const char *text )
++{
++    static const char hex[] = "0123456789ABCDEF";
++    char esc[3];
++
++    for (; text && *text; text++)
++    {
++        unsigned char c = *text;
++        if (isalnum( c ) || c == '-' || c == '_' || c == '.' || c == '~') sb_add( sb, (const char *)&c, 1 );
++        else if (c == ' ') sb_str( sb, "+" );
++        else
++        {
++            esc[0] = '%'; esc[1] = hex[c >> 4]; esc[2] = hex[c & 15];
++            sb_add( sb, esc, 3 );
++        }
++    }
++}
++
++static void sb_pair( struct sbuf *sb, const char *name, const char *value )
++{
++    if (!value) return;
++    if (sb->len) sb_str( sb, "&" );
++    sb_str( sb, name );
++    sb_str( sb, "=" );
++    sb_form( sb, value );
++}
++
++/* A personal Microsoft account's token, as the Windows broker's MSA provider answers it: not the access token alone but the token
++ * endpoint's answer as form pairs -- access_token=..&id_token=..&client_info=..&token_type=..&
++ * scope=..&expires_in=.. MSAL in OneAuth reads its token, id token, client info and scopes from
++ * them and fails the request without them ("Bad token format, expected '=' separated pair",
++ * 9yzy9). */
++static char *msa_compat_token( const struct json *res )
++{
++    const struct json *expires = json_get( res, "expires_in" );
++    struct sbuf sb = { 0 };
++    char buf[32];
++
++    sb_pair( &sb, "access_token", json_str( res, "access_token" ) );
++    sb_pair( &sb, "id_token", json_str( res, "id_token" ) );
++    sb_pair( &sb, "client_info", json_str( res, "client_info" ) );
++    sb_pair( &sb, "token_type", json_str( res, "token_type" ) ? json_str( res, "token_type" ) : "Bearer" );
++    sb_pair( &sb, "scope", json_str( res, "scope" ) );
++    if (expires && expires->type == J_NUM)
++    {
++        sprintf( buf, "%lld", (long long)expires->num );
++        sb_pair( &sb, "expires_in", buf );
++    }
++    return sb.data;
++}
++
++static HRESULT success_result( IWebAccountProvider *provider, const struct json *res, BOOL msa_compat,
++                               IInspectable **result )
+ {
+-    const char *token = json_str( res, "access_token" );
++    char *compat = msa_compat ? msa_compat_token( res ) : NULL;
++    const char *token = compat ? compat : json_str( res, "access_token" );
+     const struct json *acc = json_get( res, "account" ), *expires = json_get( res, "expires_in" );
+     IWebAccount *account = NULL;
+     IWebTokenResponse *response;
+@@ -511,7 +588,8 @@
+     HRESULT hr;
+ 
+     wtoken = from_utf8( token );
+-    wid = from_utf8( json_str( acc, "home_account_id" ) );
++    free( compat );
++    wid = from_utf8( web_account_id( acc ) );
+     wname = from_utf8( json_str( acc, "username" ) );
+     if (!wtoken || !wid || !wname) { free( wtoken ); free( wid ); free( wname ); return E_OUTOFMEMORY; }
+ 
+@@ -582,6 +660,7 @@
+     IMap_HSTRING_HSTRING *props = NULL, *app_props = NULL;
+     HSTRING scope = NULL, client_id = NULL, correlation = NULL, authority = NULL, hint = NULL, account_id = NULL;
+     WebTokenRequestPromptType prompt = 0;
++    BOOL msa_compat = FALSE;
+     struct sbuf sb = { 0 };
+     struct json *answer;
+     const struct json *res;
+@@ -599,6 +678,10 @@
+             IWebAccountProvider2_Release( provider2 );
+         }
+     }
++    /* a personal account's request: the consumers authority */
++    if (authority && (!wcsicmp( WindowsGetStringRawBuffer( authority, NULL ), L"consumers" ) ||
++                      !wcsicmp( WindowsGetStringRawBuffer( authority, NULL ), L"" MSA_TENANT )))
++        msa_compat = TRUE;
+     string_map_get( props, L"LoginHint", &hint );
+     if (!hint || !WindowsGetStringLen( hint )) { WindowsDeleteString( hint ); string_map_get( props, L"login_hint", &hint ); }
+     if (!hint || !WindowsGetStringLen( hint )) { WindowsDeleteString( hint ); string_map_get( props, L"username", &hint ); }
+@@ -644,7 +727,7 @@
+     if (!answer)
+         hr = make_result( WebTokenRequestStatus_ProviderError, L"The sign-in program did not answer.", 0x80004005, result );
+     else if ((res = json_get( answer, "result" )) && json_get( answer, "ok" ) && json_get( answer, "ok" )->boolean)
+-        hr = success_result( provider, res, result );
++        hr = success_result( provider, res, msa_compat, result );
+     else
+     {
+         const struct json *inter = json_get( answer, "interaction_required" );
+@@ -696,7 +779,7 @@
+     {
+         for (i = 0; i < list->count; i++)
+         {
+-            WCHAR *wid = from_utf8( json_str( list->items[i], "home_account_id" ) );
++            WCHAR *wid = from_utf8( web_account_id( list->items[i] ) );
+             WCHAR *wname = from_utf8( json_str( list->items[i], "username" ) );
+             HSTRING id = NULL, name = NULL;
+ 
