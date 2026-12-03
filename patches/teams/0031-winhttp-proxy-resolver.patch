@@ -1,0 +1,1462 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winhttp, wininet: Resolve proxies asynchronously and read proxy settings as Windows.
+
+ms-teams.exe calls WinHttpCreateProxyResolver, which was a stub. As Windows 11 does
+(probed on the reference guest, wine-sg/probes/proxy-resolver-probe.c):
+
+- WinHttpCreateProxyResolver takes an asynchronous session (else
+  ERROR_WINHTTP_INCORRECT_HANDLE_TYPE) and gives a handle of type 4. A resolver answers one
+  WinHttpGetProxyForUrlEx[2] query (later ones: ERROR_WINHTTP_INCORRECT_HANDLE_STATE). The
+  query completes with GETPROXYFORURL_COMPLETE, or REQUEST_ERROR with API_GET_PROXY_FOR_URL,
+  under the query's context. Once the arguments are valid, the handle takes the context.
+  WinHttpGetProxyResult[Ex] can read the result again; WinHttpFreeProxyResult[Ex] clears it.
+- Queries accept http, https and ftp URLs with a host. A script answer is read as Windows does:
+  "PROXY", "HTTPS" and "SOCKS" (case-sensitive) are proxies, other entries are skipped, and
+  "DIRECT" ends the list. A port is taken modulo 65536, and is 80 when missing or not a
+  number. An empty answer means DIRECT.
+- WINHTTP_AUTOPROXY_ALLOW_STATIC gives the user's static proxy, or a bypass entry for a host in
+  its bypass list. It also serves as the fallback when detection or the script fails.
+- WinHttpGetProxyForUrl accepts ALLOW_STATIC alone, and lists every HTTP and HTTPS proxy up to
+  the first other entry ("host[:port];https://host[:port]").
+- WinHttpGetProxySettingsVersion counts the changes of the user's connection settings since the
+  system started, here since the Wine session started. WinHttpResetAutoProxy takes a session
+  and clears the script cache.
+- wininet: the user's DefaultConnectionSettings count their changes. Proxy and direct together
+  stay so in the user's settings, and WinHTTP uses the proxy. A session's settings still read
+  back as direct.
+
+Tests: winhttp test_proxy_resolver (run first, after the server starts) and wininet
+test_Option_PerConnectionOption_user pass on Windows 11 and Wine.
+---
+diff --git a/dlls/winhttp/session.c b/dlls/winhttp/session.c
+index e838e27..8a35296 100644
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -2163,7 +2163,7 @@ static BOOL query_option( struct object_header *hdr, DWORD option, void *buffer,
+     }
+     case WINHTTP_OPTION_HANDLE_TYPE:
+         if (hdr->type != WINHTTP_HANDLE_TYPE_SESSION && hdr->type != WINHTTP_HANDLE_TYPE_CONNECT &&
+-            hdr->type != WINHTTP_HANDLE_TYPE_REQUEST) goto vtbl;
++            hdr->type != WINHTTP_HANDLE_TYPE_REQUEST && hdr->type != WINHTTP_HANDLE_TYPE_PROXY_RESOLVER) goto vtbl;
+         if (!validate_buffer( buffer, buflen, sizeof(DWORD) )) return FALSE;
+ 
+         *(DWORD *)buffer = hdr->type;
+@@ -2543,7 +2543,7 @@ static const DWORD PROXY_AUTODETECT_SETTINGS = 8;
+ struct connection_settings_header
+ {
+     DWORD magic;
+-    DWORD unknown; /* always zero? */
++    DWORD unknown; /* counts the changes */
+     DWORD flags;   /* one or more of PROXY_* */
+ };
+ 
+@@ -2757,48 +2757,115 @@ done:
+     return ret;
+ }
+ 
+-static BOOL parse_script_result( const char *result, WINHTTP_PROXY_INFO *info )
++/* the proxies an autoproxy query found, in the order to try them */
++struct proxy_list
+ {
+-    const char *p;
+-    WCHAR *q;
+-    int len;
++    DWORD count;
++    WINHTTP_PROXY_RESULT_ENTRY *entries;
++    BOOL *port_given; /* the port was named, not the default */
++};
+ 
+-    info->dwAccessType    = WINHTTP_ACCESS_TYPE_NO_PROXY;
+-    info->lpszProxy       = NULL;
+-    info->lpszProxyBypass = NULL;
++static void free_proxy_list( struct proxy_list *list )
++{
++    DWORD i;
++
++    for (i = 0; i < list->count; i++) free( list->entries[i].pwszProxy );
++    free( list->entries );
++    free( list->port_given );
++    memset( list, 0, sizeof(*list) );
++}
++
++static BOOL add_proxy_entry( struct proxy_list *list, BOOL proxy, BOOL bypass, INTERNET_SCHEME scheme,
++                             const WCHAR *server, DWORD len, INTERNET_PORT port, BOOL port_given )
++{
++    WINHTTP_PROXY_RESULT_ENTRY *entries, *e;
++    BOOL *given;
++
++    if (!(entries = realloc( list->entries, (list->count + 1) * sizeof(*entries) ))) return FALSE;
++    list->entries = entries;
++    if (!(given = realloc( list->port_given, (list->count + 1) * sizeof(*given) ))) return FALSE;
++    list->port_given = given;
++    e = &entries[list->count];
++    memset( e, 0, sizeof(*e) );
++    e->fProxy = proxy;
++    e->fBypass = bypass;
++    e->ProxyScheme = scheme;
++    e->ProxyPort = port;
++    if (server)
++    {
++        if (!(e->pwszProxy = malloc( (len + 1) * sizeof(WCHAR) ))) return FALSE;
++        memcpy( e->pwszProxy, server, len * sizeof(WCHAR) );
++        e->pwszProxy[len] = 0;
++    }
++    given[list->count++] = port_given;
++    return TRUE;
++}
++
++/* "host[:port]" up to whitespace or ';': as Windows, a port is a decimal number taken modulo
++ * 65536, and the port is 80 when it is missing or not a number */
++static BOOL add_proxy_server( struct proxy_list *list, INTERNET_SCHEME scheme, const WCHAR **str )
++{
++    const WCHAR *p = *str, *host = p;
++    INTERNET_PORT port = INTERNET_DEFAULT_HTTP_PORT;
++    BOOL given = FALSE;
++    DWORD len;
++
++    while (*p && *p != ':' && *p != ' ' && *p != '\t' && *p != ';') p++;
++    len = p - host;
++    if (*p == ':' && p[1] >= '0' && p[1] <= '9')
++    {
++        unsigned int value = 0;
++        for (p++; *p >= '0' && *p <= '9'; p++) value = value * 10 + *p - '0';
++        port = value;
++        given = TRUE;
++    }
++    *str = p;
++    if (!len) return TRUE;
++    return add_proxy_entry( list, TRUE, FALSE, scheme, host, len, port, given );
++}
++
++/* a script's answer, as Windows reads it: entries are separated by ';'. "PROXY", "HTTPS" and
++ * "SOCKS" (in capitals) name a proxy, other entries are skipped, and "DIRECT" ends the list.
++ * An empty answer means DIRECT. */
++static BOOL parse_script_result( const char *result, struct proxy_list *list )
++{
++    static const struct { const WCHAR *name; INTERNET_SCHEME scheme; } keywords[] =
++    {
++        { L"PROXY", INTERNET_SCHEME_HTTP }, { L"HTTPS", INTERNET_SCHEME_HTTPS }, { L"SOCKS", INTERNET_SCHEME_SOCKS },
++    };
++    WCHAR *str;
++    const WCHAR *p, *keyword;
++    BOOL ret = TRUE;
++    unsigned int i;
++    DWORD len;
+ 
+     TRACE("%s\n", debugstr_a( result ));
+ 
+-    p = result;
+-    while (*p == ' ') p++;
+-    len = strlen( p );
+-    if (len >= 5 && !_strnicmp( p, "PROXY", sizeof("PROXY") - 1 ))
+-    {
+-        p += 5;
+-        while (*p == ' ') p++;
+-        if (!*p || *p == ';') return TRUE;
+-        if (!(q = strdupAW( p ))) return FALSE;
+-        len = wcslen( q );
+-        info->lpszProxy = GlobalAlloc( 0, (len + 1) * sizeof(WCHAR) );
+-        if (!info->lpszProxy)
++    if (!*result) return add_proxy_entry( list, FALSE, TRUE, 0, NULL, 0, 0, FALSE );
++    if (!(str = strdupAW( result ))) return FALSE;
++    for (p = str; ret && *p;)
++    {
++        while (*p == ' ' || *p == '\t') p++;
++        keyword = p;
++        while (*p && *p != ' ' && *p != '\t' && *p != ';') p++;
++        len = p - keyword;
++        if (len == 6 && !wcsncmp( keyword, L"DIRECT", 6 ))
+         {
+-            free( q );
+-            return FALSE;
++            ret = add_proxy_entry( list, FALSE, TRUE, 0, NULL, 0, 0, FALSE );
++            break;
+         }
+-        memcpy( info->lpszProxy, q, (len + 1) * sizeof(WCHAR) );
+-        free( q );
+-        q = info->lpszProxy;
+-        info->dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+-        for (; *q; q++)
++        for (i = 0; i < ARRAY_SIZE(keywords); i++)
+         {
+-            if (*q == ' ' || *q == ';')
+-            {
+-                *q = 0;
+-                break;
+-            }
++            if (len != wcslen( keywords[i].name ) || wcsncmp( keyword, keywords[i].name, len )) continue;
++            while (*p == ' ' || *p == '\t') p++;
++            ret = add_proxy_server( list, keywords[i].scheme, &p );
++            break;
+         }
++        while (*p && *p != ';') p++;
++        if (*p == ';') p++;
+     }
+-    return TRUE;
++    free( str );
++    return ret;
+ }
+ 
+ static SRWLOCK cache_lock = SRWLOCK_INIT;
+@@ -2911,6 +2978,40 @@ done:
+     return buffer;
+ }
+ 
++/* the URL of an autoproxy query, cracked as Windows checks it: http, https and ftp, with a host */
++static DWORD crack_proxy_url( const WCHAR *url, URL_COMPONENTSW *uc )
++{
++    WCHAR *http = NULL;
++    DWORD err = ERROR_SUCCESS;
++    BOOL ftp = !wcsnicmp( url, L"ftp:", 4 );
++
++    memset( uc, 0, sizeof(*uc) );
++    uc->dwStructSize = sizeof(*uc);
++    uc->dwSchemeLength = uc->dwHostNameLength = uc->dwUrlPathLength = uc->dwExtraInfoLength = -1;
++    if (ftp)
++    {
++        /* WinHttpCrackUrl knows no ftp: crack it as http, one character longer */
++        if (!(http = malloc( (wcslen( url ) + 2) * sizeof(WCHAR) ))) return ERROR_OUTOFMEMORY;
++        wcscpy( http, L"http" );
++        wcscat( http, url + 3 );
++    }
++    if (!WinHttpCrackUrl( ftp ? http : url, 0, 0, uc )) err = GetLastError();
++    else if (!uc->dwHostNameLength) err = ERROR_WINHTTP_INVALID_URL;
++    else if (ftp)
++    {
++        uc->lpszScheme = (WCHAR *)url;
++        uc->dwSchemeLength = 3;
++        uc->nScheme = INTERNET_SCHEME_FTP;
++        uc->lpszHostName = (WCHAR *)url + (uc->lpszHostName - http) - 1;
++        if (uc->lpszUserName) uc->lpszUserName = (WCHAR *)url + (uc->lpszUserName - http) - 1;
++        if (uc->lpszPassword) uc->lpszPassword = (WCHAR *)url + (uc->lpszPassword - http) - 1;
++        if (uc->lpszUrlPath) uc->lpszUrlPath = (WCHAR *)url + (uc->lpszUrlPath - http) - 1;
++        if (uc->lpszExtraInfo) uc->lpszExtraInfo = (WCHAR *)url + (uc->lpszExtraInfo - http) - 1;
++    }
++    free( http );
++    return err;
++}
++
+ struct AUTO_PROXY_SCRIPT_BUFFER
+ {
+     DWORD dwStructSize;
+@@ -2923,7 +3024,7 @@ BOOL WINAPI InternetGetProxyInfo(LPCSTR, DWORD, LPSTR, DWORD, LPSTR *, LPDWORD);
+ BOOL WINAPI InternetInitializeAutoProxyDll(DWORD, LPSTR, LPSTR, void *, struct AUTO_PROXY_SCRIPT_BUFFER *);
+ 
+ #define MAX_SCHEME_LENGTH 32
+-static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROXY_INFO *info, DWORD flags )
++static BOOL run_script( char *script, DWORD size, const WCHAR *url, struct proxy_list *list, DWORD flags )
+ {
+     WCHAR scheme[MAX_SCHEME_LENGTH + 1], buf[MAX_HOST_NAME_LENGTH + 1], *hostname;
+     BOOL ret;
+@@ -2932,13 +3033,16 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
+     struct AUTO_PROXY_SCRIPT_BUFFER buffer;
+     URL_COMPONENTSW uc;
+ 
+-    memset( &uc, 0, sizeof(uc) );
+-    uc.dwStructSize = sizeof(uc);
+-    uc.dwSchemeLength = -1;
+-    uc.dwHostNameLength = -1;
+-
+-    if (!WinHttpCrackUrl( url, 0, 0, &uc ))
++    if ((len = crack_proxy_url( url, &uc )))
++    {
++        SetLastError( len );
++        return FALSE;
++    }
++    if (uc.dwSchemeLength > MAX_SCHEME_LENGTH || uc.dwHostNameLength > MAX_HOST_NAME_LENGTH)
++    {
++        SetLastError( ERROR_WINHTTP_INVALID_URL );
+         return FALSE;
++    }
+ 
+     memcpy( scheme, uc.lpszScheme, uc.dwSchemeLength * sizeof(WCHAR) );
+     scheme[uc.dwSchemeLength] = 0;
+@@ -2981,7 +3085,7 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
+ 
+     if ((ret = InternetGetProxyInfo( urlA, strlen(urlA), hostnameA, len_hostname, &result, &len )))
+     {
+-        ret = parse_script_result( result, info );
++        ret = parse_script_result( result, list );
+         free( result );
+     }
+ 
+@@ -2990,17 +3094,111 @@ static BOOL run_script( char *script, DWORD size, const WCHAR *url, WINHTTP_PROX
+     return ret;
+ }
+ 
++/* the static proxy of the user's connection settings (WINHTTP_AUTOPROXY_ALLOW_STATIC): one proxy
++ * entry, a bypass entry when the bypass list names the host, or an entry with neither flag when
++ * there is no proxy */
++static BOOL get_static_proxy( const URL_COMPONENTSW *uc, struct proxy_list *list )
++{
++    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG config;
++    WCHAR host[MAX_HOST_NAME_LENGTH + 1];
++    const WCHAR *p;
++    BOOL ret;
++
++    if (!WinHttpGetIEProxyConfigForCurrentUser( &config )) return FALSE;
++    memcpy( host, uc->lpszHostName, min( uc->dwHostNameLength, MAX_HOST_NAME_LENGTH ) * sizeof(WCHAR) );
++    host[min( uc->dwHostNameLength, MAX_HOST_NAME_LENGTH )] = 0;
++
++    p = config.lpszProxy;
++    if (p && wcschr( p, '=' ))
++    {
++        /* "http=host:port;https=host:port": the proxy for the URL's scheme */
++        DWORD len = uc->dwSchemeLength;
++        for (;;)
++        {
++            while (*p == ' ' || *p == ';') p++;
++            if (!*p) { p = NULL; break; }
++            if (!wcsnicmp( p, uc->lpszScheme, len ) && p[len] == '=') { p += len + 1; break; }
++            while (*p && *p != ';' && *p != ' ') p++;
++        }
++    }
++    if (p && *p)
++    {
++        if (should_bypass_proxy( config.lpszProxyBypass, host ))
++            ret = add_proxy_entry( list, FALSE, TRUE, 0, NULL, 0, 0, FALSE );
++        else
++            ret = add_proxy_server( list, INTERNET_SCHEME_HTTP, &p ) && list->count;
++    }
++    else ret = add_proxy_entry( list, FALSE, FALSE, 0, NULL, 0, 0, FALSE );
++
++    GlobalFree( config.lpszAutoConfigUrl );
++    GlobalFree( config.lpszProxy );
++    GlobalFree( config.lpszProxyBypass );
++    return ret;
++}
++
++static BOOL check_autoproxy_options( const WINHTTP_AUTOPROXY_OPTIONS *options )
++{
++    return (options->dwFlags & (WINHTTP_AUTOPROXY_AUTO_DETECT | WINHTTP_AUTOPROXY_CONFIG_URL |
++                                WINHTTP_AUTOPROXY_ALLOW_STATIC)) &&
++           !((options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT) && !options->dwAutoDetectFlags) &&
++           !((options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL) && !options->lpszAutoConfigUrl);
++}
++
++/* the proxies for a URL: a detected or named script decides, and the static proxy is the answer
++ * when there is no script or when WINHTTP_AUTOPROXY_ALLOW_STATIC was given and the script failed */
++static DWORD find_proxies( const WCHAR *url, const WINHTTP_AUTOPROXY_OPTIONS *options, struct proxy_list *list )
++{
++    WCHAR *pac_url;
++    char *script = NULL;
++    DWORD size, err = ERROR_SUCCESS;
++    URL_COMPONENTSW uc;
++
++    memset( list, 0, sizeof(*list) );
++    if ((err = crack_proxy_url( url, &uc ))) return err;
++
++    if (options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT)
++    {
++        if (WinHttpDetectAutoProxyConfigUrl( options->dwAutoDetectFlags, &pac_url ))
++        {
++            script = download_script( pac_url, &size );
++            GlobalFree( pac_url );
++            if (!script) err = ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT;
++        }
++        else err = ERROR_WINHTTP_AUTODETECTION_FAILED;
++    }
++    if (!script && options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL)
++    {
++        if (!(script = download_script( options->lpszAutoConfigUrl, &size )))
++            err = ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT;
++    }
++    if (script)
++    {
++        err = ERROR_SUCCESS;
++        if (!run_script( script, size, url, list, options->dwFlags ))
++        {
++            free_proxy_list( list );
++            err = ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT;
++        }
++        free( script );
++    }
++    if ((!script || err) && (options->dwFlags & WINHTTP_AUTOPROXY_ALLOW_STATIC))
++    {
++        err = get_static_proxy( &uc, list ) ? ERROR_SUCCESS : ERROR_OUTOFMEMORY;
++    }
++    if (err) free_proxy_list( list );
++    return err;
++}
++
+ /***********************************************************************
+  *          WinHttpGetProxyForUrl (winhttp.@)
+  */
+ BOOL WINAPI WinHttpGetProxyForUrl( HINTERNET hsession, LPCWSTR url, WINHTTP_AUTOPROXY_OPTIONS *options,
+                                    WINHTTP_PROXY_INFO *info )
+ {
+-    WCHAR *pac_url;
+     struct session *session;
+-    char *script = NULL;
+-    DWORD size;
+-    BOOL ret = FALSE;
++    struct proxy_list list;
++    DWORD err, i, len = 0;
++    WCHAR *p;
+ 
+     TRACE("%p, %s, %p, %p\n", hsession, debugstr_w(url), options, info);
+ 
+@@ -3015,35 +3213,52 @@ BOOL WINAPI WinHttpGetProxyForUrl( HINTERNET hsession, LPCWSTR url, WINHTTP_AUTO
+         SetLastError( ERROR_WINHTTP_INCORRECT_HANDLE_TYPE );
+         return FALSE;
+     }
+-    if (!url || !options || !info ||
+-        !(options->dwFlags & (WINHTTP_AUTOPROXY_AUTO_DETECT|WINHTTP_AUTOPROXY_CONFIG_URL)) ||
+-        ((options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT) && !options->dwAutoDetectFlags) ||
+-        (options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL && !options->lpszAutoConfigUrl))
++    release_object( &session->hdr );
++    if (!url || !options || !info || !check_autoproxy_options( options ))
+     {
+-        release_object( &session->hdr );
+         SetLastError( ERROR_INVALID_PARAMETER );
+         return FALSE;
+     }
+-
+-    if (options->dwFlags & WINHTTP_AUTOPROXY_AUTO_DETECT &&
+-        WinHttpDetectAutoProxyConfigUrl( options->dwAutoDetectFlags, &pac_url ))
++    if ((err = find_proxies( url, options, &list )))
+     {
+-        script = download_script( pac_url, &size );
+-        GlobalFree( pac_url );
++        SetLastError( err );
++        return FALSE;
+     }
+ 
+-    if (!script && options->dwFlags & WINHTTP_AUTOPROXY_CONFIG_URL)
+-        script = download_script( options->lpszAutoConfigUrl, &size );
+-
+-    if (script)
++    /* as Windows: the HTTP and HTTPS proxies up to the first other entry, "host[:port]" and
++     * "https://host[:port]" separated by ';' */
++    info->dwAccessType    = WINHTTP_ACCESS_TYPE_NO_PROXY;
++    info->lpszProxy       = NULL;
++    info->lpszProxyBypass = NULL;
++    for (i = 0; i < list.count; i++)
+     {
+-        ret = run_script( script, size, url, info, options->dwFlags );
+-        free( script );
++        WINHTTP_PROXY_RESULT_ENTRY *e = &list.entries[i];
++        if (!e->fProxy || (e->ProxyScheme != INTERNET_SCHEME_HTTP && e->ProxyScheme != INTERNET_SCHEME_HTTPS)) break;
++        len += wcslen( e->pwszProxy ) + ARRAY_SIZE(L"https://:65535;");
+     }
+-
+-    release_object( &session->hdr );
+-    if (ret) SetLastError( ERROR_SUCCESS );
+-    return ret;
++    if (len)
++    {
++        if (!(info->lpszProxy = GlobalAlloc( 0, len * sizeof(WCHAR) )))
++        {
++            free_proxy_list( &list );
++            SetLastError( ERROR_OUTOFMEMORY );
++            return FALSE;
++        }
++        p = info->lpszProxy;
++        for (i = 0; i < list.count; i++)
++        {
++            WINHTTP_PROXY_RESULT_ENTRY *e = &list.entries[i];
++            if (!e->fProxy || (e->ProxyScheme != INTERNET_SCHEME_HTTP && e->ProxyScheme != INTERNET_SCHEME_HTTPS)) break;
++            if (i) *p++ = ';';
++            if (e->ProxyScheme == INTERNET_SCHEME_HTTPS) p += swprintf( p, 9, L"https://" );
++            p += swprintf( p, wcslen( e->pwszProxy ) + 1, L"%s", e->pwszProxy );
++            if (list.port_given[i]) p += swprintf( p, 7, L":%u", e->ProxyPort );
++        }
++        info->dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
++    }
++    free_proxy_list( &list );
++    SetLastError( ERROR_SUCCESS );
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+@@ -3153,13 +3368,190 @@ BOOL WINAPI WinHttpSetDefaultProxyConfiguration( WINHTTP_PROXY_INFO *info )
+     return ret;
+ }
+ 
++struct resolver
++{
++    struct object_header hdr;
++    struct session *session;
++    LONG state;
++    DWORD_PTR context;               /* of the query, for its completion */
++    WCHAR *url;
++    WINHTTP_AUTOPROXY_OPTIONS options;
++    struct proxy_list result;
++};
++
++/* Windows answers one query per resolver */
++enum resolver_state { RESOLVER_IDLE, RESOLVER_RUNNING, RESOLVER_DONE, RESOLVER_FAILED };
++
++static void resolver_destroy( struct object_header *hdr )
++{
++    struct resolver *resolver = (struct resolver *)hdr;
++
++    TRACE("%p\n", resolver);
++
++    release_object( &resolver->session->hdr );
++    free_proxy_list( &resolver->result );
++    free( resolver->url );
++    free( (WCHAR *)resolver->options.lpszAutoConfigUrl );
++    free( resolver );
++}
++
++static const struct object_vtbl resolver_vtbl =
++{
++    NULL,
++    resolver_destroy,
++    NULL,
++    NULL
++};
++
+ /***********************************************************************
+  *          WinHttpCreateProxyResolver (winhttp.@)
+  */
+ DWORD WINAPI WinHttpCreateProxyResolver( HINTERNET hsession, HINTERNET *hresolver )
+ {
+-    FIXME("%p, %p\n", hsession, hresolver);
+-    return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
++    struct session *session;
++    struct resolver *resolver;
++    HINTERNET handle = NULL;
++
++    TRACE( "%p, %p\n", hsession, hresolver );
++
++    if (!(session = (struct session *)grab_object( hsession ))) return ERROR_INVALID_HANDLE;
++    if (session->hdr.type != WINHTTP_HANDLE_TYPE_SESSION || !(session->hdr.flags & WINHTTP_FLAG_ASYNC))
++    {
++        release_object( &session->hdr );
++        return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
++    }
++    if (!hresolver)
++    {
++        release_object( &session->hdr );
++        return ERROR_INVALID_PARAMETER;
++    }
++    if (!(resolver = calloc( 1, sizeof(*resolver) )))
++    {
++        release_object( &session->hdr );
++        return ERROR_OUTOFMEMORY;
++    }
++    resolver->hdr.type = WINHTTP_HANDLE_TYPE_PROXY_RESOLVER;
++    resolver->hdr.vtbl = &resolver_vtbl;
++    resolver->hdr.refs = 1;
++    resolver->hdr.flags = session->hdr.flags;
++    resolver->hdr.callback = session->hdr.callback;
++    resolver->hdr.notify_mask = session->hdr.notify_mask;
++    resolver->hdr.context = session->hdr.context;
++    resolver->session = session; /* keeps the reference */
++
++    if ((handle = alloc_handle( &resolver->hdr )))
++        send_callback( &session->hdr, WINHTTP_CALLBACK_STATUS_HANDLE_CREATED, &handle, sizeof(handle) );
++    release_object( &resolver->hdr );
++    if (!handle) return ERROR_OUTOFMEMORY;
++    *hresolver = handle;
++    return ERROR_SUCCESS;
++}
++
++static void CALLBACK resolve_proc( TP_CALLBACK_INSTANCE *instance, void *ctx )
++{
++    struct resolver *resolver = ctx;
++    struct object_header *hdr = &resolver->hdr;
++    WINHTTP_ASYNC_RESULT result;
++    DWORD err, status;
++
++    err = find_proxies( resolver->url, &resolver->options, &resolver->result );
++    TRACE( "%p: %lu, %lu entries\n", resolver, err, resolver->result.count );
++    InterlockedExchange( &resolver->state, err ? RESOLVER_FAILED : RESOLVER_DONE );
++
++    status = err ? WINHTTP_CALLBACK_STATUS_REQUEST_ERROR : WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE;
++    if (hdr->callback && (hdr->notify_mask & status))
++    {
++        /* the query's context, which a later call on the handle may have replaced */
++        result.dwResult = API_GET_PROXY_FOR_URL;
++        result.dwError = err;
++        if (err) hdr->callback( hdr->handle, resolver->context, status, &result, sizeof(result) );
++        else hdr->callback( hdr->handle, resolver->context, status, NULL, 0 );
++    }
++    release_object( hdr );
++}
++
++static DWORD get_proxy_for_url( HINTERNET hresolver, const WCHAR *url, WINHTTP_AUTOPROXY_OPTIONS *options,
++                                DWORD_PTR ctx )
++{
++    struct resolver *resolver;
++    URL_COMPONENTSW uc;
++    DWORD err = ERROR_IO_PENDING;
++
++
++    if (!(resolver = (struct resolver *)grab_object( hresolver ))) return ERROR_INVALID_HANDLE;
++    if (resolver->hdr.type != WINHTTP_HANDLE_TYPE_PROXY_RESOLVER) err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
++    else if (!url || !options || !check_autoproxy_options( options )) err = ERROR_INVALID_PARAMETER;
++    if (err != ERROR_IO_PENDING)
++    {
++        release_object( &resolver->hdr );
++        return err;
++    }
++
++    /* as on Windows, the handle takes the context once the arguments are valid */
++    resolver->hdr.context = ctx;
++    if ((err = crack_proxy_url( url, &uc )))
++    {
++        release_object( &resolver->hdr );
++        return err;
++    }
++    if (InterlockedCompareExchange( &resolver->state, RESOLVER_RUNNING, RESOLVER_IDLE ) != RESOLVER_IDLE)
++    {
++        release_object( &resolver->hdr );
++        return ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
++    }
++    resolver->context = ctx;
++    resolver->options = *options;
++    resolver->options.lpszAutoConfigUrl = NULL;
++    if (!(resolver->url = wcsdup( url )) ||
++        (options->lpszAutoConfigUrl && !(resolver->options.lpszAutoConfigUrl = wcsdup( options->lpszAutoConfigUrl ))))
++        err = ERROR_OUTOFMEMORY;
++    else if (TrySubmitThreadpoolCallback( resolve_proc, resolver, NULL ))
++        return ERROR_IO_PENDING; /* resolve_proc releases the reference */
++    else err = GetLastError();
++    InterlockedExchange( &resolver->state, RESOLVER_FAILED );
++    release_object( &resolver->hdr );
++    return err;
++}
++
++static DWORD get_proxy_result( HINTERNET hresolver, DWORD *count, WINHTTP_PROXY_RESULT_ENTRY **ret )
++{
++    struct resolver *resolver;
++    WINHTTP_PROXY_RESULT_ENTRY *entries = NULL;
++    DWORD i, size, err = ERROR_SUCCESS;
++    WCHAR *p;
++
++    if (!(resolver = (struct resolver *)grab_object( hresolver ))) return ERROR_INVALID_HANDLE;
++    if (resolver->hdr.type != WINHTTP_HANDLE_TYPE_PROXY_RESOLVER) err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
++    else if (!count) err = ERROR_INVALID_PARAMETER;
++    else if (resolver->state != RESOLVER_DONE) err = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
++    else if (resolver->result.count)
++    {
++        /* one block, as WinHttpFreeProxyResult frees it */
++        size = resolver->result.count * sizeof(*entries);
++        for (i = 0; i < resolver->result.count; i++)
++            if (resolver->result.entries[i].pwszProxy)
++                size += (wcslen( resolver->result.entries[i].pwszProxy ) + 1) * sizeof(WCHAR);
++        if (!(entries = malloc( size ))) err = ERROR_OUTOFMEMORY;
++        else
++        {
++            p = (WCHAR *)(entries + resolver->result.count);
++            for (i = 0; i < resolver->result.count; i++)
++            {
++                entries[i] = resolver->result.entries[i];
++                if (!entries[i].pwszProxy) continue;
++                wcscpy( p, entries[i].pwszProxy );
++                entries[i].pwszProxy = p;
++                p += wcslen( p ) + 1;
++            }
++        }
++    }
++    if (!err)
++    {
++        *count = resolver->result.count;
++        *ret = entries;
++    }
++    release_object( &resolver->hdr );
++    return err;
+ }
+ 
+ /***********************************************************************
+@@ -3167,7 +3559,12 @@ DWORD WINAPI WinHttpCreateProxyResolver( HINTERNET hsession, HINTERNET *hresolve
+  */
+ void WINAPI WinHttpFreeProxyResult( WINHTTP_PROXY_RESULT *result )
+ {
+-    FIXME("%p\n", result);
++    TRACE("%p\n", result);
++
++    if (!result) return;
++    free( result->pEntries );
++    result->pEntries = NULL;
++    result->cEntries = 0;
+ }
+ 
+ /***********************************************************************
+@@ -3175,7 +3572,12 @@ void WINAPI WinHttpFreeProxyResult( WINHTTP_PROXY_RESULT *result )
+  */
+ void WINAPI WinHttpFreeProxyResultEx( WINHTTP_PROXY_RESULT_EX *result )
+ {
+-    FIXME("%p\n", result);
++    TRACE("%p\n", result);
++
++    if (!result) return;
++    free( result->pEntries );
++    result->pEntries = NULL;
++    result->cEntries = 0;
+ }
+ 
+ /***********************************************************************
+@@ -3192,8 +3594,8 @@ void WINAPI WinHttpFreeProxySettings( WINHTTP_PROXY_SETTINGS *settings )
+ DWORD WINAPI WinHttpGetProxyForUrlEx( HINTERNET hresolver, const WCHAR *url, WINHTTP_AUTOPROXY_OPTIONS *options,
+                                       DWORD_PTR ctx )
+ {
+-    FIXME( "%p, %s, %p, %Ix\n", hresolver, debugstr_w(url), options, ctx );
+-    return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
++    TRACE( "%p, %s, %p, %Ix\n", hresolver, debugstr_w(url), options, ctx );
++    return get_proxy_for_url( hresolver, url, options, ctx );
+ }
+ 
+ /***********************************************************************
+@@ -3202,8 +3604,9 @@ DWORD WINAPI WinHttpGetProxyForUrlEx( HINTERNET hresolver, const WCHAR *url, WIN
+ DWORD WINAPI WinHttpGetProxyForUrlEx2( HINTERNET hresolver, const WCHAR *url, WINHTTP_AUTOPROXY_OPTIONS *options,
+                                        DWORD selection_len, BYTE *selection, DWORD_PTR ctx )
+ {
+-    FIXME( "%p, %s, %p, %lu, %p, %Ix\n", hresolver, debugstr_w(url), options, selection_len, selection, ctx );
+-    return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
++    TRACE( "%p, %s, %p, %lu, %p, %Ix\n", hresolver, debugstr_w(url), options, selection_len, selection, ctx );
++    if (selection_len) FIXME( "interface selection ignored\n" );
++    return get_proxy_for_url( hresolver, url, options, ctx );
+ }
+ 
+ /***********************************************************************
+@@ -3211,8 +3614,8 @@ DWORD WINAPI WinHttpGetProxyForUrlEx2( HINTERNET hresolver, const WCHAR *url, WI
+  */
+ DWORD WINAPI WinHttpGetProxyResult( HINTERNET hresolver, WINHTTP_PROXY_RESULT *result )
+ {
+-    FIXME("%p, %p\n", hresolver, result);
+-    return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
++    TRACE("%p, %p\n", hresolver, result);
++    return get_proxy_result( hresolver, result ? &result->cEntries : NULL, result ? &result->pEntries : NULL );
+ }
+ 
+ /***********************************************************************
+@@ -3220,8 +3623,53 @@ DWORD WINAPI WinHttpGetProxyResult( HINTERNET hresolver, WINHTTP_PROXY_RESULT *r
+  */
+ DWORD WINAPI WinHttpGetProxyResultEx( HINTERNET hresolver, WINHTTP_PROXY_RESULT_EX *result )
+ {
+-    FIXME("%p, %p\n", hresolver, result);
+-    return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
++    DWORD err;
++
++    TRACE("%p, %p\n", hresolver, result);
++
++    err = get_proxy_result( hresolver, result ? &result->cEntries : NULL, result ? &result->pEntries : NULL );
++    if (!err)
++    {
++        result->hProxyDetectionHandle = NULL;
++        result->dwProxyInterfaceAffinity = 0;
++    }
++    return err;
++}
++
++/* the counter of the user's connection settings, which each change increments */
++static DWORD get_connection_settings_counter(void)
++{
++    struct connection_settings_header *hdr = NULL;
++    DWORD size = 0, type, counter = 0;
++    HKEY key;
++
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, path_connections, 0, KEY_READ, &key )) return 0;
++    if (!RegQueryValueExW( key, L"DefaultConnectionSettings", NULL, &type, NULL, &size ) && type == REG_BINARY &&
++        size >= sizeof(*hdr) && (hdr = malloc( size )) &&
++        !RegQueryValueExW( key, L"DefaultConnectionSettings", NULL, &type, (BYTE *)hdr, &size ) &&
++        hdr->magic == WININET_SETTINGS_MAGIC) counter = hdr->unknown;
++    free( hdr );
++    RegCloseKey( key );
++    return counter;
++}
++
++/* as Windows: the number of changes of the user's connection settings since the system started,
++ * here since the Wine session started (the counter's value then is kept in a volatile key) */
++static DWORD get_settings_version(void)
++{
++    DWORD counter = get_connection_settings_counter(), base, size = sizeof(base), type;
++    HKEY key;
++
++    if (RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\WinHttp\\Session", 0, NULL, REG_OPTION_VOLATILE,
++                         KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, NULL )) return 0;
++    if (RegQueryValueExW( key, L"SettingsCounter", NULL, &type, (BYTE *)&base, &size ) || type != REG_DWORD ||
++        base > counter)
++    {
++        base = counter;
++        RegSetValueExW( key, L"SettingsCounter", 0, REG_DWORD, (BYTE *)&base, sizeof(base) );
++    }
++    RegCloseKey( key );
++    return counter - base;
+ }
+ 
+ /***********************************************************************
+@@ -3229,8 +3677,17 @@ DWORD WINAPI WinHttpGetProxyResultEx( HINTERNET hresolver, WINHTTP_PROXY_RESULT_
+  */
+ DWORD WINAPI WinHttpGetProxySettingsVersion( HINTERNET hsession, DWORD *version )
+ {
+-    FIXME("%p, %p\n", hsession, version);
+-    return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
++    struct object_header *hdr;
++    DWORD err = ERROR_SUCCESS;
++
++    TRACE("%p, %p\n", hsession, version);
++
++    if (!(hdr = grab_object( hsession ))) return ERROR_INVALID_HANDLE;
++    if (hdr->type != WINHTTP_HANDLE_TYPE_SESSION) err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
++    else if (!version) err = ERROR_INVALID_PARAMETER;
++    else *version = get_settings_version();
++    release_object( hdr );
++    return err;
+ }
+ 
+ /***********************************************************************
+@@ -3250,8 +3707,25 @@ DWORD WINAPI WinHttpReadProxySettings( HINTERNET hsession, const WCHAR *connecti
+  */
+ DWORD WINAPI WinHttpResetAutoProxy( HINTERNET hsession, DWORD flags )
+ {
+-    FIXME( "%p, %#lx\n", hsession, flags );
+-    return ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR;
++    struct object_header *hdr;
++    DWORD err = ERROR_SUCCESS;
++
++    TRACE( "%p, %#lx\n", hsession, flags );
++
++    if (!(hdr = grab_object( hsession ))) return ERROR_INVALID_HANDLE;
++    if (hdr->type != WINHTTP_HANDLE_TYPE_SESSION) err = ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
++    else if (flags & (WINHTTP_RESET_STATE | WINHTTP_RESET_SCRIPT_CACHE))
++    {
++        AcquireSRWLockExclusive( &cache_lock );
++        free( cached_url );
++        free( cached_script );
++        cached_url = NULL;
++        cached_script = NULL;
++        cached_script_size = 0;
++        ReleaseSRWLockExclusive( &cache_lock );
++    }
++    release_object( hdr );
++    return err;
+ }
+ 
+ DWORD WINAPI WinHttpWriteProxySettings( HINTERNET hsession, BOOL force, WINHTTP_PROXY_SETTINGS *settings )
+diff --git a/dlls/winhttp/tests/winhttp.c b/dlls/winhttp/tests/winhttp.c
+index 05c2845..0249457 100644
+--- a/dlls/winhttp/tests/winhttp.c
++++ b/dlls/winhttp/tests/winhttp.c
+@@ -2318,6 +2318,30 @@ static const char proxy_pac[] =
+ "    return 'PROXY ' + url + '_' + host + ':8080';\r\n"
+ "}\r\n\r\n";
+ 
++/* the answers whose reading test_proxy_resolver compares, one per host name */
++static const char answers_pac[] =
++"var answers = {\r\n"
++"    'direct-first.example': 'DIRECT; PROXY 10.0.0.1:3128',\r\n"
++"    'socks.example': 'SOCKS 10.0.0.1:1080',\r\n"
++"    'noport.example': 'PROXY 10.0.0.1; HTTPS 10.0.0.1',\r\n"
++"    'spaces.example': '  proxy   10.0.0.1:3128 ;; HTTP 10.0.0.1:8080;',\r\n"
++"    'empty.example': '',\r\n"
++"    'lower.example': 'proxy 10.0.0.1:3128',\r\n"
++"    'leading.example': '  PROXY 10.0.0.1:3128',\r\n"
++"    'twice.example': 'PROXY 10.0.0.1:3128;;PROXY 10.0.0.2:3128',\r\n"
++"    'direct-last.example': 'PROXY 10.0.0.1:3128 ; DIRECT',\r\n"
++"    'socks5.example': 'SOCKS5 10.0.0.1:1; PROXY 10.0.0.2:2',\r\n"
++"    'socks-first.example': 'SOCKS4 10.0.0.1:1; SOCKS 10.0.0.2:2; PROXY 10.0.0.3:3',\r\n"
++"    'bigport.example': 'PROXY 10.0.0.1:99999',\r\n"
++"    'name.example': 'PROXY proxy.example:3128; PROXY 10.0.0.2:abc',\r\n"
++"    'space.example': 'PROXY 10.0.0.1:3128 PROXY 10.0.0.2:3128',\r\n"
++"    'url.example': 'PROXY http://10.0.0.1:3128'\r\n"
++"};\r\n"
++"function FindProxyForURL(url, host) {\r\n"
++"    if (host in answers) return answers[host];\r\n"
++"    return 'PROXY 10.0.0.1:3128; SOCKS5 10.0.0.1:1080; HTTPS 10.0.0.1:8443; DIRECT';\r\n"
++"}\r\n\r\n";
++
+ static const char unauthorized[] = "Unauthorized";
+ static const char hello_world[] = "Hello World";
+ static const char auth_unseen[] = "Auth Unseen";
+@@ -2590,6 +2614,11 @@ static DWORD CALLBACK server_thread(LPVOID param)
+             send(c, okmsg, sizeof(okmsg) - 1, 0);
+             send(c, proxy_pac, sizeof(proxy_pac) - 1, 0);
+         }
++        if (strstr(buffer, "GET /answers.pac"))
++        {
++            send(c, okmsg, sizeof(okmsg) - 1, 0);
++            send(c, answers_pac, sizeof(answers_pac) - 1, 0);
++        }
+ 
+         if (strstr(buffer, "PUT /test") || strstr(buffer, "POST /test"))
+         {
+@@ -5733,6 +5762,354 @@ static void test_WinHttpGetProxyForUrl(int port)
+     WinHttpCloseHandle( session );
+ }
+ 
++static struct
++{
++    HANDLE event;
++    DWORD status;
++    DWORD api;
++    DWORD error;
++    DWORD_PTR context;
++    DWORD calls;
++} resolver_result;
++
++static void CALLBACK resolver_callback( HINTERNET handle, DWORD_PTR context, DWORD status, void *info, DWORD len )
++{
++    if (status != WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE && status != WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
++        return;
++    resolver_result.status = status;
++    resolver_result.context = context;
++    resolver_result.calls++;
++    if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
++    {
++        WINHTTP_ASYNC_RESULT *result = info;
++        ok( len == sizeof(*result), "got len %lu\n", len );
++        resolver_result.api = result->dwResult;
++        resolver_result.error = result->dwError;
++    }
++    else
++    {
++        ok( !info, "got info %p\n", info );
++        ok( !len, "got len %lu\n", len );
++        resolver_result.api = resolver_result.error = 0;
++    }
++    SetEvent( resolver_result.event );
++}
++
++/* one query on a new resolver: ERROR_IO_PENDING and its completion (or the error of the call) */
++static DWORD resolve_proxy( HINTERNET session, const WCHAR *url, DWORD flags, DWORD detect, const WCHAR *pac,
++                            HINTERNET *ret_resolver )
++{
++    WINHTTP_AUTOPROXY_OPTIONS options;
++    HINTERNET resolver = NULL;
++    DWORD err;
++
++    memset( &options, 0, sizeof(options) );
++    options.dwFlags = flags;
++    options.dwAutoDetectFlags = detect;
++    options.lpszAutoConfigUrl = pac;
++    options.fAutoLogonIfChallenged = TRUE;
++    err = WinHttpCreateProxyResolver( session, &resolver );
++    ok( !err, "WinHttpCreateProxyResolver failed %lu\n", err );
++    ResetEvent( resolver_result.event );
++    resolver_result.calls = 0;
++    err = WinHttpGetProxyForUrlEx( resolver, url, &options, 0x1234 );
++    if (err == ERROR_IO_PENDING)
++    {
++        err = WaitForSingleObject( resolver_result.event, 10000 );
++        ok( !err, "no completion for %s\n", wine_dbgstr_w(url) );
++        ok( resolver_result.context == 0x1234, "got context %#Ix\n", resolver_result.context );
++        ok( resolver_result.calls == 1, "got %lu calls\n", resolver_result.calls );
++        err = resolver_result.status == WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE ? ERROR_SUCCESS : resolver_result.error;
++        if (err) ok( resolver_result.api == API_GET_PROXY_FOR_URL, "got api %lu\n", resolver_result.api );
++    }
++    if (ret_resolver) *ret_resolver = resolver;
++    else WinHttpCloseHandle( resolver );
++    return err;
++}
++
++static void test_proxy_resolver( int port )
++{
++    static const struct
++    {
++        const WCHAR *url;
++        DWORD count;
++        struct { BOOL proxy, bypass; INTERNET_SCHEME scheme; const WCHAR *server; INTERNET_PORT port; } entries[3];
++        const WCHAR *sync; /* the proxy string WinHttpGetProxyForUrl gives, NULL for no proxy */
++    }
++    tests[] =
++    {
++        { L"http://direct-first.example/", 1, {{ FALSE, TRUE }} },
++        { L"http://socks.example/", 1, {{ TRUE, FALSE, INTERNET_SCHEME_SOCKS, L"10.0.0.1", 1080 }} },
++        { L"https://noport.example/", 2, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.1", 80 },
++                                          { TRUE, FALSE, INTERNET_SCHEME_HTTPS, L"10.0.0.1", 80 }},
++          L"10.0.0.1;https://10.0.0.1" },
++        { L"http://spaces.example/", 0 },
++        { L"http://empty.example/", 1, {{ FALSE, TRUE }} },
++        { L"http://lower.example/", 0 },
++        { L"http://leading.example/", 1, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.1", 3128 }}, L"10.0.0.1:3128" },
++        { L"http://twice.example/", 2, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.1", 3128 },
++                                        { TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.2", 3128 }},
++          L"10.0.0.1:3128;10.0.0.2:3128" },
++        { L"http://direct-last.example/", 2, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.1", 3128 }, { FALSE, TRUE }},
++          L"10.0.0.1:3128" },
++        { L"http://socks5.example/", 1, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.2", 2 }}, L"10.0.0.2:2" },
++        { L"http://socks-first.example/", 2, {{ TRUE, FALSE, INTERNET_SCHEME_SOCKS, L"10.0.0.2", 2 },
++                                              { TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.3", 3 }} },
++        { L"http://bigport.example/", 1, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.1", 34463 }}, L"10.0.0.1:34463" },
++        { L"http://name.example/", 2, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"proxy.example", 3128 },
++                                       { TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.2", 80 }},
++          L"proxy.example:3128;10.0.0.2" },
++        { L"http://space.example/", 1, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.1", 3128 }}, L"10.0.0.1:3128" },
++        { L"http://url.example/", 1, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"http", 80 }}, L"http" },
++        { L"https://other.example/", 3, {{ TRUE, FALSE, INTERNET_SCHEME_HTTP, L"10.0.0.1", 3128 },
++                                         { TRUE, FALSE, INTERNET_SCHEME_HTTPS, L"10.0.0.1", 8443 }, { FALSE, TRUE }},
++          L"10.0.0.1:3128;https://10.0.0.1:8443" },
++    };
++    static const struct { const WCHAR *url; DWORD error; } urls[] =
++    {
++        { L"teams.example", ERROR_WINHTTP_UNRECOGNIZED_SCHEME },
++        { L"", ERROR_WINHTTP_UNRECOGNIZED_SCHEME },
++        { L"ws://a.example/", ERROR_WINHTTP_UNRECOGNIZED_SCHEME },
++        { L"mailto:x@y.example", ERROR_WINHTTP_UNRECOGNIZED_SCHEME },
++        { L"//a.example/", ERROR_WINHTTP_UNRECOGNIZED_SCHEME },
++        { L"http://", ERROR_WINHTTP_INVALID_URL },
++        { L"http:///path", ERROR_WINHTTP_INVALID_URL },
++        { L"http:a.example", ERROR_WINHTTP_INVALID_URL },
++        { L"http://a.example:99999/", ERROR_WINHTTP_INVALID_URL },
++        { L"ftp://files.example/", ERROR_SUCCESS },
++        { L"HTTP://A.EXAMPLE/", ERROR_SUCCESS },
++        { L"http://user:pw@a.example/", ERROR_SUCCESS },
++        { L"http://[::1]:80/", ERROR_SUCCESS },
++    };
++    WINHTTP_AUTOPROXY_OPTIONS options;
++    WINHTTP_PROXY_RESULT result;
++    WINHTTP_PROXY_RESULT_EX result_ex;
++    WINHTTP_PROXY_INFO info;
++    HINTERNET sync, session, resolver, resolver2, connect;
++    DWORD err, version, type, size, i, j;
++    DWORD_PTR context;
++    WCHAR pac_url[64];
++    BOOL ret;
++
++    resolver_result.event = CreateEventW( NULL, TRUE, FALSE, NULL );
++    swprintf( pac_url, ARRAY_SIZE(pac_url), L"http://localhost:%d/answers.pac", port );
++
++    /* resolvers come from asynchronous sessions */
++    err = WinHttpCreateProxyResolver( NULL, &resolver );
++    ok( err == ERROR_INVALID_HANDLE, "got %lu\n", err );
++    sync = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0 );
++    ok( sync != NULL, "failed to open session %lu\n", GetLastError() );
++    resolver = (HINTERNET)0xdeadbeef;
++    err = WinHttpCreateProxyResolver( sync, &resolver );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %lu\n", err );
++    ok( resolver == (HINTERNET)0xdeadbeef, "got %p\n", resolver );
++    connect = WinHttpConnect( sync, L"localhost", port, 0 );
++    err = WinHttpCreateProxyResolver( connect, &resolver );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %lu\n", err );
++    WinHttpCloseHandle( connect );
++
++    session = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC );
++    ok( session != NULL, "failed to open session %lu\n", GetLastError() );
++    WinHttpSetStatusCallback( session, resolver_callback, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0 );
++    err = WinHttpCreateProxyResolver( session, NULL );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    resolver = NULL;
++    err = WinHttpCreateProxyResolver( session, &resolver );
++    ok( !err, "got %lu\n", err );
++    ok( resolver != NULL, "got NULL resolver\n" );
++
++    size = sizeof(type);
++    type = 0xdeadbeef;
++    ret = WinHttpQueryOption( resolver, WINHTTP_OPTION_HANDLE_TYPE, &type, &size );
++    ok( ret, "failed to query handle type %lu\n", GetLastError() );
++    ok( type == WINHTTP_HANDLE_TYPE_PROXY_RESOLVER, "got type %lu\n", type );
++
++    /* the session's settings, not the resolver's */
++    version = 0xdeadbeef;
++    err = WinHttpGetProxySettingsVersion( session, &version );
++    ok( !err, "got %lu\n", err );
++    ok( version != 0xdeadbeef, "version not set\n" );
++    err = WinHttpGetProxySettingsVersion( sync, &version );
++    ok( !err, "got %lu\n", err );
++    err = WinHttpGetProxySettingsVersion( session, NULL );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    err = WinHttpGetProxySettingsVersion( resolver, &version );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %lu\n", err );
++    err = WinHttpResetAutoProxy( session, WINHTTP_RESET_STATE | WINHTTP_RESET_SWPAD_CURRENT_NETWORK );
++    ok( !err, "got %lu\n", err );
++    err = WinHttpResetAutoProxy( sync, WINHTTP_RESET_STATE );
++    ok( !err, "got %lu\n", err );
++    err = WinHttpResetAutoProxy( session, 0x80000000 );
++    ok( !err, "got %lu\n", err );
++    err = WinHttpResetAutoProxy( resolver, WINHTTP_RESET_STATE );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %lu\n", err );
++
++    /* no result before a query */
++    memset( &result, 0xcc, sizeof(result) );
++    err = WinHttpGetProxyResult( resolver, &result );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "got %lu\n", err );
++    err = WinHttpGetProxyResult( resolver, NULL );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    err = WinHttpGetProxyResult( session, &result );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %lu\n", err );
++
++    /* argument checks leave the handle's context alone; later checks set it */
++    memset( &options, 0, sizeof(options) );
++    options.dwFlags = WINHTTP_AUTOPROXY_ALLOW_STATIC;
++    err = WinHttpGetProxyForUrlEx( session, L"http://a.example/", &options, 1 );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "got %lu\n", err );
++    err = WinHttpGetProxyForUrlEx( resolver, L"http://a.example/", NULL, 2 );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    err = WinHttpGetProxyForUrlEx( resolver, NULL, &options, 3 );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    options.dwFlags = 0;
++    err = WinHttpGetProxyForUrlEx( resolver, L"http://a.example/", &options, 4 );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    options.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
++    err = WinHttpGetProxyForUrlEx( resolver, L"http://a.example/", &options, 5 );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL;
++    err = WinHttpGetProxyForUrlEx( resolver, L"http://a.example/", &options, 6 );
++    ok( err == ERROR_INVALID_PARAMETER, "got %lu\n", err );
++    size = sizeof(context);
++    context = 0xdeadbeef;
++    ret = WinHttpQueryOption( resolver, WINHTTP_OPTION_CONTEXT_VALUE, &context, &size );
++    ok( ret, "failed to query context %lu\n", GetLastError() );
++    ok( !context, "got context %#Ix\n", context );
++    options.dwFlags = WINHTTP_AUTOPROXY_ALLOW_STATIC;
++    err = WinHttpGetProxyForUrlEx( resolver, L"a.example", &options, 7 );
++    ok( err == ERROR_WINHTTP_UNRECOGNIZED_SCHEME, "got %lu\n", err );
++    ret = WinHttpQueryOption( resolver, WINHTTP_OPTION_CONTEXT_VALUE, &context, &size );
++    ok( ret, "failed to query context %lu\n", GetLastError() );
++    ok( context == 7, "got context %#Ix\n", context );
++
++    /* one query per resolver; the completion has the query's context */
++    ResetEvent( resolver_result.event );
++    resolver_result.calls = 0;
++    err = WinHttpGetProxyForUrlEx( resolver, L"http://a.example/", &options, 20 );
++    ok( err == ERROR_IO_PENDING, "got %lu\n", err );
++    err = WinHttpGetProxyForUrlEx( resolver, L"http://b.example/", &options, 21 );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "got %lu\n", err );
++    err = WaitForSingleObject( resolver_result.event, 10000 );
++    ok( !err, "no completion\n" );
++    ok( resolver_result.status == WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE, "got status %#lx\n",
++        resolver_result.status );
++    ok( resolver_result.context == 20, "got context %#Ix\n", resolver_result.context );
++    err = WinHttpGetProxyForUrlEx( resolver, L"http://b.example/", &options, 22 );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "got %lu\n", err );
++    err = WinHttpGetProxyForUrlEx( resolver, L"bad url", &options, 23 );
++    ok( err == ERROR_WINHTTP_UNRECOGNIZED_SCHEME, "got %lu\n", err );
++    ret = WinHttpQueryOption( resolver, WINHTTP_OPTION_CONTEXT_VALUE, &context, &size );
++    ok( ret, "failed to query context %lu\n", GetLastError() );
++    ok( context == 23, "got context %#Ix\n", context );
++
++    /* the result can be read again; freeing it clears the structure */
++    err = WinHttpGetProxyResult( resolver, &result );
++    ok( !err, "got %lu\n", err );
++    ok( result.cEntries == 1, "got %lu entries\n", result.cEntries );
++    WinHttpFreeProxyResult( &result );
++    ok( !result.cEntries, "got %lu entries\n", result.cEntries );
++    ok( !result.pEntries, "got entries %p\n", result.pEntries );
++    memset( &result_ex, 0xcc, sizeof(result_ex) );
++    err = WinHttpGetProxyResultEx( resolver, &result_ex );
++    ok( !err, "got %lu\n", err );
++    ok( result_ex.cEntries == 1, "got %lu entries\n", result_ex.cEntries );
++    ok( !result_ex.hProxyDetectionHandle, "got handle %p\n", result_ex.hProxyDetectionHandle );
++    ok( !result_ex.dwProxyInterfaceAffinity, "got affinity %lu\n", result_ex.dwProxyInterfaceAffinity );
++    WinHttpFreeProxyResultEx( &result_ex );
++    ok( !result_ex.cEntries, "got %lu entries\n", result_ex.cEntries );
++    ok( !result_ex.pEntries, "got entries %p\n", result_ex.pEntries );
++    WinHttpCloseHandle( resolver );
++
++    /* the URLs a query accepts, as WinHttpGetProxyForUrl */
++    for (i = 0; i < ARRAY_SIZE(urls); i++)
++    {
++        winetest_push_context( "%s", wine_dbgstr_w(urls[i].url) );
++        err = resolve_proxy( session, urls[i].url, WINHTTP_AUTOPROXY_ALLOW_STATIC, 0, NULL, NULL );
++        ok( err == urls[i].error, "got %lu\n", err );
++        memset( &info, 0, sizeof(info) );
++        SetLastError( 0xdeadbeef );
++        ret = WinHttpGetProxyForUrl( sync, urls[i].url, &options, &info );
++        ok( ret == !urls[i].error, "got %d\n", ret );
++        if (!ret) ok( GetLastError() == urls[i].error, "got error %lu\n", GetLastError() );
++        GlobalFree( info.lpszProxy );
++        GlobalFree( info.lpszProxyBypass );
++        winetest_pop_context();
++    }
++
++    /* a script that cannot be downloaded; the static proxy is the fallback */
++    err = resolve_proxy( session, L"http://a.example/", WINHTTP_AUTOPROXY_CONFIG_URL, 0,
++                         L"http://127.0.0.1:9/none.pac", &resolver );
++    ok( err == ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT, "got %lu\n", err );
++    err = WinHttpGetProxyResult( resolver, &result );
++    ok( err == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "got %lu\n", err );
++    WinHttpCloseHandle( resolver );
++    err = resolve_proxy( session, L"http://a.example/", WINHTTP_AUTOPROXY_CONFIG_URL | WINHTTP_AUTOPROXY_ALLOW_STATIC, 0,
++                         L"http://127.0.0.1:9/none.pac", NULL );
++    ok( !err, "got %lu\n", err );
++    options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL | WINHTTP_AUTOPROXY_ALLOW_STATIC;
++    options.lpszAutoConfigUrl = L"http://127.0.0.1:9/none.pac";
++    ret = WinHttpGetProxyForUrl( sync, L"http://a.example/", &options, &info );
++    ok( ret, "failed %lu\n", GetLastError() );
++    GlobalFree( info.lpszProxy );
++    GlobalFree( info.lpszProxyBypass );
++
++    /* how a script's answer is read */
++    options.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL | WINHTTP_AUTOPROXY_NO_CACHE_SVC;
++    options.lpszAutoConfigUrl = pac_url;
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%s", wine_dbgstr_w(tests[i].url) );
++        err = resolve_proxy( session, tests[i].url, options.dwFlags, 0, pac_url, &resolver );
++        ok( !err, "got %lu\n", err );
++        memset( &result, 0, sizeof(result) );
++        err = WinHttpGetProxyResult( resolver, &result );
++        ok( !err, "got %lu\n", err );
++        ok( result.cEntries == tests[i].count, "got %lu entries\n", result.cEntries );
++        for (j = 0; j < result.cEntries && j < tests[i].count; j++)
++        {
++            WINHTTP_PROXY_RESULT_ENTRY *e = &result.pEntries[j];
++            winetest_push_context( "entry %lu", j );
++            ok( e->fProxy == tests[i].entries[j].proxy, "got proxy %d\n", e->fProxy );
++            ok( e->fBypass == tests[i].entries[j].bypass, "got bypass %d\n", e->fBypass );
++            ok( e->ProxyScheme == tests[i].entries[j].scheme, "got scheme %u\n", e->ProxyScheme );
++            if (tests[i].entries[j].server)
++                ok( e->pwszProxy && !wcscmp( e->pwszProxy, tests[i].entries[j].server ), "got server %s\n",
++                    wine_dbgstr_w(e->pwszProxy) );
++            else
++                ok( !e->pwszProxy, "got server %s\n", wine_dbgstr_w(e->pwszProxy) );
++            ok( e->ProxyPort == tests[i].entries[j].port, "got port %u\n", e->ProxyPort );
++            winetest_pop_context();
++        }
++        WinHttpFreeProxyResult( &result );
++        WinHttpCloseHandle( resolver );
++
++        memset( &info, 0xcc, sizeof(info) );
++        ret = WinHttpGetProxyForUrl( sync, tests[i].url, &options, &info );
++        ok( ret, "failed %lu\n", GetLastError() );
++        ok( info.dwAccessType == (tests[i].sync ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY),
++            "got access type %lu\n", info.dwAccessType );
++        if (tests[i].sync)
++            ok( info.lpszProxy && !wcscmp( info.lpszProxy, tests[i].sync ), "got proxy %s\n",
++                wine_dbgstr_w(info.lpszProxy) );
++        else
++            ok( !info.lpszProxy, "got proxy %s\n", wine_dbgstr_w(info.lpszProxy) );
++        ok( !info.lpszProxyBypass, "got bypass %s\n", wine_dbgstr_w(info.lpszProxyBypass) );
++        GlobalFree( info.lpszProxy );
++        GlobalFree( info.lpszProxyBypass );
++        winetest_pop_context();
++    }
++
++    resolver2 = NULL;
++    err = WinHttpCreateProxyResolver( session, &resolver2 );
++    ok( !err, "got %lu\n", err );
++    ret = WinHttpCloseHandle( resolver2 );
++    ok( ret, "failed to close %lu\n", GetLastError() );
++    WinHttpCloseHandle( session );
++    WinHttpCloseHandle( sync );
++    CloseHandle( resolver_result.event );
++}
++
+ static void test_chunked_read(void)
+ {
+     WCHAR header[32];
+@@ -6305,6 +6682,20 @@ START_TEST (winhttp)
+     pWinHttpWebSocketShutdown = (void *)GetProcAddress(mod, "WinHttpWebSocketShutdown");
+     pWinHttpWebSocketReceive = (void *)GetProcAddress(mod, "WinHttpWebSocketReceive");
+ 
++    si.event = CreateEventW(NULL, 0, 0, NULL);
++    si.port = 7532;
++    thread = CreateThread(NULL, 0, server_thread, &si, 0, NULL);
++    ok(thread != NULL, "failed to create thread %lu\n", GetLastError());
++
++    ret = WaitForSingleObject(si.event, 10000);
++    ok(ret == WAIT_OBJECT_0, "failed to start winhttp test server %lu\n", GetLastError());
++    if (ret != WAIT_OBJECT_0)
++    {
++        CloseHandle(thread);
++        return;
++    }
++
++    test_proxy_resolver(si.port);
+     test_security_info();
+     test_WinHttpOpenRequest();
+     test_WinHttpSendRequest();
+@@ -6327,19 +6718,6 @@ START_TEST (winhttp)
+     test_chunked_read();
+     test_max_http_automatic_redirects();
+ 
+-    si.event = CreateEventW(NULL, 0, 0, NULL);
+-    si.port = 7532;
+-    thread = CreateThread(NULL, 0, server_thread, &si, 0, NULL);
+-    ok(thread != NULL, "failed to create thread %lu\n", GetLastError());
+-
+-    ret = WaitForSingleObject(si.event, 10000);
+-    ok(ret == WAIT_OBJECT_0, "failed to start winhttp test server %lu\n", GetLastError());
+-    if (ret != WAIT_OBJECT_0)
+-    {
+-        CloseHandle(thread);
+-        return;
+-    }
+-
+     test_IWinHttpRequest(si.port);
+     test_connection_info(si.port);
+     test_basic_request(si.port, NULL, L"/basic");
+diff --git a/dlls/winhttp/winhttp_private.h b/dlls/winhttp/winhttp_private.h
+index ae66d44..023336c 100644
+--- a/dlls/winhttp/winhttp_private.h
++++ b/dlls/winhttp/winhttp_private.h
+@@ -25,7 +25,7 @@
+ 
+ #include "wine/list.h"
+ 
+-#define WINHTTP_HANDLE_TYPE_SOCKET 4
++#define WINHTTP_HANDLE_TYPE_SOCKET 5 /* 4 is WINHTTP_HANDLE_TYPE_PROXY_RESOLVER */
+ 
+ struct object_header;
+ struct object_vtbl
+diff --git a/dlls/wininet/internet.c b/dlls/wininet/internet.c
+index a6930d1..8f89376 100644
+--- a/dlls/wininet/internet.c
++++ b/dlls/wininet/internet.c
+@@ -369,6 +369,20 @@ static void connection_settings_write( connection_settings *settings, DWORD *pos
+     *pos += sizeof(len) + len;
+ }
+ 
++static DWORD get_connection_settings_id( HKEY key, const WCHAR *connection )
++{
++    connection_settings *settings;
++    DWORD size = 0, type, id = 0;
++
++    if (RegQueryValueExW( key, connection, NULL, &type, NULL, &size ) || type != REG_BINARY ||
++        size < FIELD_OFFSET(connection_settings, data)) return 0;
++    if (!(settings = malloc( size ))) return 0;
++    if (!RegQueryValueExW( key, connection, NULL, &type, (BYTE *)settings, &size ) &&
++        settings->version == CONNECTION_SETTINGS_VERSION) id = settings->id;
++    free( settings );
++    return id;
++}
++
+ static LONG save_connection_settings( HKEY key, const WCHAR *connection, proxyinfo_t *lpwpi )
+ {
+     connection_settings *settings;
+@@ -386,6 +400,25 @@ static LONG save_connection_settings( HKEY key, const WCHAR *connection, proxyin
+ 
+     settings->version = CONNECTION_SETTINGS_VERSION;
+     settings->flags = lpwpi->flags;
++    settings->id = get_connection_settings_id( key, connection );
++    if (!wcscmp( connection, L"DefaultConnectionSettings" ))
++    {
++        /* WinHttpGetProxySettingsVersion counts the changes since the session started: keep the
++         * counter's value then, unless it was kept before */
++        HKEY session;
++        DWORD base;
++        if (!RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\WinHttp\\Session", 0, NULL, REG_OPTION_VOLATILE,
++                              KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &session, NULL ))
++        {
++            if (RegQueryValueExW( session, L"SettingsCounter", NULL, NULL, NULL, NULL ))
++            {
++                base = settings->id;
++                RegSetValueExW( session, L"SettingsCounter", 0, REG_DWORD, (BYTE *)&base, sizeof(base) );
++            }
++            RegCloseKey( session );
++        }
++    }
++    settings->id++; /* as Windows, the settings count their changes */
+     connection_settings_write( settings, &pos, size, lpwpi->proxy );
+     connection_settings_write( settings, &pos, size, lpwpi->proxyBypass );
+     connection_settings_write( settings, &pos, size, lpwpi->autoconf_url );
+@@ -413,7 +446,7 @@ static LONG INTERNET_SaveProxySettings( proxyinfo_t *lpwpi )
+     if ((ret = RegOpenKeyW( HKEY_CURRENT_USER, szInternetSettings, &key )))
+         return ret;
+ 
+-    if ((ret = RegCreateKeyExW( key, L"Connections", 0, NULL, 0, KEY_WRITE, NULL, &con, NULL )))
++    if ((ret = RegCreateKeyExW( key, L"Connections", 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &con, NULL )))
+     {
+         RegCloseKey( key );
+         return ret;
+@@ -3933,7 +3966,9 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption,
+             case INTERNET_PER_CONN_FLAGS:
+                 if(option->Value.dwValue & ~(PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT))
+                     FIXME("Unhandled flags: 0x%lx\n", option->Value.dwValue);
+-                pi.flags = normalize_proxy_flags(option->Value.dwValue);
++                /* the user's settings keep proxy and direct together (Windows 11: the proxy is used);
++                 * a session's settings read back as direct (APPINFO_SetOption) */
++                pi.flags = option->Value.dwValue;
+                 break;
+ 
+             case INTERNET_PER_CONN_PROXY_BYPASS:
+diff --git a/dlls/wininet/tests/internet.c b/dlls/wininet/tests/internet.c
+index 94cb5e8..e0c242b 100644
+--- a/dlls/wininet/tests/internet.c
++++ b/dlls/wininet/tests/internet.c
+@@ -1534,6 +1534,80 @@ static void test_Option_PerConnectionOption(void)
+     InternetCloseHandle(ses);
+ }
+ 
++static DWORD get_connection_settings_counter(void)
++{
++    DWORD size = 0, type, counter = 0;
++    BYTE *data;
++    HKEY key;
++
++    if (RegOpenKeyExA( HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections",
++                       0, KEY_READ, &key )) return 0;
++    if (!RegQueryValueExA( key, "DefaultConnectionSettings", NULL, &type, NULL, &size ) && size >= 8 &&
++        (data = malloc( size )))
++    {
++        if (!RegQueryValueExA( key, "DefaultConnectionSettings", NULL, &type, data, &size )) counter = ((DWORD *)data)[1];
++        free( data );
++    }
++    RegCloseKey( key );
++    return counter;
++}
++
++/* the user's settings (no handle): proxy and direct together stay so, and each change counts */
++static void test_Option_PerConnectionOption_user(void)
++{
++    INTERNET_PER_CONN_OPTION_LISTW list = { sizeof(list) };
++    INTERNET_PER_CONN_OPTIONW orig[3], options[3];
++    DWORD size = sizeof(list), counter;
++    BOOL ret;
++
++    orig[0].dwOption = INTERNET_PER_CONN_FLAGS;
++    orig[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
++    orig[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
++    list.dwOptionCount = 3;
++    list.pOptions = orig;
++    ret = InternetQueryOptionW( NULL, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &size );
++    ok( ret, "InternetQueryOption failed %lu\n", GetLastError() );
++    counter = get_connection_settings_counter();
++
++    options[0].dwOption = INTERNET_PER_CONN_FLAGS;
++    options[0].Value.dwValue = PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY;
++    options[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
++    options[1].Value.pszValue = (WCHAR *)L"proxy.example:3128";
++    options[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
++    options[2].Value.pszValue = (WCHAR *)L"*.local;<local>";
++    list.pOptions = options;
++    ret = InternetSetOptionW( NULL, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, sizeof(list) );
++    ok( ret, "InternetSetOption failed %lu\n", GetLastError() );
++    ok( get_connection_settings_counter() == counter + 1, "got counter %lu, was %lu\n",
++        get_connection_settings_counter(), counter );
++
++    memset( options, 0, sizeof(options) );
++    options[0].dwOption = INTERNET_PER_CONN_FLAGS;
++    options[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
++    options[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
++    ret = InternetQueryOptionW( NULL, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &size );
++    ok( ret, "InternetQueryOption failed %lu\n", GetLastError() );
++    ok( options[0].Value.dwValue == (PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY), "got flags %#lx\n", options[0].Value.dwValue );
++    ok( options[1].Value.pszValue && !wcscmp( options[1].Value.pszValue, L"proxy.example:3128" ), "got server %s\n",
++        wine_dbgstr_w(options[1].Value.pszValue) );
++    GlobalFree( options[1].Value.pszValue );
++    GlobalFree( options[2].Value.pszValue );
++
++    list.dwOptionCount = 1;
++    options[0].Value.dwValue = PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY;
++    ret = InternetSetOptionW( NULL, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, sizeof(list) );
++    ok( ret, "InternetSetOption failed %lu\n", GetLastError() );
++    ok( get_connection_settings_counter() == counter + 2, "got counter %lu, was %lu\n",
++        get_connection_settings_counter(), counter );
++
++    list.dwOptionCount = 3;
++    list.pOptions = orig;
++    ret = InternetSetOptionW( NULL, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, sizeof(list) );
++    ok( ret, "InternetSetOption failed %lu\n", GetLastError() );
++    GlobalFree( orig[1].Value.pszValue );
++    GlobalFree( orig[2].Value.pszValue );
++}
++
+ static void test_Option_PerConnectionOptionA(void)
+ {
+     BOOL ret;
+@@ -2121,6 +2195,7 @@ START_TEST(internet)
+     test_version();
+     test_null();
+     test_Option_PerConnectionOption();
++    test_Option_PerConnectionOption_user();
+     test_Option_PerConnectionOptionA();
+     test_InternetErrorDlg();
+     test_max_conns();
+diff --git a/include/winhttp.h b/include/winhttp.h
+index 8d9283e..0a3af2a 100644
+--- a/include/winhttp.h
++++ b/include/winhttp.h
+@@ -501,6 +501,7 @@ typedef int INTERNET_SCHEME, *LPINTERNET_SCHEME;
+ #define WINHTTP_HANDLE_TYPE_SESSION                  1
+ #define WINHTTP_HANDLE_TYPE_CONNECT                  2
+ #define WINHTTP_HANDLE_TYPE_REQUEST                  3
++#define WINHTTP_HANDLE_TYPE_PROXY_RESOLVER           4
+ 
+ #define WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED         0x00000001
+ #define WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT            0x00000002
