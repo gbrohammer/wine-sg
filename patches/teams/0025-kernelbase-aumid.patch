@@ -1,0 +1,394 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] kernelbase: Add FormatApplicationUserModelId and the AUMID checks.
+
+Teams (ms-teams.exe) imports kernel32!FormatApplicationUserModelId. Adds
+FormatApplicationUserModelId, ParseApplicationUserModelId,
+VerifyApplicationUserModelId and VerifyPackageRelativeApplicationId, and makes
+VerifyPackageFamilyName check the name and publisher id as Windows does. The
+return codes (87 for an invalid id, 122 with the needed length for a missing or
+short buffer) and the length handling match Windows 11; the new kernel32
+version test passes there and on Wine.
+---
+diff --git a/dlls/kernel32/kernel32.spec b/dlls/kernel32/kernel32.spec
+index 8932bca..03b8e4b 100644
+--- a/dlls/kernel32/kernel32.spec
++++ b/dlls/kernel32/kernel32.spec
+@@ -535,6 +535,7 @@
+ @ stdcall -import FlushViewOfFile(ptr long)
+ @ stdcall FoldStringA(long str long ptr long)
+ @ stdcall -import FoldStringW(long wstr long ptr long)
++@ stdcall -import FormatApplicationUserModelId(wstr wstr ptr ptr)
+ @ stdcall -import FormatMessageA(long ptr long long ptr long ptr)
+ @ stdcall -import FormatMessageW(long ptr long long ptr long ptr)
+ @ stdcall -import FreeConsole()
+@@ -1191,6 +1192,7 @@
+ @ stdcall -import PackageFullNameFromId(ptr ptr ptr)
+ @ stdcall -import PackageIdFromFullName(wstr long ptr ptr)
+ @ stdcall -import PackageNameAndPublisherIdFromFamilyName(wstr ptr ptr ptr ptr)
++@ stdcall -import ParseApplicationUserModelId(wstr ptr ptr ptr ptr)
+ @ stdcall PowerClearRequest(long long)
+ @ stdcall PowerCreateRequest(ptr)
+ @ stdcall PowerSetRequest(long long)
+diff --git a/dlls/kernel32/tests/version.c b/dlls/kernel32/tests/version.c
+index d7bf445..0bcf093 100644
+--- a/dlls/kernel32/tests/version.c
++++ b/dlls/kernel32/tests/version.c
+@@ -29,6 +29,11 @@ static BOOL (WINAPI * pGetProductInfo)(DWORD, DWORD, DWORD, DWORD, DWORD *);
+ static UINT (WINAPI * pEnumSystemFirmwareTables)(DWORD, void *, DWORD);
+ static UINT (WINAPI * pGetSystemFirmwareTable)(DWORD, DWORD, void *, DWORD);
+ static LONG (WINAPI * pPackageIdFromFullName)(const WCHAR *, UINT32, UINT32 *, BYTE *);
++static LONG (WINAPI * pFormatApplicationUserModelId)(const WCHAR *, const WCHAR *, UINT32 *, WCHAR *);
++static LONG (WINAPI * pParseApplicationUserModelId)(const WCHAR *, UINT32 *, WCHAR *, UINT32 *, WCHAR *);
++static LONG (WINAPI * pVerifyApplicationUserModelId)(const WCHAR *);
++static LONG (WINAPI * pVerifyPackageFamilyName)(const WCHAR *);
++static LONG (WINAPI * pVerifyPackageRelativeApplicationId)(const WCHAR *);
+ static NTSTATUS (WINAPI * pNtQuerySystemInformation)(SYSTEM_INFORMATION_CLASS, void *, ULONG, ULONG *);
+ static NTSTATUS (WINAPI * pRtlGetVersion)(RTL_OSVERSIONINFOEXW *);
+ 
+@@ -50,6 +55,14 @@ static void init_function_pointers(void)
+     GET_PROC(EnumSystemFirmwareTables);
+     GET_PROC(GetSystemFirmwareTable);
+     GET_PROC(PackageIdFromFullName);
++    GET_PROC(FormatApplicationUserModelId);
++    GET_PROC(ParseApplicationUserModelId);
++
++    hmod = GetModuleHandleA("kernelbase.dll");
++
++    GET_PROC(VerifyApplicationUserModelId);
++    GET_PROC(VerifyPackageFamilyName);
++    GET_PROC(VerifyPackageRelativeApplicationId);
+ 
+     hmod = GetModuleHandleA("ntdll.dll");
+ 
+@@ -970,6 +983,130 @@ test_pe_os_version_tests[] =
+                                         6, 3},
+ };
+ 
++/* application user model ids: "<package family name>!<package-relative application id>", checked
++ * as Windows 11 checks them */
++static void test_application_user_model_id(void)
++{
++    static const struct
++    {
++        const WCHAR *family, *app;
++        BOOL family_ok, app_ok;
++    }
++    tests[] =
++    {
++        { L"MSTeams_8wekyb3d8bbwe", L"MSTeams", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"", TRUE, FALSE },
++        { L"", L"MSTeams", FALSE, TRUE },
++        { L"MSTeams", L"MSTeams", FALSE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"MS!Teams", TRUE, FALSE },
++        { L"MSTeams_8wekyb3d8bbwe", L"1App", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"App.Name-x", TRUE, FALSE },
++        { L"MSTeams_8wekyb3d8bbwe", L"App.Name", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"App_Name", TRUE, FALSE },
++        { L"MSTeams_8wekyb3d8bbwe", L".App", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"App.", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"A", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwe", L"Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", TRUE, FALSE },
++        { L"MS_8wekyb3d8bbwe", L"App", FALSE, TRUE },
++        { L"MST_8wekyb3d8bbwe", L"App", TRUE, TRUE },
++        { L"MS.Teams-x_8wekyb3d8bbwe", L"App", TRUE, TRUE },
++        { L"MS Teams_8wekyb3d8bbwe", L"App", FALSE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwE", L"App", TRUE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwi", L"App", FALSE, TRUE },
++        { L"MSTeams_8wekyb3d8bbw", L"App", FALSE, TRUE },
++        { L"MSTeams_8wekyb3d8bbwee", L"App", FALSE, TRUE },
++        { L"MS_Teams_8wekyb3d8bbwe", L"App", FALSE, TRUE },
++        { L"Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_8wekyb3d8bbwe", L"App", TRUE, TRUE },
++        { L"Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_8wekyb3d8bbwe", L"App", FALSE, TRUE },
++    };
++    WCHAR buffer[160], family[80], app[80], expect[160];
++    UINT32 len, len2, i;
++    LONG ret;
++
++    if (!pFormatApplicationUserModelId || !pParseApplicationUserModelId || !pVerifyApplicationUserModelId)
++    {
++        win_skip("Application user model id functions are not available.\n");
++        return;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        BOOL valid = tests[i].family_ok && tests[i].app_ok;
++
++        winetest_push_context("%s!%s", debugstr_w(tests[i].family), debugstr_w(tests[i].app));
++        swprintf(expect, ARRAY_SIZE(expect), L"%s!%s", tests[i].family, tests[i].app);
++
++        ret = pVerifyPackageFamilyName(tests[i].family);
++        ok(ret == (tests[i].family_ok ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER), "VerifyPackageFamilyName got %ld.\n", ret);
++        ret = pVerifyPackageRelativeApplicationId(tests[i].app);
++        ok(ret == (tests[i].app_ok ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER), "VerifyPackageRelativeApplicationId got %ld.\n", ret);
++        ret = pVerifyApplicationUserModelId(expect);
++        ok(ret == (valid ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER), "VerifyApplicationUserModelId got %ld.\n", ret);
++
++        len = 0;
++        ret = pFormatApplicationUserModelId(tests[i].family, tests[i].app, &len, NULL);
++        ok(ret == (valid ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER), "got %ld.\n", ret);
++        ok(len == (valid ? wcslen(expect) + 1 : 0), "got length %u.\n", len);
++        len = 4;
++        wcscpy(buffer, L"xyz");
++        ret = pFormatApplicationUserModelId(tests[i].family, tests[i].app, &len, buffer);
++        ok(ret == (valid ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER), "got %ld.\n", ret);
++        ok(len == (valid ? wcslen(expect) + 1 : 4), "got length %u.\n", len);
++        ok(!wcscmp(buffer, L"xyz"), "got %s.\n", debugstr_w(buffer));
++        len = ARRAY_SIZE(buffer);
++        ret = pFormatApplicationUserModelId(tests[i].family, tests[i].app, &len, buffer);
++        ok(ret == (valid ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER), "got %ld.\n", ret);
++        if (valid)
++        {
++            ok(len == wcslen(expect) + 1, "got length %u.\n", len);
++            ok(!wcscmp(buffer, expect), "got %s.\n", debugstr_w(buffer));
++
++            len = len2 = 0;
++            ret = pParseApplicationUserModelId(expect, &len, NULL, &len2, NULL);
++            ok(ret == ERROR_INSUFFICIENT_BUFFER, "got %ld.\n", ret);
++            ok(len == wcslen(tests[i].family) + 1 && len2 == wcslen(tests[i].app) + 1, "got lengths %u, %u.\n", len, len2);
++            len = ARRAY_SIZE(family);
++            len2 = ARRAY_SIZE(app);
++            ret = pParseApplicationUserModelId(expect, &len, family, &len2, app);
++            ok(ret == ERROR_SUCCESS, "got %ld.\n", ret);
++            ok(len == wcslen(tests[i].family) + 1 && len2 == wcslen(tests[i].app) + 1, "got lengths %u, %u.\n", len, len2);
++            ok(!wcscmp(family, tests[i].family) && !wcscmp(app, tests[i].app), "got %s, %s.\n",
++               debugstr_w(family), debugstr_w(app));
++        }
++        else
++        {
++            ok(len == ARRAY_SIZE(buffer), "got length %u.\n", len);
++            len = len2 = 0;
++            ret = pParseApplicationUserModelId(expect, &len, NULL, &len2, NULL);
++            ok(ret == ERROR_INVALID_PARAMETER, "got %ld.\n", ret);
++        }
++        winetest_pop_context();
++    }
++
++    len = ARRAY_SIZE(buffer);
++    ret = pFormatApplicationUserModelId(NULL, L"App", &len, buffer);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %ld.\n", ret);
++    ret = pFormatApplicationUserModelId(L"MSTeams_8wekyb3d8bbwe", NULL, &len, buffer);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %ld.\n", ret);
++    ret = pFormatApplicationUserModelId(L"MSTeams_8wekyb3d8bbwe", L"App", NULL, buffer);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %ld.\n", ret);
++    ret = pVerifyApplicationUserModelId(NULL);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %ld.\n", ret);
++    ret = pVerifyPackageFamilyName(NULL);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %ld.\n", ret);
++    ret = pVerifyPackageRelativeApplicationId(NULL);
++    ok(ret == ERROR_INVALID_PARAMETER, "got %ld.\n", ret);
++    for (i = 0; i < 4; i++)
++    {
++        static const WCHAR *ids[] = { L"MSTeams_8wekyb3d8bbwe", L"!MSTeams", L"MSTeams_8wekyb3d8bbwe!", L"a!b!c" };
++        len = len2 = 0;
++        ret = pParseApplicationUserModelId(ids[i], &len, NULL, &len2, NULL);
++        ok(ret == ERROR_INVALID_PARAMETER, "%s: got %ld.\n", debugstr_w(ids[i]), ret);
++        ok(!len && !len2, "%s: got lengths %u, %u.\n", debugstr_w(ids[i]), len, len2);
++    }
++}
++
+ static void test_pe_os_version_child(unsigned int test)
+ {
+     OSVERSIONINFOEXA info;
+@@ -1122,6 +1259,7 @@ START_TEST(version)
+         return;
+     }
+ 
++    test_application_user_model_id();
+     test_GetProductInfo();
+     test_GetVersionEx();
+     test_VerifyVersionInfo();
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index 0cffd19..0da4c6f 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -396,7 +396,7 @@
+ @ stdcall FlushViewOfFile(ptr long)
+ @ stdcall FoldStringW(long wstr long ptr long)
+ # @ stub ForceSyncFgPolicyInternal
+-# @ stub FormatApplicationUserModelId
++@ stdcall FormatApplicationUserModelId(wstr wstr ptr ptr)
+ @ stdcall FormatMessageA(long ptr long long ptr long ptr)
+ @ stdcall FormatMessageW(long ptr long long ptr long ptr)
+ @ stdcall FreeConsole()
+@@ -1064,7 +1064,7 @@
+ # @ stub PackageRelativeApplicationIdFromProductId
+ # @ stub PackageSidFromFamilyName
+ # @ stub PackageSidFromProductId
+-# @ stub ParseApplicationUserModelId
++@ stdcall ParseApplicationUserModelId(wstr ptr ptr ptr ptr)
+ @ stdcall ParseURLA(str ptr)
+ @ stdcall ParseURLW(wstr ptr)
+ @ stdcall PathAddBackslashA(str)
+@@ -1728,11 +1728,11 @@
+ @ stdcall VerQueryValueA(ptr str ptr ptr)
+ @ stdcall VerQueryValueW(ptr wstr ptr ptr)
+ @ stdcall -ret64 VerSetConditionMask(long long long long) ntdll.VerSetConditionMask
+-# @ stub VerifyApplicationUserModelId
++@ stdcall VerifyApplicationUserModelId(wstr)
+ @ stdcall VerifyPackageFamilyName(wstr)
+ @ stdcall VerifyPackageFullName(wstr)
+ @ stdcall VerifyPackageId(ptr)
+-# @ stub VerifyPackageRelativeApplicationId
++@ stdcall VerifyPackageRelativeApplicationId(wstr)
+ # @ stub VerifyScripts
+ @ stdcall VirtualAlloc2(long ptr long long long ptr long)
+ @ stdcall VirtualAlloc2FromApp(long ptr long long long ptr long)
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+index 9789c9c..8ca21c9 100644
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -2511,6 +2511,37 @@ static BOOL is_publisher_id(const WCHAR *s, UINT32 len)
+     return TRUE;
+ }
+ 
++/* a package name, as Windows 11 checks it: 3 to 50 letters, digits, dots and dashes */
++static BOOL is_package_name(const WCHAR *s, UINT32 len)
++{
++    UINT32 i;
++    if (len < 3 || len > 50) return FALSE;
++    for (i = 0; i < len; i++)
++        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') ||
++              s[i] == '.' || s[i] == '-'))
++            return FALSE;
++    return TRUE;
++}
++
++/* a package family name: a package name, '_', a publisher id */
++static BOOL is_family_name(const WCHAR *s, UINT32 len)
++{
++    UINT32 i;
++    for (i = 0; i < len && s[i] != '_'; i++) ;
++    return i < len && is_package_name(s, i) && is_publisher_id(s + i + 1, len - i - 1);
++}
++
++/* a package-relative application id, as Windows 11 checks it: 1 to 64 letters, digits and dots */
++static BOOL is_application_id(const WCHAR *s, UINT32 len)
++{
++    UINT32 i;
++    if (!len || len > 64) return FALSE;
++    for (i = 0; i < len; i++)
++        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '.'))
++            return FALSE;
++    return TRUE;
++}
++
+ static BOOL split_full_name(const WCHAR *full_name, struct full_name_parts *p)
+ {
+     const WCHAR *f[5], *s = full_name;
+@@ -2680,11 +2711,94 @@ LONG WINAPI VerifyPackageFullName(const WCHAR *full_name)
+  */
+ LONG WINAPI VerifyPackageFamilyName(const WCHAR *family_name)
+ {
+-    const WCHAR *sep;
+     TRACE("family_name %s.\n", debugstr_w(family_name));
+-    if (!family_name || !(sep = wcschr(family_name, '_')) || sep == family_name || sep - family_name > 50 ||
+-        wcschr(sep + 1, '_') || !is_publisher_id(sep + 1, lstrlenW(sep + 1)))
++    return family_name && is_family_name(family_name, lstrlenW(family_name)) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *         VerifyPackageRelativeApplicationId   (kernelbase.@)
++ */
++LONG WINAPI VerifyPackageRelativeApplicationId(const WCHAR *app_id)
++{
++    TRACE("app_id %s.\n", debugstr_w(app_id));
++    return app_id && is_application_id(app_id, lstrlenW(app_id)) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
++}
++
++/* an application user model id: a package family name, '!', a package-relative application id */
++static BOOL split_aumid(const WCHAR *aumid, UINT32 *family_len, const WCHAR **app)
++{
++    const WCHAR *sep;
++
++    if (!aumid || !(sep = wcschr(aumid, '!'))) return FALSE;
++    *family_len = sep - aumid;
++    *app = sep + 1;
++    return is_family_name(aumid, *family_len) && is_application_id(*app, lstrlenW(*app));
++}
++
++/***********************************************************************
++ *         VerifyApplicationUserModelId   (kernelbase.@)
++ */
++LONG WINAPI VerifyApplicationUserModelId(const WCHAR *aumid)
++{
++    const WCHAR *app;
++    UINT32 len;
++
++    TRACE("aumid %s.\n", debugstr_w(aumid));
++    return split_aumid(aumid, &len, &app) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *         FormatApplicationUserModelId   (kernelbase.@)
++ */
++LONG WINAPI FormatApplicationUserModelId(const WCHAR *family_name, const WCHAR *app_id, UINT32 *length, WCHAR *aumid)
++{
++    UINT32 family_len, app_len, needed;
++
++    TRACE("family_name %s, app_id %s, length %p, aumid %p.\n", debugstr_w(family_name), debugstr_w(app_id), length, aumid);
++
++    if (!family_name || !app_id || !length) return ERROR_INVALID_PARAMETER;
++    family_len = lstrlenW(family_name);
++    app_len = lstrlenW(app_id);
++    if (!is_family_name(family_name, family_len) || !is_application_id(app_id, app_len)) return ERROR_INVALID_PARAMETER;
++    needed = family_len + 1 + app_len + 1;
++    if (!aumid || *length < needed)
++    {
++        *length = needed;
++        return ERROR_INSUFFICIENT_BUFFER;
++    }
++    memcpy(aumid, family_name, family_len * sizeof(WCHAR));
++    aumid[family_len] = '!';
++    memcpy(aumid + family_len + 1, app_id, (app_len + 1) * sizeof(WCHAR));
++    *length = needed;
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *         ParseApplicationUserModelId   (kernelbase.@)
++ */
++LONG WINAPI ParseApplicationUserModelId(const WCHAR *aumid, UINT32 *family_name_length, WCHAR *family_name,
++                                        UINT32 *app_id_length, WCHAR *app_id)
++{
++    UINT32 family_len, app_len;
++    const WCHAR *app;
++
++    TRACE("aumid %s, family_name_length %p, family_name %p, app_id_length %p, app_id %p.\n", debugstr_w(aumid),
++          family_name_length, family_name, app_id_length, app_id);
++
++    if (!family_name_length || !app_id_length || !split_aumid(aumid, &family_len, &app))
+         return ERROR_INVALID_PARAMETER;
++    app_len = lstrlenW(app);
++    if (!family_name || !app_id || *family_name_length < family_len + 1 || *app_id_length < app_len + 1)
++    {
++        *family_name_length = family_len + 1;
++        *app_id_length = app_len + 1;
++        return ERROR_INSUFFICIENT_BUFFER;
++    }
++    memcpy(family_name, aumid, family_len * sizeof(WCHAR));
++    family_name[family_len] = 0;
++    memcpy(app_id, app, (app_len + 1) * sizeof(WCHAR));
++    *family_name_length = family_len + 1;
++    *app_id_length = app_len + 1;
+     return ERROR_SUCCESS;
+ }
+ 
+diff --git a/include/appmodel.h b/include/appmodel.h
+index d53ba5a..e4a4700 100644
+--- a/include/appmodel.h
++++ b/include/appmodel.h
+@@ -156,7 +156,12 @@ LONG WINAPI PackageFullNameFromId(const PACKAGE_ID *id, UINT32 *length, WCHAR *f
+ LONG WINAPI PackageIdFromFullName(const WCHAR *full_name, UINT32 flags, UINT32 *buffer_length, BYTE *buffer);
+ LONG WINAPI PackageNameAndPublisherIdFromFamilyName(const WCHAR *family_name, UINT32 *name_length, WCHAR *name,
+                                                     UINT32 *publisher_id_length, WCHAR *publisher_id);
++LONG WINAPI FormatApplicationUserModelId(const WCHAR *family_name, const WCHAR *app_id, UINT32 *length, WCHAR *aumid);
++LONG WINAPI ParseApplicationUserModelId(const WCHAR *aumid, UINT32 *family_name_length, WCHAR *family_name,
++                                        UINT32 *app_id_length, WCHAR *app_id);
++LONG WINAPI VerifyApplicationUserModelId(const WCHAR *aumid);
+ LONG WINAPI VerifyPackageFamilyName(const WCHAR *family_name);
++LONG WINAPI VerifyPackageRelativeApplicationId(const WCHAR *app_id);
+ LONG WINAPI VerifyPackageFullName(const WCHAR *full_name);
+ LONG WINAPI VerifyPackageId(const PACKAGE_ID *id);
+ 
