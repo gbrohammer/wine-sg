@@ -1,0 +1,286 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] devenum, avicap32: Give a camera's DirectShow moniker its DevicePath.
+
+On Windows a video input device's property bag has DevicePath, the path of
+its KSCATEGORY_VIDEO interface
+(\\?\usb#vid_0c45&pid_6366&mi_00#...#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global
+for a USB camera); Wine's had none. avicap32 now works the path out as
+winegstreamer does for Media Foundation's link (same instance id), and hands
+it to devenum through __wine_capGetDevicePathW.
+
+A new devenum test checks the name and path of each video input device; on
+Wine it passes with this change and fails before it (two entries for one
+camera, no DevicePath). Its expectation is the path Windows 11 gives the
+same camera.
+---
+diff --git a/dlls/avicap32/avicap32.spec b/dlls/avicap32/avicap32.spec
+index 2c94a9f..1fa00b7 100644
+--- a/dlls/avicap32/avicap32.spec
++++ b/dlls/avicap32/avicap32.spec
+@@ -2,3 +2,4 @@
+ @ stdcall capCreateCaptureWindowW(wstr long long long long long long long)
+ @ stdcall capGetDriverDescriptionA(long ptr long ptr long)
+ @ stdcall capGetDriverDescriptionW(long ptr long ptr long)
++@ cdecl __wine_capGetDevicePathW(long ptr long)
+diff --git a/dlls/avicap32/avicap32_main.c b/dlls/avicap32/avicap32_main.c
+index 641e389..71e9141 100644
+--- a/dlls/avicap32/avicap32_main.c
++++ b/dlls/avicap32/avicap32_main.c
+@@ -132,6 +132,22 @@ BOOL VFWAPI capGetDriverDescriptionW(WORD index, WCHAR *name, int name_len, WCHA
+     return TRUE;
+ }
+ 
++/***********************************************************************
++ *             __wine_capGetDevicePathW   (AVICAP32.@)
++ *
++ * The device interface path Windows would give capture driver INDEX (for
++ * devenum's DevicePath).
++ */
++BOOL CDECL __wine_capGetDevicePathW(WORD index, WCHAR *path, int path_len)
++{
++    struct get_device_desc_params params;
++
++    params.index = index;
++    if (WINE_UNIX_CALL(unix_get_device_desc, &params) || !params.path[0]) return FALSE;
++    lstrcpynW(path, params.path, path_len);
++    return TRUE;
++}
++
+ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
+ {
+     switch (reason)
+diff --git a/dlls/avicap32/unixlib.h b/dlls/avicap32/unixlib.h
+index 89ef1cc..106f088 100644
+--- a/dlls/avicap32/unixlib.h
++++ b/dlls/avicap32/unixlib.h
+@@ -19,12 +19,14 @@
+ #include "wine/unixlib.h"
+ 
+ #define CAP_DESC_MAX 32
++#define CAP_PATH_MAX 256
+ 
+ struct get_device_desc_params
+ {
+     WORD index;
+     WCHAR name[CAP_DESC_MAX];
+     WCHAR version[CAP_DESC_MAX];
++    WCHAR path[CAP_PATH_MAX];   /* the device interface path Windows would give it */
+ };
+ 
+ enum unix_funcs
+diff --git a/dlls/avicap32/v4l.c b/dlls/avicap32/v4l.c
+index 5f78fbc..546f38b 100644
+--- a/dlls/avicap32/v4l.c
++++ b/dlls/avicap32/v4l.c
+@@ -27,6 +27,8 @@
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <limits.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
+@@ -99,36 +101,65 @@ static int is_sensor_camera(int fd)
+     return i > 0;
+ }
+ 
++/* a line of a camera node's sysfs file, without the line end */
++static int read_sysfs(const char *path, const char *file, char *buf, size_t size)
++{
++    const char *node = strrchr(path, '/');
++    char sys[128];
++    size_t len;
++    FILE *f;
++
++    if (!node) return 0;
++    snprintf(sys, sizeof(sys), "/sys/class/video4linux/%s/%s", node + 1, file);
++    if (!(f = fopen(sys, "r"))) return 0;
++    if (!fgets(buf, size, f)) *buf = 0;
++    fclose(f);
++    len = strlen(buf);
++    while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' ')) buf[--len] = 0;
++    return len > 0;
++}
++
+ /* The name Windows gives a USB camera: the string of its video interface (the
+  * bus-reported description), else the device's product string; the V4L2 card
+  * name for other devices. */
+ static void camera_name(const char *path, const char *card, char *name, size_t size)
+ {
+-    static const char *const files[] = { "device/interface", "device/../product" };
++    char buf[128];
++
++    if (read_sysfs(path, "device/interface", buf, sizeof(buf)) ||
++            read_sysfs(path, "device/../product", buf, sizeof(buf)))
++        snprintf(name, size, "%s", buf);
++    else
++        snprintf(name, size, "%s", card);
++}
++
++/* The path Windows would give the camera's device interface of CATEGORY: for
++ * a USB camera its vendor, product and interface numbers and an instance id
++ * from the port it is plugged into (as winegstreamer's Media Foundation
++ * links); a software camera's from its node number. */
++static void camera_path(const char *path, const char *category, char *link, size_t size)
++{
++    char vid[16], pid[16], mi[16], sys[128], port[PATH_MAX];
+     const char *node = strrchr(path, '/');
+-    char sys[128], buf[128];
+-    unsigned int i;
+-    size_t len;
+-    FILE *f;
++    unsigned int hash = 2166136261u, number;
++    char *c;
+ 
+-    for (i = 0; node && i < ARRAY_SIZE(files); ++i)
++    snprintf(sys, sizeof(sys), "/sys/class/video4linux/%s/device/..", node ? node + 1 : "");
++    if (read_sysfs(path, "device/../idVendor", vid, sizeof(vid)) &&
++            read_sysfs(path, "device/../idProduct", pid, sizeof(pid)) &&
++            read_sysfs(path, "device/bInterfaceNumber", mi, sizeof(mi)) && realpath(sys, port))
+     {
+-        snprintf(sys, sizeof(sys), "/sys/class/video4linux/%s/%s", node + 1, files[i]);
+-        if (!(f = fopen(sys, "r"))) continue;
+-        if (fgets(buf, sizeof(buf), f))
+-        {
+-            len = strlen(buf);
+-            while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' ')) buf[--len] = 0;
+-            if (len)
+-            {
+-                fclose(f);
+-                snprintf(name, size, "%s", buf);
+-                return;
+-            }
+-        }
+-        fclose(f);
++        for (c = port; *c; ++c) hash = (hash ^ (unsigned char)*c) * 16777619u;
++        number = strtoul(mi, NULL, 16);
++        snprintf(link, size, "\\\\?\\usb#vid_%s&pid_%s&mi_%02x#8&%08x&0&%04x#%s\\global", vid, pid, number,
++                hash, number, category);
++        for (c = link; *c; ++c) if (*c >= 'A' && *c <= 'F') *c += 'a' - 'A';
++    }
++    else
++    {
++        number = node && !strncmp(node + 1, "video", 5) ? strtoul(node + 6, NULL, 10) : 0;
++        snprintf(link, size, "\\\\?\\root#camera#%04u#%s\\global", number, category);
+     }
+-    snprintf(name, size, "%s", card);
+ }
+ 
+ static void v4l_umbstowcs(const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen)
+@@ -183,11 +214,14 @@ static NTSTATUS get_device_desc(void *args)
+         }
+         if (is_capture_device)
+         {
+-            char version[CAP_DESC_MAX], name[CAP_DESC_MAX];
++            char version[CAP_DESC_MAX], name[128], path[CAP_PATH_MAX];
+             int ret;
+ 
+             camera_name(device, (char *)caps.card, name, sizeof(name));
+             v4l_umbstowcs(name, strlen(name), params->name, ARRAY_SIZE(params->name));
++            /* KSCATEGORY_VIDEO, as DirectShow's video input devices have it */
++            camera_path(device, "{65e8773d-8f56-11d0-a3b9-00a0c9223196}", path, sizeof(path));
++            v4l_umbstowcs(path, strlen(path), params->path, ARRAY_SIZE(params->path));
+ 
+             ret = snprintf(version, ARRAY_SIZE(version), "%s v%u.%u.%u", (char *)caps.driver,
+                     (caps.version >> 16) & 0xff, (caps.version >> 8) & 0xff, caps.version & 0xff);
+diff --git a/dlls/devenum/createdevenum.c b/dlls/devenum/createdevenum.c
+index bc91b23..691216b 100644
+--- a/dlls/devenum/createdevenum.c
++++ b/dlls/devenum/createdevenum.c
+@@ -711,9 +711,11 @@ static void register_vfw_codecs(void)
+     }
+ }
+ 
++extern BOOL CDECL __wine_capGetDevicePathW(WORD index, WCHAR *path, int path_len);
++
+ static void register_avicap_devices(void)
+ {
+-    WCHAR friendlyname[32], version[32];
++    WCHAR friendlyname[32], version[32], path[256];
+     IPropertyBag *prop_bag = NULL;
+     REGFILTERPINS2 rgpins = {0};
+     REGPINTYPES rgtypes;
+@@ -753,6 +755,15 @@ static void register_avicap_devices(void)
+         V_I4(&var) = i;
+         IPropertyBag_Write(prop_bag, L"VFWIndex", &var);
+ 
++        /* and the device's interface path, as Windows has it */
++        if (__wine_capGetDevicePathW(i, path, ARRAY_SIZE(path)))
++        {
++            V_VT(&var) = VT_BSTR;
++            V_BSTR(&var) = SysAllocString(path);
++            IPropertyBag_Write(prop_bag, L"DevicePath", &var);
++            VariantClear(&var);
++        }
++
+         VariantClear(&var);
+         IPropertyBag_Release(prop_bag);
+     }
+diff --git a/dlls/devenum/tests/devenum.c b/dlls/devenum/tests/devenum.c
+index 52a96c1..2eaa148 100644
+--- a/dlls/devenum/tests/devenum.c
++++ b/dlls/devenum/tests/devenum.c
+@@ -1085,6 +1085,54 @@ static void test_midiout(void)
+     IParseDisplayName_Release(parser);
+ }
+ 
++/* a camera's moniker has its name and its KSCATEGORY_VIDEO interface path */
++static void test_video_input(void)
++{
++    static const WCHAR category[] = L"{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global";
++    ICreateDevEnum *devenum;
++    IEnumMoniker *enum_mon;
++    IPropertyBag *prop_bag;
++    IMoniker *mon;
++    VARIANT var;
++    HRESULT hr;
++    size_t len;
++    int count = 0;
++
++    hr = CoCreateInstance(&CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC, &IID_ICreateDevEnum, (void **)&devenum);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    hr = ICreateDevEnum_CreateClassEnumerator(devenum, &CLSID_VideoInputDeviceCategory, &enum_mon, 0);
++    ok(hr == S_OK || hr == S_FALSE, "Got hr %#lx.\n", hr);
++    while (hr == S_OK && IEnumMoniker_Next(enum_mon, 1, &mon, NULL) == S_OK)
++    {
++        ++count;
++        hr = IMoniker_BindToStorage(mon, NULL, NULL, &IID_IPropertyBag, (void **)&prop_bag);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++        VariantInit(&var);
++        hr = IPropertyBag_Read(prop_bag, L"FriendlyName", &var, NULL);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        trace("camera %s\n", wine_dbgstr_w(V_BSTR(&var)));
++        VariantClear(&var);
++
++        hr = IPropertyBag_Read(prop_bag, L"DevicePath", &var, NULL);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        if (hr == S_OK)
++        {
++            len = wcslen(V_BSTR(&var));
++            ok(!wcsncmp(V_BSTR(&var), L"\\\\?\\", 4), "Got path %s.\n", wine_dbgstr_w(V_BSTR(&var)));
++            ok(len > wcslen(category) && !wcsicmp(V_BSTR(&var) + len - wcslen(category), category),
++                    "Got path %s.\n", wine_dbgstr_w(V_BSTR(&var)));
++            VariantClear(&var);
++        }
++        IPropertyBag_Release(prop_bag);
++        IMoniker_Release(mon);
++        hr = S_OK;
++    }
++    if (enum_mon) IEnumMoniker_Release(enum_mon);
++    if (!count) skip("No camera.\n");
++    ICreateDevEnum_Release(devenum);
++}
++
+ static void test_vfw(void)
+ {
+     IParseDisplayName *parser;
+@@ -1160,6 +1208,7 @@ START_TEST(devenum)
+ 
+     CoInitialize(NULL);
+ 
++    test_video_input();
+     test_devenum();
+     test_moniker_isequal();
+     test_register_filter();
