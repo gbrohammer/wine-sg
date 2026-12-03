@@ -1,0 +1,379 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] setupapi: Implement CM_Open_Device_Interface_Key and CM_Delete_Device_Interface_Key.
+
+Teams' media engine (RtmCodecs.dll, loaded by its SlimCore calling
+process) imports cfgmgr32!CM_Open_Device_Interface_KeyW. Wine had no
+such export, so the import resolved to a stub and both SlimCore processes
+crashed when the call window opened; Teams then listed no camera or audio
+devices.
+
+Add CM_Open_Device_Interface_Key[_Ex]{A,W} and
+CM_Delete_Device_Interface_Key[_Ex]{A,W} to setupapi, forwarded from
+cfgmgr32 as on Windows (both export all eight). The results follow
+Windows 11 (setupapi 10.0.26100.1), checked case by case with a probe on
+the reference guest: NULL key or path -> CR_INVALID_POINTER, flags ->
+CR_INVALID_FLAG, a disposition other than OpenAlways/OpenExisting or a
+malformed path -> CR_INVALID_DATA, a missing key with OpenExisting or a
+second delete -> CR_NO_SUCH_REGISTRY_KEY, an unknown interface with
+OpenAlways or delete -> CR_NO_SUCH_DEVICE_INTERFACE; the key is NULL on
+every failure.
+
+Creating the "Device Parameters" key under an interface Wine keeps as a
+volatile key (monitors) failed with ERROR_CHILD_MUST_BE_VOLATILE; create it
+volatile there, as its parent is.
+
+The new setupapi test passes on Windows 11 and on Wine (27 checks).
+---
+diff --git a/dlls/cfgmgr32/cfgmgr32.spec b/dlls/cfgmgr32/cfgmgr32.spec
+index 4397330..0a45566 100644
+--- a/dlls/cfgmgr32/cfgmgr32.spec
++++ b/dlls/cfgmgr32/cfgmgr32.spec
+@@ -19,6 +19,10 @@
+ @ stdcall CM_Delete_Class_Key_Ex(ptr long ptr) setupapi.CM_Delete_Class_Key_Ex
+ @ stub CM_Delete_DevNode_Key
+ @ stub CM_Delete_DevNode_Key_Ex
++@ stdcall CM_Delete_Device_Interface_KeyA(str long) setupapi.CM_Delete_Device_Interface_KeyA
++@ stdcall CM_Delete_Device_Interface_KeyW(wstr long) setupapi.CM_Delete_Device_Interface_KeyW
++@ stdcall CM_Delete_Device_Interface_Key_ExA(str long ptr) setupapi.CM_Delete_Device_Interface_Key_ExA
++@ stdcall CM_Delete_Device_Interface_Key_ExW(wstr long ptr) setupapi.CM_Delete_Device_Interface_Key_ExW
+ @ stdcall CM_Delete_Range(int64 int64 ptr long)
+ @ stub CM_Detect_Resource_Conflict
+ @ stub CM_Detect_Resource_Conflict_Ex
+@@ -143,6 +147,10 @@
+ @ stdcall CM_Open_Class_Key_ExW(ptr wstr long long ptr long ptr) setupapi.CM_Open_Class_Key_ExW
+ @ stdcall CM_Open_DevNode_Key(long long long long ptr long) setupapi.CM_Open_DevNode_Key
+ @ stdcall CM_Open_DevNode_Key_Ex(long long long long ptr long ptr) setupapi.CM_Open_DevNode_Key_Ex
++@ stdcall CM_Open_Device_Interface_KeyA(str long long ptr long) setupapi.CM_Open_Device_Interface_KeyA
++@ stdcall CM_Open_Device_Interface_KeyW(wstr long long ptr long) setupapi.CM_Open_Device_Interface_KeyW
++@ stdcall CM_Open_Device_Interface_Key_ExA(str long long ptr long ptr) setupapi.CM_Open_Device_Interface_Key_ExA
++@ stdcall CM_Open_Device_Interface_Key_ExW(wstr long long ptr long ptr) setupapi.CM_Open_Device_Interface_Key_ExW
+ @ stub CM_Query_Arbitrator_Free_Data
+ @ stub CM_Query_Arbitrator_Free_Data_Ex
+ @ stub CM_Query_Arbitrator_Free_Size
+diff --git a/dlls/setupapi/devinst.c b/dlls/setupapi/devinst.c
+index 68e1644..c9858f3 100644
+--- a/dlls/setupapi/devinst.c
++++ b/dlls/setupapi/devinst.c
+@@ -3185,7 +3185,13 @@ HKEY WINAPI SetupDiCreateDeviceInterfaceRegKeyA(
+ 
+ static LONG create_iface_key(const struct device_iface *iface, REGSAM access, HKEY *key)
+ {
+-    return RegCreateKeyExW(iface->refstr_key, DeviceParameters, 0, NULL, 0, access, NULL, key, NULL);
++    LONG ret = RegCreateKeyExW(iface->refstr_key, DeviceParameters, 0, NULL, 0, access, NULL, key, NULL);
++
++    /* an interface Wine keeps for the session only (a monitor's) has a volatile key:
++     * its parameters last as long as it does */
++    if (ret == ERROR_CHILD_MUST_BE_VOLATILE)
++        ret = RegCreateKeyExW(iface->refstr_key, DeviceParameters, 0, NULL, REG_OPTION_VOLATILE, access, NULL, key, NULL);
++    return ret;
+ }
+ 
+ /***********************************************************************
+@@ -9949,6 +9955,158 @@ CONFIGRET WINAPI CM_Get_Device_Interface_Property_KeysW(const WCHAR *path, DEVPR
+     return CM_Get_Device_Interface_Property_Keys_ExW(path, keys, count, flags, NULL);
+ }
+ 
++/* a device interface path has the form \\?\<device>#{<class GUID>}[\<reference string>] */
++static BOOL is_iface_path(const WCHAR *path)
++{
++    const WCHAR *p, *guid = NULL;
++    unsigned int i;
++
++    if (wcsncmp(path, L"\\\\?\\", 4) && wcsncmp(path, L"\\\\.\\", 4)) return FALSE;
++    for (p = path + 4; *p && *p != '\\'; p++) if (*p == '#') guid = p + 1;
++    if (!guid || guid[0] != '{' || guid[37] != '}' || (guid[38] && guid[38] != '\\')) return FALSE;
++    for (i = 1; i < 37; i++)
++    {
++        if (i == 9 || i == 14 || i == 19 || i == 24) { if (guid[i] != '-') return FALSE; }
++        else if (!iswxdigit(guid[i])) return FALSE;
++    }
++    return TRUE;
++}
++
++/***********************************************************************
++ *		CM_Open_Device_Interface_Key_ExW (SETUPAPI.@)
++ *
++ * Opens the "Device Parameters" key of a device interface (creating it for
++ * RegDisposition_OpenAlways), as Windows does: a missing key, or an unknown
++ * interface when only opening, is CR_NO_SUCH_REGISTRY_KEY.
++ */
++CONFIGRET WINAPI CM_Open_Device_Interface_Key_ExW(const WCHAR *path, REGSAM access, REGDISPOSITION disposition,
++                                                  HKEY *key, ULONG flags, HMACHINE machine)
++{
++    SP_DEVICE_INTERFACE_DATA data = { sizeof(data) };
++    HDEVINFO devinfo;
++    CONFIGRET ret;
++    HKEY hkey;
++
++    TRACE("%s %#lx %lu %p %#lx %p\n", debugstr_w(path), access, disposition, key, flags, machine);
++
++    if (key) *key = NULL;
++    if (!path || !key) return CR_INVALID_POINTER;
++    if (flags) return CR_INVALID_FLAG;
++    if (disposition != RegDisposition_OpenAlways && disposition != RegDisposition_OpenExisting) return CR_INVALID_DATA;
++    if (machine) return CR_MACHINE_UNAVAILABLE;
++    if (!is_iface_path(path)) return CR_INVALID_DATA;
++    if ((devinfo = SetupDiCreateDeviceInfoList(NULL, NULL)) == INVALID_HANDLE_VALUE) return CR_OUT_OF_MEMORY;
++    if (!SetupDiOpenDeviceInterfaceW(devinfo, path, 0, &data))
++        ret = disposition == RegDisposition_OpenAlways ? CR_NO_SUCH_DEVICE_INTERFACE : CR_NO_SUCH_REGISTRY_KEY;
++    else
++    {
++        if (disposition == RegDisposition_OpenAlways)
++            hkey = SetupDiCreateDeviceInterfaceRegKeyW(devinfo, &data, 0, access, NULL, NULL);
++        else
++            hkey = SetupDiOpenDeviceInterfaceRegKey(devinfo, &data, 0, access);
++        if (hkey == INVALID_HANDLE_VALUE) ret = GetLastError() == ERROR_ACCESS_DENIED ? CR_ACCESS_DENIED : CR_NO_SUCH_REGISTRY_KEY;
++        else
++        {
++            *key = hkey;
++            ret = CR_SUCCESS;
++        }
++    }
++    SetupDiDestroyDeviceInfoList(devinfo);
++    return ret;
++}
++
++/***********************************************************************
++ *		CM_Open_Device_Interface_KeyW (SETUPAPI.@)
++ */
++CONFIGRET WINAPI CM_Open_Device_Interface_KeyW(const WCHAR *path, REGSAM access, REGDISPOSITION disposition,
++                                               HKEY *key, ULONG flags)
++{
++    return CM_Open_Device_Interface_Key_ExW(path, access, disposition, key, flags, NULL);
++}
++
++/***********************************************************************
++ *		CM_Open_Device_Interface_Key_ExA (SETUPAPI.@)
++ */
++CONFIGRET WINAPI CM_Open_Device_Interface_Key_ExA(const char *path, REGSAM access, REGDISPOSITION disposition,
++                                                  HKEY *key, ULONG flags, HMACHINE machine)
++{
++    WCHAR *pathW = NULL;
++    CONFIGRET ret;
++
++    TRACE("%s %#lx %lu %p %#lx %p\n", debugstr_a(path), access, disposition, key, flags, machine);
++
++    if (path && !(pathW = strdupAtoW(path))) return CR_OUT_OF_MEMORY;
++    ret = CM_Open_Device_Interface_Key_ExW(pathW, access, disposition, key, flags, machine);
++    free(pathW);
++    return ret;
++}
++
++/***********************************************************************
++ *		CM_Open_Device_Interface_KeyA (SETUPAPI.@)
++ */
++CONFIGRET WINAPI CM_Open_Device_Interface_KeyA(const char *path, REGSAM access, REGDISPOSITION disposition,
++                                               HKEY *key, ULONG flags)
++{
++    return CM_Open_Device_Interface_Key_ExA(path, access, disposition, key, flags, NULL);
++}
++
++/***********************************************************************
++ *		CM_Delete_Device_Interface_Key_ExW (SETUPAPI.@)
++ *
++ * Deletes the "Device Parameters" key of a device interface.
++ */
++CONFIGRET WINAPI CM_Delete_Device_Interface_Key_ExW(const WCHAR *path, ULONG flags, HMACHINE machine)
++{
++    SP_DEVICE_INTERFACE_DATA data = { sizeof(data) };
++    HDEVINFO devinfo;
++    CONFIGRET ret;
++
++    TRACE("%s %#lx %p\n", debugstr_w(path), flags, machine);
++
++    if (!path) return CR_INVALID_POINTER;
++    if (flags) return CR_INVALID_FLAG;
++    if (machine) return CR_MACHINE_UNAVAILABLE;
++    if (!is_iface_path(path)) return CR_INVALID_DATA;
++    if ((devinfo = SetupDiCreateDeviceInfoList(NULL, NULL)) == INVALID_HANDLE_VALUE) return CR_OUT_OF_MEMORY;
++    if (!SetupDiOpenDeviceInterfaceW(devinfo, path, 0, &data)) ret = CR_NO_SUCH_DEVICE_INTERFACE;
++    else if (SetupDiDeleteDeviceInterfaceRegKey(devinfo, &data, 0)) ret = CR_SUCCESS;
++    else ret = GetLastError() == ERROR_ACCESS_DENIED ? CR_ACCESS_DENIED : CR_NO_SUCH_REGISTRY_KEY;
++    SetupDiDestroyDeviceInfoList(devinfo);
++    return ret;
++}
++
++/***********************************************************************
++ *		CM_Delete_Device_Interface_KeyW (SETUPAPI.@)
++ */
++CONFIGRET WINAPI CM_Delete_Device_Interface_KeyW(const WCHAR *path, ULONG flags)
++{
++    return CM_Delete_Device_Interface_Key_ExW(path, flags, NULL);
++}
++
++/***********************************************************************
++ *		CM_Delete_Device_Interface_Key_ExA (SETUPAPI.@)
++ */
++CONFIGRET WINAPI CM_Delete_Device_Interface_Key_ExA(const char *path, ULONG flags, HMACHINE machine)
++{
++    WCHAR *pathW = NULL;
++    CONFIGRET ret;
++
++    TRACE("%s %#lx %p\n", debugstr_a(path), flags, machine);
++
++    if (path && !(pathW = strdupAtoW(path))) return CR_OUT_OF_MEMORY;
++    ret = CM_Delete_Device_Interface_Key_ExW(pathW, flags, machine);
++    free(pathW);
++    return ret;
++}
++
++/***********************************************************************
++ *		CM_Delete_Device_Interface_KeyA (SETUPAPI.@)
++ */
++CONFIGRET WINAPI CM_Delete_Device_Interface_KeyA(const char *path, ULONG flags)
++{
++    return CM_Delete_Device_Interface_Key_ExA(path, flags, NULL);
++}
++
+ /***********************************************************************
+  *		CM_Register_Device_Interface_ExW (SETUPAPI.@)
+  */
+diff --git a/dlls/setupapi/setupapi.spec b/dlls/setupapi/setupapi.spec
+index 1f4f071..04e2e26 100644
+--- a/dlls/setupapi/setupapi.spec
++++ b/dlls/setupapi/setupapi.spec
+@@ -105,6 +105,14 @@
+ @ stdcall CM_Get_Device_Interface_Property_ExW(wstr ptr ptr ptr ptr long ptr)
+ @ stdcall CM_Get_Device_Interface_Property_KeysW(wstr ptr ptr long)
+ @ stdcall CM_Get_Device_Interface_Property_Keys_ExW(wstr ptr ptr long ptr)
++@ stdcall CM_Open_Device_Interface_KeyA(str long long ptr long)
++@ stdcall CM_Open_Device_Interface_KeyW(wstr long long ptr long)
++@ stdcall CM_Open_Device_Interface_Key_ExA(str long long ptr long ptr)
++@ stdcall CM_Open_Device_Interface_Key_ExW(wstr long long ptr long ptr)
++@ stdcall CM_Delete_Device_Interface_KeyA(str long)
++@ stdcall CM_Delete_Device_Interface_KeyW(wstr long)
++@ stdcall CM_Delete_Device_Interface_Key_ExA(str long ptr)
++@ stdcall CM_Delete_Device_Interface_Key_ExW(wstr long ptr)
+ @ stdcall CM_Set_Device_Interface_PropertyW(wstr ptr long ptr long long)
+ @ stdcall CM_Set_Device_Interface_Property_ExW(wstr ptr long ptr long long ptr)
+ @ stdcall CM_Get_First_Log_Conf(ptr long long)
+diff --git a/dlls/setupapi/tests/devinst.c b/dlls/setupapi/tests/devinst.c
+index 6b2f420..78099c6 100644
+--- a/dlls/setupapi/tests/devinst.c
++++ b/dlls/setupapi/tests/devinst.c
+@@ -2662,6 +2662,94 @@ static void test_device_interface_key(void)
+     SetupDiDestroyDeviceInfoList(set);
+ }
+ 
++static void test_cm_device_interface_key(void)
++{
++    const char keypath[] = "System\\CurrentControlSet\\Control\\DeviceClasses\\"
++        "{6a55b5a4-3f65-11db-b704-0011955c2bdb}\\"
++        "##?#ROOT#LEGACY_BOGUS#0001#{6a55b5a4-3f65-11db-b704-0011955c2bdb}";
++    char detail_buffer[sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A) + MAX_PATH], path[MAX_PATH];
++    SP_DEVICE_INTERFACE_DETAIL_DATA_A *detail = (void *)detail_buffer;
++    SP_DEVICE_INTERFACE_DATA iface = { sizeof(iface) };
++    SP_DEVINFO_DATA devinfo = { sizeof(devinfo) };
++    WCHAR pathW[MAX_PATH];
++    HKEY parent, key;
++    CONFIGRET cr;
++    HDEVINFO set;
++    LONG ret;
++
++    set = SetupDiGetClassDevsA(NULL, NULL, 0, DIGCF_ALLCLASSES);
++    ok(set != INVALID_HANDLE_VALUE, "SetupDiGetClassDevs failed: %#lx\n", GetLastError());
++    ret = SetupDiCreateDeviceInfoA(set, "ROOT\\LEGACY_BOGUS\\0001", &guid, NULL, NULL, 0, &devinfo);
++    ok(ret, "SetupDiCreateDeviceInfo failed: %#lx\n", GetLastError());
++    ret = SetupDiCreateDeviceInterfaceA(set, &devinfo, &guid, NULL, 0, &iface);
++    ok(ret, "SetupDiCreateDeviceInterface failed: %#lx\n", GetLastError());
++    detail->cbSize = sizeof(*detail);
++    ret = SetupDiGetDeviceInterfaceDetailA(set, &iface, detail, sizeof(detail_buffer), NULL, NULL);
++    ok(ret, "SetupDiGetDeviceInterfaceDetail failed: %#lx\n", GetLastError());
++    strcpy(path, detail->DevicePath);
++    MultiByteToWideChar(CP_ACP, 0, path, -1, pathW, ARRAY_SIZE(pathW));
++    ret = RegOpenKeyA(HKEY_LOCAL_MACHINE, keypath, &parent);
++    ok(!ret, "failed to open device parent key: %lu\n", ret);
++
++    key = (HKEY)0xdeadbeef;
++    cr = CM_Open_Device_Interface_KeyA(path, KEY_ALL_ACCESS, RegDisposition_OpenExisting, &key, 0);
++    ok(cr == CR_NO_SUCH_REGISTRY_KEY, "got %#lx\n", cr);
++    ok(!key, "got key %p\n", key);
++    key = (HKEY)0xdeadbeef;
++    cr = CM_Open_Device_Interface_KeyW(pathW, KEY_ALL_ACCESS, RegDisposition_OpenAlways, &key, 1);
++    ok(cr == CR_INVALID_FLAG, "got %#lx\n", cr);
++    ok(!key, "got key %p\n", key);
++    cr = CM_Open_Device_Interface_KeyW(pathW, KEY_ALL_ACCESS, 2, &key, 0);
++    ok(cr == CR_INVALID_DATA, "got %#lx\n", cr);
++    cr = CM_Open_Device_Interface_KeyW(pathW, KEY_ALL_ACCESS, RegDisposition_OpenAlways, NULL, 0);
++    ok(cr == CR_INVALID_POINTER, "got %#lx\n", cr);
++    cr = CM_Open_Device_Interface_KeyW(NULL, KEY_ALL_ACCESS, RegDisposition_OpenAlways, &key, 0);
++    ok(cr == CR_INVALID_POINTER, "got %#lx\n", cr);
++    cr = CM_Open_Device_Interface_KeyW(L"garbage", KEY_ALL_ACCESS, RegDisposition_OpenAlways, &key, 0);
++    ok(cr == CR_INVALID_DATA, "got %#lx\n", cr);
++    ret = RegOpenKeyA(parent, "#\\Device Parameters", &key);
++    ok(ret == ERROR_FILE_NOT_FOUND, "key shouldn't exist\n");
++
++    cr = CM_Open_Device_Interface_KeyW(pathW, KEY_ALL_ACCESS, RegDisposition_OpenAlways, &key, 0);
++    ok(cr == CR_SUCCESS, "got %#lx\n", cr);
++    ret = RegSetValueA(key, NULL, REG_SZ, "test", 5);
++    ok(!ret, "RegSetValue failed: %lu\n", ret);
++    RegCloseKey(key);
++    cr = CM_Open_Device_Interface_KeyA(path, KEY_READ, RegDisposition_OpenExisting, &key, 0);
++    ok(cr == CR_SUCCESS, "got %#lx\n", cr);
++    RegCloseKey(key);
++    ret = RegOpenKeyA(parent, "#\\Device Parameters", &key);
++    ok(!ret, "key should exist: %lu\n", ret);
++    RegCloseKey(key);
++
++    cr = CM_Delete_Device_Interface_KeyW(pathW, 1);
++    ok(cr == CR_INVALID_FLAG, "got %#lx\n", cr);
++    cr = CM_Delete_Device_Interface_KeyW(NULL, 0);
++    ok(cr == CR_INVALID_POINTER, "got %#lx\n", cr);
++    cr = CM_Delete_Device_Interface_KeyA(path, 0);
++    ok(cr == CR_SUCCESS, "got %#lx\n", cr);
++    ret = RegOpenKeyA(parent, "#\\Device Parameters", &key);
++    ok(ret == ERROR_FILE_NOT_FOUND, "key shouldn't exist\n");
++    cr = CM_Delete_Device_Interface_KeyW(pathW, 0);
++    ok(cr == CR_NO_SUCH_REGISTRY_KEY, "got %#lx\n", cr);
++    cr = CM_Open_Device_Interface_KeyW(pathW, KEY_READ, RegDisposition_OpenExisting, &key, 0);
++    ok(cr == CR_NO_SUCH_REGISTRY_KEY, "got %#lx\n", cr);
++
++    RegCloseKey(parent);
++    SetupDiRemoveDeviceInterface(set, &iface);
++
++    /* an interface that is gone: only opening reports the key, not the interface */
++    cr = CM_Open_Device_Interface_KeyW(pathW, KEY_READ, RegDisposition_OpenExisting, &key, 0);
++    ok(cr == CR_NO_SUCH_REGISTRY_KEY, "got %#lx\n", cr);
++    cr = CM_Open_Device_Interface_KeyW(pathW, KEY_READ, RegDisposition_OpenAlways, &key, 0);
++    ok(cr == CR_NO_SUCH_DEVICE_INTERFACE, "got %#lx\n", cr);
++    cr = CM_Delete_Device_Interface_KeyW(pathW, 0);
++    ok(cr == CR_NO_SUCH_DEVICE_INTERFACE, "got %#lx\n", cr);
++
++    SetupDiRemoveDevice(set, &devinfo);
++    SetupDiDestroyDeviceInfoList(set);
++}
++
+ static void test_open_device_interface_key(void)
+ {
+     SP_DEVICE_INTERFACE_DATA iface;
+@@ -4690,6 +4778,7 @@ START_TEST(devinst)
+     test_get_inf_class();
+     test_devnode();
+     test_device_interface_key();
++    test_cm_device_interface_key();
+     test_open_device_interface_key();
+     test_device_install_params();
+     test_driver_list();
+diff --git a/include/cfgmgr32.h b/include/cfgmgr32.h
+index 6a633e3..393e5cb 100644
+--- a/include/cfgmgr32.h
++++ b/include/cfgmgr32.h
+@@ -495,6 +495,18 @@ CMAPI CONFIGRET WINAPI CM_Locate_DevNodeW(PDEVINST,DEVINSTID_W,ULONG);
+ CMAPI DWORD     WINAPI CM_MapCrToWin32Err(CONFIGRET,DWORD);
+ CMAPI CONFIGRET WINAPI CM_Open_DevNode_Key(DEVINST dnDevInst, REGSAM access, ULONG ulHardwareProfile,
+                                            REGDISPOSITION disposition, PHKEY phkDevice, ULONG ulFlags);
++CMAPI CONFIGRET WINAPI CM_Open_Device_Interface_KeyA(LPCSTR,REGSAM,REGDISPOSITION,PHKEY,ULONG);
++CMAPI CONFIGRET WINAPI CM_Open_Device_Interface_KeyW(LPCWSTR,REGSAM,REGDISPOSITION,PHKEY,ULONG);
++#define     CM_Open_Device_Interface_Key WINELIB_NAME_AW(CM_Open_Device_Interface_Key)
++CMAPI CONFIGRET WINAPI CM_Open_Device_Interface_Key_ExA(LPCSTR,REGSAM,REGDISPOSITION,PHKEY,ULONG,HMACHINE);
++CMAPI CONFIGRET WINAPI CM_Open_Device_Interface_Key_ExW(LPCWSTR,REGSAM,REGDISPOSITION,PHKEY,ULONG,HMACHINE);
++#define     CM_Open_Device_Interface_Key_Ex WINELIB_NAME_AW(CM_Open_Device_Interface_Key_Ex)
++CMAPI CONFIGRET WINAPI CM_Delete_Device_Interface_KeyA(LPCSTR,ULONG);
++CMAPI CONFIGRET WINAPI CM_Delete_Device_Interface_KeyW(LPCWSTR,ULONG);
++#define     CM_Delete_Device_Interface_Key WINELIB_NAME_AW(CM_Delete_Device_Interface_Key)
++CMAPI CONFIGRET WINAPI CM_Delete_Device_Interface_Key_ExA(LPCSTR,ULONG,HMACHINE);
++CMAPI CONFIGRET WINAPI CM_Delete_Device_Interface_Key_ExW(LPCWSTR,ULONG,HMACHINE);
++#define     CM_Delete_Device_Interface_Key_Ex WINELIB_NAME_AW(CM_Delete_Device_Interface_Key_Ex)
+ CMAPI CONFIGRET WINAPI CM_Register_Notification(PCM_NOTIFY_FILTER,PVOID,PCM_NOTIFY_CALLBACK,PHCMNOTIFICATION);
+ CMAPI CONFIGRET WINAPI CM_Unregister_Notification(HCMNOTIFICATION);
+ CMAPI CONFIGRET WINAPI CM_Request_Device_EjectA(DEVINST dev, PPNP_VETO_TYPE type, LPSTR name, ULONG length, ULONG flags);
