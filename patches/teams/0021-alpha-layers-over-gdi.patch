@@ -1,0 +1,1174 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Blend DirectComposition layers with alpha over the window's painting.
+
+A visual with alpha (Chromium's Intermediate D3D Window in Teams' call
+window) was composed over black: what the top-level painted under it did
+not show, and a top-level used as a composition target was drawn opaque
+beside its visual. On Windows 11 the compositor blends the visual over the
+window's redirection surface, and a window without one
+(WS_EX_NOREDIRECTIONBITMAP) shows nothing it paints: what is under it shows,
+also beside the visual.
+
+- The layers of a top-level are named on its X window (_WINE_ALPHA_LAYERS:
+  drawables, rectangles, the visible parts of those with alpha), so the
+  process that flushes its window surface composes with X calls only.
+- That flush keeps its image in a pixmap (_WINE_GDI_LAYER) while layers with
+  alpha show, puts it into the window only where none is, and composes the
+  layers over the image; the layers' process composes over the same image.
+  When layers first appear, the top-level is painted again for it.
+- A top-level target is an alpha layer too; dcomp makes only a window
+  without a redirection surface a sheet of glass.
+- A top-level without a redirection surface gets an X window with alpha and
+  puts transparency where it paints (also over a virtual desktop's
+  backdrop); layers are composed over transparency there.
+
+New dcomp tests check the screen against Windows 11's values (113 tests,
+0 failures on Windows 11 and on Wine in a virtual desktop; the screen
+checks skip where the screen cannot be read back, as under rootless
+XWayland).
+---
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index c420f4a..dab3bc4 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -833,11 +833,14 @@ static void commit_visual(HWND window, struct composition_visual *visual, const
+         IDXGISwapChain1 *chain;
+         DXGI_SWAP_CHAIN_DESC1 desc;
+ 
+-        /* A swap chain with alpha makes its window a sheet of glass (as
+-         * DwmExtendFrameIntoClientArea's negative margins do, 0435): the
+-         * pixels' own alpha is shown. Chrome's menus are such windows, with
+-         * a shadow in a transparent margin -- drawn black without it. */
+-        if (SUCCEEDED(IUnknown_QueryInterface(content, &IID_IDXGISwapChain1, (void **)&chain)))
++        /* A swap chain with alpha makes a window without a redirection
++         * surface a sheet of glass (as DwmExtendFrameIntoClientArea's
++         * negative margins do, 0435): the pixels' own alpha is shown. Chrome's
++         * menus are such windows, with a shadow in a transparent margin --
++         * drawn black without it. A window with one is opaque on Windows:
++         * the visual is blended over what it painted (winex11 composes it). */
++        if ((GetWindowLongW(window, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) &&
++            SUCCEEDED(IUnknown_QueryInterface(content, &IID_IDXGISwapChain1, (void **)&chain)))
+         {
+             if (SUCCEEDED(IDXGISwapChain1_GetDesc1(chain, &desc)) &&
+                 (desc.AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED || desc.AlphaMode == DXGI_ALPHA_MODE_STRAIGHT) &&
+diff --git a/dlls/dcomp/tests/Makefile.in b/dlls/dcomp/tests/Makefile.in
+index e2b509c..d97e6bd 100644
+--- a/dlls/dcomp/tests/Makefile.in
++++ b/dlls/dcomp/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL   = dcomp.dll
+-IMPORTS   = dcomp d3d11 dxguid uuid
++IMPORTS   = dcomp d3d11 dxgi dxguid uuid user32 gdi32
+ 
+ SOURCES = \
+ 	dcomp.c
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index f9cd3a0..fd60eca 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -18,7 +18,8 @@
+ 
+ #define COBJMACROS
+ #include "initguid.h"
+-#include "d3d11.h"
++#include "d3d11_1.h"
++#include "dxgi1_2.h"
+ #include "dcomp.h"
+ #include "wine/test.h"
+ 
+@@ -119,7 +120,368 @@ static void test_device_interfaces(void)
+     if (d3d_device) ID3D11Device_Release(d3d_device);
+ }
+ 
++/* What the screen shows: a visual is composed by the desktop's compositor, so
++ * only a read from the screen sees it. */
++
++static LRESULT CALLBACK paint_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
++{
++    if (msg == WM_ERASEBKGND) return 1;
++    if (msg == WM_PAINT)
++    {
++        PAINTSTRUCT ps;
++        HDC dc = BeginPaint(hwnd, &ps);
++        HANDLE color = GetPropA(hwnd, "paint");
++
++        if (color)
++        {
++            HBRUSH brush = CreateSolidBrush((COLORREF)((ULONG_PTR)color & 0xffffff));
++            FillRect(dc, &ps.rcPaint, brush);
++            DeleteObject(brush);
++        }
++        EndPaint(hwnd, &ps);
++        return 0;
++    }
++    return DefWindowProcA(hwnd, msg, wparam, lparam);
++}
++
++static void set_paint(HWND hwnd, COLORREF color)
++{
++    SetPropA(hwnd, "paint", (HANDLE)(ULONG_PTR)(color | 0x1000000));
++}
++
++static void pump(DWORD ms)
++{
++    DWORD end = GetTickCount() + ms;
++    MSG msg;
++
++    while ((LONG)(end - GetTickCount()) > 0)
++    {
++        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
++        Sleep(10);
++    }
++}
++
++static COLORREF screen_pixel(HWND hwnd, int x, int y)
++{
++    POINT pt = { x, y };
++    COLORREF color;
++    HDC screen;
++
++    ClientToScreen(hwnd, &pt);
++    screen = GetDC(NULL);
++    color = GetPixel(screen, pt.x, pt.y);
++    ReleaseDC(NULL, screen);
++    return color;
++}
++
++/* a blend's rounding differs by one */
++static BOOL color_match(COLORREF c1, COLORREF c2)
++{
++    unsigned int i;
++
++    for (i = 0; i < 24; i += 8)
++        if (abs((int)((c1 >> i) & 0xff) - (int)((c2 >> i) & 0xff)) > 2) return FALSE;
++    return TRUE;
++}
++
++#define check_pixel(a, b, c, d) check_pixel_(__LINE__, a, b, c, d)
++static void check_pixel_(unsigned int line, HWND hwnd, int x, int y, COLORREF expect)
++{
++    COLORREF color = screen_pixel(hwnd, x, y);
++    ok_(__FILE__, line)(color_match(color, expect), "(%d,%d): got %06lx, expected %06lx.\n", x, y, color, expect);
++}
++
++static HWND create_popup(DWORD ex_style, const char *title, COLORREF paint)
++{
++    HWND hwnd = CreateWindowExA(ex_style | WS_EX_TOOLWINDOW, "dcomp_test", title, WS_POPUP | WS_CLIPCHILDREN,
++                                100, 100, 400, 200, NULL, NULL, NULL, NULL);
++    set_paint(hwnd, paint);
++    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++    SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
++    return hwnd;
++}
++
++/* Can the screen be read back here? Not from a rootless X server under
++ * Wayland, which keeps no picture of the screen: run in a virtual desktop. */
++static BOOL screen_readable(void)
++{
++    HWND hwnd = create_popup(0, "readback", RGB(0x12, 0x34, 0x56));
++    BOOL ret;
++
++    pump(150);
++    ret = color_match(screen_pixel(hwnd, 200, 100), RGB(0x12, 0x34, 0x56));
++    DestroyWindow(hwnd);
++    return ret;
++}
++
++struct d3d
++{
++    ID3D11Device *device;
++    ID3D11DeviceContext *context;
++    IDXGIDevice *dxgi;
++    IDXGIFactory2 *factory;
++};
++
++static BOOL init_d3d(struct d3d *d3d)
++{
++    IDXGIAdapter *adapter;
++    HRESULT hr;
++
++    memset(d3d, 0, sizeof(*d3d));
++    hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
++                           D3D11_SDK_VERSION, &d3d->device, NULL, &d3d->context);
++    if (FAILED(hr)) return FALSE;
++    ID3D11Device_QueryInterface(d3d->device, &IID_IDXGIDevice, (void **)&d3d->dxgi);
++    IDXGIDevice_GetAdapter(d3d->dxgi, &adapter);
++    IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&d3d->factory);
++    IDXGIAdapter_Release(adapter);
++    return TRUE;
++}
++
++static void release_d3d(struct d3d *d3d)
++{
++    IDXGIFactory2_Release(d3d->factory);
++    IDXGIDevice_Release(d3d->dxgi);
++    ID3D11DeviceContext_Release(d3d->context);
++    ID3D11Device_Release(d3d->device);
++}
++
++static void fill(struct d3d *d3d, IDXGISwapChain1 *chain, const D3D11_RECT *rect, const float *color)
++{
++    ID3D11DeviceContext1 *context1;
++    ID3D11RenderTargetView *view;
++    ID3D11Texture2D *buffer;
++
++    IDXGISwapChain1_GetBuffer(chain, 0, &IID_ID3D11Texture2D, (void **)&buffer);
++    ID3D11Device_CreateRenderTargetView(d3d->device, (ID3D11Resource *)buffer, NULL, &view);
++    ID3D11DeviceContext_QueryInterface(d3d->context, &IID_ID3D11DeviceContext1, (void **)&context1);
++    ID3D11DeviceContext1_ClearView(context1, (ID3D11View *)view, color, rect, rect ? 1 : 0);
++    ID3D11DeviceContext1_Release(context1);
++    ID3D11RenderTargetView_Release(view);
++    ID3D11Texture2D_Release(buffer);
++}
++
++static void init_desc(DXGI_SWAP_CHAIN_DESC1 *desc, UINT width, UINT height, DXGI_ALPHA_MODE alpha)
++{
++    memset(desc, 0, sizeof(*desc));
++    desc->Width = width;
++    desc->Height = height;
++    desc->Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc->SampleDesc.Count = 1;
++    desc->BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++    desc->BufferCount = 2;
++    desc->SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
++    desc->Scaling = alpha == DXGI_ALPHA_MODE_UNSPECIFIED ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
++    desc->AlphaMode = alpha;
++}
++
++/* a composition swap chain (premultiplied) as the root visual of WINDOW's target at (X, Y) */
++static IDXGISwapChain1 *show_visual(struct d3d *d3d, HWND window, UINT width, UINT height, float x, float y,
++                                    IDCompositionDesktopDevice **dcomp, IDCompositionTarget **target,
++                                    IDCompositionVisual2 **visual)
++{
++    DXGI_SWAP_CHAIN_DESC1 desc;
++    IDXGISwapChain1 *chain;
++    HRESULT hr;
++
++    hr = DCompositionCreateDevice3((IUnknown *)d3d->dxgi, &IID_IDCompositionDesktopDevice, (void **)dcomp);
++    ok(hr == S_OK, "DCompositionCreateDevice3: got %#lx.\n", hr);
++    if (FAILED(hr)) return NULL;
++    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(*dcomp, window, TRUE, target);
++    ok(hr == S_OK, "CreateTargetForHwnd: got %#lx.\n", hr);
++    IDCompositionDesktopDevice_CreateVisual(*dcomp, visual);
++    init_desc(&desc, width, height, DXGI_ALPHA_MODE_PREMULTIPLIED);
++    hr = IDXGIFactory2_CreateSwapChainForComposition(d3d->factory, (IUnknown *)d3d->device, &desc, NULL, &chain);
++    if (FAILED(hr))
++    {
++        win_skip("No composition swap chains (%#lx).\n", hr);
++        IDCompositionVisual2_Release(*visual);
++        IDCompositionTarget_Release(*target);
++        IDCompositionDesktopDevice_Release(*dcomp);
++        return NULL;
++    }
++    IDCompositionVisual2_SetContent(*visual, (IUnknown *)chain);
++    IDCompositionVisual2_SetOffsetX(*visual, x);
++    IDCompositionVisual2_SetOffsetY(*visual, y);
++    IDCompositionTarget_SetRoot(*target, (IDCompositionVisual *)*visual);
++    return chain;
++}
++
++static void release_visual(IDXGISwapChain1 *chain, IDCompositionDesktopDevice *dcomp, IDCompositionTarget *target,
++                           IDCompositionVisual2 *visual)
++{
++    IDCompositionTarget_Release(target);
++    IDCompositionVisual2_Release(visual);
++    IDXGISwapChain1_Release(chain);
++    IDCompositionDesktopDevice_Release(dcomp);
++}
++
++static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, half_green[4] = { 0, 0.5f, 0, 0.5f },
++                   transparent[4] = { 0 };
++
++/* Teams' call window: a lower child presents its video with a flip-model swap
++ * chain; an upper full-size child, Chromium's "Intermediate D3D Window" (no
++ * redirection surface), shows a premultiplied visual, transparent where the
++ * video shows. The compositor blends the visual over the video and over what
++ * the top-level paints, also where the video does not reach (PARTIAL), and
++ * again when either presents or the top-level paints. */
++static void test_visual_over_siblings(struct d3d *d3d, BOOL partial)
++{
++    static const D3D11_RECT left = { 0, 0, 133, 200 }, middle = { 133, 0, 266, 200 }, right = { 266, 0, 400, 200 };
++    IDCompositionDesktopDevice *dcomp;
++    IDCompositionTarget *target;
++    IDCompositionVisual2 *visual;
++    IDXGISwapChain1 *video, *chain;
++    DXGI_SWAP_CHAIN_DESC1 desc;
++    COLORREF half, clear;
++    HWND top, lower, upper;
++    HRESULT hr;
++
++    winetest_push_context(partial ? "partial video" : "full video");
++    top = create_popup(0, "top", RGB(0, 0, 255));
++    lower = CreateWindowExA(0, "dcomp_test", "video", WS_CHILD | WS_VISIBLE, 0, 0, partial ? 180 : 400, 200,
++                            top, NULL, NULL, NULL);
++    upper = CreateWindowExA(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY, "dcomp_test",
++                            "Intermediate D3D Window", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
++                            0, 0, 400, 200, top, NULL, NULL, NULL);
++    SetWindowPos(upper, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
++    pump(150);
++
++    init_desc(&desc, partial ? 180 : 400, 200, DXGI_ALPHA_MODE_UNSPECIFIED);
++    hr = IDXGIFactory2_CreateSwapChainForHwnd(d3d->factory, (IUnknown *)d3d->device, lower, &desc, NULL, NULL, &video);
++    ok(hr == S_OK, "CreateSwapChainForHwnd: got %#lx.\n", hr);
++    if (FAILED(hr)) goto done;
++    fill(d3d, video, NULL, red);
++    IDXGISwapChain1_Present(video, 0, 0);
++    pump(150);
++    check_pixel(top, 60, 100, RGB(255, 0, 0));
++    check_pixel(top, 340, 100, partial ? RGB(0, 0, 255) : RGB(255, 0, 0));
++
++    if (!(chain = show_visual(d3d, upper, 400, 200, 0.0f, 0.0f, &dcomp, &target, &visual)))
++    {
++        IDXGISwapChain1_Release(video);
++        goto done;
++    }
++    fill(d3d, chain, &left, green);
++    fill(d3d, chain, &middle, half_green);
++    fill(d3d, chain, &right, transparent);
++    IDXGISwapChain1_Present(chain, 0, 0);
++    IDCompositionDesktopDevice_Commit(dcomp);
++    pump(250);
++
++    /* half green over red (full) or over the top-level's blue (partial: 133-266 is beside the video) */
++    half = partial ? RGB(0, 0x80, 0x7f) : RGB(0x7f, 0x80, 0);
++    clear = partial ? RGB(0, 0, 255) : RGB(255, 0, 0);
++    check_pixel(top, 60, 100, RGB(0, 255, 0));
++    check_pixel(top, 200, 100, half);
++    check_pixel(top, 340, 100, clear);
++
++    winetest_push_context("video presents again");
++    fill(d3d, video, NULL, red);
++    IDXGISwapChain1_Present(video, 0, 0);
++    pump(150);
++    check_pixel(top, 60, 100, RGB(0, 255, 0));
++    check_pixel(top, 200, 100, half);
++    check_pixel(top, 340, 100, clear);
++    winetest_pop_context();
++
++    winetest_push_context("visual presents again");
++    fill(d3d, chain, &left, green);
++    fill(d3d, chain, &middle, half_green);
++    fill(d3d, chain, &right, transparent);
++    IDXGISwapChain1_Present(chain, 0, 0);
++    pump(150);
++    check_pixel(top, 60, 100, RGB(0, 255, 0));
++    check_pixel(top, 200, 100, half);
++    check_pixel(top, 340, 100, clear);
++    winetest_pop_context();
++
++    /* what the top-level paints under the visual (not where the video is) */
++    winetest_push_context("top-level paints yellow");
++    set_paint(top, RGB(255, 255, 0));
++    RedrawWindow(top, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
++    pump(250);
++    check_pixel(top, 60, 100, RGB(0, 255, 0));
++    check_pixel(top, 200, 100, partial ? RGB(0x7f, 0xff, 0) : half);
++    check_pixel(top, 340, 100, partial ? RGB(255, 255, 0) : clear);
++    winetest_pop_context();
++
++    release_visual(chain, dcomp, target, visual);
++    IDXGISwapChain1_Release(video);
++done:
++    DestroyWindow(top);
++    pump(100);
++    winetest_pop_context();
++}
++
++/* A top-level as the target: with a redirection surface the visual is blended
++ * over what the window paints; without one (WS_EX_NOREDIRECTIONBITMAP) nothing
++ * it paints is shown, and what is under the window shows beside the visual. */
++static void test_toplevel_target(struct d3d *d3d, BOOL redirected)
++{
++    IDCompositionDesktopDevice *dcomp;
++    IDCompositionTarget *target;
++    IDCompositionVisual2 *visual;
++    IDXGISwapChain1 *chain;
++    HWND under, hwnd;
++
++    winetest_push_context(redirected ? "redirected" : "no redirection surface");
++    under = create_popup(0, "under", RGB(255, 0, 0));
++    pump(150);
++    check_pixel(under, 200, 100, RGB(255, 0, 0));
++
++    hwnd = create_popup(redirected ? 0 : WS_EX_NOREDIRECTIONBITMAP, "target", RGB(0, 0, 255));
++    pump(250);
++    check_pixel(hwnd, 300, 150, redirected ? RGB(0, 0, 255) : RGB(255, 0, 0));
++
++    if ((chain = show_visual(d3d, hwnd, 100, 100, 50.0f, 50.0f, &dcomp, &target, &visual)))
++    {
++        fill(d3d, chain, NULL, green);
++        IDXGISwapChain1_Present(chain, 0, 0);
++        IDCompositionDesktopDevice_Commit(dcomp);
++        pump(150);
++        check_pixel(hwnd, 100, 100, RGB(0, 255, 0));
++        check_pixel(hwnd, 300, 150, redirected ? RGB(0, 0, 255) : RGB(255, 0, 0));
++        release_visual(chain, dcomp, target, visual);
++    }
++
++    DestroyWindow(hwnd);
++    DestroyWindow(under);
++    pump(100);
++    winetest_pop_context();
++}
++
++static void test_composition(void)
++{
++    WNDCLASSA wc = { 0 };
++    struct d3d d3d;
++
++    wc.lpfnWndProc = paint_proc;
++    wc.lpszClassName = "dcomp_test";
++    RegisterClassA(&wc);
++
++    if (!screen_readable())
++    {
++        skip("The screen cannot be read back here (run in a virtual desktop).\n");
++        goto done;
++    }
++    if (!init_d3d(&d3d))
++    {
++        skip("No D3D11 device.\n");
++        goto done;
++    }
++    test_visual_over_siblings(&d3d, FALSE);
++    test_visual_over_siblings(&d3d, TRUE);
++    test_toplevel_target(&d3d, TRUE);
++    test_toplevel_target(&d3d, FALSE);
++    release_d3d(&d3d);
++done:
++    UnregisterClassA("dcomp_test", NULL);
++}
++
+ START_TEST(dcomp)
+ {
++    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+     test_device_interfaces();
++    test_composition();
+ }
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index 1e6515b..24c8810 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1619,6 +1619,9 @@ struct x11drv_window_surface
+     struct x11drv_image  *image;
+     BOOL                  byteswap;
+     BOOL                  keep_alpha; /* sheet of glass: the pixels' own alpha is shown */
++    BOOL                  noredir;    /* WS_EX_NOREDIRECTIONBITMAP: what is painted is not shown */
++    Pixmap                gdi;        /* its image, under its window's layers with alpha (put_under_layers) */
++    GC                    gdi_gc;
+ };
+ 
+ static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
+@@ -1967,7 +1970,8 @@ static BOOL put_over_backdrop( struct x11drv_window_surface *surface, XImage *xi
+         int wy = rect->top + dirty->top + y;
+         for (x = 0; x < width; x++)
+         {
+-            DWORD p = src[x], a = p >> 24, b = 0;
++            /* what a window without a redirection surface paints is not shown */
++            DWORD p = surface->noredir ? 0 : src[x], a = p >> 24, b = 0;
+             int wx = rect->left + dirty->left + x;
+             if (wx >= 0 && wy >= 0 && wx < bd->width && wy < bd->height) b = bd->bits[wy * bd->width + wx];
+             if (a == 0xff) buf[y * width + x] = p;
+@@ -2121,6 +2125,334 @@ static void dwm_extended_frame( struct x11drv_window_surface *surface, const BIT
+ #endif
+ }
+ 
++/* Stained Glass OS: the layers of a top-level's X window, for the process
++ * that flushes its window surface (struct layer_desc). Longs: the count, then
++ * for each layer its drawable, rectangle, alpha flag and clip rectangles. */
++static int layers_error( Display *display, XErrorEvent *event, void *arg )
++{
++    return 1;
++}
++
++static long *layers_to_longs( const struct layer_desc *desc, unsigned int *count )
++{
++    unsigned int i, j, n = 1;
++    long *data;
++
++    for (i = 0; i < desc->count; i++) n += 7 + 4 * desc->clip_count[i];
++    if (!(data = malloc( n * sizeof(long) ))) return NULL;
++    data[0] = desc->count;
++    for (i = 0, n = 1; i < desc->count; i++)
++    {
++        const struct xrender_layer *layer = &desc->layer[i];
++        data[n++] = layer->drawable;
++        data[n++] = layer->rect.left;
++        data[n++] = layer->rect.top;
++        data[n++] = layer->rect.right;
++        data[n++] = layer->rect.bottom;
++        data[n++] = layer->alpha;
++        data[n++] = desc->clip_count[i];
++        for (j = 0; j < desc->clip_count[i]; j++)
++        {
++            const RECT *r = &desc->clip[desc->clip_start[i] + j];
++            data[n++] = r->left;
++            data[n++] = r->top;
++            data[n++] = r->right;
++            data[n++] = r->bottom;
++        }
++    }
++    *count = n;
++    return data;
++}
++
++static BOOL longs_to_layers( const long *data, unsigned long n, struct layer_desc *desc )
++{
++    unsigned long i, j, pos = 1;
++    BOOL any_alpha = FALSE;
++
++    desc->count = desc->clips = 0;
++    if (!n) return FALSE;
++    for (i = 0; i < (unsigned long)data[0] && i < MAX_LAYERS; i++)
++    {
++        struct xrender_layer *layer = &desc->layer[i];
++        unsigned long clips;
++
++        if (pos + 7 > n) return FALSE;
++        layer->drawable    = data[pos++];
++        layer->rect.left   = data[pos++];
++        layer->rect.top    = data[pos++];
++        layer->rect.right  = data[pos++];
++        layer->rect.bottom = data[pos++];
++        layer->alpha       = data[pos++] != 0;
++        clips              = data[pos++];
++        if (pos + 4 * clips > n || desc->clips + clips > MAX_LAYER_CLIPS) return FALSE;
++        desc->clip_start[i] = desc->clips;
++        desc->clip_count[i] = clips;
++        for (j = 0; j < clips; j++)
++        {
++            RECT *r = &desc->clip[desc->clips++];
++            SetRect( r, data[pos], data[pos + 1], data[pos + 2], data[pos + 3] );
++            pos += 4;
++        }
++        if (layer->alpha) any_alpha = TRUE;
++        desc->count++;
++    }
++    return any_alpha;
++}
++
++/* named on WINDOW, unless it names that already: each change wakes the
++ * window's process (X11DRV_PropertyNotify) */
++void write_window_layers( Window window, const struct layer_desc *desc )
++{
++    Atom atom = XInternAtom( gdi_display, "_WINE_ALPHA_LAYERS", False ), type;
++    unsigned long count, remain;
++    unsigned char *old = NULL;
++    unsigned int n = 0, i;
++    long *data = NULL;
++    BOOL any_alpha = FALSE;
++    int format;
++
++    for (i = 0; i < desc->count; i++) if (desc->layer[i].alpha) any_alpha = TRUE;
++    if (any_alpha && !(data = layers_to_longs( desc, &n ))) return;
++
++    X11DRV_expect_error( gdi_display, layers_error, NULL );
++    if (XGetWindowProperty( gdi_display, window, atom, 0, 65536, False, XA_INTEGER, &type, &format,
++                            &count, &remain, &old ) != Success)
++        old = NULL;
++    if (!old || format != 32) count = 0;
++    if (count != n || (n && memcmp( old, data, n * sizeof(long) )))
++    {
++        TRACE( "window %lx: %u layers%s\n", window, desc->count, any_alpha ? "" : ", none with alpha" );
++        if (n) XChangeProperty( gdi_display, window, atom, XA_INTEGER, 32, PropModeReplace, (unsigned char *)data, n );
++        else XDeleteProperty( gdi_display, window, atom );
++    }
++    if (old) XFree( old );
++    XSync( gdi_display, False );
++    X11DRV_check_error();
++    free( data );
++}
++
++/* WINDOW's layers: FALSE when none has alpha */
++BOOL read_window_layers( Display *display, Window window, struct layer_desc *desc )
++{
++    Atom atom = XInternAtom( display, "_WINE_ALPHA_LAYERS", False ), type;
++    unsigned long count, remain;
++    unsigned char *data = NULL;
++    BOOL ret = FALSE;
++    int format;
++
++    desc->count = 0;
++    X11DRV_expect_error( display, layers_error, NULL );
++    if (XGetWindowProperty( display, window, atom, 0, 65536, False, XA_INTEGER, &type, &format,
++                            &count, &remain, &data ) == Success && data && format == 32)
++        ret = longs_to_layers( (const long *)data, count, desc );
++    if (data) XFree( data );
++    if (X11DRV_check_error()) return FALSE;
++    return ret;
++}
++
++/* the image of WINDOW's window surface that its layers are composed over
++ * (_WINE_GDI_LAYER: the pixmap and its rectangle in WINDOW) */
++BOOL read_window_gdi_layer( Display *display, Window window, struct xrender_layer *layer )
++{
++    Atom atom = XInternAtom( display, "_WINE_GDI_LAYER", False ), type;
++    unsigned long count, remain;
++    unsigned char *data = NULL;
++    BOOL ret = FALSE;
++    int format;
++
++    X11DRV_expect_error( display, layers_error, NULL );
++    if (XGetWindowProperty( display, window, atom, 0, 5, False, XA_INTEGER, &type, &format,
++                            &count, &remain, &data ) == Success && data && format == 32 && count == 5)
++    {
++        const long *v = (const long *)data;
++        layer->drawable = v[0];
++        SetRect( &layer->rect, v[1], v[2], v[3], v[4] );
++        layer->alpha = FALSE;
++        ret = layer->drawable != 0;
++    }
++    if (data) XFree( data );
++    if (X11DRV_check_error()) return FALSE;
++    return ret;
++}
++
++/* the image of SURFACE (at RECT in its window) kept for the layers with alpha
++ * composed over it: Windows' compositor blends a DirectComposition visual over
++ * what the window under it painted, its redirection surface */
++static void drop_gdi_layer( struct x11drv_window_surface *surface )
++{
++    struct xrender_layer named;
++    BOOL ours;
++
++    if (!surface->gdi) return;
++    /* not inside X11DRV_expect_error: it expects its own */
++    ours = read_window_gdi_layer( gdi_display, surface->window, &named ) && named.drawable == surface->gdi;
++    X11DRV_expect_error( gdi_display, layers_error, NULL );
++    if (ours) XDeleteProperty( gdi_display, surface->window, XInternAtom( gdi_display, "_WINE_GDI_LAYER", False ) );
++    XFreePixmap( gdi_display, surface->gdi );
++    if (surface->gdi_gc) XFreeGC( gdi_display, surface->gdi_gc );
++    XSync( gdi_display, False );
++    X11DRV_check_error();
++    surface->gdi = 0;
++    surface->gdi_gc = 0;
++}
++
++static void put_image_part( struct x11drv_window_surface *surface, Drawable drawable, GC gc, XImage *ximage,
++                            const RECT *rect, const RECT *dirty )
++{
++    if (!put_shm_image( ximage, &surface->image->shminfo, drawable, gc, rect, dirty ))
++        XPutImage( gdi_display, drawable, gc, ximage, dirty->left, dirty->top, rect->left + dirty->left,
++                   rect->top + dirty->top, dirty->right - dirty->left, dirty->bottom - dirty->top );
++}
++
++/* RECTS (COUNT of them, room for MAX) without CUT */
++static unsigned int subtract_rect( RECT *rects, unsigned int count, unsigned int max, const RECT *cut )
++{
++    unsigned int i, n = count;
++
++    for (i = 0; i < n;)
++    {
++        RECT r = rects[i], part[4];
++        unsigned int parts = 0, j;
++
++        if (!intersect_rect( &part[0], &r, cut ))
++        {
++            i++;
++            continue;
++        }
++        if (cut->top > r.top) SetRect( &part[parts++], r.left, r.top, r.right, cut->top );
++        if (cut->bottom < r.bottom) SetRect( &part[parts++], r.left, cut->bottom, r.right, r.bottom );
++        if (cut->left > r.left) SetRect( &part[parts++], r.left, max( r.top, cut->top ), cut->left,
++                                        min( r.bottom, cut->bottom ) );
++        if (cut->right < r.right) SetRect( &part[parts++], cut->right, max( r.top, cut->top ), r.right,
++                                          min( r.bottom, cut->bottom ) );
++        if (n - 1 + parts > max) return n;  /* no room: left as it is */
++        rects[i] = rects[--n];
++        for (j = 0; j < parts; j++) rects[n++] = part[j];
++    }
++    return n;
++}
++
++/* the dirty part of SURFACE put where no layer with alpha shows (DESC), and
++ * into its image under the layers; FALSE if its window has none. FULL: the
++ * image was made now, so all of it is composed again (compose_over_gdi). */
++static BOOL put_under_layers( struct x11drv_window_surface *surface, XImage *ximage, const RECT *rect,
++                              const RECT *dirty, struct layer_desc *desc, BOOL *full )
++{
++    int width = rect->right - rect->left, height = rect->bottom - rect->top;
++    RECT parts[64];
++    unsigned int i, j, count;
++
++    *full = FALSE;
++    if (!read_window_layers( gdi_display, surface->window, desc ))
++    {
++        if (desc->count || surface->gdi) TRACE( "window %lx: %u layers, none with alpha\n", surface->window, desc->count );
++        drop_gdi_layer( surface );
++        if (!surface->noredir) return FALSE;
++    }
++
++    if (surface->noredir) ;  /* no image: the layers are composed over transparency */
++    else if (!surface->gdi)
++    {
++        long value[5] = { 0, rect->left, rect->top, rect->right, rect->bottom };
++        RECT all = { 0, 0, width, height };
++        RECT origin = { 0, 0, width, height };
++
++        if (!(surface->gdi = XCreatePixmap( gdi_display, surface->window, width, height, ximage->depth )))
++            return FALSE;
++        surface->gdi_gc = XCreateGC( gdi_display, surface->gdi, 0, NULL );
++        put_image_part( surface, surface->gdi, surface->gdi_gc, ximage, &origin, &all );
++        value[0] = surface->gdi;
++        XChangeProperty( gdi_display, surface->window, XInternAtom( gdi_display, "_WINE_GDI_LAYER", False ),
++                         XA_INTEGER, 32, PropModeReplace, (unsigned char *)value, 5 );
++        TRACE( "window %lx: image %lx under %u layers\n", surface->window, surface->gdi, desc->count );
++        *full = TRUE;
++    }
++    else
++    {
++        RECT origin = { 0, 0, width, height };
++        put_image_part( surface, surface->gdi, surface->gdi_gc, ximage, &origin, dirty );
++    }
++
++    /* into the window: not where a layer with alpha shows, which is composed */
++    parts[0] = *dirty;
++    count = 1;
++    for (i = 0; i < desc->count; i++)
++    {
++        if (!desc->layer[i].alpha) continue;
++        for (j = 0; j < desc->clip_count[i]; j++)
++        {
++            RECT cut = desc->clip[desc->clip_start[i] + j];
++            OffsetRect( &cut, -rect->left, -rect->top );
++            count = subtract_rect( parts, count, ARRAY_SIZE(parts), &cut );
++        }
++    }
++    if (surface->noredir)
++    {
++        /* Windows shows nothing of what such a window paints: what is under it shows */
++        XSetForeground( gdi_display, surface->gc, 0 );
++        for (i = 0; i < count; i++)
++            XFillRectangle( gdi_display, surface->window, surface->gc, rect->left + parts[i].left,
++                            rect->top + parts[i].top, parts[i].right - parts[i].left, parts[i].bottom - parts[i].top );
++    }
++    else
++        for (i = 0; i < count; i++) put_image_part( surface, surface->window, surface->gc, ximage, rect, &parts[i] );
++    return TRUE;
++}
++
++/* the layers with alpha where DIRTY (of SURFACE at RECT; FULL: all of it) is,
++ * composed again over its image */
++static void compose_over_gdi( struct x11drv_window_surface *surface, const RECT *rect, const RECT *dirty,
++                              BOOL full, const struct layer_desc *desc )
++{
++    struct xrender_layer layers[MAX_LAYERS + 1];
++    RECT area = *dirty;
++    unsigned int i, j, base = 0;
++
++    if (surface->gdi)
++    {
++        layers[0].drawable = surface->gdi;
++        layers[0].rect = *rect;
++        layers[0].alpha = FALSE;
++        base = 1;
++    }
++    memcpy( layers + base, desc->layer, desc->count * sizeof(*layers) );
++    if (full) area = *rect;
++    else OffsetRect( &area, rect->left, rect->top );
++
++    for (i = 0; i < desc->count; i++)
++    {
++        RECT bounds = { 0 }, r;
++        Region clip;
++
++        if (!desc->layer[i].alpha || !(clip = XCreateRegion())) continue;
++        for (j = 0; j < desc->clip_count[i]; j++)
++        {
++            XRectangle xr;
++            if (!intersect_rect( &r, &desc->clip[desc->clip_start[i] + j], &area )) continue;
++            xr.x = r.left;
++            xr.y = r.top;
++            xr.width = r.right - r.left;
++            xr.height = r.bottom - r.top;
++            XUnionRectWithRegion( &xr, clip, clip );
++            if (IsRectEmpty( &bounds )) bounds = r;
++            else
++            {
++                bounds.left = min( bounds.left, r.left );
++                bounds.top = min( bounds.top, r.top );
++                bounds.right = max( bounds.right, r.right );
++                bounds.bottom = max( bounds.bottom, r.bottom );
++            }
++        }
++        if (!IsRectEmpty( &bounds ))
++        {
++            TRACE( "window %lx: %s under layer %lx composed\n", surface->window, wine_dbgstr_rect( &bounds ),
++                   desc->layer[i].drawable );
++            xrender_compose_layers_clip( surface->window, &bounds, clip, layers, desc->count + base );
++        }
++        XDestroyRegion( clip );
++    }
++}
++
+ /***********************************************************************
+  *           x11drv_surface_flush
+  */
+@@ -2133,6 +2465,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+     XImage *ximage = surface->image->ximage;
+     const unsigned char *src = color_bits;
+     unsigned char *dst = (unsigned char *)ximage->data;
++    struct layer_desc layers;
++    BOOL layered = FALSE, full = FALSE;
+ 
+     /* Stained Glass OS: a Linux program's window in this one (sg_embed.c) is
+      * not painted over */
+@@ -2175,6 +2509,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+     else dwm_extended_frame( surface, color_info, src, dst, ximage->bytes_per_line, dirty );
+ 
+     if (put_over_backdrop( surface, ximage, rect, dirty )) ;
++    else if ((layered = put_under_layers( surface, ximage, rect, dirty, &layers, &full ))) ;
+     else if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
+         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
+                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
+@@ -2186,6 +2521,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+         OffsetRect( &shown, rect->left, rect->top );
+         vulkan_surfaces_reshow( surface->window, &shown );
+     }
++    /* and the layers with alpha blended over what is under them */
++    if (layered) compose_over_gdi( surface, rect, dirty, full, &layers );
+ 
+     if (shape_changed)
+     {
+@@ -2219,6 +2556,7 @@ static void x11drv_surface_destroy( struct window_surface *window_surface )
+     struct x11drv_window_surface *surface = get_x11_surface( window_surface );
+ 
+     TRACE( "freeing %p\n", surface );
++    drop_gdi_layer( surface );
+     if (surface->gc) XFreeGC( gdi_display, surface->gc );
+     if (surface->image) x11drv_image_destroy( surface->image );
+ }
+@@ -2333,11 +2671,17 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+     struct window_surface *previous;
+     struct x11drv_win_data *data;
+     BOOL glass = !layered && NtUserGetProp( hwnd, glass_prop );
++    /* Stained Glass OS: a window without a redirection surface shows only what
++     * DirectComposition and swap chains show in it: what is under it shows
++     * elsewhere, as through a sheet of glass, and not what it paints */
++    BOOL noredir = !layered && usexcomposite && (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP);
+ 
+-    TRACE( "hwnd %p, layered %u, glass %u, surface_rect %s, surface %p\n", hwnd, layered, glass, wine_dbgstr_rect( surface_rect ), surface );
++    TRACE( "hwnd %p, layered %u, glass %u, noredir %u, surface_rect %s, surface %p\n", hwnd, layered, glass,
++           noredir, wine_dbgstr_rect( surface_rect ), surface );
+ 
+     if (!(data = get_win_data( hwnd ))) return TRUE; /* use default surface */
+-    if (glass && (data->embedded || data->client_window || !argb_visual.visualid)) glass = FALSE;
++    if (noredir) glass = TRUE;
++    if (glass && (data->embedded || data->client_window || !argb_visual.visualid)) glass = noredir = FALSE;
+     if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
+     {
+         Window window = get_x11_surface(previous)->window;
+@@ -2377,6 +2721,7 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+     *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
+                                (layered || glass) ? data->use_alpha : FALSE );
+     if (*surface && glass && data->use_alpha) get_x11_surface( *surface )->keep_alpha = TRUE;
++    if (*surface && noredir && data->use_alpha) get_x11_surface( *surface )->noredir = TRUE;
+ 
+ done:
+     release_win_data( data );
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index 6926929..fb367c9 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -1444,6 +1444,28 @@ static void handle_net_supported_notify( XPropertyEvent *event )
+ /***********************************************************************
+  *           X11DRV_PropertyNotify
+  */
++/* Stained Glass OS: a layer with alpha (a DirectComposition visual) is shown
++ * over the window: its window surface keeps what it painted for the layer to
++ * be blended over, from its next flush (put_under_layers). Painted again now,
++ * so the layer is not blended over black meanwhile. */
++static void handle_alpha_layers_notify( HWND hwnd, XPropertyEvent *event )
++{
++    struct xrender_layer gdi;
++    struct layer_desc *desc;
++
++    if (event->window != X11DRV_get_whole_window( hwnd )) return;
++    /* it shows nothing it paints */
++    if (NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOREDIRECTIONBITMAP) return;
++    if (read_window_gdi_layer( event->display, event->window, &gdi )) return;
++    if (!(desc = malloc( sizeof(*desc) ))) return;
++    if (read_window_layers( event->display, event->window, desc ))
++    {
++        TRACE( "%p: layers with alpha, painted again for them\n", hwnd );
++        NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE | RDW_NOCHILDREN );
++    }
++    free( desc );
++}
++
+ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
+ {
+     XPropertyEvent *event = &xev->xproperty;
+@@ -1455,6 +1477,8 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
+     if (event->atom == x11drv_atom(_XEMBED_INFO)) handle_xembed_info_notify( hwnd, event );
+     if (event->atom == x11drv_atom(_NET_WM_STATE)) handle_net_wm_state_notify( hwnd, event );
+     if (event->atom == x11drv_atom(_NET_SUPPORTED)) handle_net_supported_notify( event );
++    if (event->state == PropertyNewValue && event->atom == XInternAtom( event->display, "_WINE_ALPHA_LAYERS", False ))
++        handle_alpha_layers_notify( hwnd, event );
+ 
+     return TRUE;
+ }
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index bfd81e9..99fa50b 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -478,22 +478,22 @@ static BOOL blend_present( struct x11drv_vulkan_surface *surface, Window window,
+ 
+ /* Stained Glass OS: a window that shows a DirectComposition visual with alpha
+  * (Chromium's "Intermediate D3D Window": WebView2's page, transparent where
+- * Teams shows its video in a lower sibling). DXVK's composition swap chain
+- * marks it before it makes its swap chain there. On Windows the compositor
+- * blends the visual over what is under the window; here its frames get an X
+- * window with alpha, and compose_layers blends them. */
++ * Teams shows its video in a lower sibling; or a top-level with a redirection
++ * surface). DXVK's composition swap chain marks it before it makes its swap
++ * chain there. On Windows the compositor blends the visual over what is under
++ * it, the window's own painting included; here its frames get an X window
++ * with alpha, and compose_layers blends them. */
+ static BOOL alpha_layer( HWND hwnd )
+ {
+     static const WCHAR premultipliedW[] =
+         {'_','_','w','i','n','e','_','d','x','g','i','_','p','r','e','m','u','l','t','i','p','l','i','e','d',0};
+ 
+     if (!argb_visual.visualid || !usexcomposite) return FALSE;
+-    /* a child: a top-level's frames would be put where its own window
+-     * surface is flushed; its client window stays over that instead */
+-    if (NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow()) return FALSE;
+     return NtUserGetProp( hwnd, premultipliedW ) != NULL;
+ }
+ 
++static void layers_changed( HWND hwnd );
++
+ /* an offscreen surface's X window keeps its last frame: named on the window,
+  * so the process of any window in the same top-level can compose it */
+ static void layer_publish( HWND hwnd, struct x11drv_vulkan_surface *surface, BOOL on )
+@@ -508,6 +508,7 @@ static void layer_publish( HWND hwnd, struct x11drv_vulkan_surface *surface, BOO
+     {
+         NtUserRemoveProp( hwnd, layer_propW );
+         NtUserRemoveProp( hwnd, layer_alpha_propW );
++        layers_changed( hwnd );
+     }
+ }
+ 
+@@ -541,7 +542,6 @@ static void layer_rect( HWND hwnd, HWND toplevel, RECT *rect )
+     }
+ }
+ 
+-#define MAX_LAYERS 16
+ 
+ struct layers
+ {
+@@ -587,31 +587,98 @@ static HRGN layer_region( HWND hwnd )
+     return region;
+ }
+ 
++/* LAYERS as the process that flushes the top-level's window surface needs
++ * them (write_window_layers), with the part of each layer with alpha that
++ * shows: REGIONS (relative to its rectangle's corner, 0: all of it) */
++static void describe_layers( const struct layers *layers, struct layer_desc *desc, HRGN *regions )
++{
++    unsigned int i, j;
++
++    desc->count = layers->count;
++    desc->clips = 0;
++    memcpy( desc->layer, layers->layer, layers->count * sizeof(*desc->layer) );
++    for (i = 0; i < layers->count; i++)
++    {
++        const RECT *rect = &layers->layer[i].rect;
++        RGNDATA *data = NULL;
++        DWORD size;
++
++        regions[i] = 0;
++        desc->clip_start[i] = desc->clips;
++        desc->clip_count[i] = 0;
++        if (!layers->layer[i].alpha) continue;
++        regions[i] = layer_region( layers->hwnd[i] );
++        if (regions[i] && (size = NtGdiGetRegionData( regions[i], 0, NULL )) && (data = malloc( size )) &&
++            NtGdiGetRegionData( regions[i], size, data ))
++        {
++            const RECT *r = (const RECT *)data->Buffer;
++            DWORD count = data->rdh.nCount;
++
++            /* too many: their bounds */
++            if (count > MAX_LAYER_CLIPS - desc->clips) r = &data->rdh.rcBound, count = 1;
++            for (j = 0; j < count && desc->clips < MAX_LAYER_CLIPS; j++)
++            {
++                RECT *clip = &desc->clip[desc->clips++];
++                *clip = r[j];
++                OffsetRect( clip, rect->left, rect->top );
++                desc->clip_count[i]++;
++            }
++        }
++        else if (!regions[i] && desc->clips < MAX_LAYER_CLIPS)
++        {
++            desc->clip[desc->clips++] = *rect;
++            desc->clip_count[i]++;
++        }
++        free( data );
++    }
++}
++
+ /* the area of each layer with alpha that AREA (in WINDOW, TOPLEVEL's X window)
+- * meets, composed again from every layer there: what is under a visual with
+- * alpha changed, or the visual did */
++ * meets, composed again from every layer there, over what the top-level's
++ * window surface painted: what is under a visual with alpha changed, or the
++ * visual did. The layers are named on WINDOW for the window surface's flush,
++ * which composes them over what it puts under them (bitblt.c). */
+ static void compose_layers( HWND toplevel, Window window, const RECT *area )
+ {
+     struct layers layers = { 0 };
+-    unsigned int i;
++    struct layer_desc desc;
++    struct xrender_layer all[MAX_LAYERS + 1];
++    HRGN regions[MAX_LAYERS];
++    unsigned int i, base = 0;
+ 
+     add_layers( toplevel, toplevel, &layers );
++    describe_layers( &layers, &desc, regions );
++    write_window_layers( window, &desc );
+     if (!layers.any_alpha) return;
+ 
++    /* the bottom: what the window surface painted, where it keeps that */
++    if (read_window_gdi_layer( gdi_display, window, &all[0] )) base = 1;
++    memcpy( all + base, layers.layer, layers.count * sizeof(*all) );
++
+     for (i = 0; i < layers.count; i++)
+     {
+         RECT rect;
+-        HRGN region;
+ 
+         if (!layers.layer[i].alpha || !intersect_rect( &rect, &layers.layer[i].rect, area )) continue;
+-        region = layer_region( layers.hwnd[i] );
+-        if (region)
+-            NtGdiOffsetRgn( region, layers.layer[i].rect.left - rect.left, layers.layer[i].rect.top - rect.top );
+-        TRACE( "%p: %s from %u layers into %lx\n", layers.hwnd[i], wine_dbgstr_rect( &rect ), layers.count, window );
++        if (regions[i])
++            NtGdiOffsetRgn( regions[i], layers.layer[i].rect.left - rect.left, layers.layer[i].rect.top - rect.top );
++        TRACE( "%p: %s from %u layers into %lx%s\n", layers.hwnd[i], wine_dbgstr_rect( &rect ), layers.count,
++               window, base ? " over its window surface" : "" );
+         /* the layers above it count too: they are blended over it */
+-        xrender_compose_layers( window, &rect, region, layers.layer, layers.count );
+-        if (region) NtGdiDeleteObjectApp( region );
++        xrender_compose_layers( window, &rect, regions[i], all, layers.count + base );
+     }
++    for (i = 0; i < layers.count; i++) if (regions[i]) NtGdiDeleteObjectApp( regions[i] );
++}
++
++/* HWND's layer went: the top-level's window names the rest */
++static void layers_changed( HWND hwnd )
++{
++    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
++    static const RECT empty;
++    Window window;
++
++    if (toplevel && (window = X11DRV_get_whole_window( toplevel )))
++        compose_layers( toplevel, window, &empty );
+ }
+ 
+ /* REGION (HWND's visible part, relative to RECT's corner; 0: all of RECT)
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index d95792a..ca6ad67 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -300,6 +300,26 @@ struct xrender_layer
+ };
+ extern BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+                                     const struct xrender_layer *layers, unsigned int count );
++extern BOOL xrender_compose_layers_clip( Window window, const RECT *rect, Region clip,
++                                         const struct xrender_layer *layers, unsigned int count );
++
++/* Stained Glass OS: the layers of a top-level's X window (its child windows'
++ * frames), as the window's _WINE_ALPHA_LAYERS names them for the process that
++ * flushes its window surface: the parts of the layers with alpha it shows
++ * (CLIP, in the window's coordinates) are composed over that surface's image */
++#define MAX_LAYERS      16
++#define MAX_LAYER_CLIPS 256
++struct layer_desc
++{
++    unsigned int         count;
++    struct xrender_layer layer[MAX_LAYERS];
++    unsigned int         clip_start[MAX_LAYERS], clip_count[MAX_LAYERS]; /* layers with alpha */
++    unsigned int         clips;
++    RECT                 clip[MAX_LAYER_CLIPS];
++};
++extern void write_window_layers( Window window, const struct layer_desc *desc );
++extern BOOL read_window_layers( Display *display, Window window, struct layer_desc *desc );
++extern BOOL read_window_gdi_layer( Display *display, Window window, struct xrender_layer *layer );
+ extern BOOL xrender_copy_area( Drawable src, Drawable dst, Region clip, int src_x, int src_y, int dst_x, int dst_y,
+                                unsigned int width, unsigned int height );
+ extern BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region );
+diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
+index 51f1fae..3cd877e 100644
+--- a/dlls/winex11.drv/xrender.c
++++ b/dlls/winex11.drv/xrender.c
+@@ -2378,17 +2378,28 @@ BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN reg
+  * lower sibling's swap chain included (Teams' video). Here every such frame
+  * is kept in an offscreen X window; LAYERS (bottom to top, in WINDOW's
+  * coordinates) are composed on the X server -- the opaque ones copied, those
+- * with alpha blended (premultiplied) -- over black, and the result put into
++ * with alpha blended (premultiplied) -- over black (the first layer is the
++ * window surface's image where it has one), and the result put into
+  * WINDOW at RECT, clipped by REGION (relative to RECT's corner; 0: none). */
+ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+                              const struct xrender_layer *layers, unsigned int count )
++{
++    Region clip = x_region_from_rgn( region, rect );
++    BOOL ret = xrender_compose_layers_clip( window, rect, clip, layers, count );
++
++    if (clip) XDestroyRegion( clip );
++    return ret;
++}
++
++/* the same, clipped by CLIP (in WINDOW's coordinates; 0: none) */
++BOOL xrender_compose_layers_clip( Window window, const RECT *rect, Region clip,
++                                  const struct xrender_layer *layers, unsigned int count )
+ {
+     int width = rect->right - rect->left, height = rect->bottom - rect->top;
+-    XRenderPictFormat *dst_format, *src_format[16];
+-    static const XRenderColor black = { 0, 0, 0, 0xffff };
++    XRenderPictFormat *dst_format, *src_format[MAX_LAYERS + 1]; /* and the window surface's image */
++    static const XRenderColor black = { 0, 0, 0, 0xffff }, clear = { 0, 0, 0, 0 };
+     XRenderPictureAttributes pa;
+     Picture dst_pict, tmp_pict, src_pict;
+-    Region clip;
+     Pixmap tmp;
+     unsigned int i;
+ 
+@@ -2401,7 +2412,9 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+     X11DRV_expect_error( gdi_display, format_error, NULL );
+     tmp = XCreatePixmap( gdi_display, window, width, height, dst_format->depth );
+     tmp_pict = pXRenderCreatePicture( gdi_display, tmp, dst_format, 0, &pa );
+-    pXRenderFillRectangle( gdi_display, PictOpSrc, tmp_pict, &black, 0, 0, width, height );
++    /* a window with alpha (a sheet of glass): what no layer covers is transparent */
++    pXRenderFillRectangle( gdi_display, PictOpSrc, tmp_pict, dst_format->depth == 32 ? &clear : &black,
++                           0, 0, width, height );
+     for (i = 0; i < count; i++)
+     {
+         RECT r;
+@@ -2413,11 +2426,7 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+         pXRenderFreePicture( gdi_display, src_pict );
+     }
+     dst_pict = pXRenderCreatePicture( gdi_display, window, dst_format, 0, &pa );
+-    if ((clip = x_region_from_rgn( region, rect )))
+-    {
+-        pXRenderSetPictureClipRegion( gdi_display, dst_pict, clip );
+-        XDestroyRegion( clip );
+-    }
++    if (clip) pXRenderSetPictureClipRegion( gdi_display, dst_pict, clip );
+     pXRenderComposite( gdi_display, PictOpSrc, tmp_pict, 0, dst_pict, 0, 0, 0, 0,
+                        rect->left, rect->top, width, height );
+     pXRenderFreePicture( gdi_display, dst_pict );
+@@ -2440,6 +2449,12 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+     return FALSE;
+ }
+ 
++BOOL xrender_compose_layers_clip( Window window, const RECT *rect, Region clip,
++                                  const struct xrender_layer *layers, unsigned int count )
++{
++    return FALSE;
++}
++
+ BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region )
+ {
+     return FALSE;
