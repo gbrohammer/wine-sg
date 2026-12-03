@@ -1,0 +1,719 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mmdevapi: Add the endpoint meter and check stream categories as Windows does.
+
+Teams' calling engine asks an endpoint for its meter
+(IMMDevice::Activate(IID_IAudioMeterInformation)), which Wine refused with
+E_NOINTERFACE. It also sets stream categories, which Wine accepted in any
+combination.
+
+- The endpoint meter reports the mix format's channels and the peaks of
+  what this process's shared streams on the endpoint played or recorded
+  in the last 50 ms (float and 16, 24 and 32-bit PCM); NULL pointers give
+  E_POINTER and a wrong channel count gives E_INVALIDARG, as on Windows 11.
+- SetClientProperties refuses categories after AudioCategory_VoiceTyping.
+  Initialize refuses a loopback stream with any category but Other, a
+  playback stream with the speech-input categories (FarFieldSpeech,
+  UniformSpeech, VoiceTyping), and a capture stream with the media, effects
+  and movie categories (E_INVALIDARG, values from Windows 11).
+- audiosessiontypes.h gains the three newer categories, endpointvolume.idl
+  the IAudioMeterInformation interface.
+
+New render and capture tests pass on Windows 11 (with an emulated HDA
+device) and on Wine; the render meter test plays a 0.5 square wave and
+reads the peak back.
+---
+diff --git a/dlls/mmdevapi/audiovolume.c b/dlls/mmdevapi/audiovolume.c
+index 0175d0d..81fc481 100644
+--- a/dlls/mmdevapi/audiovolume.c
++++ b/dlls/mmdevapi/audiovolume.c
+@@ -57,6 +57,10 @@ struct endpoint_volume {
+     float channel_db[MAX_CHANNELS];
+     BOOL mute;
+     IAudioEndpointVolumeCallback *notify[MAX_NOTIFY];
++    /* the endpoint meter: the peaks of what this process's streams on the
++     * endpoint played or recorded, and when they were last measured */
++    float peak[MAX_CHANNELS];
++    ULONGLONG peak_time;
+ };
+ 
+ static struct list endpoint_volumes = LIST_INIT(endpoint_volumes);
+@@ -458,3 +462,173 @@ HRESULT AudioEndpointVolume_Create(MMDevice *parent, IAudioEndpointVolumeEx **pp
+     *ppv = &This->IAudioEndpointVolumeEx_iface;
+     return S_OK;
+ }
++
++/* An endpoint's meter (IAudioMeterInformation from IMMDevice::Activate): the
++ * peaks of the samples this process's shared streams on the endpoint played or
++ * recorded in the last few milliseconds; silence when none ran. */
++#define METER_WINDOW_MS 50
++#define METER_MERGE_MS 10
++
++static struct endpoint_volume *find_endpoint_volume(MMDevice *device)
++{
++    struct endpoint_volume *vol;
++    LIST_FOR_EACH_ENTRY(vol, &endpoint_volumes, struct endpoint_volume, entry)
++        if (vol->device == device) return vol;
++    return NULL;
++}
++
++void endpoint_meter_update(MMDevice *device, UINT channels, const float *peaks)
++{
++    struct endpoint_volume *vol;
++    ULONGLONG now = GetTickCount64();
++    float all = 0.f;
++    UINT i;
++
++    EnterCriticalSection(&volume_cs);
++    if ((vol = find_endpoint_volume(device)))
++    {
++        /* streams within one period add up to the endpoint's peak */
++        if (now - vol->peak_time >= METER_MERGE_MS)
++            memset(vol->peak, 0, sizeof(vol->peak));
++        for (i = 0; i < channels; i++) all = max(all, peaks[i]);
++        for (i = 0; i < vol->channels; i++)
++            vol->peak[i] = max(vol->peak[i], channels == vol->channels ? peaks[i] : all);
++        vol->peak_time = now;
++    }
++    LeaveCriticalSection(&volume_cs);
++}
++
++/* the endpoint's current peaks */
++static void meter_peaks(struct endpoint_volume *vol, float *peaks)
++{
++    UINT i;
++    EnterCriticalSection(&volume_cs);
++    for (i = 0; i < vol->channels; i++)
++        peaks[i] = GetTickCount64() - vol->peak_time < METER_WINDOW_MS ? vol->peak[i] : 0.f;
++    LeaveCriticalSection(&volume_cs);
++}
++
++typedef struct AMIImpl {
++    IAudioMeterInformation IAudioMeterInformation_iface;
++    LONG ref;
++    struct endpoint_volume *vol;
++} AMIImpl;
++
++static inline AMIImpl *impl_from_IAudioMeterInformation(IAudioMeterInformation *iface)
++{
++    return CONTAINING_RECORD(iface, AMIImpl, IAudioMeterInformation_iface);
++}
++
++static HRESULT WINAPI AMI_QueryInterface(IAudioMeterInformation *iface, REFIID riid, void **ppv)
++{
++    TRACE("(%p)->(%s, %p)\n", iface, debugstr_guid(riid), ppv);
++    if (!ppv)
++        return E_POINTER;
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IAudioMeterInformation))
++    {
++        *ppv = iface;
++        IAudioMeterInformation_AddRef(iface);
++        return S_OK;
++    }
++    *ppv = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI AMI_AddRef(IAudioMeterInformation *iface)
++{
++    AMIImpl *This = impl_from_IAudioMeterInformation(iface);
++    ULONG ref = InterlockedIncrement(&This->ref);
++    TRACE("(%p) new ref %lu\n", This, ref);
++    return ref;
++}
++
++static ULONG WINAPI AMI_Release(IAudioMeterInformation *iface)
++{
++    AMIImpl *This = impl_from_IAudioMeterInformation(iface);
++    ULONG ref = InterlockedDecrement(&This->ref);
++    TRACE("(%p) new ref %lu\n", This, ref);
++    if (!ref)
++        free(This);
++    return ref;
++}
++
++static HRESULT WINAPI AMI_GetPeakValue(IAudioMeterInformation *iface, float *peak)
++{
++    AMIImpl *This = impl_from_IAudioMeterInformation(iface);
++    float peaks[MAX_CHANNELS];
++    UINT i;
++
++    TRACE("(%p)->(%p)\n", This, peak);
++    if (!peak)
++        return E_POINTER;
++    meter_peaks(This->vol, peaks);
++    *peak = 0.f;
++    for (i = 0; i < This->vol->channels; i++) *peak = max(*peak, peaks[i]);
++    return S_OK;
++}
++
++static HRESULT WINAPI AMI_GetMeteringChannelCount(IAudioMeterInformation *iface, UINT *count)
++{
++    AMIImpl *This = impl_from_IAudioMeterInformation(iface);
++
++    TRACE("(%p)->(%p)\n", This, count);
++    if (!count)
++        return E_POINTER;
++    *count = This->vol->channels;
++    return S_OK;
++}
++
++static HRESULT WINAPI AMI_GetChannelsPeakValues(IAudioMeterInformation *iface, UINT32 count, float *values)
++{
++    AMIImpl *This = impl_from_IAudioMeterInformation(iface);
++    float peaks[MAX_CHANNELS];
++
++    TRACE("(%p)->(%u, %p)\n", This, count, values);
++    if (count != This->vol->channels)
++        return E_INVALIDARG;
++    if (!values)
++        return count ? E_POINTER : S_OK;
++    meter_peaks(This->vol, peaks);
++    memcpy(values, peaks, count * sizeof(*values));
++    return S_OK;
++}
++
++static HRESULT WINAPI AMI_QueryHardwareSupport(IAudioMeterInformation *iface, DWORD *mask)
++{
++    AMIImpl *This = impl_from_IAudioMeterInformation(iface);
++
++    TRACE("(%p)->(%p)\n", This, mask);
++    if (!mask)
++        return E_POINTER;
++    /* the peaks are measured in software */
++    *mask = 0;
++    return S_OK;
++}
++
++static const IAudioMeterInformationVtbl AMIImpl_Vtbl = {
++    AMI_QueryInterface,
++    AMI_AddRef,
++    AMI_Release,
++    AMI_GetPeakValue,
++    AMI_GetMeteringChannelCount,
++    AMI_GetChannelsPeakValues,
++    AMI_QueryHardwareSupport
++};
++
++HRESULT AudioMeterInformation_Create(MMDevice *parent, IAudioMeterInformation **ppv)
++{
++    AMIImpl *This;
++
++    *ppv = NULL;
++    if (!(This = calloc(1, sizeof(*This))))
++        return E_OUTOFMEMORY;
++    This->IAudioMeterInformation_iface.lpVtbl = &AMIImpl_Vtbl;
++    This->ref = 1;
++    if (!(This->vol = endpoint_volume_for(parent)))
++    {
++        free(This);
++        return E_OUTOFMEMORY;
++    }
++    *ppv = &This->IAudioMeterInformation_iface;
++    return S_OK;
++}
+diff --git a/dlls/mmdevapi/client.c b/dlls/mmdevapi/client.c
+index 2a7d80d..760568c 100644
+--- a/dlls/mmdevapi/client.c
++++ b/dlls/mmdevapi/client.c
+@@ -398,6 +398,86 @@ skip:
+     return wcsdup(name);
+ }
+ 
++/* the stream categories Windows accepts in Initialize, as the mmdevapi tests
++ * show: loopback only for Other; playback not for the speech-input categories;
++ * capture only for categories with a voice or recording in them */
++static BOOL category_allowed(EDataFlow flow, DWORD flags, AUDIO_STREAM_CATEGORY category)
++{
++    if (flags & AUDCLNT_STREAMFLAGS_LOOPBACK)
++        return category == AudioCategory_Other;
++    if (flow == eRender)
++        return category != AudioCategory_FarFieldSpeech && category != AudioCategory_UniformSpeech &&
++               category != AudioCategory_VoiceTyping;
++    switch (category)
++    {
++    case AudioCategory_Other:
++    case AudioCategory_Communications:
++    case AudioCategory_GameChat:
++    case AudioCategory_Speech:
++    case AudioCategory_Media:
++    case AudioCategory_FarFieldSpeech:
++    case AudioCategory_UniformSpeech:
++    case AudioCategory_VoiceTyping:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++enum { METER_NONE, METER_S16, METER_S24, METER_S32, METER_FLOAT };
++
++/* how the endpoint meter reads the stream's samples */
++static int meter_format(const WAVEFORMATEX *fmt)
++{
++    const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)fmt;
++    BOOL is_float = fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT, is_pcm = fmt->wFormatTag == WAVE_FORMAT_PCM;
++
++    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= sizeof(*ext) - sizeof(*fmt))
++    {
++        is_float = IsEqualGUID(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
++        is_pcm = IsEqualGUID(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM);
++    }
++    if (!fmt->nChannels || fmt->nBlockAlign != fmt->nChannels * (fmt->wBitsPerSample / 8))
++        return METER_NONE;
++    if (is_float && fmt->wBitsPerSample == 32) return METER_FLOAT;
++    if (is_pcm && fmt->wBitsPerSample == 16) return METER_S16;
++    if (is_pcm && fmt->wBitsPerSample == 24) return METER_S24;
++    if (is_pcm && fmt->wBitsPerSample == 32) return METER_S32;
++    return METER_NONE;
++}
++
++/* tell the endpoint meter the peaks of FRAMES frames the stream played or
++ * recorded (silence if DATA is NULL) */
++static void meter_measure(struct audio_client *client, const BYTE *data, UINT32 frames)
++{
++    float peaks[32] = { 0 }, v;
++    UINT channels = min(client->meter_channels, ARRAY_SIZE(peaks)), i, c;
++    const BYTE *frame;
++
++    if (client->meter_format == METER_NONE)
++        return;
++    for (i = 0; data && i < frames; i++)
++    {
++        frame = data + (SIZE_T)i * client->frame_size;
++        for (c = 0; c < channels; c++)
++        {
++            switch (client->meter_format)
++            {
++            case METER_FLOAT: v = ((const float *)frame)[c]; break;
++            case METER_S16: v = ((const INT16 *)frame)[c] / 32768.f; break;
++            case METER_S24:
++                v = (INT32)((frame[c * 3] << 8) | (frame[c * 3 + 1] << 16) | ((UINT32)frame[c * 3 + 2] << 24)) / 2147483648.f;
++                break;
++            default: v = ((const INT32 *)frame)[c] / 2147483648.f; break;
++            }
++            if (v < 0) v = -v;
++            if (v > 1.f) v = 1.f;
++            if (v > peaks[c]) peaks[c] = v;
++        }
++    }
++    endpoint_meter_update(CONTAINING_RECORD(client->parent, MMDevice, IMMDevice_iface), channels, peaks);
++}
++
+ static HRESULT stream_init(struct audio_client *client, const BOOLEAN force_def_period,
+                            const AUDCLNT_SHAREMODE mode, const DWORD flags,
+                            REFERENCE_TIME duration, REFERENCE_TIME period,
+@@ -431,6 +511,9 @@ static HRESULT stream_init(struct audio_client *client, const BOOLEAN force_def_
+         return E_INVALIDARG;
+     }
+ 
++    if (client->category_set && !category_allowed(client->dataflow, flags, client->category))
++        return E_INVALIDARG;
++
+     sessions_lock();
+ 
+     if (client->stream) {
+@@ -522,6 +605,11 @@ exit:
+         client->channel_count = channel_count;
+         client->microphone = client->dataflow == eCapture && !(flags & AUDCLNT_STREAMFLAGS_LOOPBACK);
+         client->frame_size = fmt->nBlockAlign;
++        if (!(flags & AUDCLNT_STREAMFLAGS_LOOPBACK) && mode == AUDCLNT_SHAREMODE_SHARED)
++        {
++            client->meter_format = meter_format(fmt);
++            client->meter_channels = fmt->nChannels;
++        }
+         set_stream_volumes(client);
+     }
+ 
+@@ -640,6 +728,8 @@ static HRESULT WINAPI capture_GetBuffer(IAudioCaptureClient *iface, BYTE **data,
+         *flags |= AUDCLNT_BUFFERFLAGS_SILENT;
+     }
+ #endif
++    if (params.result == S_OK && *frames)
++        meter_measure(This, (*flags & AUDCLNT_BUFFERFLAGS_SILENT) ? NULL : *data, *frames);
+     return params.result;
+ }
+ 
+@@ -1140,9 +1230,15 @@ static HRESULT WINAPI client_SetClientProperties(IAudioClient3 *iface,
+         return E_INVALIDARG;
+     }
+ 
++    if (legacy_prop->eCategory > AudioCategory_VoiceTyping)
++        return E_INVALIDARG;
++
+     if (legacy_prop->bIsOffload)
+         return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
+ 
++    This->category_set = TRUE;
++    This->category = legacy_prop->eCategory;
++
+     /* wine-sg 9717: a voice or video call's stream (set before Initialize) */
+     if (legacy_prop->eCategory == AudioCategory_Communications)
+         This->communications = TRUE;
+@@ -1520,6 +1616,7 @@ static HRESULT WINAPI render_GetBuffer(IAudioRenderClient *iface, UINT32 frames,
+ 
+     wine_unix_call(get_render_buffer, &params);
+ 
++    This->render_data = SUCCEEDED(params.result) ? *data : NULL;
+     return params.result;
+ }
+ 
+@@ -1540,6 +1637,9 @@ static HRESULT WINAPI render_ReleaseBuffer(IAudioRenderClient *iface, UINT32 wri
+ 
+     wine_unix_call(release_render_buffer, &params);
+ 
++    if (SUCCEEDED(params.result) && written_frames)
++        meter_measure(This, (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? NULL : This->render_data, written_frames);
++    This->render_data = NULL;
+     return params.result;
+ }
+ 
+diff --git a/dlls/mmdevapi/devenum.c b/dlls/mmdevapi/devenum.c
+index 045506c..965c8e8 100644
+--- a/dlls/mmdevapi/devenum.c
++++ b/dlls/mmdevapi/devenum.c
+@@ -669,6 +669,8 @@ static HRESULT WINAPI MMDevice_Activate(IMMDevice *iface, REFIID riid, DWORD cls
+     }else if (IsEqualIID(riid, &IID_IAudioEndpointVolume) ||
+             IsEqualIID(riid, &IID_IAudioEndpointVolumeEx))
+         hr = AudioEndpointVolume_Create(This, (IAudioEndpointVolumeEx**)ppv);
++    else if (IsEqualIID(riid, &IID_IAudioMeterInformation))
++        hr = AudioMeterInformation_Create(This, (IAudioMeterInformation **)ppv);
+     else if (IsEqualIID(riid, &IID_IAudioSessionManager)
+              || IsEqualIID(riid, &IID_IAudioSessionManager2))
+     {
+diff --git a/dlls/mmdevapi/mmdevapi_private.h b/dlls/mmdevapi/mmdevapi_private.h
+index 2d08ac0..6d18b63 100644
+--- a/dlls/mmdevapi/mmdevapi_private.h
++++ b/dlls/mmdevapi/mmdevapi_private.h
+@@ -75,6 +75,8 @@ static inline void wine_unix_call(const unsigned int code, void *args)
+ 
+ extern HRESULT AudioClient_Create(GUID *guid, IMMDevice *device, IAudioClient **out);
+ extern HRESULT AudioEndpointVolume_Create(MMDevice *parent, IAudioEndpointVolumeEx **ppv);
++extern HRESULT AudioMeterInformation_Create(MMDevice *parent, IAudioMeterInformation **ppv);
++extern void endpoint_meter_update(MMDevice *device, UINT channels, const float *peaks);
+ extern HRESULT AudioSessionManager_Create(IMMDevice *device, IAudioSessionManager2 **ppv);
+ extern HRESULT SpatialAudioClient_Create(IMMDevice *device, ISpatialAudioClient **out);
+ 
+diff --git a/dlls/mmdevapi/mmdevdrv.h b/dlls/mmdevapi/mmdevdrv.h
+index bc252bb..9205944 100644
+--- a/dlls/mmdevapi/mmdevdrv.h
++++ b/dlls/mmdevapi/mmdevdrv.h
+@@ -98,4 +98,12 @@ struct audio_client {
+     UINT32 frame_size;
+     /* wine-sg 9717: a communications stream (see create_stream_params) */
+     BOOL communications;
++    /* the stream category SetClientProperties set, if any (Initialize checks it) */
++    BOOL category_set;
++    AUDIO_STREAM_CATEGORY category;
++    /* the endpoint meter: how the stream's samples are stored (0: not measured),
++     * and the render buffer GetBuffer handed out */
++    int meter_format;
++    UINT32 meter_channels;
++    BYTE *render_data;
+ };
+diff --git a/dlls/mmdevapi/tests/capture.c b/dlls/mmdevapi/tests/capture.c
+index e3ae87f..e3d97be 100644
+--- a/dlls/mmdevapi/tests/capture.c
++++ b/dlls/mmdevapi/tests/capture.c
+@@ -35,6 +35,7 @@
+ #include "uuids.h"
+ #include "mmdeviceapi.h"
+ #include "audioclient.h"
++#include "endpointvolume.h"
+ 
+ #define NULL_PTR_ERR MAKE_HRESULT(SEVERITY_ERROR, FACILITY_WIN32, RPC_X_NULL_REF_POINTER)
+ 
+@@ -1013,6 +1014,84 @@ static void test_marshal(void)
+ 
+ }
+ 
++/* the stream categories a capture stream may have: those with a voice or a
++ * recording in them */
++static void test_categories(void)
++{
++    AUDIO_STREAM_CATEGORY category;
++    IAudioClient2 *ac2;
++    IAudioClient *ac;
++    WAVEFORMATEX *fmt;
++    HRESULT hr;
++
++    for (category = AudioCategory_Other; category <= AudioCategory_VoiceTyping; category++)
++    {
++        AudioClientProperties props = { sizeof(props), FALSE, category, 0 };
++        HRESULT expect;
++
++        switch (category)
++        {
++        case AudioCategory_Other:
++        case AudioCategory_Communications:
++        case AudioCategory_GameChat:
++        case AudioCategory_Speech:
++        case AudioCategory_Media:
++        case AudioCategory_FarFieldSpeech:
++        case AudioCategory_UniformSpeech:
++        case AudioCategory_VoiceTyping:
++            expect = S_OK;
++            break;
++        default:
++            expect = E_INVALIDARG;
++        }
++        hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&ac);
++        ok(hr == S_OK, "Activation failed with %08lx\n", hr);
++        if (hr != S_OK) return;
++        hr = IAudioClient_QueryInterface(ac, &IID_IAudioClient2, (void **)&ac2);
++        if (hr != S_OK)
++        {
++            win_skip("IAudioClient2 is not present\n");
++            IAudioClient_Release(ac);
++            return;
++        }
++        hr = IAudioClient2_SetClientProperties(ac2, &props);
++        ok(hr == S_OK, "category %u: SetClientProperties returned %08lx\n", category, hr);
++        IAudioClient2_Release(ac2);
++        hr = IAudioClient_GetMixFormat(ac, &fmt);
++        ok(hr == S_OK, "GetMixFormat failed: %08lx\n", hr);
++        hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 5000000, 0, fmt, NULL);
++        ok(hr == expect, "category %u: Initialize returned %08lx, expected %08lx\n", category, hr, expect);
++        CoTaskMemFree(fmt);
++        IAudioClient_Release(ac);
++    }
++}
++
++/* a microphone's meter has the mix format's channels */
++static void test_endpoint_meter(void)
++{
++    IAudioMeterInformation *meter;
++    IAudioClient *ac;
++    WAVEFORMATEX *fmt;
++    UINT count = 0xdeadbeef;
++    float peak = -1;
++    HRESULT hr;
++
++    hr = IMMDevice_Activate(dev, &IID_IAudioMeterInformation, CLSCTX_INPROC_SERVER, NULL, (void **)&meter);
++    ok(hr == S_OK, "Activation failed with %08lx\n", hr);
++    if (hr != S_OK) return;
++    IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&ac);
++    IAudioClient_GetMixFormat(ac, &fmt);
++    hr = IAudioMeterInformation_GetMeteringChannelCount(meter, &count);
++    ok(hr == S_OK, "GetMeteringChannelCount returned %08lx\n", hr);
++    ok(count == fmt->nChannels, "got %u channels, the mix format has %u\n", count, fmt->nChannels);
++    hr = IAudioMeterInformation_GetPeakValue(meter, &peak);
++    ok(hr == S_OK, "GetPeakValue returned %08lx\n", hr);
++    ok(peak >= 0 && peak <= 1, "got peak %f\n", peak);
++    CoTaskMemFree(fmt);
++    IAudioClient_Release(ac);
++    IAudioMeterInformation_Release(meter);
++}
++
+ static void test_render_loopback(void)
+ {
+     IAudioCaptureClient *capture;
+@@ -1093,6 +1172,8 @@ START_TEST(capture)
+         goto cleanup;
+     }
+ 
++    test_categories();
++    test_endpoint_meter();
+     test_audioclient();
+     test_streamvolume();
+     test_channelvolume();
+diff --git a/dlls/mmdevapi/tests/render.c b/dlls/mmdevapi/tests/render.c
+index 236a4ff..f25d52c 100644
+--- a/dlls/mmdevapi/tests/render.c
++++ b/dlls/mmdevapi/tests/render.c
+@@ -2673,6 +2673,141 @@ static void test_endpointvolume(void)
+     IAudioEndpointVolume_Release(aev);
+ }
+ 
++/* the stream categories Initialize accepts: loopback only for Other; playback
++ * not for the speech-input categories */
++static void test_categories(void)
++{
++    AUDIO_STREAM_CATEGORY category;
++    IAudioClient2 *ac2;
++    IAudioClient *ac;
++    WAVEFORMATEX *fmt;
++    HRESULT hr;
++
++    for (category = AudioCategory_Other; category <= AudioCategory_VoiceTyping + 2; category++)
++    {
++        BOOL loopback;
++        for (loopback = FALSE; loopback <= TRUE; loopback++)
++        {
++            AudioClientProperties props = { sizeof(props), FALSE, category, 0 };
++            HRESULT expect = S_OK;
++
++            hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&ac);
++            ok(hr == S_OK, "Activation failed with %08lx\n", hr);
++            if (hr != S_OK) return;
++            hr = IAudioClient_QueryInterface(ac, &IID_IAudioClient2, (void **)&ac2);
++            if (hr != S_OK)
++            {
++                win_skip("IAudioClient2 is not present\n");
++                IAudioClient_Release(ac);
++                return;
++            }
++            hr = IAudioClient2_SetClientProperties(ac2, &props);
++            IAudioClient2_Release(ac2);
++            if (category > AudioCategory_VoiceTyping)
++            {
++                ok(hr == E_INVALIDARG, "category %u: SetClientProperties returned %08lx\n", category, hr);
++                IAudioClient_Release(ac);
++                continue;
++            }
++            ok(hr == S_OK, "category %u: SetClientProperties returned %08lx\n", category, hr);
++
++            if (loopback ? category != AudioCategory_Other
++                         : category == AudioCategory_FarFieldSpeech || category == AudioCategory_UniformSpeech ||
++                           category == AudioCategory_VoiceTyping)
++                expect = E_INVALIDARG;
++            hr = IAudioClient_GetMixFormat(ac, &fmt);
++            ok(hr == S_OK, "GetMixFormat failed: %08lx\n", hr);
++            hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0,
++                                         5000000, 0, fmt, NULL);
++            ok(hr == expect, "category %u%s: Initialize returned %08lx, expected %08lx\n", category,
++               loopback ? " (loopback)" : "", hr, expect);
++            CoTaskMemFree(fmt);
++            IAudioClient_Release(ac);
++        }
++    }
++}
++
++/* the endpoint's meter: its channels are the mix format's; it shows the peak
++ * of what plays */
++static void test_endpoint_meter(void)
++{
++    IAudioMeterInformation *meter;
++    IAudioRenderClient *render;
++    float peak, peaks[16], max_peak = 0;
++    UINT32 count, frames, padding, i, c, n;
++    WAVEFORMATEX *fmt;
++    IAudioClient *ac;
++    DWORD mask;
++    BYTE *data;
++    HRESULT hr;
++
++    hr = IMMDevice_Activate(dev, &IID_IAudioMeterInformation, CLSCTX_INPROC_SERVER, NULL, (void **)&meter);
++    ok(hr == S_OK, "Activation failed with %08lx\n", hr);
++    if (hr != S_OK) return;
++
++    hr = IAudioMeterInformation_GetPeakValue(meter, NULL);
++    ok(hr == E_POINTER, "GetPeakValue returned %08lx\n", hr);
++    hr = IAudioMeterInformation_GetMeteringChannelCount(meter, NULL);
++    ok(hr == E_POINTER, "GetMeteringChannelCount returned %08lx\n", hr);
++    hr = IAudioMeterInformation_QueryHardwareSupport(meter, NULL);
++    ok(hr == E_POINTER, "QueryHardwareSupport returned %08lx\n", hr);
++    hr = IAudioMeterInformation_QueryHardwareSupport(meter, &mask);
++    ok(hr == S_OK, "QueryHardwareSupport returned %08lx\n", hr);
++
++    hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&ac);
++    ok(hr == S_OK, "Activation failed with %08lx\n", hr);
++    IAudioClient_GetMixFormat(ac, &fmt);
++
++    count = 0xdeadbeef;
++    hr = IAudioMeterInformation_GetMeteringChannelCount(meter, &count);
++    ok(hr == S_OK, "GetMeteringChannelCount returned %08lx\n", hr);
++    ok(count == fmt->nChannels, "got %u channels, the mix format has %u\n", count, fmt->nChannels);
++    hr = IAudioMeterInformation_GetChannelsPeakValues(meter, count + 1, peaks);
++    ok(hr == E_INVALIDARG, "GetChannelsPeakValues returned %08lx\n", hr);
++    peaks[0] = -1;
++    hr = IAudioMeterInformation_GetChannelsPeakValues(meter, min(count, ARRAY_SIZE(peaks)), peaks);
++    ok(hr == S_OK, "GetChannelsPeakValues returned %08lx\n", hr);
++    ok(peaks[0] >= 0 && peaks[0] <= 1, "got peak %f\n", peaks[0]);
++
++    if (fmt->wBitsPerSample != 32 || fmt->nChannels > ARRAY_SIZE(peaks) ||
++        (fmt->wFormatTag != WAVE_FORMAT_IEEE_FLOAT && fmt->wFormatTag != WAVE_FORMAT_EXTENSIBLE))
++    {
++        skip("the mix format is not float\n");
++        goto done;
++    }
++    hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, 0, 5000000, 0, fmt, NULL);
++    ok(hr == S_OK, "Initialize failed: %08lx\n", hr);
++    IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&render);
++    IAudioClient_GetBufferSize(ac, &frames);
++    /* a square wave of amplitude 0.5 for 300 ms */
++    for (n = 0; n < 30; n++)
++    {
++        UINT32 avail;
++        IAudioClient_GetCurrentPadding(ac, &padding);
++        avail = frames - padding;
++        if (avail && IAudioRenderClient_GetBuffer(render, avail, &data) == S_OK)
++        {
++            for (i = 0; i < avail; i++)
++                for (c = 0; c < fmt->nChannels; c++)
++                    ((float *)data)[i * fmt->nChannels + c] = (i / 24) % 2 ? 0.5f : -0.5f;
++            IAudioRenderClient_ReleaseBuffer(render, avail, 0);
++        }
++        if (!n) IAudioClient_Start(ac);
++        Sleep(10);
++        hr = IAudioMeterInformation_GetPeakValue(meter, &peak);
++        ok(hr == S_OK, "GetPeakValue returned %08lx\n", hr);
++        max_peak = max(max_peak, peak);
++    }
++    ok(max_peak > 0.25f && max_peak <= 0.501f, "got peak %f while playing 0.5\n", max_peak);
++    IAudioClient_Stop(ac);
++    IAudioRenderClient_Release(render);
++
++done:
++    CoTaskMemFree(fmt);
++    IAudioClient_Release(ac);
++    IAudioMeterInformation_Release(meter);
++}
++
+ static void test_audio_clock_adjustment(void)
+ {
+     HRESULT hr;
+@@ -2762,6 +2897,8 @@ START_TEST(render)
+         goto cleanup;
+     }
+ 
++    test_categories();
++    test_endpoint_meter();
+     test_audioclient();
+     test_formats(AUDCLNT_SHAREMODE_EXCLUSIVE);
+     test_formats(AUDCLNT_SHAREMODE_SHARED);
+diff --git a/include/audiosessiontypes.h b/include/audiosessiontypes.h
+index 8138319..58dac2c 100644
+--- a/include/audiosessiontypes.h
++++ b/include/audiosessiontypes.h
+@@ -61,6 +61,9 @@ typedef enum _AUDIO_STREAM_CATEGORY
+     AudioCategory_Speech,
+     AudioCategory_Movie,
+     AudioCategory_Media,
++    AudioCategory_FarFieldSpeech,
++    AudioCategory_UniformSpeech,
++    AudioCategory_VoiceTyping,
+ } AUDIO_STREAM_CATEGORY;
+ 
+ #endif
+diff --git a/include/endpointvolume.idl b/include/endpointvolume.idl
+index eaf4f8a..0528296 100644
+--- a/include/endpointvolume.idl
++++ b/include/endpointvolume.idl
+@@ -146,3 +146,27 @@ interface IAudioEndpointVolumeEx : IAudioEndpointVolume
+         [out] FLOAT *pflVolumeIncrementdB
+     );
+ }
++
++[
++    pointer_default(unique),
++    nonextensible,
++    uuid(c02216f6-8c67-4b5b-9d00-d008e73e0064),
++    local,
++    object
++]
++interface IAudioMeterInformation : IUnknown
++{
++    HRESULT GetPeakValue(
++        [out] float *pfPeak
++    );
++    HRESULT GetMeteringChannelCount(
++        [out] UINT *pnChannelCount
++    );
++    HRESULT GetChannelsPeakValues(
++        [in] UINT32 u32ChannelCount,
++        [out,size_is(u32ChannelCount)] float *afPeakValues
++    );
++    HRESULT QueryHardwareSupport(
++        [out] DWORD *pdwHardwareSupportMask
++    );
++}
