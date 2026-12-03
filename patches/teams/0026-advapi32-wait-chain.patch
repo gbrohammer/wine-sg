@@ -1,0 +1,529 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] advapi32: Report a thread's wait chain from its scheduler state.
+
+Teams imports wer's wait-chain functions (OpenThreadWaitChainSession,
+GetThreadWaitChain, CloseThreadWaitChainSession). ntdll now fills each
+thread's state, wait reason and context switches in SystemProcessInformation
+from /proc (running, waiting or terminated, as Windows reports them), and
+advapi32 builds a one-node chain from it, synchronously or through the
+session's callback; wer forwards to advapi32 as on Windows. Error codes and
+the async ERROR_IO_PENDING result match Windows 11; the new advapi32 wct and
+ntdll info tests pass there and on Wine.
+---
+diff --git a/dlls/advapi32/advapi.c b/dlls/advapi32/advapi.c
+index 87a48a0..a8f0394 100644
+--- a/dlls/advapi32/advapi.c
++++ b/dlls/advapi32/advapi.c
+@@ -693,20 +693,183 @@ void WINAPI RegisterWaitChainCOMCallback(PCOGETCALLSTATE call_state_cb,
+     FIXME("%p, %p\n", call_state_cb, activation_state_cb);
+ }
+ 
++/* A wait chain session. A thread's wait chain is the thread itself, running or blocked, as
++ * Windows 11 reports a thread that waits on an unnamed object; Wine does not know what a thread
++ * waits on. */
++#define WCT_SESSION_MAGIC 0x54435753
++
++struct wct_session
++{
++    DWORD magic;
++    LONG ref;
++    DWORD flags;
++    PWAITCHAINCALLBACK callback;
++};
++
++struct wct_request
++{
++    struct wct_session *session;
++    DWORD_PTR context;
++    DWORD thread_id;
++    DWORD *node_count;
++    WAITCHAIN_NODE_INFO *nodes;
++    BOOL *is_cycle;
++};
++
++static void release_session(struct wct_session *session)
++{
++    if (!InterlockedDecrement(&session->ref)) free(session);
++}
++
++/* the thread's node, from SystemProcessInformation (any process's thread) */
++static DWORD thread_node(DWORD thread_id, WAITCHAIN_NODE_INFO *node)
++{
++    SYSTEM_PROCESS_INFORMATION *spi;
++    ULONG size = 0x40000, len, i;
++    NTSTATUS status;
++    BYTE *buf = NULL, *pos;
++    DWORD ret = ERROR_INVALID_PARAMETER;
++
++    for (;;)
++    {
++        free(buf);
++        if (!(buf = malloc(size))) return ERROR_OUTOFMEMORY;
++        if ((status = NtQuerySystemInformation(SystemProcessInformation, buf, size, &len)) != STATUS_INFO_LENGTH_MISMATCH)
++            break;
++        size = max(size * 2, len + 0x10000);
++    }
++    for (pos = buf; !status; pos += spi->NextEntryOffset)
++    {
++        spi = (SYSTEM_PROCESS_INFORMATION *)pos;
++        for (i = 0; i < spi->dwThreadCount; i++)
++        {
++            SYSTEM_THREAD_INFORMATION *ti = &spi->ti[i];
++            if (HandleToULong(ti->ClientId.UniqueThread) != thread_id) continue;
++            memset(node, 0, sizeof(*node));
++            node->ObjectType = WctThreadType;
++            node->ObjectStatus = thread_id != GetCurrentThreadId() && ti->dwThreadState == 5 /* waiting */
++                                 ? WctStatusBlocked : WctStatusRunning;
++            node->ThreadObject.ProcessId = HandleToULong(ti->ClientId.UniqueProcess);
++            node->ThreadObject.ThreadId = thread_id;
++            node->ThreadObject.WaitTime = ti->dwTickCount;
++            node->ThreadObject.ContextSwitches = ti->dwContextSwitches;
++            ret = ERROR_SUCCESS;
++            goto done;
++        }
++        if (!spi->NextEntryOffset) break;
++    }
++done:
++    free(buf);
++    return ret;
++}
++
++static void CALLBACK wct_async(TP_CALLBACK_INSTANCE *instance, void *context)
++{
++    struct wct_request *request = context;
++    DWORD status = thread_node(request->thread_id, request->nodes);
++
++    if (!status)
++    {
++        *request->node_count = 1;
++        *request->is_cycle = FALSE;
++    }
++    request->session->callback(request->session, request->context, status, request->node_count, request->nodes,
++                               request->is_cycle);
++    release_session(request->session);
++    free(request);
++}
++
++/***********************************************************************
++ *      OpenThreadWaitChainSession (ADVAPI32.@)
++ */
+ HWCT WINAPI OpenThreadWaitChainSession(DWORD flags, PWAITCHAINCALLBACK callback)
+ {
+-    FIXME("flags %ld, callback %p stub!\n", flags, callback);
+-    SetLastError(ERROR_NOT_SUPPORTED);
+-    return NULL;
++    struct wct_session *session;
++
++    TRACE("flags %#lx, callback %p.\n", flags, callback);
++
++    if ((flags & ~WCTP_OPEN_ALL_FLAGS) || ((flags & WCT_ASYNC_OPEN_FLAG) && !callback))
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return NULL;
++    }
++    if (!(session = calloc(1, sizeof(*session))))
++    {
++        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++        return NULL;
++    }
++    session->magic = WCT_SESSION_MAGIC;
++    session->ref = 1;
++    session->flags = flags;
++    session->callback = callback;
++    SetLastError(ERROR_SUCCESS);
++    return session;
++}
++
++/***********************************************************************
++ *      CloseThreadWaitChainSession (ADVAPI32.@)
++ */
++void WINAPI CloseThreadWaitChainSession(HWCT handle)
++{
++    struct wct_session *session = handle;
++
++    TRACE("handle %p.\n", handle);
++
++    if (!session || session->magic != WCT_SESSION_MAGIC) return;
++    session->magic = 0;
++    release_session(session);
+ }
+ 
++/***********************************************************************
++ *      GetThreadWaitChain (ADVAPI32.@)
++ */
+ BOOL WINAPI GetThreadWaitChain(HWCT handle, DWORD_PTR ctx, DWORD flags, DWORD thread_id, DWORD *node_count,
+     WAITCHAIN_NODE_INFO *node_info_arr, BOOL *is_cycle)
+ {
+-    FIXME( "handle %p, ctx %Ix, flags %ld, thread_id %ld, node_count %p, node_info_arr %p, is_cycle %p stub!\n",
+-           handle, ctx, flags, thread_id, node_count, node_info_arr, is_cycle );
+-    SetLastError(ERROR_NOT_SUPPORTED);
+-    return FALSE;
++    struct wct_session *session = handle;
++    struct wct_request *request;
++    DWORD status;
++
++    TRACE("handle %p, ctx %Ix, flags %#lx, thread_id %#lx, node_count %p, node_info_arr %p, is_cycle %p.\n",
++          handle, ctx, flags, thread_id, node_count, node_info_arr, is_cycle);
++
++    if (!session || session->magic != WCT_SESSION_MAGIC || (flags & ~(WCTP_GETINFO_ALL_FLAGS | WCT_NETWORK_IO_FLAG)) ||
++        !thread_id || !node_count || !*node_count || !node_info_arr || !is_cycle)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (session->flags & WCT_ASYNC_OPEN_FLAG)
++    {
++        if (!(request = malloc(sizeof(*request))))
++        {
++            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++            return FALSE;
++        }
++        request->session = session;
++        request->context = ctx;
++        request->thread_id = thread_id;
++        request->node_count = node_count;
++        request->nodes = node_info_arr;
++        request->is_cycle = is_cycle;
++        InterlockedIncrement(&session->ref);
++        if (!TrySubmitThreadpoolCallback(wct_async, request, NULL))
++        {
++            release_session(session);
++            free(request);
++            return FALSE;
++        }
++        SetLastError(ERROR_IO_PENDING);
++        return FALSE;
++    }
++    if ((status = thread_node(thread_id, node_info_arr)))
++    {
++        SetLastError(status);
++        return FALSE;
++    }
++    *node_count = 1;
++    *is_cycle = FALSE;
++    return TRUE;
+ }
+ 
+ ULONG WINAPI PerfCloseQueryHandle( HANDLE query )
+diff --git a/dlls/advapi32/advapi32.spec b/dlls/advapi32/advapi32.spec
+index 6159e62..fb60643 100644
+--- a/dlls/advapi32/advapi32.spec
++++ b/dlls/advapi32/advapi32.spec
+@@ -101,7 +101,7 @@
+ @ stdcall CloseEncryptedFileRaw(ptr)
+ @ stdcall CloseEventLog (long)
+ @ stdcall -import CloseServiceHandle(long)
+-# @ stub CloseThreadWaitChainSession
++@ stdcall CloseThreadWaitChainSession(ptr)
+ @ stdcall -import CloseTrace(int64)
+ @ stdcall CommandLineFromMsiDescriptor(wstr ptr ptr)
+ # @ stub ComputeAccessTokenFromCodeAuthzLevel
+diff --git a/dlls/advapi32/tests/Makefile.in b/dlls/advapi32/tests/Makefile.in
+index fe9870a..ef061bb 100644
+--- a/dlls/advapi32/tests/Makefile.in
++++ b/dlls/advapi32/tests/Makefile.in
+@@ -15,4 +15,5 @@ SOURCES = \
+ 	rsrc.rc \
+ 	security.c \
+ 	service.c \
+-	sgcalls.c
++	sgcalls.c \
++	wct.c
+diff --git a/dlls/advapi32/tests/wct.c b/dlls/advapi32/tests/wct.c
+new file mode 100644
+index 0000000..ff2118b
+--- /dev/null
++++ b/dlls/advapi32/tests/wct.c
+@@ -0,0 +1,125 @@
++/*
++ * Wait chain traversal tests
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wct.h"
++#include "wine/test.h"
++
++static DWORD WINAPI wait_event_thread(void *event)
++{
++    WaitForSingleObject(event, INFINITE);
++    return 0;
++}
++
++static HANDLE async_done;
++static DWORD async_status, async_count;
++
++static void CALLBACK async_callback(HWCT session, DWORD_PTR context, DWORD status, DWORD *count,
++                                    WAITCHAIN_NODE_INFO *nodes, BOOL *cycle)
++{
++    ok(context == 0x1234, "got context %Ix.\n", context);
++    async_status = status;
++    async_count = *count;
++    ok(nodes[0].ObjectType == WctThreadType, "got type %d.\n", nodes[0].ObjectType);
++    SetEvent(async_done);
++}
++
++/* a thread's wait chain: a thread waiting on an unnamed event is one blocked thread node, as on
++ * Windows 11 */
++static void test_wait_chain(void)
++{
++    WAITCHAIN_NODE_INFO nodes[WCT_MAX_NODE_COUNT];
++    HANDLE event, thread;
++    DWORD count, tid;
++    HWCT session;
++    BOOL cycle, ret;
++
++    SetLastError(0xdeadbeef);
++    session = OpenThreadWaitChainSession(0, NULL);
++    ok(!!session, "OpenThreadWaitChainSession failed, error %lu.\n", GetLastError());
++    ok(GetLastError() == ERROR_SUCCESS, "got error %lu.\n", GetLastError());
++
++    count = ARRAY_SIZE(nodes);
++    cycle = -1;
++    ret = GetThreadWaitChain(session, 0, 0, GetCurrentThreadId(), &count, nodes, &cycle);
++    ok(ret, "GetThreadWaitChain failed, error %lu.\n", GetLastError());
++    ok(count == 1, "got %lu nodes.\n", count);
++    ok(!cycle, "got cycle %d.\n", cycle);
++    ok(nodes[0].ObjectType == WctThreadType, "got type %d.\n", nodes[0].ObjectType);
++    ok(nodes[0].ObjectStatus == WctStatusRunning, "got status %d.\n", nodes[0].ObjectStatus);
++    ok(nodes[0].ThreadObject.ProcessId == GetCurrentProcessId(), "got process %lu.\n", nodes[0].ThreadObject.ProcessId);
++    ok(nodes[0].ThreadObject.ThreadId == GetCurrentThreadId(), "got thread %lu.\n", nodes[0].ThreadObject.ThreadId);
++
++    event = CreateEventW(NULL, TRUE, FALSE, NULL);
++    thread = CreateThread(NULL, 0, wait_event_thread, event, 0, &tid);
++    Sleep(200);
++    count = ARRAY_SIZE(nodes);
++    ret = GetThreadWaitChain(session, 0, 0, tid, &count, nodes, &cycle);
++    ok(ret, "GetThreadWaitChain failed, error %lu.\n", GetLastError());
++    ok(count == 1, "got %lu nodes.\n", count);
++    ok(nodes[0].ObjectType == WctThreadType, "got type %d.\n", nodes[0].ObjectType);
++    ok(nodes[0].ObjectStatus == WctStatusBlocked, "got status %d.\n", nodes[0].ObjectStatus);
++    ok(nodes[0].ThreadObject.ThreadId == tid, "got thread %lu.\n", nodes[0].ThreadObject.ThreadId);
++    SetEvent(event);
++    WaitForSingleObject(thread, INFINITE);
++    CloseHandle(thread);
++    CloseHandle(event);
++
++    count = ARRAY_SIZE(nodes);
++    SetLastError(0xdeadbeef);
++    ret = GetThreadWaitChain(session, 0, 0, 0, &count, nodes, &cycle);
++    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu.\n", ret, GetLastError());
++    SetLastError(0xdeadbeef);
++    ret = GetThreadWaitChain(session, 0, 0, 0x7ffffff0, &count, nodes, &cycle);
++    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu.\n", ret, GetLastError());
++    ok(count == ARRAY_SIZE(nodes), "got count %lu.\n", count);
++    count = 0;
++    SetLastError(0xdeadbeef);
++    ret = GetThreadWaitChain(session, 0, 0, GetCurrentThreadId(), &count, nodes, &cycle);
++    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu.\n", ret, GetLastError());
++    count = ARRAY_SIZE(nodes);
++    SetLastError(0xdeadbeef);
++    ret = GetThreadWaitChain(NULL, 0, 0, GetCurrentThreadId(), &count, nodes, &cycle);
++    ok(!ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu.\n", ret, GetLastError());
++
++    CloseThreadWaitChainSession(session);
++
++    /* an asynchronous session answers through its callback */
++    async_done = CreateEventW(NULL, FALSE, FALSE, NULL);
++    session = OpenThreadWaitChainSession(WCT_ASYNC_OPEN_FLAG, async_callback);
++    ok(!!session, "OpenThreadWaitChainSession failed, error %lu.\n", GetLastError());
++    count = ARRAY_SIZE(nodes);
++    SetLastError(0xdeadbeef);
++    ret = GetThreadWaitChain(session, 0x1234, 0, GetCurrentThreadId(), &count, nodes, &cycle);
++    ok(!ret && GetLastError() == ERROR_IO_PENDING, "got %d, error %lu.\n", ret, GetLastError());
++    ok(!WaitForSingleObject(async_done, 5000), "no callback.\n");
++    ok(async_status == ERROR_SUCCESS, "got status %lu.\n", async_status);
++    ok(async_count == 1, "got %lu nodes.\n", async_count);
++    CloseThreadWaitChainSession(session);
++    CloseHandle(async_done);
++
++    RegisterWaitChainCOMCallback(NULL, NULL);
++}
++
++START_TEST(wct)
++{
++    test_wait_chain();
++}
+diff --git a/dlls/ntdll/tests/info.c b/dlls/ntdll/tests/info.c
+index e9448af..378a455 100644
+--- a/dlls/ntdll/tests/info.c
++++ b/dlls/ntdll/tests/info.c
+@@ -504,6 +504,66 @@ static void test_query_timeofday(void)
+     if (winetest_debug > 1) trace("uCurrentTimeZoneId : (%ld)\n", sti.uCurrentTimeZoneId);
+ }
+ 
++/* a thread's state: running, or waiting for a user request (an event) */
++static DWORD WINAPI wait_event_thread( void *event )
++{
++    WaitForSingleObject( event, INFINITE );
++    return 0;
++}
++
++static void test_query_thread_state(void)
++{
++    SYSTEM_PROCESS_INFORMATION *spi;
++    HANDLE event, thread;
++    ULONG size = 0x100000, len, i;
++    DWORD tid, found = 0;
++    NTSTATUS status;
++    BYTE *buf, *pos;
++
++    event = CreateEventW( NULL, TRUE, FALSE, NULL );
++    thread = CreateThread( NULL, 0, wait_event_thread, event, 0, &tid );
++    Sleep( 200 );
++    for (;;)
++    {
++        buf = malloc( size );
++        status = pNtQuerySystemInformation( SystemProcessInformation, buf, size, &len );
++        if (status != STATUS_INFO_LENGTH_MISMATCH) break;
++        free( buf );
++        size = len + 0x10000;
++    }
++    ok( !status, "got %#lx.\n", status );
++    for (pos = buf; !status; pos += spi->NextEntryOffset)
++    {
++        spi = (SYSTEM_PROCESS_INFORMATION *)pos;
++        if (HandleToULong( spi->UniqueProcessId ) == GetCurrentProcessId())
++        {
++            for (i = 0; i < spi->dwThreadCount; i++)
++            {
++                SYSTEM_THREAD_INFORMATION *ti = &spi->ti[i];
++                if (HandleToULong( ti->ClientId.UniqueThread ) == GetCurrentThreadId())
++                {
++                    ok( ti->dwThreadState == 2, "running thread: got state %lu.\n", ti->dwThreadState );
++                    ok( ti->dwContextSwitches, "running thread: got no context switches.\n" );
++                    found++;
++                }
++                else if (HandleToULong( ti->ClientId.UniqueThread ) == tid)
++                {
++                    ok( ti->dwThreadState == 5, "waiting thread: got state %lu.\n", ti->dwThreadState );
++                    ok( ti->dwWaitReason == 6, "waiting thread: got wait reason %lu.\n", ti->dwWaitReason );
++                    found++;
++                }
++            }
++        }
++        if (!spi->NextEntryOffset) break;
++    }
++    ok( found == 2, "found %lu of the threads.\n", found );
++    free( buf );
++    SetEvent( event );
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++    CloseHandle( event );
++}
++
+ static void test_query_process( BOOL extended )
+ {
+     NTSTATUS status;
+@@ -4099,6 +4159,7 @@ START_TEST(info)
+     test_query_timeofday();
+     test_query_process( TRUE );
+     test_query_process( FALSE );
++    test_query_thread_state();
+     test_query_procperf();
+     test_query_module();
+     test_query_handle();
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 2673dd6..5228b5e 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -3125,6 +3125,10 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
+                 ti->ThreadInfo.dwBasePriority = server_thread->base_priority;
+                 get_thread_times( server_process->unix_pid, server_thread->unix_tid,
+                                   &ti->ThreadInfo.KernelTime, &ti->ThreadInfo.UserTime );
++                get_thread_state( server_process->unix_pid, server_thread->unix_tid, &ti->ThreadInfo.dwThreadState,
++                                  &ti->ThreadInfo.dwWaitReason, &ti->ThreadInfo.dwContextSwitches );
++                /* the clock tick of its last wait; Windows counts in 15.625 ms ticks */
++                ti->ThreadInfo.dwTickCount = (ULONGLONG)NtGetTickCount() * 8 / 125;
+                 if (class == SystemExtendedProcessInformation)
+                 {
+                     ti->Win32StartAddress = wine_server_get_ptr( server_thread->entry_point );
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 22ac5fe..acb10f1 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1867,6 +1867,43 @@ void ntdll_set_exception_jmp_buf( jmp_buf jmp )
+ }
+ 
+ 
++/* A thread's scheduling state as SystemProcessInformation shows it on Windows: running (2), or
++ * waiting (5) for a user request (6) when the host has it sleeping or stopped, terminated (4)
++ * when it is gone; and how often it was switched to (the host's count of its time slices). */
++void get_thread_state( int unix_pid, int unix_tid, ULONG *state, ULONG *wait_reason, ULONG *context_switches )
++{
++#ifdef linux
++    unsigned long long run, wait, slices;
++    char buf[512];
++    const char *pos;
++    FILE *f;
++
++    *state = 2;
++    *wait_reason = 0;
++    snprintf( buf, sizeof(buf), "/proc/%u/task/%u/stat", unix_pid, unix_tid );
++    if ((f = fopen( buf, "r" )))
++    {
++        /* the name is printed unescaped: the state follows the last ')' */
++        if ((pos = fgets( buf, sizeof(buf), f )) && (pos = strrchr( pos, ')' )) && pos[1] == ' ')
++        {
++            switch (pos[2])
++            {
++            case 'R': break;
++            case 'Z': case 'X': *state = 4; break;
++            default: *state = 5; *wait_reason = 6; break;
++            }
++        }
++        fclose( f );
++    }
++    snprintf( buf, sizeof(buf), "/proc/%u/task/%u/schedstat", unix_pid, unix_tid );
++    if ((f = fopen( buf, "r" )))
++    {
++        if (fscanf( f, "%llu %llu %llu", &run, &wait, &slices ) == 3) *context_switches = slices;
++        fclose( f );
++    }
++#endif
++}
++
+ BOOL get_thread_times(int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time, LARGE_INTEGER *user_time)
+ {
+ #ifdef linux
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 1a871c2..ccb6699 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -330,6 +330,8 @@ static inline BOOL in_unix_call(void) { return FALSE; }
+ #endif
+ extern ULONG64 get_tsc_frequency(void);
+ extern ULONG64 cycles_from_ns( ULONG64 ns );
++extern void get_thread_state( int unix_pid, int unix_tid, ULONG *state, ULONG *wait_reason,
++                              ULONG *context_switches );
+ extern BOOL get_thread_times( int unix_pid, int unix_tid, LARGE_INTEGER *kernel_time,
+                               LARGE_INTEGER *user_time );
+ extern void signal_init_threading(void);
+diff --git a/dlls/wer/wer.spec b/dlls/wer/wer.spec
+index e4cef3b..411b796 100644
+--- a/dlls/wer/wer.spec
++++ b/dlls/wer/wer.spec
+@@ -1,3 +1,7 @@
++@ stdcall CloseThreadWaitChainSession(ptr) advapi32.CloseThreadWaitChainSession
++@ stdcall GetThreadWaitChain(ptr ptr long long ptr ptr ptr) advapi32.GetThreadWaitChain
++@ stdcall OpenThreadWaitChainSession(long ptr) advapi32.OpenThreadWaitChainSession
++@ stdcall RegisterWaitChainCOMCallback(ptr ptr) advapi32.RegisterWaitChainCOMCallback
+ @ stub WerSysprepCleanup
+ @ stub WerSysprepGeneralize
+ @ stub WerSysprepSpecialize
