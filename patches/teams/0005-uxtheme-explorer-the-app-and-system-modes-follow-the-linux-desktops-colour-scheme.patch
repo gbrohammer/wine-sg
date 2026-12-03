@@ -1,0 +1,430 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] uxtheme, explorer: the app and system modes follow the Linux desktop's colour scheme
+
+Run on a Linux desktop (explorer's root desktop), programs stayed in the
+prefix's app mode whatever the desktop's light or dark preference: Teams
+(MSTeams 26304.1207.5384.858) came up light on a dark KDE Plasma desktop.
+wine-sg switches the app mode live (0161: RefreshImmersiveColorPolicyState
+and WM_SETTINGCHANGE "ImmersiveColorSet"), but on a root desktop nothing
+told it the desktop's preference, and its shell, which applies the mode,
+does not run there.
+
+- uxtheme gets a unix side (libdbus, loaded at run time, as powrprof's):
+  it reads the freedesktop portal's org.freedesktop.appearance
+  color-scheme (Settings.ReadOne, or Read on older portals), or waits for
+  its next SettingChanged.
+- uxtheme: __wine_follow_desktop_color_scheme applies the preference as
+  Settings' "Choose your mode" does -- AppsUseLightTheme and
+  SystemUsesLightTheme, RefreshImmersiveColorPolicyState, and the
+  ImmersiveColorSet broadcast -- once before it returns, then on each
+  change from a thread of its own. No preference, no portal or no libdbus
+  leaves the modes as they are.
+- explorer calls it on a root desktop only; a virtual desktop and the
+  Stained Glass shell keep their own Settings.
+
+Checked on KDE Plasma 6 (portal color-scheme 1, dark): a prefix left in
+light mode came up dark on a cold start, Teams included; a SettingChanged
+for light and then dark switched Teams' title bar and the system colours
+live, both ways.
+---
+--- /dev/null
++++ b/dlls/uxtheme/desktopmode.c
+@@ -0,0 +1,90 @@
++/*
++ * The app and system modes follow the desktop's colour scheme
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winuser.h"
++#include "winreg.h"
++#include "unixlib.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uxtheme);
++
++void WINAPI RefreshImmersiveColorPolicyState(void);
++
++/* what Settings' "Choose your mode" does: both modes, the visual style's
++ * colour scheme (its system colours), and the broadcast programs follow */
++static void apply_color_scheme( int scheme )
++{
++    static const WCHAR key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
++    DWORD light = scheme == DESKTOP_SCHEME_LIGHT, apps, system, size;
++
++    if (scheme != DESKTOP_SCHEME_DARK && scheme != DESKTOP_SCHEME_LIGHT) return;  /* no preference: as it is */
++    apps = system = !light;
++    size = sizeof(apps);
++    RegGetValueW( HKEY_CURRENT_USER, key, L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &apps, &size );
++    size = sizeof(system);
++    RegGetValueW( HKEY_CURRENT_USER, key, L"SystemUsesLightTheme", RRF_RT_REG_DWORD, NULL, &system, &size );
++    if (apps == light && system == light) return;
++
++    TRACE( "desktop colour scheme %s\n", light ? "light" : "dark" );
++    RegSetKeyValueW( HKEY_CURRENT_USER, key, L"AppsUseLightTheme", REG_DWORD, &light, sizeof(light) );
++    RegSetKeyValueW( HKEY_CURRENT_USER, key, L"SystemUsesLightTheme", REG_DWORD, &light, sizeof(light) );
++    RefreshImmersiveColorPolicyState();
++    SendMessageTimeoutW( HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet",
++                         SMTO_ABORTIFHUNG, 5000, NULL );
++}
++
++static DWORD WINAPI follow_thread( void *arg )
++{
++    struct color_scheme_params params = { .wait = 1 };
++
++    while (!WINE_UNIX_CALL( unix_color_scheme, &params ) && params.result != DESKTOP_SCHEME_UNAVAILABLE)
++        apply_color_scheme( params.result );
++    TRACE( "no longer following the desktop's colour scheme\n" );
++    return 0;
++}
++
++/***********************************************************************
++ *      __wine_follow_desktop_color_scheme
++ *
++ * On a Linux desktop (explorer's root desktop), the app and system modes
++ * follow the desktop's light or dark preference (the freedesktop portal's
++ * org.freedesktop.appearance color-scheme): now, before programs start, and
++ * on each change. No preference, or no portal, leaves them as they are.
++ */
++void WINAPI __wine_follow_desktop_color_scheme(void)
++{
++    struct color_scheme_params params = { 0 };
++    static LONG started;
++    HANDLE thread;
++
++    if (InterlockedExchange( &started, 1 ) || __wine_init_unix_call()) return;
++    if (WINE_UNIX_CALL( unix_color_scheme, &params ) || params.result == DESKTOP_SCHEME_UNAVAILABLE)
++    {
++        TRACE( "no desktop colour scheme\n" );
++        return;
++    }
++    apply_color_scheme( params.result );
++    if ((thread = CreateThread( NULL, 0, follow_thread, NULL, 0, NULL ))) CloseHandle( thread );
++}
+--- a/dlls/uxtheme/Makefile.in
++++ b/dlls/uxtheme/Makefile.in
+@@ -1,11 +1,14 @@
+ EXTRADEFS = -D_UXTHEME_
+ MODULE    = uxtheme.dll
++UNIXLIB   = uxtheme.so
++UNIX_CFLAGS = $(DBUS_CFLAGS)
+ IMPORTLIB = uxtheme
+ IMPORTS   = user32 gdi32 advapi32
+ DELAYIMPORTS = msimg32 dwmapi
+ 
+ SOURCES = \
+ 	buffer.c \
++	desktopmode.c \
+ 	dialog.c \
+ 	draw.c \
+ 	main.c \
+@@ -15,6 +18,7 @@
+ 	scrollbar.c \
+ 	stylemap.c \
+ 	system.c \
++	unixlib.c \
+ 	uxini.c \
+ 	version.rc \
+ 	window.c
+--- /dev/null
++++ b/dlls/uxtheme/unixlib.c
+@@ -0,0 +1,199 @@
++/*
++ * The desktop's colour scheme, from the freedesktop portal (unix side)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <string.h>
++#include <stdarg.h>
++#include <dlfcn.h>
++#ifdef SONAME_LIBDBUS_1
++# include <dbus/dbus.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "unixlib.h"
++
++#ifdef SONAME_LIBDBUS_1
++
++#define DBUS_FUNCS \
++    DO_FUNC(dbus_bus_add_match); \
++    DO_FUNC(dbus_bus_get_private); \
++    DO_FUNC(dbus_connection_pop_message); \
++    DO_FUNC(dbus_connection_read_write_dispatch); \
++    DO_FUNC(dbus_connection_send_with_reply_and_block); \
++    DO_FUNC(dbus_connection_set_exit_on_disconnect); \
++    DO_FUNC(dbus_error_free); \
++    DO_FUNC(dbus_error_init); \
++    DO_FUNC(dbus_error_is_set); \
++    DO_FUNC(dbus_message_append_args); \
++    DO_FUNC(dbus_message_is_signal); \
++    DO_FUNC(dbus_message_iter_get_arg_type); \
++    DO_FUNC(dbus_message_iter_get_basic); \
++    DO_FUNC(dbus_message_iter_init); \
++    DO_FUNC(dbus_message_iter_next); \
++    DO_FUNC(dbus_message_iter_recurse); \
++    DO_FUNC(dbus_message_new_method_call); \
++    DO_FUNC(dbus_message_unref)
++
++#define DO_FUNC(f) static typeof(f) * p_##f
++DBUS_FUNCS;
++#undef DO_FUNC
++
++static BOOL load_dbus(void)
++{
++    static int loaded = -1;
++    void *handle;
++
++    if (loaded != -1) return loaded;
++    loaded = 0;
++    if (!(handle = dlopen( SONAME_LIBDBUS_1, RTLD_NOW ))) return FALSE;
++#define DO_FUNC(f) if (!(p_##f = dlsym( handle, #f ))) return FALSE
++    DBUS_FUNCS;
++#undef DO_FUNC
++    loaded = 1;
++    return TRUE;
++}
++
++#define PORTAL_NAME  "org.freedesktop.portal.Desktop"
++#define PORTAL_PATH  "/org/freedesktop/portal/desktop"
++#define PORTAL_IFACE "org.freedesktop.portal.Settings"
++#define APPEARANCE   "org.freedesktop.appearance"
++#define SCHEME_KEY   "color-scheme"
++
++/* one connection for the process, used by one thread (the follower) */
++static DBusConnection *connection;
++
++static DBusConnection *get_connection(void)
++{
++    DBusError err;
++
++    if (connection || !load_dbus()) return connection;
++    p_dbus_error_init( &err );
++    if (!(connection = p_dbus_bus_get_private( DBUS_BUS_SESSION, &err )))
++    {
++        p_dbus_error_free( &err );
++        return NULL;
++    }
++    p_dbus_connection_set_exit_on_disconnect( connection, FALSE );
++    p_dbus_bus_add_match( connection, "type='signal',interface='" PORTAL_IFACE "',member='SettingChanged',"
++                          "arg0='" APPEARANCE "',arg1='" SCHEME_KEY "'", NULL );
++    return connection;
++}
++
++/* the uint32 in a variant, or in a variant in a variant (Read, the older method, wraps it twice) */
++static int scheme_from_iter( DBusMessageIter *iter )
++{
++    DBusMessageIter inner;
++    dbus_uint32_t value;
++
++    while (p_dbus_message_iter_get_arg_type( iter ) == DBUS_TYPE_VARIANT)
++    {
++        p_dbus_message_iter_recurse( iter, &inner );
++        *iter = inner;
++    }
++    if (p_dbus_message_iter_get_arg_type( iter ) != DBUS_TYPE_UINT32) return DESKTOP_SCHEME_UNAVAILABLE;
++    p_dbus_message_iter_get_basic( iter, &value );
++    return value <= DESKTOP_SCHEME_LIGHT ? value : DESKTOP_SCHEME_DEFAULT;
++}
++
++static int read_scheme( DBusConnection *conn, const char *method )
++{
++    const char *ns = APPEARANCE, *key = SCHEME_KEY;
++    DBusMessage *msg, *reply;
++    DBusMessageIter iter;
++    DBusError err;
++    int ret = DESKTOP_SCHEME_UNAVAILABLE;
++
++    if (!(msg = p_dbus_message_new_method_call( PORTAL_NAME, PORTAL_PATH, PORTAL_IFACE, method ))) return ret;
++    p_dbus_message_append_args( msg, DBUS_TYPE_STRING, &ns, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID );
++    p_dbus_error_init( &err );
++    reply = p_dbus_connection_send_with_reply_and_block( conn, msg, 5000, &err );
++    p_dbus_message_unref( msg );
++    if (p_dbus_error_is_set( &err )) p_dbus_error_free( &err );
++    if (!reply) return ret;
++    if (p_dbus_message_iter_init( reply, &iter )) ret = scheme_from_iter( &iter );
++    p_dbus_message_unref( reply );
++    return ret;
++}
++
++static int wait_scheme( DBusConnection *conn )
++{
++    for (;;)
++    {
++        DBusMessage *msg;
++
++        while ((msg = p_dbus_connection_pop_message( conn )))
++        {
++            DBusMessageIter iter;
++            int ret = DESKTOP_SCHEME_UNAVAILABLE;
++
++            /* the match rule lets through only this key's changes */
++            if (p_dbus_message_is_signal( msg, PORTAL_IFACE, "SettingChanged" ) &&
++                p_dbus_message_iter_init( msg, &iter ) && p_dbus_message_iter_next( &iter ) &&
++                p_dbus_message_iter_next( &iter ))
++                ret = scheme_from_iter( &iter );
++            p_dbus_message_unref( msg );
++            if (ret != DESKTOP_SCHEME_UNAVAILABLE) return ret;
++        }
++        if (!p_dbus_connection_read_write_dispatch( conn, -1 )) return DESKTOP_SCHEME_UNAVAILABLE;
++    }
++}
++
++#endif /* SONAME_LIBDBUS_1 */
++
++static NTSTATUS color_scheme( void *args )
++{
++    struct color_scheme_params *params = args;
++#ifdef SONAME_LIBDBUS_1
++    DBusConnection *conn;
++
++    params->result = DESKTOP_SCHEME_UNAVAILABLE;
++    if (!(conn = get_connection())) return STATUS_SUCCESS;
++    if (params->wait) params->result = wait_scheme( conn );
++    else if ((params->result = read_scheme( conn, "ReadOne" )) == DESKTOP_SCHEME_UNAVAILABLE)
++        params->result = read_scheme( conn, "Read" );
++#else
++    params->result = DESKTOP_SCHEME_UNAVAILABLE;
++#endif
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    color_scheme,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    color_scheme,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
++
++#endif
+--- /dev/null
++++ b/dlls/uxtheme/unixlib.h
+@@ -0,0 +1,41 @@
++/*
++ * The desktop's colour scheme, from the freedesktop portal
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wine/unixlib.h"
++
++/* org.freedesktop.appearance color-scheme */
++enum desktop_color_scheme
++{
++    DESKTOP_SCHEME_UNAVAILABLE = -1,  /* no libdbus, session bus or portal setting */
++    DESKTOP_SCHEME_DEFAULT = 0,       /* no preference */
++    DESKTOP_SCHEME_DARK = 1,
++    DESKTOP_SCHEME_LIGHT = 2,
++};
++
++/* no pointers: the same for 32- and 64-bit callers */
++struct color_scheme_params
++{
++    int wait;     /* in: wait for the next change instead of reading it now */
++    int result;   /* out: enum desktop_color_scheme */
++};
++
++enum uxtheme_funcs
++{
++    unix_color_scheme,
++    unix_funcs_count
++};
+--- a/dlls/uxtheme/uxtheme.spec
++++ b/dlls/uxtheme/uxtheme.spec
+@@ -122,3 +122,6 @@
+ @ stdcall SetWindowTheme(ptr wstr wstr)
+ @ stdcall SetWindowThemeAttribute(ptr long ptr long)
+ @ stdcall UpdatePanningFeedback(ptr long long long)
++
++# Wine extensions
++@ stdcall __wine_follow_desktop_color_scheme()
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -58,6 +58,16 @@
+ static const WCHAR default_driver[] = L"mac,x11,wayland";
+ 
+ static BOOL using_root = TRUE;
++
++static void follow_desktop_color_scheme(void)
++{
++    void (WINAPI *follow)(void);
++    HMODULE uxtheme;
++
++    if ((uxtheme = LoadLibraryW( L"uxtheme.dll" )) &&
++        (follow = (void *)GetProcAddress( uxtheme, "__wine_follow_desktop_color_scheme" )))
++        follow();
++}
+ static void sg_create_progman_window(void);
+ 
+ struct launcher
+@@ -4820,6 +4830,8 @@
+         initialize_appbar();
+ 
+         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
++        /* on a Linux desktop, the app and system modes follow its light or dark preference */
++        if (using_root) follow_desktop_color_scheme();
+         if (enable_shell) initialize_autoplay();
+         if (enable_shell && !using_root) run_startup_programs();
+         if (!using_root && enable_launchers) initialize_launchers( hwnd );
