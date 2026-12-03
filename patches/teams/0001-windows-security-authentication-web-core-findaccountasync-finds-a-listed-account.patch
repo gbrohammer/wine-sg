@@ -1,0 +1,161 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.security.authentication.web.core: FindAccountAsync finds a listed account
+
+Teams (MSTeams 26304.1207.5384.858) lists the program's accounts with
+FindAllAccountsAsync after a browser sign-in, then looks the chosen one
+up again by id with FindAccountAsync before asking for a token
+silently. 1479 answered every lookup by id with no account, so picking
+the listed account only refreshed the account picker.
+
+The lookup now lists the program's accounts the same way
+FindAllAccountsAsync does and returns the one whose IWebAccount2 id is
+ordinally equal to the requested id (the MSAL home account id,
+uid.utid). No match, or no program, still completes with no account.
+An empty id is E_INVALIDARG, as on Windows. The requested id is no
+longer written to the trace; the result line says only whether an
+account was found.
+
+Checked with a probe against a stub program: a matching id returns
+that account, an unknown id and a missing program return none, and an
+empty id fails with E_INVALIDARG.
+---
+--- a/dlls/windows.security.authentication.web.core/manager.c
++++ b/dlls/windows.security.authentication.web.core/manager.c
+@@ -166,11 +166,12 @@
+     return id;
+ }
+ 
+-struct find_provider_args
++struct find_args
+ {
+     IInspectable IInspectable_iface;
+     LONG ref;
+     HSTRING id, authority;
++    IWebAccountProvider *provider;
+ };
+ 
+ /* An account provider is just a name here: the Web Account Manager's provider
+@@ -178,7 +179,7 @@
+  * answered, and what it can do is decided when a token is requested. */
+ static HRESULT make_provider( IInspectable *invoker, IInspectable **result )
+ {
+-    struct find_provider_args *args = CONTAINING_RECORD( invoker, struct find_provider_args, IInspectable_iface );
++    struct find_args *args = CONTAINING_RECORD( invoker, struct find_args, IInspectable_iface );
+     const WCHAR *id = WindowsGetStringRawBuffer( args->id, NULL );
+     IWebAccountProvider *provider;
+     HSTRING name;
+@@ -206,19 +207,20 @@
+ 
+ static ULONG WINAPI args_AddRef( IInspectable *iface )
+ {
+-    struct find_provider_args *args = CONTAINING_RECORD( iface, struct find_provider_args, IInspectable_iface );
++    struct find_args *args = CONTAINING_RECORD( iface, struct find_args, IInspectable_iface );
+     return InterlockedIncrement( &args->ref );
+ }
+ 
+ static ULONG WINAPI args_Release( IInspectable *iface )
+ {
+-    struct find_provider_args *args = CONTAINING_RECORD( iface, struct find_provider_args, IInspectable_iface );
++    struct find_args *args = CONTAINING_RECORD( iface, struct find_args, IInspectable_iface );
+     ULONG ref = InterlockedDecrement( &args->ref );
+ 
+     if (!ref)
+     {
+         WindowsDeleteString( args->id );
+         WindowsDeleteString( args->authority );
++        if (args->provider) IWebAccountProvider_Release( args->provider );
+         free( args );
+     }
+     return ref;
+@@ -254,7 +256,7 @@
+ 
+ static HRESULT find_provider( HSTRING id, HSTRING authority, IAsyncOperation_WebAccountProvider **operation )
+ {
+-    struct find_provider_args *args;
++    struct find_args *args;
+     HRESULT hr;
+ 
+     TRACE( "id %s, authority %s.\n", debugstr_hstring( id ), debugstr_hstring( authority ) );
+@@ -380,24 +382,74 @@
+     return account_request( request, (IInspectable *)account, TRUE, operation );
+ }
+ 
+-static HRESULT no_result( IInspectable *invoker, IInspectable **result )
++static HRESULT find_cached_account( IInspectable *invoker, IInspectable **result )
+ {
++    struct find_args *args = CONTAINING_RECORD( invoker, struct find_args, IInspectable_iface );
++    IVectorView_WebAccount *accounts = NULL;
++    IInspectable *list;
++    UINT32 i, count;
++    HRESULT hr;
++
+     *result = NULL;
+-    return S_OK;
++    if (FAILED(hr = broker_accounts( args->provider, &list ))) return hr;
++    hr = IFindAllAccountsResult_get_Accounts( (IFindAllAccountsResult *)list, &accounts );
++    IInspectable_Release( list );
++    if (FAILED(hr)) return hr;
++
++    if (SUCCEEDED(hr = IVectorView_WebAccount_get_Size( accounts, &count )))
++    {
++        for (i = 0; i < count; ++i)
++        {
++            IWebAccount *account;
++            IWebAccount2 *account2;
++            HSTRING id = NULL;
++            INT32 comparison = 1;
++
++            if (FAILED(hr = IVectorView_WebAccount_GetAt( accounts, i, &account ))) break;
++            hr = IWebAccount_QueryInterface( account, &IID_IWebAccount2, (void **)&account2 );
++            if (SUCCEEDED(hr))
++            {
++                hr = IWebAccount2_get_Id( account2, &id );
++                IWebAccount2_Release( account2 );
++            }
++            if (SUCCEEDED(hr)) hr = WindowsCompareStringOrdinal( args->id, id, &comparison );
++            WindowsDeleteString( id );
++            if (SUCCEEDED(hr) && !comparison)
++            {
++                *result = (IInspectable *)account;
++                break;
++            }
++            IWebAccount_Release( account );
++            if (FAILED(hr)) break;
++        }
++    }
++
++    IVectorView_WebAccount_Release( accounts );
++    TRACE( "lookup completed, account present %d, hr %#lx.\n", *result != NULL, hr );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI statics_FindAccountAsync( IWebAuthenticationCoreManagerStatics *iface, IWebAccountProvider *provider,
+                                                 HSTRING web_account_id, IAsyncOperation_WebAccount **operation )
+ {
+-    TRACE( "iface %p, provider %p, web_account_id %s, operation %p.\n", iface, provider,
+-           debugstr_hstring( web_account_id ), operation );
++    struct find_args *args;
++    HRESULT hr;
++
++    TRACE( "iface %p, provider %p, operation %p.\n", iface, provider, operation );
+ 
+     if (!operation) return E_POINTER;
+     *operation = NULL;
+-    if (!provider) return E_INVALIDARG;
+-    /* the program's accounts are listed by FindAllAccountsAsync; a lookup by id finds none */
+-    return async_operation_inspectable_create( &IID_IAsyncOperation_WebAccount, NULL, no_result,
+-                                               (IAsyncOperation_IInspectable **)operation );
++    if (!provider || !WindowsGetStringLen( web_account_id )) return E_INVALIDARG;
++
++    if (!(args = calloc( 1, sizeof(*args) ))) return E_OUTOFMEMORY;
++    args->IInspectable_iface.lpVtbl = &args_vtbl;
++    args->ref = 1;
++    IWebAccountProvider_AddRef( (args->provider = provider) );
++    if (SUCCEEDED(hr = WindowsDuplicateString( web_account_id, &args->id )))
++        hr = async_operation_inspectable_create( &IID_IAsyncOperation_WebAccount, &args->IInspectable_iface,
++                                                 find_cached_account, (IAsyncOperation_IInspectable **)operation );
++    IInspectable_Release( &args->IInspectable_iface );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI statics_FindAccountProviderAsync( IWebAuthenticationCoreManagerStatics *iface, HSTRING id,
