@@ -1,0 +1,46 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] kernelbase: a read that returns part of a pipe message goes on through ReadFileEx's completion routine
+
+A message-mode pipe read into a buffer smaller than the message ends with
+STATUS_BUFFER_OVERFLOW, a warning: the rest is read next. On Windows
+ReadFileEx then returns TRUE, and the completion routine gets error 0 and the
+bytes read. Wine passed the routine ERROR_MORE_DATA, and when the message was
+already waiting ReadFileEx returned FALSE with ERROR_MORE_DATA (and still
+called the routine).
+
+Teams' SlimCore module (its calling engine) reads its message pipe with
+ReadFileEx 4096 bytes at a time; Teams sends it messages of about 280 KB once
+two accounts are signed in. SlimCore took the error as a broken pipe and closed
+it, and joining a meeting then froze Teams (a synchronous call into SlimCore
+never answered).
+
+Checked with a probe on Windows 11 and on Wine (pending read, message already
+waiting, second read for the rest): the routine's error and ReadFileEx's result
+now match Windows. In Teams both SlimCore pipes stay up and Join opens the
+pre-join screen.
+---
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+index eaa99d6..172f9ef 100644
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -137,7 +137,9 @@ static BOOL oem_file_apis;
+ static void WINAPI read_write_apc( void *apc_user, PIO_STATUS_BLOCK io, ULONG reserved )
+ {
+     LPOVERLAPPED_COMPLETION_ROUTINE func = apc_user;
+-    func( RtlNtStatusToDosError( io->Status ), io->Information, (LPOVERLAPPED)io );
++    /* Windows hands the routine an error code only for an error status: a warning such as
++     * STATUS_BUFFER_OVERFLOW (part of a pipe message, the rest still to read) gives 0 */
++    func( NT_ERROR( io->Status ) ? RtlNtStatusToDosError( io->Status ) : 0, io->Information, (LPOVERLAPPED)io );
+ }
+ 
+ static const WCHAR *get_machine_wow64_dir( WORD machine )
+@@ -4332,7 +4334,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH ReadFileEx( HANDLE file, LPVOID buffer, DWORD coun
+     io->Information = 0;
+ 
+     status = NtReadFile( file, NULL, read_write_apc, completion, io, buffer, count, &offset, NULL);
+-    if (status == STATUS_PENDING) return TRUE;
++    /* the routine is queued for a warning too (part of a pipe message): only an error fails */
++    if (!NT_ERROR( status )) return TRUE;
+     return set_ntstatus( status );
+ }
+ 
