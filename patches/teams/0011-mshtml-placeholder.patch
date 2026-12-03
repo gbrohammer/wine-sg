@@ -1,0 +1,278 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mshtml: Add the placeholder property to input and textarea elements in IE10+ modes.
+
+Internet Explorer 10 and later expose the placeholder attribute as a
+property of HTMLInputElement.prototype and HTMLTextAreaElement.prototype
+(checked in IE11 mode on Windows 11: 'placeholder' in input is true, and
+setting it changes the attribute). Without it the Microsoft account page
+drew its own copy of the hint text over the field while Gecko also drew the
+attribute's, so the text appeared twice, offset; with it the page behaves as
+on Windows (it removes the attribute and the field shows no hint).
+---
+diff --git a/dlls/mshtml/htmlinput.c b/dlls/mshtml/htmlinput.c
+index 538cc8b..9719379 100644
+--- a/dlls/mshtml/htmlinput.c
++++ b/dlls/mshtml/htmlinput.c
+@@ -39,6 +39,7 @@ struct HTMLInputElement {
+     IHTMLInputElement IHTMLInputElement_iface;
+     IHTMLInputTextElement IHTMLInputTextElement_iface;
+     IHTMLInputTextElement2 IHTMLInputTextElement2_iface;
++    IWineHTMLInputElementPrivate IWineHTMLInputElementPrivate_iface;
+ 
+     nsIDOMHTMLInputElement *nsinput;
+ };
+@@ -1304,6 +1305,54 @@ static const IHTMLInputTextElement2Vtbl HTMLInputTextElement2Vtbl = {
+     HTMLInputTextElement2_setSelectionRange
+ };
+ 
++/* IE10 and later: the placeholder attribute as a property (HTMLInputElement.prototype) */
++static inline HTMLInputElement *impl_from_IWineHTMLInputElementPrivate(IWineHTMLInputElementPrivate *iface)
++{
++    return CONTAINING_RECORD(iface, HTMLInputElement, IWineHTMLInputElementPrivate_iface);
++}
++
++DISPEX_IDISPATCH_IMPL(HTMLInputElementPrivate, IWineHTMLInputElementPrivate,
++                      impl_from_IWineHTMLInputElementPrivate(iface)->element.node.event_target.dispex)
++
++static HRESULT WINAPI HTMLInputElementPrivate_put_placeholder(IWineHTMLInputElementPrivate *iface, BSTR v)
++{
++    HTMLInputElement *This = impl_from_IWineHTMLInputElementPrivate(iface);
++    nsAString nsstr;
++    nsresult nsres;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(v));
++
++    nsAString_InitDepend(&nsstr, v);
++    nsres = nsIDOMHTMLInputElement_SetPlaceholder(This->nsinput, &nsstr);
++    nsAString_Finish(&nsstr);
++    return map_nsresult(nsres);
++}
++
++static HRESULT WINAPI HTMLInputElementPrivate_get_placeholder(IWineHTMLInputElementPrivate *iface, BSTR *p)
++{
++    HTMLInputElement *This = impl_from_IWineHTMLInputElementPrivate(iface);
++    nsAString nsstr;
++    nsresult nsres;
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    nsAString_Init(&nsstr, NULL);
++    nsres = nsIDOMHTMLInputElement_GetPlaceholder(This->nsinput, &nsstr);
++    return return_nsstr(nsres, &nsstr, p);
++}
++
++static const IWineHTMLInputElementPrivateVtbl HTMLInputElementPrivateVtbl = {
++    HTMLInputElementPrivate_QueryInterface,
++    HTMLInputElementPrivate_AddRef,
++    HTMLInputElementPrivate_Release,
++    HTMLInputElementPrivate_GetTypeInfoCount,
++    HTMLInputElementPrivate_GetTypeInfo,
++    HTMLInputElementPrivate_GetIDsOfNames,
++    HTMLInputElementPrivate_Invoke,
++    HTMLInputElementPrivate_put_placeholder,
++    HTMLInputElementPrivate_get_placeholder
++};
++
+ static inline HTMLInputElement *impl_from_HTMLDOMNode(HTMLDOMNode *iface)
+ {
+     return CONTAINING_RECORD(iface, HTMLInputElement, element.node);
+@@ -1355,6 +1404,8 @@ static void *HTMLInputElement_query_interface(DispatchEx *dispex, REFIID riid)
+         return &This->IHTMLInputTextElement_iface;
+     if(IsEqualGUID(&IID_IHTMLInputTextElement2, riid))
+         return &This->IHTMLInputTextElement2_iface;
++    if(IsEqualGUID(&IID_IWineHTMLInputElementPrivate, riid))
++        return &This->IWineHTMLInputElementPrivate_iface;
+ 
+     return HTMLElement_query_interface(&This->element.node.event_target.dispex, riid);
+ }
+@@ -1402,13 +1453,20 @@ static const tid_t HTMLInputElement_iface_tids[] = {
+     IHTMLInputTextElement2_tid,
+     0
+ };
++static void HTMLInputElement_init_dispex_info(dispex_data_t *info, compat_mode_t mode)
++{
++    HTMLElement_init_dispex_info(info, mode);
++    if(mode >= COMPAT_MODE_IE10)
++        dispex_info_add_interface(info, IWineHTMLInputElementPrivate_tid, NULL);
++}
++
+ dispex_static_data_t HTMLInputElement_dispex = {
+     .id           = PROT_HTMLInputElement,
+     .prototype_id = PROT_HTMLElement,
+     .vtbl         = &HTMLInputElement_event_target_vtbl.dispex_vtbl,
+     .disp_tid     = DispHTMLInputElement_tid,
+     .iface_tids   = HTMLInputElement_iface_tids,
+-    .init_info    = HTMLElement_init_dispex_info,
++    .init_info    = HTMLInputElement_init_dispex_info,
+ };
+ 
+ HRESULT HTMLInputElement_Create(HTMLDocumentNode *doc, nsIDOMElement *nselem, HTMLElement **elem)
+@@ -1423,6 +1481,7 @@ HRESULT HTMLInputElement_Create(HTMLDocumentNode *doc, nsIDOMElement *nselem, HT
+     ret->IHTMLInputElement_iface.lpVtbl = &HTMLInputElementVtbl;
+     ret->IHTMLInputTextElement_iface.lpVtbl = &HTMLInputTextElementVtbl;
+     ret->IHTMLInputTextElement2_iface.lpVtbl = &HTMLInputTextElement2Vtbl;
++    ret->IWineHTMLInputElementPrivate_iface.lpVtbl = &HTMLInputElementPrivateVtbl;
+     ret->element.node.vtbl = &HTMLInputElementImplVtbl;
+ 
+     HTMLElement_Init(&ret->element, doc, nselem, &HTMLInputElement_dispex);
+diff --git a/dlls/mshtml/htmltextarea.c b/dlls/mshtml/htmltextarea.c
+index fda7052..e8214ca 100644
+--- a/dlls/mshtml/htmltextarea.c
++++ b/dlls/mshtml/htmltextarea.c
+@@ -36,6 +36,7 @@ struct HTMLTextAreaElement {
+     HTMLElement element;
+ 
+     IHTMLTextAreaElement IHTMLTextAreaElement_iface;
++    IWineHTMLTextAreaElementPrivate IWineHTMLTextAreaElementPrivate_iface;
+ 
+     nsIDOMHTMLTextAreaElement *nstextarea;
+ };
+@@ -404,6 +405,54 @@ static inline HTMLTextAreaElement *impl_from_DispatchEx(DispatchEx *iface)
+     return CONTAINING_RECORD(iface, HTMLTextAreaElement, element.node.event_target.dispex);
+ }
+ 
++/* IE10 and later: the placeholder attribute as a property (HTMLTextAreaElement.prototype) */
++static inline HTMLTextAreaElement *impl_from_IWineHTMLTextAreaElementPrivate(IWineHTMLTextAreaElementPrivate *iface)
++{
++    return CONTAINING_RECORD(iface, HTMLTextAreaElement, IWineHTMLTextAreaElementPrivate_iface);
++}
++
++DISPEX_IDISPATCH_IMPL(HTMLTextAreaElementPrivate, IWineHTMLTextAreaElementPrivate,
++                      impl_from_IWineHTMLTextAreaElementPrivate(iface)->element.node.event_target.dispex)
++
++static HRESULT WINAPI HTMLTextAreaElementPrivate_put_placeholder(IWineHTMLTextAreaElementPrivate *iface, BSTR v)
++{
++    HTMLTextAreaElement *This = impl_from_IWineHTMLTextAreaElementPrivate(iface);
++    nsAString nsstr;
++    nsresult nsres;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(v));
++
++    nsAString_InitDepend(&nsstr, v);
++    nsres = nsIDOMHTMLTextAreaElement_SetPlaceholder(This->nstextarea, &nsstr);
++    nsAString_Finish(&nsstr);
++    return map_nsresult(nsres);
++}
++
++static HRESULT WINAPI HTMLTextAreaElementPrivate_get_placeholder(IWineHTMLTextAreaElementPrivate *iface, BSTR *p)
++{
++    HTMLTextAreaElement *This = impl_from_IWineHTMLTextAreaElementPrivate(iface);
++    nsAString nsstr;
++    nsresult nsres;
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    nsAString_Init(&nsstr, NULL);
++    nsres = nsIDOMHTMLTextAreaElement_GetPlaceholder(This->nstextarea, &nsstr);
++    return return_nsstr(nsres, &nsstr, p);
++}
++
++static const IWineHTMLTextAreaElementPrivateVtbl HTMLTextAreaElementPrivateVtbl = {
++    HTMLTextAreaElementPrivate_QueryInterface,
++    HTMLTextAreaElementPrivate_AddRef,
++    HTMLTextAreaElementPrivate_Release,
++    HTMLTextAreaElementPrivate_GetTypeInfoCount,
++    HTMLTextAreaElementPrivate_GetTypeInfo,
++    HTMLTextAreaElementPrivate_GetIDsOfNames,
++    HTMLTextAreaElementPrivate_Invoke,
++    HTMLTextAreaElementPrivate_put_placeholder,
++    HTMLTextAreaElementPrivate_get_placeholder
++};
++
+ static void *HTMLTextAreaElement_query_interface(DispatchEx *dispex, REFIID riid)
+ {
+     HTMLTextAreaElement *This = impl_from_DispatchEx(dispex);
+@@ -411,6 +460,9 @@ static void *HTMLTextAreaElement_query_interface(DispatchEx *dispex, REFIID riid
+     if(IsEqualGUID(&IID_IHTMLTextAreaElement, riid))
+         return &This->IHTMLTextAreaElement_iface;
+ 
++    if(IsEqualGUID(&IID_IWineHTMLTextAreaElementPrivate, riid))
++        return &This->IWineHTMLTextAreaElementPrivate_iface;
++
+     return HTMLElement_query_interface(&This->element.node.event_target.dispex, riid);
+ }
+ 
+@@ -457,13 +509,20 @@ static const tid_t HTMLTextAreaElement_iface_tids[] = {
+     0
+ };
+ 
++static void HTMLTextAreaElement_init_dispex_info(dispex_data_t *info, compat_mode_t mode)
++{
++    HTMLElement_init_dispex_info(info, mode);
++    if(mode >= COMPAT_MODE_IE10)
++        dispex_info_add_interface(info, IWineHTMLTextAreaElementPrivate_tid, NULL);
++}
++
+ dispex_static_data_t HTMLTextAreaElement_dispex = {
+     .id           = PROT_HTMLTextAreaElement,
+     .prototype_id = PROT_HTMLElement,
+     .vtbl         = &HTMLTextAreaElement_event_target_vtbl.dispex_vtbl,
+     .disp_tid     = DispHTMLTextAreaElement_tid,
+     .iface_tids   = HTMLTextAreaElement_iface_tids,
+-    .init_info    = HTMLElement_init_dispex_info,
++    .init_info    = HTMLTextAreaElement_init_dispex_info,
+ };
+ 
+ HRESULT HTMLTextAreaElement_Create(HTMLDocumentNode *doc, nsIDOMElement *nselem, HTMLElement **elem)
+@@ -476,6 +535,7 @@ HRESULT HTMLTextAreaElement_Create(HTMLDocumentNode *doc, nsIDOMElement *nselem,
+         return E_OUTOFMEMORY;
+ 
+     ret->IHTMLTextAreaElement_iface.lpVtbl = &HTMLTextAreaElementVtbl;
++    ret->IWineHTMLTextAreaElementPrivate_iface.lpVtbl = &HTMLTextAreaElementPrivateVtbl;
+     ret->element.node.vtbl = &HTMLTextAreaElementImplVtbl;
+ 
+     HTMLElement_Init(&ret->element, doc, nselem, &HTMLTextAreaElement_dispex);
+diff --git a/dlls/mshtml/mshtml_private.h b/dlls/mshtml/mshtml_private.h
+index 28f6410..924ea8c 100644
+--- a/dlls/mshtml/mshtml_private.h
++++ b/dlls/mshtml/mshtml_private.h
+@@ -321,6 +321,8 @@ typedef struct ScriptHost ScriptHost;
+     XIID(IWineHTMLCharacterData) \
+     XIID(IWineHTMLDOMNodePrivate) \
+     XIID(IWineHTMLElementPrivate) \
++    XIID(IWineHTMLInputElementPrivate) \
++    XIID(IWineHTMLTextAreaElementPrivate) \
+     XIID(IWineHTMLWindowPrivate) \
+     XIID(IWineHTMLWindowCompatPrivate) \
+     XIID(IWineCSSProperties) \
+diff --git a/dlls/mshtml/mshtml_private_iface.idl b/dlls/mshtml/mshtml_private_iface.idl
+index b4dbe6f..aa07e02 100644
+--- a/dlls/mshtml/mshtml_private_iface.idl
++++ b/dlls/mshtml/mshtml_private_iface.idl
+@@ -322,6 +322,36 @@ interface IWineHTMLElementPrivate : IDispatch
+     HRESULT classList([retval, out] IDispatch **class_list);
+ }
+ 
++[
++    odl,
++    oleautomation,
++    dual,
++    hidden,
++    uuid(465908fd-f394-489f-b7a3-4c00fbbe9eee)
++]
++interface IWineHTMLInputElementPrivate : IDispatch
++{
++    [propput, id(1)]
++    HRESULT placeholder([in] BSTR v);
++    [propget, id(1)]
++    HRESULT placeholder([retval, out] BSTR *p);
++}
++
++[
++    odl,
++    oleautomation,
++    dual,
++    hidden,
++    uuid(465908fd-f394-489f-b7a3-4c00fbbe9eef)
++]
++interface IWineHTMLTextAreaElementPrivate : IDispatch
++{
++    [propput, id(1)]
++    HRESULT placeholder([in] BSTR v);
++    [propget, id(1)]
++    HRESULT placeholder([retval, out] BSTR *p);
++}
++
+ [
+     odl,
+     oleautomation,
