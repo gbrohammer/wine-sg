@@ -1,0 +1,107 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] wtsapi32: Add WTSSetRenderHint.
+
+Teams' WebView2 imports wtsapi32!WTSSetRenderHint. Outside a remote session
+Windows accepts the hint and returns S_OK; Wine now does the same. Checked by
+the wtsapi32 test on Windows 11 and Wine.
+---
+diff --git a/dlls/wtsapi32/tests/Makefile.in b/dlls/wtsapi32/tests/Makefile.in
+index a727a41..1035d80 100644
+--- a/dlls/wtsapi32/tests/Makefile.in
++++ b/dlls/wtsapi32/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL   = wtsapi32.dll
+-IMPORTS   = wtsapi32 advapi32 psapi
++IMPORTS   = wtsapi32 advapi32 psapi user32
+ 
+ SOURCES = \
+ 	wtsapi.c
+diff --git a/dlls/wtsapi32/tests/wtsapi.c b/dlls/wtsapi32/tests/wtsapi.c
+index 60ee705..43a54af 100644
+--- a/dlls/wtsapi32/tests/wtsapi.c
++++ b/dlls/wtsapi32/tests/wtsapi.c
+@@ -436,6 +436,42 @@ static void test_WTSEnumerateSessions(void)
+     WTSFreeMemory(infoA);
+ }
+ 
++/* outside a remote session a render hint is accepted and does nothing (Windows 11) */
++static void test_WTSSetRenderHint(void)
++{
++    HRESULT (WINAPI *pWTSSetRenderHint)(UINT64 *, HWND, DWORD, DWORD, BYTE *);
++    HWND hwnd = CreateWindowA("static", "hint", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
++    RECT rect = { 0, 0, 50, 50 };
++    UINT64 id = 0;
++    HRESULT hr;
++
++    pWTSSetRenderHint = (void *)GetProcAddress(GetModuleHandleA("wtsapi32"), "WTSSetRenderHint");
++    if (!pWTSSetRenderHint)
++    {
++        win_skip("WTSSetRenderHint is not available.\n");
++        DestroyWindow(hwnd);
++        return;
++    }
++    if (GetSystemMetrics(SM_REMOTESESSION))
++    {
++        skip("Running in a remote session.\n");
++        DestroyWindow(hwnd);
++        return;
++    }
++    hr = pWTSSetRenderHint(&id, hwnd, 1 /* RENDER_HINT_VIDEO */, sizeof(rect), (BYTE *)&rect);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(!id, "got id %#I64x.\n", id);
++    hr = pWTSSetRenderHint(&id, hwnd, 0 /* RENDER_HINT_CLEAR */, 0, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = pWTSSetRenderHint(&id, hwnd, 2 /* RENDER_HINT_MAPPEDWINDOW */, 0, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = pWTSSetRenderHint(&id, hwnd, 7, 0, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = pWTSSetRenderHint(NULL, hwnd, 1, sizeof(rect), (BYTE *)&rect);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    DestroyWindow(hwnd);
++}
++
+ START_TEST (wtsapi)
+ {
+     pWTSEnumerateProcessesExW = (void *)GetProcAddress(GetModuleHandleA("wtsapi32"), "WTSEnumerateProcessesExW");
+@@ -445,4 +481,5 @@ START_TEST (wtsapi)
+     test_WTSQuerySessionInformation();
+     test_WTSQueryUserToken();
+     test_WTSEnumerateSessions();
++    test_WTSSetRenderHint();
+ }
+diff --git a/dlls/wtsapi32/wtsapi32.c b/dlls/wtsapi32/wtsapi32.c
+index c174a03..821761f 100644
+--- a/dlls/wtsapi32/wtsapi32.c
++++ b/dlls/wtsapi32/wtsapi32.c
+@@ -1918,6 +1918,19 @@ BOOL WINAPI WTSSetUserConfigW(LPWSTR pServerName, LPWSTR pUserName, WTS_CONFIG_C
+     return FALSE;
+ }
+ 
++/************************************************************
++ *                WTSSetRenderHint (WTSAPI32.@)
++ *
++ * A hint to a remote desktop client about a window's content (video, a mapped window). Outside a
++ * remote session there is nobody to tell: Windows 11 returns S_OK for any hint and leaves the
++ * hint id alone.
++ */
++HRESULT WINAPI WTSSetRenderHint(UINT64 *hint_id, HWND hwnd, DWORD hint_type, DWORD size, BYTE *data)
++{
++    TRACE("%p, %p, %lu, %lu, %p.\n", hint_id, hwnd, hint_type, size, data);
++    return S_OK;
++}
++
+ /************************************************************
+  *                WTSShutdownSystem (WTSAPI32.@)
+  */
+diff --git a/dlls/wtsapi32/wtsapi32.spec b/dlls/wtsapi32/wtsapi32.spec
+index 2f4969d..05099e6 100644
+--- a/dlls/wtsapi32/wtsapi32.spec
++++ b/dlls/wtsapi32/wtsapi32.spec
+@@ -33,6 +33,7 @@
+ @ stdcall WTSSetSessionInformationA(long long long ptr long)
+ @ stdcall WTSSetSessionInformationW(long long long ptr long)
+ @ stdcall WTSSetUserConfigA(ptr ptr long ptr long)
++@ stdcall WTSSetRenderHint(ptr long long long ptr)
+ @ stdcall WTSSetUserConfigW(ptr ptr long ptr long)
+ @ stdcall WTSShutdownSystem(long long)
+ @ stdcall WTSStartRemoteControlSessionA(ptr long long long)
