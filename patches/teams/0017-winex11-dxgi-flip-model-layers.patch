@@ -1,0 +1,189 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11, dxgi: A window below a flip-model swap chain does not draw over it.
+
+On Windows a flip-model swap chain (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL or
+FLIP_DISCARD) is a layer of the desktop compositor, stacked by window
+z-order above the windows' GDI and blt-model content. A probe on Windows 11
+(a top-level with a full-size lower child without WS_CLIPSIBLINGS and an
+upper child over its left half; the upper presents first, the lower last)
+reads the upper's frame where they overlap when the upper's swap chain is
+flip-model, whatever the lower's swap effect, and the lower's frame when the
+upper's swap chain is blt-model or the upper paints with GDI.
+
+Here a child window's frame is copied into its top-level's X window at each
+present (Vulkan and GL), so the last one to present covered the others:
+Wine showed the lower's frame in all 12 cases. Teams' call window has its
+video swap chain on TeamsVideo, a full-size child below the WebView.
+
+DXGI now marks a window that shows a flip-model swap chain with the
+__wine_dxgi_flip_model property (counted per swap chain; D3D12 swap chains
+are all flip-model), as does our DXVK branch, and the copy of a child's frame
+leaves out the windows above it -- the siblings before it and before each of
+its ancestors, and their descendants -- that carry it. The probe gives
+Windows' results in all 12 cases with DXVK and with wined3d.
+---
+diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
+index 5cbc855..f88add8 100644
+--- a/dlls/dxgi/dxgi_private.h
++++ b/dlls/dxgi/dxgi_private.h
+@@ -252,6 +252,7 @@ struct d3d11_swapchain
+     IWineDXGIFactory *factory;
+ 
+     IDXGIOutput *target;
++    HWND flip_window;   /* marked as showing a flip-model swap chain */
+     LONG present_count;
+     LONG in_set_fullscreen_state;
+     struct dxgi_swapchain_state state;
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+index e70c8e6..79b603d 100644
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -224,6 +224,25 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_AddRef(IDXGISwapChain4 *iface)
+     return refcount;
+ }
+ 
++/* Stained Glass OS: on Windows a flip-model swap chain is a layer of the compositor, stacked by
++ * window z-order above the windows' GDI and blt-model content, so a lower window never draws over
++ * it. The window is marked for the display driver, which copies child windows' frames into their
++ * top-level and leaves such windows out of the frames of windows below them (winex11). Counted per
++ * swap chain on the window. */
++static void dxgi_mark_flip_model(HWND window, int change)
++{
++    static const WCHAR prop[] = L"__wine_dxgi_flip_model";
++    INT_PTR count = (INT_PTR)GetPropW(window, prop) + change;
++
++    if (count > 0) SetPropW(window, prop, (HANDLE)count);
++    else RemovePropW(window, prop);
++}
++
++static BOOL d3d11_swapchain_is_flip_model(enum wined3d_swap_effect effect)
++{
++    return effect == WINED3D_SWAP_EFFECT_FLIP_SEQUENTIAL || effect == WINED3D_SWAP_EFFECT_FLIP_DISCARD;
++}
++
+ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
+ {
+     struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
+@@ -239,6 +258,7 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
+             WARN("Releasing fullscreen swapchain.\n");
+             IDXGIOutput_Release(swapchain->target);
+         }
++        if (swapchain->flip_window) dxgi_mark_flip_model(swapchain->flip_window, -1);
+         IWineDXGIFactory_Release(swapchain->factory);
+         wined3d_swapchain_decref(swapchain->wined3d_swapchain);
+         IWineDXGIDevice_Release(device);
+@@ -1147,6 +1167,8 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
+         }
+ 
+     }
++    if (d3d11_swapchain_is_flip_model(desc->swap_effect) && desc->device_window)
++        dxgi_mark_flip_model(swapchain->flip_window = desc->device_window, 1);
+     wined3d_mutex_unlock();
+ 
+     return S_OK;
+@@ -2193,6 +2215,7 @@ static ULONG STDMETHODCALLTYPE d3d12_swapchain_Release(IDXGISwapChain4 *iface)
+ 
+     if (!refcount)
+     {
++        dxgi_mark_flip_model(swapchain->window, -1);
+         d3d12_swapchain_destroy(swapchain);
+         free(swapchain);
+     }
+@@ -3544,6 +3567,8 @@ HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *qu
+ 
+     TRACE("Created swapchain %p.\n", object);
+ 
++    /* D3D12 swap chains are all flip-model */
++    dxgi_mark_flip_model(window, 1);
+     *swapchain = (IDXGISwapChain1 *)&object->IDXGISwapChain4_iface;
+ 
+     return S_OK;
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index ecb02d5..8af1953 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -256,6 +256,48 @@ HRGN get_dc_monitor_region( HWND hwnd, HDC hdc )
+     return 0;
+ }
+ 
++/* Stained Glass OS: on Windows a flip-model swap chain (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL or
++ * FLIP_DISCARD) is a layer of the compositor, stacked by window z-order above the windows' GDI and
++ * blt-model content. A window below one that shows such a swap chain never draws over it, whatever
++ * its styles; a probe on Windows 11 (a lower sibling without WS_CLIPSIBLINGS presenting last) found
++ * the upper sibling's flip-model frame on top, but its blt-model frame or GDI painting covered. Here
++ * each child's frame is copied into its top-level window, the last one over the others: Teams' video
++ * window, below its WebView, covered the whole call window. The copy leaves out the windows above
++ * this one (the siblings before it and before each of its ancestors, and their children) that DXGI
++ * marked as showing a flip-model swap chain. */
++static const WCHAR flip_model_propW[] =
++    {'_','_','w','i','n','e','_','d','x','g','i','_','f','l','i','p','_','m','o','d','e','l',0};
++
++static void exclude_flip_layers( HWND hwnd, HRGN region )
++{
++    HWND child;
++    HDC hdc;
++    HRGN layer;
++
++    if (!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE)) return;
++    if (NtUserGetProp( hwnd, flip_model_propW ) && (hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE )))
++    {
++        if ((layer = get_dc_monitor_region( hwnd, hdc )))
++        {
++            NtGdiCombineRgn( region, region, layer, RGN_DIFF );
++            NtGdiDeleteObjectApp( layer );
++        }
++        NtUserReleaseDC( hwnd, hdc );
++    }
++    for (child = NtUserGetWindowRelative( hwnd, GW_CHILD ); child; child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
++        exclude_flip_layers( child, region );
++}
++
++void exclude_flip_layers_above( HWND hwnd, HRGN region )
++{
++    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT ), win, above;
++
++    for (win = hwnd; win && win != toplevel; win = NtUserGetAncestor( win, GA_PARENT ))
++        for (above = NtUserGetWindowRelative( win, GW_HWNDPREV ); above;
++             above = NtUserGetWindowRelative( above, GW_HWNDPREV ))
++            exclude_flip_layers( above, region );
++}
++
+ /**********************************************************************
+  *           ExtEscape  (X11DRV.@)
+  */
+diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
+index 4f7fcae..10acac5 100644
+--- a/dlls/winex11.drv/opengl.c
++++ b/dlls/winex11.drv/opengl.c
+@@ -1967,6 +1967,7 @@ static void present_gl_drawable( HWND hwnd, HDC hdc, struct gl_drawable *gl, BOO
+     if (!drawable) return;
+     window = get_dc_drawable( hdc, &rect );
+     region = get_dc_monitor_region( hwnd, hdc );
++    if (region) exclude_flip_layers_above( hwnd, region );
+ 
+     if (gl_finish) pglFinish();
+     if (flush) XFlush( gdi_display );
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index 47ef903..061313c 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -679,6 +679,7 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+     if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) return;
+     window = X11DRV_get_whole_window( toplevel );
+     region = get_dc_monitor_region( hwnd, hdc );
++    if (region) exclude_flip_layers_above( hwnd, region );
+ 
+     NtUserGetClientRect( hwnd, &rect_dst, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ) );
+     NtUserMapWindowPoints( hwnd, toplevel, (POINT *)&rect_dst, 2, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ) );
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index bfe8c81..dbec46a 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -443,6 +443,7 @@ extern void drop_window_backdrop( Window window );
+ extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode );
+ extern Drawable get_dc_drawable( HDC hdc, RECT *rect );
+ extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
++extern void exclude_flip_layers_above( HWND hwnd, HRGN region );
+ 
+ /**************************************************************************
+  * X11 USER driver
