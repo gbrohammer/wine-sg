@@ -1,0 +1,117 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u, winex11: on a Linux desktop the monitors take its scale
+
+On a KDE Plasma desktop at 170% (two 3840x2160 monitors, Xft.dpi 163),
+Wine gave each monitor 192 DPI: with no scale chosen in Wine, a monitor
+takes Stained Glass OS's size rule (the shorter side over 1080 lines,
+200% for 2160), whatever the desktop's own scale. Teams
+(MSTeams 26304.1207.5384.858, per-monitor aware) drew everything 18%
+larger than the desktop's other programs, and a system aware program
+had a system DPI of 96 and was stretched.
+
+The display driver now tells win32u the desktop's scale
+(__wine_set_desktop_dpi; winex11 reads Xft.dpi, which desktops set
+from their scale setting, as each process connects). On a root desktop
+with no scale chosen in Wine (no LogPixels of the user's, no per-monitor
+scale) it is every monitor's DPI, as a Windows custom scale is, and the
+system DPI of programs started afterwards (the prefix's fallback
+LogPixels, HKCC\Software\Fonts). A scale chosen in Wine, SG_LOGPIXELS
+and a virtual desktop are unchanged.
+
+Checked at 170%: per-monitor aware callers get 163 DPI on both monitors
+(was 192) and Teams logs scale_factor 1.698 (was 2); system aware ones
+get a system DPI of 163 and physical coordinates (was 96, stretched);
+DPI unaware ones keep 96, as on Windows.
+---
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -1552,6 +1552,46 @@
+     return ret;
+ }
+ 
++/* the Linux desktop's scale, from the display driver (winex11: Xft.dpi), or 0 */
++static UINT desktop_dpi;
++
++/* the desktop's scale when Wine's windows are on it (not in a virtual desktop), or 0 */
++static UINT host_desktop_dpi(void)
++{
++    return desktop_dpi && !is_virtual_desktop() ? desktop_dpi : 0;
++}
++
++/***********************************************************************
++ *           __wine_set_desktop_dpi    (win32u.@)
++ *
++ * The display driver tells the DPI of the Linux desktop's scale. On it, as
++ * a Windows custom scale (170% is 163 DPI), it is every monitor's DPI while
++ * the user has chosen no scale in Wine (no LogPixels, no per-monitor
++ * scale), and the system DPI of programs started afterwards (the prefix's
++ * fallback LogPixels). Before, each monitor took Stained Glass OS's
++ * size rule, 200% on a 4K monitor whatever the desktop's scale was.
++ */
++void __wine_set_desktop_dpi( UINT dpi )
++{
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)])];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    static const WCHAR logpixelsW[] = {'L','o','g','P','i','x','e','l','s',0};
++    DWORD user = 0;
++    HKEY hkey;
++
++    if (dpi < USER_DEFAULT_SCREEN_DPI || dpi > USER_DEFAULT_SCREEN_DPI * 5) return;
++    TRACE( "desktop dpi %u\n", dpi );
++    desktop_dpi = dpi;
++    if (getenv( "SG_LOGPIXELS" ) || read_hkcu_dword( "Control Panel\\Desktop", "LogPixels", &user ) ||
++        is_virtual_desktop() || !config_key)
++        return;
++    if (!(hkey = reg_create_ascii_key( config_key, "Software\\Fonts", 0, NULL ))) return;
++    if (!query_reg_ascii_value( hkey, "LogPixels", value, sizeof(buffer) ) || value->Type != REG_DWORD ||
++        *(const DWORD *)value->Data != dpi)
++        set_reg_value( hkey, logpixelsW, REG_DWORD, &dpi, sizeof(dpi) );
++    NtClose( hkey );
++}
++
+ /* the scale the user picked for all monitors before they had their own, or 0 */
+ static UINT legacy_scale_dpi(void)
+ {
+@@ -1560,13 +1600,14 @@
+ 
+     if (env && strtoul( env, NULL, 10 )) return read_logpixels();
+     if (have_monitor_scales()) return 0;
+-    if (!read_hkcu_dword( "Control Panel\\Desktop", "LogPixels", &logpixels ) || !logpixels) return 0;
++    /* (no scale chosen in Wine: the Linux desktop's, when on it) */
++    if (!read_hkcu_dword( "Control Panel\\Desktop", "LogPixels", &logpixels ) || !logpixels) return host_desktop_dpi();
+     read_hkcu_dword( "Software\\Stained Glass\\Display", "ScaleChosen", &chosen );
+     read_hkcu_dword( "Software\\Stained Glass\\Display", "AutoLogPixels", &autodpi );
+     /* (LogPixels the automatic scale wrote follows each monitor's recommended one; any
+      * other -- picked, or written without the automatic scale -- is the user's) */
+     if (chosen || logpixels != autodpi) return read_logpixels();
+-    return 0;
++    return host_desktop_dpi();
+ }
+ 
+ /* the monitor's size in pixels, which its recommended scale goes by */
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -705,6 +705,13 @@
+     if (use_xim) use_xim = xim_init( input_style );
+ 
+     init_user_driver();
++
++    /* the desktop's scale (Xft.dpi, which desktops set from their scale
++     * setting: 163 at 170%), for monitors the user gave no scale in Wine */
++    {
++        const char *value = XGetDefault( display, "Xft", "dpi" );
++        if (value) __wine_set_desktop_dpi( strtoul( value, NULL, 10 ) );
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -409,6 +409,7 @@
+ };
+ 
+ W32KAPI void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version );
++W32KAPI void __wine_set_desktop_dpi( UINT dpi );
+ 
+ W32KAPI BOOL win32u_set_window_pixel_format( HWND hwnd, int format, BOOL internal );
+ W32KAPI int win32u_get_window_pixel_format( HWND hwnd );
