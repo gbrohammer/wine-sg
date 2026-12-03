@@ -1,0 +1,516 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Blend a DirectComposition layer with alpha over the layers under it.
+
+On Windows the compositor blends a DirectComposition visual with
+premultiplied alpha over what is under its window, a lower sibling's swap
+chain included. Teams' call window is built that way: Chromium's
+"Intermediate D3D Window" (WebView2's page, transparent where the video
+goes) above TeamsVideo, a full-size child presenting the camera with a
+flip-model swap chain. Here the page was opaque over the video: the
+preview was black.
+
+A child window that DXVK's composition swap chain marks as showing
+premultiplied frames (__wine_dxgi_premultiplied) gets a Vulkan surface
+with an X window with alpha, always offscreen. Every offscreen surface
+names its X window, which keeps its last frame, on its window
+(__wine_x11_layer, and __wine_x11_layer_alpha for those with alpha), so
+the process of any window in the same top-level can use it. When a layer
+with alpha presents, or a surface under it does, the layers in its area
+are composed on the X server (xrender_compose_layers: opaque ones copied,
+those with alpha blended, bottom to top, over black, in a pixmap) and the
+result put into the top-level's X window in one go. A surface under such
+a layer leaves the layer's area out of its own copy; copied there first,
+its frame showed over the page until it was blended, and the call
+window's UI flickered with each video frame. Flip-model layers with alpha
+no longer cut themselves out of what is under them (init.c).
+
+A top-level is left as it was: its frames would be put where its own
+window surface is flushed. Not yet: what GDI painted under a layer with
+alpha shows as black (Windows shows it).
+
+Checked against Windows 11 with a probe (a red flip-model swap chain
+under a child whose visual is opaque, half-transparent and transparent
+green in thirds): Windows and Wine give green, 50% green over red and
+red, after either presents again too. The probes of teams/0017 (12
+sibling cases) and of a composition swap chain on a top-level give what
+they gave before. In Teams the camera preview shows in the call window
+and the UI is stable (checked by the user).
+---
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index 8af1953..d3dd236 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -268,6 +268,12 @@ HRGN get_dc_monitor_region( HWND hwnd, HDC hdc )
+ static const WCHAR flip_model_propW[] =
+     {'_','_','w','i','n','e','_','d','x','g','i','_','f','l','i','p','_','m','o','d','e','l',0};
+ 
++/* a window whose frames have alpha (a DirectComposition visual over what is
++ * under it): published by its Vulkan surface, see vulkan.c */
++const WCHAR layer_propW[] = {'_','_','w','i','n','e','_','x','1','1','_','l','a','y','e','r',0};
++const WCHAR layer_alpha_propW[] =
++    {'_','_','w','i','n','e','_','x','1','1','_','l','a','y','e','r','_','a','l','p','h','a',0};
++
+ static void exclude_flip_layers( HWND hwnd, HRGN region )
+ {
+     HWND child;
+@@ -275,7 +281,10 @@ static void exclude_flip_layers( HWND hwnd, HRGN region )
+     HRGN layer;
+ 
+     if (!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE)) return;
+-    if (NtUserGetProp( hwnd, flip_model_propW ) && (hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE )))
++    /* a layer with alpha is blended over what is under it, which stays drawn
++     * there (vulkan.c, compose_layers) */
++    if (NtUserGetProp( hwnd, flip_model_propW ) && !NtUserGetProp( hwnd, layer_alpha_propW ) &&
++        (hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE )))
+     {
+         if ((layer = get_dc_monitor_region( hwnd, hdc )))
+         {
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index b9e7271..bfd81e9 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -72,6 +72,7 @@ struct x11drv_vulkan_surface
+     HDC hdc_src;
+     HDC hdc_dst;
+     BOOL blend;            /* a popup that is a sheet of glass: see glass_popup() */
++    BOOL alpha;            /* a layer with alpha: see alpha_layer() */
+     Colormap colormap;
+     GC gc;
+     /* the last frame shown in a top-level's X window (see vulkan_surfaces_reshow) */
+@@ -112,7 +113,7 @@ static int blend_error( Display *display, XErrorEvent *event, void *arg );
+  * with XRender. */
+ static int source_depth( const struct x11drv_vulkan_surface *surface )
+ {
+-    return surface->blend ? 32 : default_visual.depth;
++    return surface->blend || surface->alpha ? 32 : default_visual.depth;
+ }
+ 
+ static int target_window_depth( struct x11drv_vulkan_surface *surface, HWND toplevel, Window window )
+@@ -475,10 +476,180 @@ static BOOL blend_present( struct x11drv_vulkan_surface *surface, Window window,
+     return TRUE;
+ }
+ 
++/* Stained Glass OS: a window that shows a DirectComposition visual with alpha
++ * (Chromium's "Intermediate D3D Window": WebView2's page, transparent where
++ * Teams shows its video in a lower sibling). DXVK's composition swap chain
++ * marks it before it makes its swap chain there. On Windows the compositor
++ * blends the visual over what is under the window; here its frames get an X
++ * window with alpha, and compose_layers blends them. */
++static BOOL alpha_layer( HWND hwnd )
++{
++    static const WCHAR premultipliedW[] =
++        {'_','_','w','i','n','e','_','d','x','g','i','_','p','r','e','m','u','l','t','i','p','l','i','e','d',0};
++
++    if (!argb_visual.visualid || !usexcomposite) return FALSE;
++    /* a child: a top-level's frames would be put where its own window
++     * surface is flushed; its client window stays over that instead */
++    if (NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow()) return FALSE;
++    return NtUserGetProp( hwnd, premultipliedW ) != NULL;
++}
++
++/* an offscreen surface's X window keeps its last frame: named on the window,
++ * so the process of any window in the same top-level can compose it */
++static void layer_publish( HWND hwnd, struct x11drv_vulkan_surface *surface, BOOL on )
++{
++    if (on)
++    {
++        NtUserSetProp( hwnd, layer_propW, (HANDLE)surface->window );
++        if (surface->alpha) NtUserSetProp( hwnd, layer_alpha_propW, (HANDLE)1 );
++        else NtUserRemoveProp( hwnd, layer_alpha_propW );
++    }
++    else if ((Window)(ULONG_PTR)NtUserGetProp( hwnd, layer_propW ) == surface->window)
++    {
++        NtUserRemoveProp( hwnd, layer_propW );
++        NtUserRemoveProp( hwnd, layer_alpha_propW );
++    }
++}
++
++/* where HWND's client area is in TOPLEVEL's X window */
++static void layer_rect( HWND hwnd, HWND toplevel, RECT *rect )
++{
++    struct x11drv_win_data *data;
++    UINT dpi = NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI );
++
++    NtUserGetClientRect( hwnd, rect, dpi );
++    NtUserMapWindowPoints( hwnd, toplevel, (POINT *)rect, 2, dpi );
++    if ((data = get_win_data( toplevel )))
++    {
++        OffsetRect( rect, data->rects.client.left - data->rects.visible.left,
++                    data->rects.client.top - data->rects.visible.top );
++        release_win_data( data );
++    }
++    else
++    {
++        /* Stained Glass OS: another process's top-level (its child window is
++         * rendered here, 0586): where its client area lies in its X window,
++         * from its window and client rectangles */
++        RECT window_rect;
++        POINT origin = { 0, 0 };
++        UINT top_dpi = NtUserGetWinMonitorDpi( toplevel, MDT_RAW_DPI );
++        if (NtUserGetWindowRect( toplevel, &window_rect, top_dpi ))
++        {
++            NtUserMapWindowPoints( toplevel, 0, &origin, 1, top_dpi );
++            OffsetRect( rect, origin.x - window_rect.left, origin.y - window_rect.top );
++        }
++    }
++}
++
++#define MAX_LAYERS 16
++
++struct layers
++{
++    struct xrender_layer layer[MAX_LAYERS];
++    HWND hwnd[MAX_LAYERS];
++    unsigned int count;
++    BOOL any_alpha;
++};
++
++/* the layers in HWND and its children, bottom to top */
++static void add_layers( HWND hwnd, HWND toplevel, struct layers *layers )
++{
++    HWND child;
++    Window window;
++
++    if (!(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE)) return;
++    if (layers->count < MAX_LAYERS && (window = (Window)(ULONG_PTR)NtUserGetProp( hwnd, layer_propW )))
++    {
++        struct xrender_layer *layer = &layers->layer[layers->count];
++        layer->drawable = window;
++        layer->alpha = NtUserGetProp( hwnd, layer_alpha_propW ) != NULL;
++        layer_rect( hwnd, toplevel, &layer->rect );
++        layers->hwnd[layers->count++] = hwnd;
++        if (layer->alpha) layers->any_alpha = TRUE;
++    }
++    if (!(child = NtUserGetWindowRelative( hwnd, GW_CHILD ))) return;
++    for (child = NtUserGetWindowRelative( child, GW_HWNDLAST ); child; child = NtUserGetWindowRelative( child, GW_HWNDPREV ))
++        add_layers( child, toplevel, layers );
++}
++
++/* HWND's visible part (relative to its RECT's corner, as get_dc_monitor_region
++ * gives it) without what opaque flip-model layers above it cover */
++static HRGN layer_region( HWND hwnd )
++{
++    HRGN region = 0;
++    HDC hdc;
++
++    if ((hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE )))
++    {
++        if ((region = get_dc_monitor_region( hwnd, hdc ))) exclude_flip_layers_above( hwnd, region );
++        NtUserReleaseDC( hwnd, hdc );
++    }
++    return region;
++}
++
++/* the area of each layer with alpha that AREA (in WINDOW, TOPLEVEL's X window)
++ * meets, composed again from every layer there: what is under a visual with
++ * alpha changed, or the visual did */
++static void compose_layers( HWND toplevel, Window window, const RECT *area )
++{
++    struct layers layers = { 0 };
++    unsigned int i;
++
++    add_layers( toplevel, toplevel, &layers );
++    if (!layers.any_alpha) return;
++
++    for (i = 0; i < layers.count; i++)
++    {
++        RECT rect;
++        HRGN region;
++
++        if (!layers.layer[i].alpha || !intersect_rect( &rect, &layers.layer[i].rect, area )) continue;
++        region = layer_region( layers.hwnd[i] );
++        if (region)
++            NtGdiOffsetRgn( region, layers.layer[i].rect.left - rect.left, layers.layer[i].rect.top - rect.top );
++        TRACE( "%p: %s from %u layers into %lx\n", layers.hwnd[i], wine_dbgstr_rect( &rect ), layers.count, window );
++        /* the layers above it count too: they are blended over it */
++        xrender_compose_layers( window, &rect, region, layers.layer, layers.count );
++        if (region) NtGdiDeleteObjectApp( region );
++    }
++}
++
++/* REGION (HWND's visible part, relative to RECT's corner; 0: all of RECT)
++ * without the layers with alpha above HWND: compose_layers puts what is there
++ * in one go. Copied first, the frame showed over the layer's opaque parts
++ * until it was blended -- Teams' whole call window flickered with each frame
++ * of its video. */
++static HRGN exclude_alpha_layers_above( HWND hwnd, HWND toplevel, HRGN region, const RECT *rect )
++{
++    struct layers layers = { 0 };
++    unsigned int i, self;
++
++    add_layers( toplevel, toplevel, &layers );
++    if (!layers.any_alpha) return region;
++    for (self = 0; self < layers.count; self++) if (layers.hwnd[self] == hwnd) break;
++    for (i = self + 1; i < layers.count; i++)
++    {
++        RECT r;
++        HRGN layer;
++
++        if (!layers.layer[i].alpha || !intersect_rect( &r, &layers.layer[i].rect, rect )) continue;
++        if (!region && !(region = NtGdiCreateRectRgn( 0, 0, rect->right - rect->left, rect->bottom - rect->top )))
++            return 0;
++        if ((layer = NtGdiCreateRectRgn( r.left - rect->left, r.top - rect->top,
++                                         r.right - rect->left, r.bottom - rect->top )))
++        {
++            NtGdiCombineRgn( region, region, layer, RGN_DIFF );
++            NtGdiDeleteObjectApp( layer );
++        }
++    }
++    return region;
++}
++
+ static void vulkan_surface_destroy( HWND hwnd, struct x11drv_vulkan_surface *surface )
+ {
+     surface_forget_shown( surface );
+-    if (surface->blend)
++    layer_publish( hwnd, surface, FALSE );
++    if (surface->blend || surface->alpha)
+     {
+         if (surface->window) XDestroyWindow( gdi_display, surface->window );
+         if (surface->gc) XFreeGC( gdi_display, surface->gc );
+@@ -507,9 +678,9 @@ static VkResult X11DRV_vulkan_surface_create( HWND hwnd, VkInstance instance, Vk
+         ERR("Failed to allocate vulkan surface for hwnd=%p\n", hwnd);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
+-    if ((surface->blend = glass_popup( hwnd )))
++    if ((surface->blend = glass_popup( hwnd )) || (surface->alpha = alpha_layer( hwnd )))
+     {
+-        /* an X window with alpha, offscreen (blend_present puts its frames) */
++        /* an X window with alpha, offscreen (blend_present or compose_layers puts its frames) */
+         XSetWindowAttributes attr;
+         RECT client;
+         NtUserGetClientRect( hwnd, &client, NtUserGetDpiForWindow( hwnd ) );
+@@ -522,7 +693,8 @@ static VkResult X11DRV_vulkan_surface_create( HWND hwnd, VkInstance instance, Vk
+                                          0, 32, InputOutput, argb_visual.visual,
+                                          CWColormap | CWBorderPixel | CWBackPixel, &attr );
+         if (surface->window) XMapWindow( gdi_display, surface->window );
+-        TRACE( "%p: a glass popup, offscreen window %lx with alpha\n", hwnd, surface->window );
++        TRACE( "%p: a %s, offscreen window %lx with alpha\n", hwnd, surface->blend ? "glass popup" : "layer",
++               surface->window );
+     }
+     else if (!(surface->window = create_client_window( hwnd, &default_visual, default_colormap )))
+     {
+@@ -530,9 +702,9 @@ static VkResult X11DRV_vulkan_surface_create( HWND hwnd, VkInstance instance, Vk
+         free( surface );
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
+-    if (surface->blend && !surface->window)
++    if ((surface->blend || surface->alpha) && !surface->window)
+     {
+-        ERR("Failed to create the glass popup's window for hwnd=%p\n", hwnd);
++        ERR("Failed to create the window with alpha for hwnd=%p\n", hwnd);
+         vulkan_surface_destroy( hwnd, surface );
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     }
+@@ -570,7 +742,8 @@ static void X11DRV_vulkan_surface_detach( HWND hwnd, void *private )
+     TRACE( "%p %p\n", hwnd, private );
+ 
+     surface_forget_shown( surface );
+-    if (surface->blend) return;
++    layer_publish( hwnd, surface, FALSE );
++    if (surface->blend || surface->alpha) return;
+     if ((data = get_win_data( hwnd )))
+     {
+         detach_client_window( data, client_window );
+@@ -610,11 +783,11 @@ static BOOL foreign_toplevel( HWND hwnd )
+ 
+ static void vulkan_surface_update_offscreen( HWND hwnd, struct x11drv_vulkan_surface *surface )
+ {
+-    BOOL offscreen = surface->blend || needs_offscreen_rendering( hwnd, FALSE );
++    BOOL offscreen = surface->blend || surface->alpha || needs_offscreen_rendering( hwnd, FALSE );
+     struct x11drv_win_data *data;
+ 
+ #ifndef SG_MUTANT_VK_FOREIGN_OFFSCREEN
+-    if (offscreen && !surface->blend && foreign_toplevel( hwnd ) &&
++    if (offscreen && !surface->blend && !surface->alpha && foreign_toplevel( hwnd ) &&
+         NtUserGetDpiForWindow( hwnd ) == NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ))
+         offscreen = FALSE;
+ #endif
+@@ -652,12 +825,13 @@ static void vulkan_surface_update_offscreen( HWND hwnd, struct x11drv_vulkan_sur
+ #endif
+     }
+ 
+-    if (!surface->blend && (data = get_win_data( hwnd )))
++    if (!surface->blend && !surface->alpha && (data = get_win_data( hwnd )))
+     {
+         if (surface->offscreen) detach_client_window( data, surface->window );
+         else attach_client_window( data, surface->window );
+         release_win_data( data );
+     }
++    layer_publish( hwnd, surface, surface->offscreen );
+ }
+ 
+ static void X11DRV_vulkan_surface_update( HWND hwnd, void *private )
+@@ -720,6 +894,16 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+         }
+     }
+ 
++    if (!surface->alpha) region = exclude_alpha_layers_above( hwnd, toplevel, region, &rect_dst );
++    if (surface->alpha)
++    {
++        /* blended over the layers under it, on the X server */
++        surface_forget_shown( surface );
++        compose_layers( toplevel, window, &rect_dst );
++        if (region) NtGdiDeleteObjectApp( region );
++        NtUserReleaseDC( hwnd, hdc );
++        return;
++    }
+     if (surface->blend && blend_present( surface, window, &rect_dst ))
+     {
+         if (region) NtGdiDeleteObjectApp( region );
+@@ -736,6 +920,7 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+             copy_shown_frame( surface );
+         }
+         else surface_forget_shown( surface );
++        compose_layers( toplevel, window, &rect_dst );
+         if (region) NtGdiDeleteObjectApp( region );
+         NtUserReleaseDC( hwnd, hdc );
+         return;
+@@ -755,6 +940,8 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+         surface_remember_shown( hwnd, surface, window, &rect_dst, region );
+     else
+         surface_forget_shown( surface );
++    /* a layer with alpha over this one is blended over the new frame */
++    compose_layers( toplevel, window, &rect_dst );
+ 
+     if (region) NtGdiDeleteObjectApp( region );
+     if (hdc) NtUserReleaseDC( hwnd, hdc );
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index dbec46a..d95792a 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -292,6 +292,14 @@ extern BOOL client_side_graphics;
+ extern BOOL client_side_with_render;
+ extern BOOL shape_layered_windows;
+ extern const struct gdi_dc_funcs *X11DRV_XRender_Init(void);
++struct xrender_layer
++{
++    Drawable drawable;   /* the layer's last frame */
++    RECT     rect;       /* where it is, in the destination's coordinates */
++    BOOL     alpha;      /* premultiplied alpha: blended, not copied */
++};
++extern BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
++                                    const struct xrender_layer *layers, unsigned int count );
+ extern BOOL xrender_copy_area( Drawable src, Drawable dst, Region clip, int src_x, int src_y, int dst_x, int dst_y,
+                                unsigned int width, unsigned int height );
+ extern BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region );
+@@ -444,6 +452,8 @@ extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int m
+ extern Drawable get_dc_drawable( HDC hdc, RECT *rect );
+ extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
+ extern void exclude_flip_layers_above( HWND hwnd, HRGN region );
++extern const WCHAR layer_propW[];
++extern const WCHAR layer_alpha_propW[];
+ 
+ /**************************************************************************
+  * X11 USER driver
+diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
+index 6e4c5cf..51f1fae 100644
+--- a/dlls/winex11.drv/xrender.c
++++ b/dlls/winex11.drv/xrender.c
+@@ -2333,14 +2333,12 @@ BOOL xrender_copy_area( Drawable src, Drawable dst, Region clip, int src_x, int
+     return TRUE;
+ }
+ 
+-/* the frame in SRC put into WINDOW at RECT, clipped by REGION (relative to RECT's
+- * corner; 0: none) -- xrender_copy_area with a GDI region */
+-BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region )
++/* REGION (relative to RECT's corner) as an X region in RECT's coordinates */
++static Region x_region_from_rgn( HRGN region, const RECT *rect )
+ {
+     Region clip = 0;
+     RGNDATA *data;
+     DWORD size, i;
+-    BOOL ret;
+ 
+     if (region && (size = NtGdiGetRegionData( region, 0, NULL )) && (data = malloc( size )))
+     {
+@@ -2359,14 +2357,89 @@ BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN reg
+         }
+         free( data );
+     }
++    return clip;
++}
++
++/* the frame in SRC put into WINDOW at RECT, clipped by REGION (relative to RECT's
++ * corner; 0: none) -- xrender_copy_area with a GDI region */
++BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region )
++{
++    Region clip = x_region_from_rgn( region, rect );
++    BOOL ret;
++
+     ret = xrender_copy_area( src, window, clip, 0, 0, rect->left, rect->top,
+                              rect->right - rect->left, rect->bottom - rect->top );
+     if (clip) XDestroyRegion( clip );
+     return ret;
+ }
+ 
++/* Stained Glass OS: Windows' compositor shows a DirectComposition visual with
++ * alpha (Chromium's page in WebView2) blended over the windows under it, a
++ * lower sibling's swap chain included (Teams' video). Here every such frame
++ * is kept in an offscreen X window; LAYERS (bottom to top, in WINDOW's
++ * coordinates) are composed on the X server -- the opaque ones copied, those
++ * with alpha blended (premultiplied) -- over black, and the result put into
++ * WINDOW at RECT, clipped by REGION (relative to RECT's corner; 0: none). */
++BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
++                             const struct xrender_layer *layers, unsigned int count )
++{
++    int width = rect->right - rect->left, height = rect->bottom - rect->top;
++    XRenderPictFormat *dst_format, *src_format[16];
++    static const XRenderColor black = { 0, 0, 0, 0xffff };
++    XRenderPictureAttributes pa;
++    Picture dst_pict, tmp_pict, src_pict;
++    Region clip;
++    Pixmap tmp;
++    unsigned int i;
++
++    if (!xrender_up || width <= 0 || height <= 0) return FALSE;
++    if (!(dst_format = format_for_drawable( window ))) return FALSE;
++    count = min( count, ARRAY_SIZE(src_format) );
++    /* format_for_drawable expects its own errors: not inside ours */
++    for (i = 0; i < count; i++) src_format[i] = format_for_drawable( layers[i].drawable );
++    pa.subwindow_mode = IncludeInferiors;
++    X11DRV_expect_error( gdi_display, format_error, NULL );
++    tmp = XCreatePixmap( gdi_display, window, width, height, dst_format->depth );
++    tmp_pict = pXRenderCreatePicture( gdi_display, tmp, dst_format, 0, &pa );
++    pXRenderFillRectangle( gdi_display, PictOpSrc, tmp_pict, &black, 0, 0, width, height );
++    for (i = 0; i < count; i++)
++    {
++        RECT r;
++        if (!src_format[i] || !intersect_rect( &r, &layers[i].rect, rect )) continue;
++        src_pict = pXRenderCreatePicture( gdi_display, layers[i].drawable, src_format[i], CPSubwindowMode, &pa );
++        pXRenderComposite( gdi_display, layers[i].alpha ? PictOpOver : PictOpSrc, src_pict, 0, tmp_pict,
++                           r.left - layers[i].rect.left, r.top - layers[i].rect.top, 0, 0,
++                           r.left - rect->left, r.top - rect->top, r.right - r.left, r.bottom - r.top );
++        pXRenderFreePicture( gdi_display, src_pict );
++    }
++    dst_pict = pXRenderCreatePicture( gdi_display, window, dst_format, 0, &pa );
++    if ((clip = x_region_from_rgn( region, rect )))
++    {
++        pXRenderSetPictureClipRegion( gdi_display, dst_pict, clip );
++        XDestroyRegion( clip );
++    }
++    pXRenderComposite( gdi_display, PictOpSrc, tmp_pict, 0, dst_pict, 0, 0, 0, 0,
++                       rect->left, rect->top, width, height );
++    pXRenderFreePicture( gdi_display, dst_pict );
++    pXRenderFreePicture( gdi_display, tmp_pict );
++    XFreePixmap( gdi_display, tmp );
++    XSync( gdi_display, False );
++    if (X11DRV_check_error())
++    {
++        WARN( "compose into %lx failed\n", window );
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ #else /* SONAME_LIBXRENDER */
+ 
++BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
++                             const struct xrender_layer *layers, unsigned int count )
++{
++    return FALSE;
++}
++
+ BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region )
+ {
+     return FALSE;
