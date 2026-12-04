@@ -1,0 +1,3844 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] capabilityaccessmanagerclient: Add AppCapability, answered from the consent store and the Linux desktop.
+
+Teams' two calling processes and WebView2 ask for
+Windows.Security.Authorization.AppCapabilityAccess.AppCapability (microphone,
+webcam, location) before using a device; Wine had no such class
+(RoGetActivationFactory failed). Windows 11 implements it in
+CapabilityAccessManagerClient.dll.
+
+What Windows answers was probed on the reference guest
+(wine-sg probes appcapability-probe.c): Create takes any non-empty name and
+keeps its case (empty or NULL: E_INVALIDARG); User is null; the object is
+agile with the free-threaded marshaler; DisplayMessage starts null and is
+kept only for capabilities Windows knows; AccessChanged tokens are
+addresses and removing an unknown token is S_OK; RequestAccessAsync and
+RequestAccessForCapabilitiesAsync complete on another thread, the latter
+with each name once; CreateWithProcessIdForUser answers for that process's
+package (Teams' pid: its own entries) and refuses pid 0 or a process that
+does not exist; ActivateInstance is E_NOTIMPL. The status comes from the
+consent store (machine switch, user switch, the switch for programs
+without a package, the package's entry), Allowed where there is none.
+
+Wine reads the same consent store, and the Linux desktop has the last
+word for the camera and the microphone: a Flatpak-sandboxed program gets
+the permission store's answer (table "devices"), and the camera portal
+asks the user; outside a sandbox the portals do not restrict a program,
+so only camera nodes the user may not open deny it (DeniedBySystem). When
+a package's entry asks for a prompt, the user is asked with the desktop's
+own access dialog (the portal backend's org.freedesktop.impl.portal.Access,
+the dialog the camera portal shows), or a message box when there is none,
+and the answer is kept in the consent store as Windows keeps it. Changes
+to the consent store, and in a sandbox to the permission store, are
+notified to AccessChanged handlers.
+
+The new test passes on Windows 11 (111 tests; the consent store part is
+Wine's, as Windows answers from its capability access service) and on
+Wine (122 tests). Teams now finds the class and gets Allowed.
+---
+diff --git a/configure b/configure
+index 40107aa..4b02229 100755
+--- a/configure
++++ b/configure
+@@ -1001,6 +1001,7 @@ enable_bluetoothapis
+ enable_browseui
+ enable_bthprops_cpl
+ enable_cabinet
++enable_capabilityaccessmanagerclient
+ enable_capi2032
+ enable_cards
+ enable_cdosys
+@@ -22171,6 +22172,8 @@ wine_fn_config_makefile dlls/browseui/tests enable_tests
+ wine_fn_config_makefile dlls/bthprops.cpl enable_bthprops_cpl
+ wine_fn_config_makefile dlls/cabinet enable_cabinet
+ wine_fn_config_makefile dlls/cabinet/tests enable_tests
++wine_fn_config_makefile dlls/capabilityaccessmanagerclient enable_capabilityaccessmanagerclient
++wine_fn_config_makefile dlls/capabilityaccessmanagerclient/tests enable_tests
+ wine_fn_config_makefile dlls/capi2032 enable_capi2032
+ wine_fn_config_makefile dlls/cards enable_cards
+ wine_fn_config_makefile dlls/cdosys enable_cdosys
+diff --git a/configure.ac b/configure.ac
+index 6f0be8b..c9623dd 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2435,6 +2435,8 @@ WINE_CONFIG_MAKEFILE(dlls/browseui/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bthprops.cpl)
+ WINE_CONFIG_MAKEFILE(dlls/cabinet)
+ WINE_CONFIG_MAKEFILE(dlls/cabinet/tests)
++WINE_CONFIG_MAKEFILE(dlls/capabilityaccessmanagerclient)
++WINE_CONFIG_MAKEFILE(dlls/capabilityaccessmanagerclient/tests)
+ WINE_CONFIG_MAKEFILE(dlls/capi2032)
+ WINE_CONFIG_MAKEFILE(dlls/cards)
+ WINE_CONFIG_MAKEFILE(dlls/cdosys)
+diff --git a/dlls/capabilityaccessmanagerclient/Makefile.in b/dlls/capabilityaccessmanagerclient/Makefile.in
+new file mode 100644
+index 0000000..4696688
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/Makefile.in
+@@ -0,0 +1,13 @@
++MODULE    = capabilityaccessmanagerclient.dll
++UNIXLIB   = capabilityaccessmanagerclient.so
++UNIX_CFLAGS = $(DBUS_CFLAGS)
++IMPORTS   = combase advapi32 user32 version
++
++SOURCES = \
++	async.c \
++	classes.idl \
++	consent.c \
++	main.c \
++	map.c \
++	provider.idl \
++	unixlib.c
+diff --git a/dlls/capabilityaccessmanagerclient/async.c b/dlls/capabilityaccessmanagerclient/async.c
+new file mode 100644
+index 0000000..9dcbfcc
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/async.c
+@@ -0,0 +1,682 @@
++/* Asynchronous operations of Windows.Security.Authorization.AppCapabilityAccess
++ *
++ * Copyright 2022 Bernhard Kölbl for CodeWeavers
++ * Copyright 2022 Rémi Bernon for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capability);
++
++#define Closed 4
++#define HANDLER_NOT_SET ((void *)~(ULONG_PTR)0)
++
++/* IInspectable::GetIids: the runtime interfaces of an object, not IUnknown, IInspectable or IAgileObject */
++HRESULT get_iids( ULONG *iid_count, IID **iids, const IID *const *list, ULONG count )
++{
++    ULONG i;
++
++    if (!iid_count || !iids) return E_POINTER;
++#ifdef SG_MUTANT_GETIIDS
++    return E_NOTIMPL;
++#endif
++    *iid_count = 0;
++    *iids = NULL;
++    if (!count) return S_OK;
++    if (!(*iids = CoTaskMemAlloc( count * sizeof(IID) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < count; i++) (*iids)[i] = *list[i];
++    *iid_count = count;
++    return S_OK;
++}
++
++struct async_info
++{
++    IWineAsyncInfoImpl IWineAsyncInfoImpl_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    IInspectable *IInspectable_outer;
++    LONG ref;
++
++    async_operation_callback callback;
++    TP_WORK *async_run_work;
++    IUnknown *invoker;
++    IUnknown *param;
++
++    CRITICAL_SECTION cs;
++    IWineAsyncOperationCompletedHandler *handler;
++    PROPVARIANT result;
++    AsyncStatus status;
++    HRESULT hr;
++};
++
++static inline struct async_info *impl_from_IWineAsyncInfoImpl( IWineAsyncInfoImpl *iface )
++{
++    return CONTAINING_RECORD( iface, struct async_info, IWineAsyncInfoImpl_iface );
++}
++
++static HRESULT WINAPI async_impl_QueryInterface( IWineAsyncInfoImpl *iface, REFIID iid, void **out )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IWineAsyncInfoImpl ))
++    {
++        IInspectable_AddRef( (*out = &impl->IWineAsyncInfoImpl_iface) );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAsyncInfo_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI async_impl_AddRef( IWineAsyncInfoImpl *iface )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI async_impl_Release( IWineAsyncInfoImpl *iface )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        if (impl->handler && impl->handler != HANDLER_NOT_SET) IWineAsyncOperationCompletedHandler_Release( impl->handler );
++        IAsyncInfo_Close( &impl->IAsyncInfo_iface );
++        if (impl->param) IUnknown_Release( impl->param );
++        if (impl->invoker) IUnknown_Release( impl->invoker );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI async_impl_put_Completed( IWineAsyncInfoImpl *iface, IWineAsyncOperationCompletedHandler *handler )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
++    else if (impl->handler != HANDLER_NOT_SET) hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    else if ((impl->handler = handler))
++    {
++        IWineAsyncOperationCompletedHandler_AddRef( impl->handler );
++
++        if (impl->status > Started)
++        {
++            IInspectable *operation = impl->IInspectable_outer;
++            AsyncStatus status = impl->status;
++            impl->handler = NULL; /* Prevent concurrent invoke. */
++            LeaveCriticalSection( &impl->cs );
++
++            IWineAsyncOperationCompletedHandler_Invoke( handler, operation, status );
++            IWineAsyncOperationCompletedHandler_Release( handler );
++
++            return S_OK;
++        }
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT WINAPI async_impl_get_Completed( IWineAsyncInfoImpl *iface, IWineAsyncOperationCompletedHandler **handler )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
++    if (impl->handler == NULL || impl->handler == HANDLER_NOT_SET) *handler = NULL;
++    else IWineAsyncOperationCompletedHandler_AddRef( (*handler = impl->handler) );
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT WINAPI async_impl_get_Result( IWineAsyncInfoImpl *iface, PROPVARIANT *result )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++    HRESULT hr = E_ILLEGAL_METHOD_CALL;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Completed || impl->status == Error)
++    {
++        PropVariantCopy( result, &impl->result );
++        hr = impl->hr;
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT WINAPI async_impl_Start( IWineAsyncInfoImpl *iface )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++
++    TRACE( "iface %p.\n", iface );
++
++    /* keep the async alive in the callback */
++    IInspectable_AddRef( impl->IInspectable_outer );
++    SubmitThreadpoolWork( impl->async_run_work );
++
++    return S_OK;
++}
++
++static const struct IWineAsyncInfoImplVtbl async_impl_vtbl =
++{
++    /* IUnknown methods */
++    async_impl_QueryInterface,
++    async_impl_AddRef,
++    async_impl_Release,
++    /* IWineAsyncInfoImpl */
++    async_impl_put_Completed,
++    async_impl_get_Completed,
++    async_impl_get_Result,
++    async_impl_Start,
++};
++
++DEFINE_IINSPECTABLE_OUTER( async_info, IAsyncInfo, struct async_info, IInspectable_outer )
++
++static HRESULT WINAPI async_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    struct async_info *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, id %p.\n", iface, id );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
++    *id = 1;
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT WINAPI async_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct async_info *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, status %p.\n", iface, status );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
++    *status = impl->status;
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT WINAPI async_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error_code )
++{
++    struct async_info *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, error_code %p.\n", iface, error_code );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Closed) *error_code = hr = E_ILLEGAL_METHOD_CALL;
++    else *error_code = impl->hr;
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
++{
++    struct async_info *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p.\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
++    else if (impl->status == Started) impl->status = Canceled;
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static HRESULT WINAPI async_info_Close( IAsyncInfo *iface )
++{
++    struct async_info *impl = impl_from_IAsyncInfo( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p.\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Started)
++        hr = E_ILLEGAL_STATE_CHANGE;
++    else if (impl->status != Closed)
++    {
++        CloseThreadpoolWork( impl->async_run_work );
++        impl->async_run_work = NULL;
++        impl->status = Closed;
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    return hr;
++}
++
++static const struct IAsyncInfoVtbl async_info_vtbl =
++{
++    /* IUnknown methods */
++    async_info_QueryInterface,
++    async_info_AddRef,
++    async_info_Release,
++    /* IInspectable methods */
++    async_info_GetIids,
++    async_info_GetRuntimeClassName,
++    async_info_GetTrustLevel,
++    /* IAsyncInfo */
++    async_info_get_Id,
++    async_info_get_Status,
++    async_info_get_ErrorCode,
++    async_info_Cancel,
++    async_info_Close,
++};
++
++static void CALLBACK async_info_callback( TP_CALLBACK_INSTANCE *instance, void *iface, TP_WORK *work )
++{
++    struct async_info *impl = impl_from_IWineAsyncInfoImpl( iface );
++    IInspectable *operation = impl->IInspectable_outer;
++    PROPVARIANT result;
++    HRESULT hr;
++
++    hr = impl->callback( impl->invoker, impl->param, &result );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status != Closed) impl->status = FAILED(hr) ? Error : Completed;
++    PropVariantCopy( &impl->result, &result );
++    impl->hr = hr;
++
++    if (impl->handler != NULL && impl->handler != HANDLER_NOT_SET)
++    {
++        IWineAsyncOperationCompletedHandler *handler = impl->handler;
++        AsyncStatus status = impl->status;
++        impl->handler = NULL; /* Prevent concurrent invoke. */
++        LeaveCriticalSection( &impl->cs );
++
++        IWineAsyncOperationCompletedHandler_Invoke( handler, operation, status );
++        IWineAsyncOperationCompletedHandler_Release( handler );
++    }
++    else LeaveCriticalSection( &impl->cs );
++
++    /* release refcount acquired in Start */
++    IInspectable_Release( operation );
++
++    PropVariantClear( &result );
++}
++
++static HRESULT async_info_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
++                                  IInspectable *outer, IWineAsyncInfoImpl **out )
++{
++    struct async_info *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(struct async_info) ))) return E_OUTOFMEMORY;
++    impl->IWineAsyncInfoImpl_iface.lpVtbl = &async_impl_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &async_info_vtbl;
++    impl->IInspectable_outer = outer;
++    impl->ref = 1;
++
++    impl->callback = callback;
++    impl->handler = HANDLER_NOT_SET;
++    impl->status = Started;
++    if (!(impl->async_run_work = CreateThreadpoolWork( async_info_callback, &impl->IWineAsyncInfoImpl_iface, NULL )))
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        free( impl );
++        return hr;
++    }
++
++    if ((impl->invoker = invoker)) IUnknown_AddRef( impl->invoker );
++    if ((impl->param = param)) IUnknown_AddRef( impl->param );
++
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)( __FILE__ ": async_info.cs" );
++
++    *out = &impl->IWineAsyncInfoImpl_iface;
++    return S_OK;
++}
++
++struct async_access_status
++{
++    IAsyncOperation_AppCapabilityAccessStatus IAsyncOperation_AppCapabilityAccessStatus_iface;
++    IWineAsyncInfoImpl *IWineAsyncInfoImpl_inner;
++    LONG ref;
++};
++
++static inline struct async_access_status *impl_from_IAsyncOperation_AppCapabilityAccessStatus( IAsyncOperation_AppCapabilityAccessStatus *iface )
++{
++    return CONTAINING_RECORD( iface, struct async_access_status, IAsyncOperation_AppCapabilityAccessStatus_iface );
++}
++
++static HRESULT WINAPI async_access_status_QueryInterface( IAsyncOperation_AppCapabilityAccessStatus *iface, REFIID iid, void **out )
++{
++    struct async_access_status *impl = impl_from_IAsyncOperation_AppCapabilityAccessStatus( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAsyncOperation_AppCapabilityAccessStatus ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAsyncOperation_AppCapabilityAccessStatus_iface) );
++        return S_OK;
++    }
++
++    return IWineAsyncInfoImpl_QueryInterface( impl->IWineAsyncInfoImpl_inner, iid, out );
++}
++
++static ULONG WINAPI async_access_status_AddRef( IAsyncOperation_AppCapabilityAccessStatus *iface )
++{
++    struct async_access_status *impl = impl_from_IAsyncOperation_AppCapabilityAccessStatus( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI async_access_status_Release( IAsyncOperation_AppCapabilityAccessStatus *iface )
++{
++    struct async_access_status *impl = impl_from_IAsyncOperation_AppCapabilityAccessStatus( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        /* guard against re-entry if inner releases an outer iface */
++        InterlockedIncrement( &impl->ref );
++        IWineAsyncInfoImpl_Release( impl->IWineAsyncInfoImpl_inner );
++        free( impl );
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI async_access_status_GetIids( IAsyncOperation_AppCapabilityAccessStatus *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IAsyncOperation_AppCapabilityAccessStatus, &IID_IAsyncInfo };
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI async_access_status_GetRuntimeClassName( IAsyncOperation_AppCapabilityAccessStatus *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( L"Windows.Foundation.IAsyncOperation`1<Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>",
++                                ARRAY_SIZE(L"Windows.Foundation.IAsyncOperation`1<Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>"),
++                                class_name );
++}
++
++static HRESULT WINAPI async_access_status_GetTrustLevel( IAsyncOperation_AppCapabilityAccessStatus *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_access_status_put_Completed( IAsyncOperation_AppCapabilityAccessStatus *iface,
++    IAsyncOperationCompletedHandler_AppCapabilityAccessStatus *AppCapabilityAccessStatus_handler )
++{
++    IWineAsyncOperationCompletedHandler *handler = (IWineAsyncOperationCompletedHandler *)AppCapabilityAccessStatus_handler;
++    struct async_access_status *impl = impl_from_IAsyncOperation_AppCapabilityAccessStatus( iface );
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return IWineAsyncInfoImpl_put_Completed( impl->IWineAsyncInfoImpl_inner, (IWineAsyncOperationCompletedHandler *)handler );
++}
++
++static HRESULT WINAPI async_access_status_get_Completed( IAsyncOperation_AppCapabilityAccessStatus *iface,
++    IAsyncOperationCompletedHandler_AppCapabilityAccessStatus **AppCapabilityAccessStatus_handler )
++{
++    IWineAsyncOperationCompletedHandler **handler = (IWineAsyncOperationCompletedHandler **)AppCapabilityAccessStatus_handler;
++    struct async_access_status *impl = impl_from_IAsyncOperation_AppCapabilityAccessStatus( iface );
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return IWineAsyncInfoImpl_get_Completed( impl->IWineAsyncInfoImpl_inner, (IWineAsyncOperationCompletedHandler **)handler );
++}
++
++static HRESULT WINAPI async_access_status_GetResults( IAsyncOperation_AppCapabilityAccessStatus *iface, AppCapabilityAccessStatus *results )
++{
++    struct async_access_status *impl = impl_from_IAsyncOperation_AppCapabilityAccessStatus( iface );
++    PROPVARIANT result = {.vt = VT_UI4};
++    HRESULT hr;
++
++    TRACE( "iface %p, results %p.\n", iface, results );
++
++    hr = IWineAsyncInfoImpl_get_Result( impl->IWineAsyncInfoImpl_inner, &result );
++
++    *results = result.ulVal;
++    PropVariantClear( &result );
++    return hr;
++}
++
++static const struct IAsyncOperation_AppCapabilityAccessStatusVtbl async_access_status_vtbl =
++{
++    /* IUnknown methods */
++    async_access_status_QueryInterface,
++    async_access_status_AddRef,
++    async_access_status_Release,
++    /* IInspectable methods */
++    async_access_status_GetIids,
++    async_access_status_GetRuntimeClassName,
++    async_access_status_GetTrustLevel,
++    /* IAsyncOperation<AppCapabilityAccessStatus> */
++    async_access_status_put_Completed,
++    async_access_status_get_Completed,
++    async_access_status_GetResults,
++};
++
++HRESULT async_operation_access_status_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
++                                                                   IAsyncOperation_AppCapabilityAccessStatus **out )
++{
++    struct async_access_status *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAsyncOperation_AppCapabilityAccessStatus_iface.lpVtbl = &async_access_status_vtbl;
++    impl->ref = 1;
++
++    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->IAsyncOperation_AppCapabilityAccessStatus_iface, &impl->IWineAsyncInfoImpl_inner )) ||
++        FAILED(hr = IWineAsyncInfoImpl_Start( impl->IWineAsyncInfoImpl_inner )))
++    {
++        if (impl->IWineAsyncInfoImpl_inner) IWineAsyncInfoImpl_Release( impl->IWineAsyncInfoImpl_inner );
++        free( impl );
++        return hr;
++    }
++
++    *out = &impl->IAsyncOperation_AppCapabilityAccessStatus_iface;
++    TRACE( "created IAsyncOperation_AppCapabilityAccessStatus %p\n", *out );
++    return S_OK;
++}
++
++struct async_access_status_map
++{
++    IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_iface;
++    IWineAsyncInfoImpl *IWineAsyncInfoImpl_inner;
++    LONG ref;
++};
++
++static inline struct async_access_status_map *impl_from_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface )
++{
++    return CONTAINING_RECORD( iface, struct async_access_status_map, IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_iface );
++}
++
++static HRESULT WINAPI async_access_status_map_QueryInterface( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface, REFIID iid, void **out )
++{
++    struct async_access_status_map *impl = impl_from_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_iface) );
++        return S_OK;
++    }
++
++    return IWineAsyncInfoImpl_QueryInterface( impl->IWineAsyncInfoImpl_inner, iid, out );
++}
++
++static ULONG WINAPI async_access_status_map_AddRef( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface )
++{
++    struct async_access_status_map *impl = impl_from_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI async_access_status_map_Release( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface )
++{
++    struct async_access_status_map *impl = impl_from_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        /* guard against re-entry if inner releases an outer iface */
++        InterlockedIncrement( &impl->ref );
++        IWineAsyncInfoImpl_Release( impl->IWineAsyncInfoImpl_inner );
++        free( impl );
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI async_access_status_map_GetIids( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus, &IID_IAsyncInfo };
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI async_access_status_map_GetRuntimeClassName( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IMapView`2<String, Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>>",
++                                ARRAY_SIZE(L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IMapView`2<String, Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>>"),
++                                class_name );
++}
++
++static HRESULT WINAPI async_access_status_map_GetTrustLevel( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_access_status_map_put_Completed( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface,
++    IAsyncOperationCompletedHandler_IMapView_HSTRING_AppCapabilityAccessStatus *IMapView_HSTRING_AppCapabilityAccessStatus_handler )
++{
++    IWineAsyncOperationCompletedHandler *handler = (IWineAsyncOperationCompletedHandler *)IMapView_HSTRING_AppCapabilityAccessStatus_handler;
++    struct async_access_status_map *impl = impl_from_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus( iface );
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return IWineAsyncInfoImpl_put_Completed( impl->IWineAsyncInfoImpl_inner, (IWineAsyncOperationCompletedHandler *)handler );
++}
++
++static HRESULT WINAPI async_access_status_map_get_Completed( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface,
++    IAsyncOperationCompletedHandler_IMapView_HSTRING_AppCapabilityAccessStatus **IMapView_HSTRING_AppCapabilityAccessStatus_handler )
++{
++    IWineAsyncOperationCompletedHandler **handler = (IWineAsyncOperationCompletedHandler **)IMapView_HSTRING_AppCapabilityAccessStatus_handler;
++    struct async_access_status_map *impl = impl_from_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus( iface );
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return IWineAsyncInfoImpl_get_Completed( impl->IWineAsyncInfoImpl_inner, (IWineAsyncOperationCompletedHandler **)handler );
++}
++
++static HRESULT WINAPI async_access_status_map_GetResults( IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *iface, IMapView_HSTRING_AppCapabilityAccessStatus **results )
++{
++    struct async_access_status_map *impl = impl_from_IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus( iface );
++    PROPVARIANT result = {.vt = VT_UNKNOWN};
++    HRESULT hr;
++
++    TRACE( "iface %p, results %p.\n", iface, results );
++
++    if (!results) return E_POINTER;
++    *results = NULL;
++    hr = IWineAsyncInfoImpl_get_Result( impl->IWineAsyncInfoImpl_inner, &result );
++    if (SUCCEEDED(hr) && result.vt == VT_UNKNOWN && result.punkVal)
++        hr = IUnknown_QueryInterface( result.punkVal, &IID_IMapView_HSTRING_AppCapabilityAccessStatus, (void **)results );
++    PropVariantClear( &result );
++    return hr;
++}
++
++static const struct IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatusVtbl async_access_status_map_vtbl =
++{
++    /* IUnknown methods */
++    async_access_status_map_QueryInterface,
++    async_access_status_map_AddRef,
++    async_access_status_map_Release,
++    /* IInspectable methods */
++    async_access_status_map_GetIids,
++    async_access_status_map_GetRuntimeClassName,
++    async_access_status_map_GetTrustLevel,
++    /* IAsyncOperation<IMapView_HSTRING_AppCapabilityAccessStatus> */
++    async_access_status_map_put_Completed,
++    async_access_status_map_get_Completed,
++    async_access_status_map_GetResults,
++};
++
++HRESULT async_operation_access_status_map_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
++                                                                   IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus **out )
++{
++    struct async_access_status_map *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_iface.lpVtbl = &async_access_status_map_vtbl;
++    impl->ref = 1;
++
++    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_iface, &impl->IWineAsyncInfoImpl_inner )) ||
++        FAILED(hr = IWineAsyncInfoImpl_Start( impl->IWineAsyncInfoImpl_inner )))
++    {
++        if (impl->IWineAsyncInfoImpl_inner) IWineAsyncInfoImpl_Release( impl->IWineAsyncInfoImpl_inner );
++        free( impl );
++        return hr;
++    }
++
++    *out = &impl->IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_iface;
++    TRACE( "created IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus %p\n", *out );
++    return S_OK;
++}
+diff --git a/dlls/capabilityaccessmanagerclient/capabilityaccessmanagerclient.spec b/dlls/capabilityaccessmanagerclient/capabilityaccessmanagerclient.spec
+new file mode 100644
+index 0000000..20a8bfa
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/capabilityaccessmanagerclient.spec
+@@ -0,0 +1,3 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+diff --git a/dlls/capabilityaccessmanagerclient/classes.idl b/dlls/capabilityaccessmanagerclient/classes.idl
+new file mode 100644
+index 0000000..9fbec4f
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/classes.idl
+@@ -0,0 +1,22 @@
++/*
++ * Runtime Classes for capabilityaccessmanagerclient.dll
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0xf0000
++#include "windows.security.authorization.appcapabilityaccess.idl"
+diff --git a/dlls/capabilityaccessmanagerclient/consent.c b/dlls/capabilityaccessmanagerclient/consent.c
+new file mode 100644
+index 0000000..76c4f04
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/consent.c
+@@ -0,0 +1,360 @@
++/*
++ * Whether a program may use a capability: the Windows consent store and the Linux desktop
++ *
++ * Windows keeps the user's answers in the consent store
++ * (Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\<capability>):
++ * the device-wide switch in HKLM ("Value" = "Deny": DeniedBySystem), the user's switch in HKCU
++ * ("Deny": DeniedByUser), the switch for programs without a package (HKCU ...\NonPackaged), and
++ * each packaged program's answer under its package family name ("Allow", "Deny", or "Prompt":
++ * UserPromptRequired). A name with no entry is Allowed (Windows 11 answers Allowed for a made-up
++ * capability name, and for capabilities a package has no entry for).
++ *
++ * On Linux the desktop has the last word for the camera and the microphone (unixlib.c): a
++ * sandboxed program's portal permissions, and devices the user cannot reach. A program outside a
++ * sandbox has no desktop rule, so the consent store alone decides, and with no entry it is
++ * Allowed, as a Linux program would be. When an answer is needed (UserPromptRequired) the user is
++ * asked through the desktop, and the answer is kept in the consent store, as Windows keeps it.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++
++#include "private.h"
++#include "winreg.h"
++#include "winuser.h"
++#include "winver.h"
++#include "wine/debug.h"
++#include "unixlib.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capability);
++
++#define UNIX_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
++
++static const WCHAR store_path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore";
++
++/* the capabilities Windows 11 keeps consent for (the ConsentStore keys of a Windows 11 25H2
++ * installation); Windows keeps a DisplayMessage only for these */
++static const WCHAR *const known_capabilities[] =
++{
++    L"activity", L"appDiagnostics", L"appointments", L"bluetooth", L"bluetoothSync",
++    L"broadFileSystemAccess", L"cellularData", L"chat", L"contacts", L"documentsLibrary", L"email",
++    L"gazeInput", L"graphicsCaptureProgrammatic", L"graphicsCaptureWithoutBorder",
++    L"humanInterfaceDevice", L"location", L"microphone", L"phoneCall", L"phoneCallHistory",
++    L"picturesLibrary", L"radios", L"sensors.custom", L"serialCommunication", L"usb",
++    L"userAccountInformation", L"userDataTasks", L"userNotificationListener", L"videosLibrary",
++    L"webcam", L"wifiData", L"wiFiDirect",
++};
++
++BOOL capability_is_known( const WCHAR *capability )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(known_capabilities); i++)
++        if (!wcsicmp( capability, known_capabilities[i] )) return TRUE;
++    return FALSE;
++}
++
++enum consent
++{
++    CONSENT_NONE,
++    CONSENT_ALLOW,
++    CONSENT_DENY,
++    CONSENT_PROMPT,
++};
++
++static enum consent read_consent( HKEY root, const WCHAR *capability, const WCHAR *app )
++{
++    WCHAR path[512], value[16];
++    DWORD size = sizeof(value);
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s%s%s", store_path, capability, app ? L"\\" : L"", app ? app : L"" );
++    if (RegGetValueW( root, path, L"Value", RRF_RT_REG_SZ, NULL, value, &size )) return CONSENT_NONE;
++    if (!wcsicmp( value, L"Allow" )) return CONSENT_ALLOW;
++    if (!wcsicmp( value, L"Deny" )) return CONSENT_DENY;
++    if (!wcsicmp( value, L"Prompt" )) return CONSENT_PROMPT;
++    return CONSENT_NONE;
++}
++
++/* the answer the user gave, kept where Windows keeps it */
++static void write_consent( const WCHAR *capability, const WCHAR *family, BOOL allow )
++{
++    WCHAR path[512];
++    const WCHAR *value = allow ? L"Allow" : L"Deny";
++    HKEY key;
++
++    if (!family) return; /* a program without a package has only the shared switch */
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s\\%s", store_path, capability, family );
++    if (RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL )) return;
++    RegSetValueExW( key, L"Value", 0, REG_SZ, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++    RegCloseKey( key );
++}
++
++static BOOL desktop_capability( const WCHAR *capability, enum desktop_capability *out )
++{
++    if (!wcsicmp( capability, L"microphone" )) *out = DESKTOP_MICROPHONE;
++    else if (!wcsicmp( capability, L"webcam" )) *out = DESKTOP_CAMERA;
++    else return FALSE;
++    return TRUE;
++}
++
++static enum desktop_state desktop_query( const WCHAR *capability )
++{
++    struct desktop_query_params params = { 0 };
++
++    if (!desktop_capability( capability, (enum desktop_capability *)&params.capability )) return DESKTOP_UNRESTRICTED;
++    if (UNIX_CALL( desktop_query, &params )) return DESKTOP_UNAVAILABLE;
++    return params.result;
++}
++
++static AppCapabilityAccessStatus check( const struct capability_target *target, enum consent *app_out,
++                                        enum desktop_state *desktop_out )
++{
++    enum desktop_state desktop = desktop_query( target->capability );
++    enum consent app;
++
++    app = read_consent( HKEY_CURRENT_USER, target->capability, target->family ? target->family : L"NonPackaged" );
++    if (app_out) *app_out = app;
++    if (desktop_out) *desktop_out = desktop;
++
++    if (desktop == DESKTOP_DENIED_BY_SYSTEM) return AppCapabilityAccessStatus_DeniedBySystem;
++    if (read_consent( HKEY_LOCAL_MACHINE, target->capability, NULL ) == CONSENT_DENY)
++        return AppCapabilityAccessStatus_DeniedBySystem;
++    if (read_consent( HKEY_CURRENT_USER, target->capability, NULL ) == CONSENT_DENY)
++        return AppCapabilityAccessStatus_DeniedByUser;
++    if (app == CONSENT_DENY || desktop == DESKTOP_DENIED_BY_USER) return AppCapabilityAccessStatus_DeniedByUser;
++    /* the user has answered the desktop's own question */
++    if (desktop == DESKTOP_ALLOWED) return AppCapabilityAccessStatus_Allowed;
++    if (desktop == DESKTOP_ASK || app == CONSENT_PROMPT) return AppCapabilityAccessStatus_UserPromptRequired;
++    return AppCapabilityAccessStatus_Allowed;
++}
++
++AppCapabilityAccessStatus capability_check( const struct capability_target *target )
++{
++    AppCapabilityAccessStatus status = check( target, NULL, NULL );
++    TRACE( "%s for %s -> %u\n", debugstr_w( target->capability ), debugstr_w( target->family ), status );
++    return status;
++}
++
++/* the program's name as the user knows it: its file description ("Microsoft Teams") */
++static void program_name( DWORD pid, WCHAR *name, DWORD size )
++{
++    WCHAR path[MAX_PATH], query[64], *description;
++    DWORD len = ARRAY_SIZE(path), info_size;
++    struct { WORD lang, codepage; } *translation;
++    UINT translation_len, description_len;
++    HANDLE process;
++    void *info;
++
++    name[0] = 0;
++    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) return;
++    if (!QueryFullProcessImageNameW( process, 0, path, &len )) path[0] = 0;
++    CloseHandle( process );
++    if (!path[0]) return;
++
++    if ((info_size = GetFileVersionInfoSizeW( path, NULL )) && (info = malloc( info_size )))
++    {
++        if (GetFileVersionInfoW( path, 0, info_size, info ) &&
++            VerQueryValueW( info, L"\\VarFileInfo\\Translation", (void **)&translation, &translation_len ) &&
++            translation_len >= sizeof(*translation))
++        {
++            swprintf( query, ARRAY_SIZE(query), L"\\StringFileInfo\\%04x%04x\\FileDescription",
++                      translation->lang, translation->codepage );
++            if (VerQueryValueW( info, query, (void **)&description, &description_len ) && description_len > 1)
++                lstrcpynW( name, description, size );
++        }
++        free( info );
++    }
++    if (!name[0])
++    {
++        WCHAR *base = wcsrchr( path, '\\' ), *dot;
++        lstrcpynW( name, base ? base + 1 : path, size );
++        if ((dot = wcsrchr( name, '.' ))) *dot = 0;
++    }
++}
++
++static BOOL CALLBACK find_window( HWND hwnd, LPARAM lparam )
++{
++    DWORD *data = (DWORD *)lparam, pid;
++
++    GetWindowThreadProcessId( hwnd, &pid );
++    if (pid != data[0] || !IsWindowVisible( hwnd ) || GetWindow( hwnd, GW_OWNER )) return TRUE;
++    data[1] = HandleToUlong( hwnd );
++    return FALSE;
++}
++
++/* the program's window, for the dialog to stand in front of: "x11:<window>" */
++static void parent_window( DWORD pid, char *parent, size_t size )
++{
++    HWND hwnd = GetForegroundWindow();
++    DWORD data[2] = { pid, 0 }, owner = 0;
++    ULONG_PTR window;
++
++    parent[0] = 0;
++    if (hwnd) GetWindowThreadProcessId( hwnd, &owner );
++    if (!hwnd || owner != pid)
++    {
++        EnumWindows( find_window, (LPARAM)data );
++        hwnd = ULongToHandle( data[1] );
++    }
++    if (!hwnd) return;
++    if ((window = (ULONG_PTR)GetPropW( GetAncestor( hwnd, GA_ROOT ), L"__wine_x11_whole_window" )))
++        snprintf( parent, size, "x11:%Ix", window );
++}
++
++static void to_utf8( const WCHAR *str, char *buffer, int size )
++{
++    if (!WideCharToMultiByte( CP_UTF8, 0, str, -1, buffer, size, NULL, NULL )) buffer[0] = 0;
++    buffer[size - 1] = 0;
++}
++
++static enum desktop_state ask_user( const struct capability_target *target, enum desktop_capability capability,
++                                    HSTRING message )
++{
++    struct desktop_request_params params = { 0 };
++    WCHAR name[128], title[256];
++    const WCHAR *what = capability == DESKTOP_CAMERA ? L"camera" : L"microphone";
++
++    program_name( target->pid, name, ARRAY_SIZE(name) );
++    if (!name[0]) lstrcpyW( name, L"This app" );
++    /* Windows' question: "Let Microsoft Teams access your microphone?", with the program's message */
++    swprintf( title, ARRAY_SIZE(title), L"Let %s access your %s?", name, what );
++    params.capability = capability;
++    to_utf8( title, params.title, sizeof(params.title) );
++    to_utf8( WindowsGetStringRawBuffer( message, NULL ), params.subtitle, sizeof(params.subtitle) );
++    to_utf8( L"Your answer is kept for this app.", params.body, sizeof(params.body) );
++    to_utf8( L"Yes", params.grant, sizeof(params.grant) );
++    to_utf8( L"No", params.deny, sizeof(params.deny) );
++    parent_window( target->pid, params.parent, sizeof(params.parent) );
++
++    TRACE( "asking: %s\n", debugstr_w( title ) );
++    if (UNIX_CALL( desktop_request, &params ) || params.result == DESKTOP_UNAVAILABLE)
++    {
++        /* no desktop dialog: ask as Windows does, with a message box */
++        WCHAR text[1024];
++        swprintf( text, ARRAY_SIZE(text), L"%s%s%s", title,
++                  WindowsGetStringLen( message ) ? L"\n\n" : L"", WindowsGetStringRawBuffer( message, NULL ) );
++        return MessageBoxW( NULL, text, name, MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST ) == IDYES
++               ? DESKTOP_ALLOWED : DESKTOP_DENIED_BY_USER;
++    }
++    return params.result;
++}
++
++AppCapabilityAccessStatus capability_request( const struct capability_target *target, HSTRING message )
++{
++    enum desktop_capability capability;
++    enum desktop_state desktop, answer;
++    AppCapabilityAccessStatus status;
++    enum consent app;
++
++    status = check( target, &app, &desktop );
++    TRACE( "%s for %s: %u\n", debugstr_w( target->capability ), debugstr_w( target->family ), status );
++    if (status != AppCapabilityAccessStatus_UserPromptRequired) return status;
++    if (!desktop_capability( target->capability, &capability ))
++    {
++        /* only the camera and the microphone have a question here; the others keep "Prompt" */
++        return status;
++    }
++
++    answer = ask_user( target, capability, message );
++    if (answer == DESKTOP_ALLOWED || answer == DESKTOP_DENIED_BY_USER)
++        write_consent( target->capability, target->family, answer == DESKTOP_ALLOWED );
++    else return status;
++    status = check( target, NULL, NULL );
++    /* a program without a package keeps no answer of its own: the one it gave stands for now */
++    if (!target->family && status == AppCapabilityAccessStatus_UserPromptRequired)
++        status = answer == DESKTOP_ALLOWED ? AppCapabilityAccessStatus_Allowed : AppCapabilityAccessStatus_DeniedByUser;
++    TRACE( "answered %u -> %u\n", answer, status );
++    return status;
++}
++
++/* changes to the consent store or to the desktop's permissions */
++
++static void (*watch_callback)(void);
++
++struct registry_watch
++{
++    HKEY keys[2];
++    HANDLE events[2];
++};
++
++static void arm_registry_watch( struct registry_watch *watch, unsigned int i )
++{
++    if (watch->keys[i])
++        RegNotifyChangeKeyValue( watch->keys[i], TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
++                                 watch->events[i], TRUE );
++}
++
++static DWORD WINAPI registry_watch_thread( void *arg )
++{
++    struct registry_watch *watch = arg;
++
++    for (;;)
++    {
++        DWORD ret = WaitForMultipleObjects( 2, watch->events, FALSE, INFINITE );
++        unsigned int i;
++
++        if (ret >= WAIT_OBJECT_0 + 2) break;
++        i = ret - WAIT_OBJECT_0;
++        arm_registry_watch( watch, i );
++        TRACE( "consent store changed\n" );
++        watch_callback();
++    }
++    return 0;
++}
++
++static DWORD WINAPI desktop_watch_thread( void *arg )
++{
++    struct desktop_wait_params params;
++
++    for (;;)
++    {
++        params.changed = FALSE;
++        if (UNIX_CALL( desktop_wait, &params ) || !params.changed) break;
++        TRACE( "desktop permissions changed\n" );
++        watch_callback();
++    }
++    return 0;
++}
++
++static BOOL WINAPI start_watch( INIT_ONCE *once, void *param, void **context )
++{
++    HANDLE thread;
++
++    static struct registry_watch watch;
++    unsigned int i;
++
++    watch_callback = param;
++    /* armed before the first handler is in place, so no change after it goes unnoticed */
++    for (i = 0; i < 2; i++)
++    {
++        HKEY root = i ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
++
++        watch.events[i] = CreateEventW( NULL, FALSE, FALSE, NULL );
++        if (RegCreateKeyExW( root, store_path, 0, NULL, 0, KEY_NOTIFY, NULL, &watch.keys[i], NULL ) &&
++            RegOpenKeyExW( root, store_path, 0, KEY_NOTIFY, &watch.keys[i] ))
++            watch.keys[i] = NULL;
++        arm_registry_watch( &watch, i );
++    }
++    if ((thread = CreateThread( NULL, 0, registry_watch_thread, &watch, 0, NULL ))) CloseHandle( thread );
++    if ((thread = CreateThread( NULL, 0, desktop_watch_thread, NULL, 0, NULL ))) CloseHandle( thread );
++    return TRUE;
++}
++
++void capability_watch( void (*changed)(void) )
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    InitOnceExecuteOnce( &once, start_watch, changed, NULL );
++}
+diff --git a/dlls/capabilityaccessmanagerclient/main.c b/dlls/capabilityaccessmanagerclient/main.c
+new file mode 100644
+index 0000000..07d4367
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/main.c
+@@ -0,0 +1,767 @@
++/*
++ * Windows.Security.Authorization.AppCapabilityAccess.AppCapability
++ *
++ * Programs ask whether they may use the microphone, the camera and other capabilities the user
++ * controls (Teams' calling engine does before a call). What Windows 11 answers, and how, is in
++ * consent.c; this file is the classes: the factory and its statics, the capability object,
++ * and its AccessChanged event.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++
++#include "initguid.h"
++#include "private.h"
++#include "appmodel.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++#include "wine/unixlib.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capability);
++
++typedef ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs access_changed_handler;
++
++/* AppCapabilityAccessChangedEventArgs: no members */
++
++struct changed_args
++{
++    IAppCapabilityAccessChangedEventArgs IAppCapabilityAccessChangedEventArgs_iface;
++    LONG ref;
++};
++
++static inline struct changed_args *impl_from_IAppCapabilityAccessChangedEventArgs( IAppCapabilityAccessChangedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct changed_args, IAppCapabilityAccessChangedEventArgs_iface );
++}
++
++static HRESULT WINAPI changed_args_QueryInterface( IAppCapabilityAccessChangedEventArgs *iface, REFIID iid, void **out )
++{
++    struct changed_args *impl = impl_from_IAppCapabilityAccessChangedEventArgs( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAppCapabilityAccessChangedEventArgs ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppCapabilityAccessChangedEventArgs_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI changed_args_AddRef( IAppCapabilityAccessChangedEventArgs *iface )
++{
++    struct changed_args *impl = impl_from_IAppCapabilityAccessChangedEventArgs( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI changed_args_Release( IAppCapabilityAccessChangedEventArgs *iface )
++{
++    struct changed_args *impl = impl_from_IAppCapabilityAccessChangedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI changed_args_GetIids( IAppCapabilityAccessChangedEventArgs *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IAppCapabilityAccessChangedEventArgs };
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI changed_args_GetRuntimeClassName( IAppCapabilityAccessChangedEventArgs *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapabilityAccessChangedEventArgs;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI changed_args_GetTrustLevel( IAppCapabilityAccessChangedEventArgs *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static const struct IAppCapabilityAccessChangedEventArgsVtbl changed_args_vtbl =
++{
++    changed_args_QueryInterface,
++    changed_args_AddRef,
++    changed_args_Release,
++    /* IInspectable methods */
++    changed_args_GetIids,
++    changed_args_GetRuntimeClassName,
++    changed_args_GetTrustLevel,
++};
++
++/* AppCapability */
++
++struct handler_entry
++{
++    struct list entry;
++    access_changed_handler *handler;
++};
++
++struct capability
++{
++    IAppCapability IAppCapability_iface;
++    IAppCapability2 IAppCapability2_iface;
++    IUnknown *marshal;
++    LONG ref;
++
++    struct capability_target target;
++    HSTRING name;
++
++    CRITICAL_SECTION cs;
++    HSTRING message;
++    struct list handlers;
++    AppCapabilityAccessStatus last_status;
++    struct list watch_entry;    /* in watched_capabilities while it has handlers */
++};
++
++/* the objects with AccessChanged handlers; a reference is only released under this lock, so an
++ * object found in the list can still be taken */
++static CRITICAL_SECTION watch_cs;
++static CRITICAL_SECTION_DEBUG watch_cs_debug =
++{
++    0, 0, &watch_cs,
++    { &watch_cs_debug.ProcessLocksList, &watch_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": watch_cs") }
++};
++static CRITICAL_SECTION watch_cs = { &watch_cs_debug, -1, 0, 0, 0, 0 };
++static struct list watched_capabilities = LIST_INIT( watched_capabilities );
++
++static inline struct capability *impl_from_IAppCapability( IAppCapability *iface )
++{
++    return CONTAINING_RECORD( iface, struct capability, IAppCapability_iface );
++}
++
++static HRESULT WINAPI capability_QueryInterface( IAppCapability *iface, REFIID iid, void **out )
++{
++    struct capability *impl = impl_from_IAppCapability( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAppCapability ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppCapability_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAppCapability2 ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppCapability2_iface) );
++        return S_OK;
++    }
++    /* Windows' object is free-threaded: IMarshal is the free-threaded marshaler's */
++    if (IsEqualGUID( iid, &IID_IMarshal ) && impl->marshal)
++        return IUnknown_QueryInterface( impl->marshal, iid, out );
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI capability_AddRef( IAppCapability *iface )
++{
++    struct capability *impl = impl_from_IAppCapability( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI capability_Release( IAppCapability *iface )
++{
++    struct capability *impl = impl_from_IAppCapability( iface );
++    struct handler_entry *entry, *next;
++    ULONG ref;
++
++    EnterCriticalSection( &watch_cs );
++    ref = InterlockedDecrement( &impl->ref );
++    if (!ref && impl->watch_entry.next) list_remove( &impl->watch_entry );
++    LeaveCriticalSection( &watch_cs );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE( entry, next, &impl->handlers, struct handler_entry, entry )
++        {
++            ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs_Release( entry->handler );
++            free( entry );
++        }
++        if (impl->marshal) IUnknown_Release( impl->marshal );
++        WindowsDeleteString( impl->name );
++        WindowsDeleteString( impl->message );
++        free( impl->target.capability );
++        free( impl->target.family );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI capability_GetIids( IAppCapability *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IAppCapability, &IID_IAppCapability2 };
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI capability_GetRuntimeClassName( IAppCapability *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability;
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI capability_GetTrustLevel( IAppCapability *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI capability_get_CapabilityName( IAppCapability *iface, HSTRING *value )
++{
++    struct capability *impl = impl_from_IAppCapability( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString( impl->name, value );
++}
++
++static HRESULT WINAPI capability_get_User( IAppCapability *iface, __x_ABI_CWindows_CSystem_CIUser **value )
++{
++    /* Windows answers null for an object made without a user */
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI request_access_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result )
++{
++    struct capability *impl = impl_from_IAppCapability( (IAppCapability *)invoker );
++    HSTRING message = NULL;
++
++    EnterCriticalSection( &impl->cs );
++    WindowsDuplicateString( impl->message, &message );
++    LeaveCriticalSection( &impl->cs );
++
++    result->vt = VT_UI4;
++    result->ulVal = capability_request( &impl->target, message );
++    WindowsDeleteString( message );
++    return S_OK;
++}
++
++static HRESULT WINAPI capability_RequestAccessAsync( IAppCapability *iface, IAsyncOperation_AppCapabilityAccessStatus **operation )
++{
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++    if (!operation) return E_POINTER;
++    return async_operation_access_status_create( (IUnknown *)iface, NULL, request_access_async, operation );
++}
++
++static HRESULT WINAPI capability_CheckAccess( IAppCapability *iface, AppCapabilityAccessStatus *result )
++{
++    struct capability *impl = impl_from_IAppCapability( iface );
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (!result) return E_POINTER;
++    *result = capability_check( &impl->target );
++    return S_OK;
++}
++
++/* a change in the consent store or the desktop: tell the objects whose status changed */
++static void capabilities_changed(void)
++{
++    struct capability **list = NULL, *impl;
++    unsigned int count = 0, i;
++
++    EnterCriticalSection( &watch_cs );
++    if ((list = malloc( list_count( &watched_capabilities ) * sizeof(*list) + 1 )))
++    {
++        LIST_FOR_EACH_ENTRY( impl, &watched_capabilities, struct capability, watch_entry )
++        {
++            IAppCapability_AddRef( &impl->IAppCapability_iface );
++            list[count++] = impl;
++        }
++    }
++    LeaveCriticalSection( &watch_cs );
++
++    for (i = 0; i < count; i++)
++    {
++        AppCapabilityAccessStatus status = capability_check( &list[i]->target );
++        access_changed_handler **handlers = NULL;
++        struct handler_entry *entry;
++        unsigned int handler_count = 0, j;
++
++        impl = list[i];
++        EnterCriticalSection( &impl->cs );
++        if (status != impl->last_status &&
++            (handlers = malloc( list_count( &impl->handlers ) * sizeof(*handlers) + 1 )))
++        {
++            impl->last_status = status;
++            LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct handler_entry, entry )
++            {
++                ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs_AddRef( entry->handler );
++                handlers[handler_count++] = entry->handler;
++            }
++        }
++        LeaveCriticalSection( &impl->cs );
++
++        if (handler_count)
++        {
++            struct changed_args *args;
++
++            TRACE( "%s is now %u: %u handlers\n", debugstr_hstring( impl->name ), status, handler_count );
++            if ((args = calloc( 1, sizeof(*args) )))
++            {
++                args->IAppCapabilityAccessChangedEventArgs_iface.lpVtbl = &changed_args_vtbl;
++                args->ref = 1;
++            }
++            for (j = 0; j < handler_count; j++)
++            {
++                if (args)
++                    ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs_Invoke( handlers[j],
++                            &impl->IAppCapability_iface, &args->IAppCapabilityAccessChangedEventArgs_iface );
++                ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs_Release( handlers[j] );
++            }
++            if (args) IAppCapabilityAccessChangedEventArgs_Release( &args->IAppCapabilityAccessChangedEventArgs_iface );
++        }
++        free( handlers );
++        IAppCapability_Release( &impl->IAppCapability_iface );
++    }
++    free( list );
++}
++
++static HRESULT WINAPI capability_add_AccessChanged( IAppCapability *iface, access_changed_handler *handler,
++                                                    EventRegistrationToken *token )
++{
++    struct capability *impl = impl_from_IAppCapability( iface );
++    struct handler_entry *entry;
++    AppCapabilityAccessStatus status;
++
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++
++    if (!handler || !token) return E_INVALIDARG;
++    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
++    ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs_AddRef( (entry->handler = handler) );
++    /* Windows' tokens are addresses too */
++    token->value = (ULONG_PTR)entry;
++
++    status = capability_check( &impl->target );
++    capability_watch( capabilities_changed );
++
++    EnterCriticalSection( &watch_cs );
++    EnterCriticalSection( &impl->cs );
++    if (list_empty( &impl->handlers )) impl->last_status = status;
++    list_add_tail( &impl->handlers, &entry->entry );
++    if (!impl->watch_entry.next) list_add_tail( &watched_capabilities, &impl->watch_entry );
++    LeaveCriticalSection( &impl->cs );
++    LeaveCriticalSection( &watch_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI capability_remove_AccessChanged( IAppCapability *iface, EventRegistrationToken token )
++{
++    struct capability *impl = impl_from_IAppCapability( iface );
++    struct handler_entry *entry, *found = NULL;
++
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++
++    EnterCriticalSection( &watch_cs );
++    EnterCriticalSection( &impl->cs );
++    LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct handler_entry, entry )
++    {
++        if ((ULONG_PTR)entry != token.value) continue;
++        list_remove( &entry->entry );
++        found = entry;
++        break;
++    }
++    if (list_empty( &impl->handlers ) && impl->watch_entry.next)
++    {
++        list_remove( &impl->watch_entry );
++        impl->watch_entry.next = impl->watch_entry.prev = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    LeaveCriticalSection( &watch_cs );
++
++    if (found)
++    {
++        ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs_Release( found->handler );
++        free( found );
++    }
++    /* Windows answers S_OK for a token it does not know, too */
++    return S_OK;
++}
++
++static const struct IAppCapabilityVtbl capability_vtbl =
++{
++    capability_QueryInterface,
++    capability_AddRef,
++    capability_Release,
++    /* IInspectable methods */
++    capability_GetIids,
++    capability_GetRuntimeClassName,
++    capability_GetTrustLevel,
++    /* IAppCapability methods */
++    capability_get_CapabilityName,
++    capability_get_User,
++    capability_RequestAccessAsync,
++    capability_CheckAccess,
++    capability_add_AccessChanged,
++    capability_remove_AccessChanged,
++};
++
++DEFINE_IINSPECTABLE( capability2, IAppCapability2, struct capability, IAppCapability_iface )
++
++static HRESULT WINAPI capability2_get_DisplayMessage( IAppCapability2 *iface, HSTRING *value )
++{
++    struct capability *impl = impl_from_IAppCapability2( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    hr = WindowsDuplicateString( impl->message, value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI capability2_put_DisplayMessage( IAppCapability2 *iface, HSTRING value )
++{
++    struct capability *impl = impl_from_IAppCapability2( iface );
++    HSTRING copy = NULL, old;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++
++    /* Windows keeps the message only for a capability it knows, and answers S_OK either way */
++    if (!capability_is_known( impl->target.capability )) return S_OK;
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    old = impl->message;
++    impl->message = copy;
++    LeaveCriticalSection( &impl->cs );
++    WindowsDeleteString( old );
++    return S_OK;
++}
++
++static const struct IAppCapability2Vtbl capability2_vtbl =
++{
++    capability2_QueryInterface,
++    capability2_AddRef,
++    capability2_Release,
++    /* IInspectable methods */
++    capability2_GetIids,
++    capability2_GetRuntimeClassName,
++    capability2_GetTrustLevel,
++    /* IAppCapability2 methods */
++    capability2_get_DisplayMessage,
++    capability2_put_DisplayMessage,
++};
++
++static WCHAR *package_family( HANDLE process )
++{
++    UINT32 len = 0;
++    WCHAR *family;
++
++    if (GetPackageFamilyName( process, &len, NULL ) != ERROR_INSUFFICIENT_BUFFER) return NULL;
++    if (!(family = malloc( len * sizeof(WCHAR) ))) return NULL;
++    if (GetPackageFamilyName( process, &len, family ))
++    {
++        free( family );
++        return NULL;
++    }
++    return family;
++}
++
++static HRESULT capability_create( HSTRING name, DWORD pid, IAppCapability **out )
++{
++    struct capability *impl;
++    HANDLE process;
++    HRESULT hr;
++
++    *out = NULL;
++    /* Windows refuses an empty name, and a process that does not exist */
++    if (!WindowsGetStringLen( name ) || !pid) return E_INVALIDARG;
++    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) return E_INVALIDARG;
++
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        CloseHandle( process );
++        return E_OUTOFMEMORY;
++    }
++    impl->IAppCapability_iface.lpVtbl = &capability_vtbl;
++    impl->IAppCapability2_iface.lpVtbl = &capability2_vtbl;
++    impl->ref = 1;
++    list_init( &impl->handlers );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": capability.cs");
++
++    impl->target.pid = pid;
++    impl->target.family = package_family( process );
++    CloseHandle( process );
++    if (FAILED(hr = WindowsDuplicateString( name, &impl->name )) ||
++        !(impl->target.capability = wcsdup( WindowsGetStringRawBuffer( name, NULL ) )) ||
++        FAILED(hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IAppCapability_iface, &impl->marshal )))
++    {
++        if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
++        IAppCapability_Release( &impl->IAppCapability_iface );
++        return hr;
++    }
++
++    TRACE( "%s for process %#lx, package %s\n", debugstr_hstring( name ), pid, debugstr_w( impl->target.family ) );
++    *out = &impl->IAppCapability_iface;
++    return S_OK;
++}
++
++/* the factory and AppCapability's statics */
++
++struct app_capability_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IAppCapabilityStatics IAppCapabilityStatics_iface;
++    LONG ref;
++};
++
++static inline struct app_capability_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct app_capability_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct app_capability_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        IInspectable_AddRef( (*out = &impl->IActivationFactory_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAppCapabilityStatics ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppCapabilityStatics_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct app_capability_statics *impl = impl_from_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct app_capability_statics *impl = impl_from_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IAppCapabilityStatics, &IID_IActivationFactory };
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability;
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* AppCapability is made by its statics only: Windows answers E_NOTIMPL */
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IAppCapabilityStatics, struct app_capability_statics, IActivationFactory_iface )
++
++/* asks for each name in the map, as this process */
++static HRESULT WINAPI request_many_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result )
++{
++    struct status_map *map = status_map_from_unknown( param );
++    struct capability_target target = { 0 };
++    UINT32 i;
++
++    target.pid = GetCurrentProcessId();
++    target.family = package_family( GetCurrentProcess() );
++    for (i = 0; i < status_map_size( map ); i++)
++    {
++        target.capability = (WCHAR *)WindowsGetStringRawBuffer( status_map_key( map, i ), NULL );
++        status_map_set_value( map, i, capability_request( &target, NULL ) );
++    }
++    free( target.family );
++
++    result->vt = VT_UNKNOWN;
++    result->punkVal = param;
++    IUnknown_AddRef( param );
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_RequestAccessForCapabilitiesAsync( IAppCapabilityStatics *iface, IIterable_HSTRING *names,
++        IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus **operation )
++{
++    IIterator_HSTRING *iterator;
++    struct status_map *map;
++    boolean has = FALSE;
++    HRESULT hr;
++
++    TRACE( "iface %p, names %p, operation %p.\n", iface, names, operation );
++
++    if (!names || !operation) return E_POINTER;
++    *operation = NULL;
++    if (FAILED(hr = status_map_create( &map ))) return hr;
++    /* the names are read now; the answers come with the operation */
++    if (SUCCEEDED(hr = IIterable_HSTRING_First( names, &iterator )))
++    {
++        hr = IIterator_HSTRING_get_HasCurrent( iterator, &has );
++        while (SUCCEEDED(hr) && has)
++        {
++            HSTRING name = NULL;
++
++            if (SUCCEEDED(hr = IIterator_HSTRING_get_Current( iterator, &name )))
++            {
++                if (!WindowsGetStringLen( name )) hr = E_INVALIDARG;
++                else hr = status_map_set( map, name, AppCapabilityAccessStatus_UserPromptRequired );
++                WindowsDeleteString( name );
++            }
++            if (SUCCEEDED(hr)) hr = IIterator_HSTRING_MoveNext( iterator, &has );
++        }
++        IIterator_HSTRING_Release( iterator );
++    }
++    if (SUCCEEDED(hr))
++        hr = async_operation_access_status_map_create( (IUnknown *)iface, status_map_unknown( map ), request_many_async, operation );
++    IUnknown_Release( status_map_unknown( map ) );
++    return hr;
++}
++
++static HRESULT WINAPI statics_RequestAccessForCapabilitiesForUserAsync( IAppCapabilityStatics *iface,
++        __x_ABI_CWindows_CSystem_CIUser *user, IIterable_HSTRING *names,
++        IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus **operation )
++{
++    /* one user per Wine prefix: the user is the current one */
++    TRACE( "iface %p, user %p, names %p, operation %p.\n", iface, user, names, operation );
++    return statics_RequestAccessForCapabilitiesAsync( iface, names, operation );
++}
++
++static HRESULT WINAPI statics_Create( IAppCapabilityStatics *iface, HSTRING name, IAppCapability **result )
++{
++    TRACE( "iface %p, name %s, result %p.\n", iface, debugstr_hstring( name ), result );
++    if (!result) return E_POINTER;
++    return capability_create( name, GetCurrentProcessId(), result );
++}
++
++static HRESULT WINAPI statics_CreateWithProcessIdForUser( IAppCapabilityStatics *iface, __x_ABI_CWindows_CSystem_CIUser *user,
++                                                          HSTRING name, UINT32 pid, IAppCapability **result )
++{
++    TRACE( "iface %p, user %p, name %s, pid %#x, result %p.\n", iface, user, debugstr_hstring( name ), pid, result );
++    if (!result) return E_POINTER;
++    return capability_create( name, pid, result );
++}
++
++static const struct IAppCapabilityStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IAppCapabilityStatics methods */
++    statics_RequestAccessForCapabilitiesAsync,
++    statics_RequestAccessForCapabilitiesForUserAsync,
++    statics_Create,
++    statics_CreateWithProcessIdForUser,
++};
++
++static struct app_capability_statics app_capability_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++    1,
++};
++
++BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
++{
++    if (reason == DLL_PROCESS_ATTACH)
++    {
++        DisableThreadLibraryCalls( instance );
++        if (__wine_init_unix_call()) WARN( "no unix library\n" );
++    }
++    return TRUE;
++}
++
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
++{
++    /* this DLL only hosts a WinRT class */
++    TRACE( "clsid %s, riid %s, out %p.\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
++    if (out) *out = NULL;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    const WCHAR *buffer = WindowsGetStringRawBuffer( classid, NULL );
++
++    TRACE( "class %s, factory %p.\n", debugstr_hstring( classid ), factory );
++
++    *factory = NULL;
++    if (!wcscmp( buffer, RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability ))
++        IActivationFactory_QueryInterface( &app_capability_statics.IActivationFactory_iface, &IID_IActivationFactory, (void **)factory );
++    if (*factory) return S_OK;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/capabilityaccessmanagerclient/map.c b/dlls/capabilityaccessmanagerclient/map.c
+new file mode 100644
+index 0000000..2d09306
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/map.c
+@@ -0,0 +1,591 @@
++/*
++ * The result of RequestAccessForCapabilitiesAsync: IMapView<HSTRING, AppCapabilityAccessStatus>
++ *
++ * Windows answers every name asked for once. Its view iterates in a hash table's order, which
++ * neither follows the names nor the order they were asked in; this one keeps them sorted, so a
++ * lookup is a binary search.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capability);
++
++typedef IMapView_HSTRING_AppCapabilityAccessStatus map_view;
++typedef IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus pair_iterable;
++typedef IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus pair_iterator;
++typedef IKeyValuePair_HSTRING_AppCapabilityAccessStatus key_value;
++
++struct status_map
++{
++    map_view map_view_iface;
++    pair_iterable pair_iterable_iface;
++    LONG ref;
++    UINT32 count, capacity;
++    HSTRING *keys;
++    AppCapabilityAccessStatus *values;
++};
++
++/* one pair */
++
++struct pair
++{
++    key_value key_value_iface;
++    LONG ref;
++    HSTRING key;
++    AppCapabilityAccessStatus value;
++};
++
++static inline struct pair *impl_from_key_value( key_value *iface )
++{
++    return CONTAINING_RECORD( iface, struct pair, key_value_iface );
++}
++
++static HRESULT WINAPI pair_QueryInterface( key_value *iface, REFIID iid, void **out )
++{
++    struct pair *impl = impl_from_key_value( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IKeyValuePair_HSTRING_AppCapabilityAccessStatus ))
++    {
++        IKeyValuePair_HSTRING_AppCapabilityAccessStatus_AddRef( (*out = &impl->key_value_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI pair_AddRef( key_value *iface )
++{
++    struct pair *impl = impl_from_key_value( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI pair_Release( key_value *iface )
++{
++    struct pair *impl = impl_from_key_value( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->key );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI pair_GetIids( key_value *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IKeyValuePair_HSTRING_AppCapabilityAccessStatus };
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI pair_GetRuntimeClassName( key_value *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.Foundation.Collections.IKeyValuePair`2<String, "
++                                L"Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>";
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI pair_GetTrustLevel( key_value *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI pair_get_Key( key_value *iface, HSTRING *key )
++{
++    struct pair *impl = impl_from_key_value( iface );
++
++    TRACE( "iface %p, key %p.\n", iface, key );
++
++    if (!key) return E_POINTER;
++    return WindowsDuplicateString( impl->key, key );
++}
++
++static HRESULT WINAPI pair_get_Value( key_value *iface, AppCapabilityAccessStatus *value )
++{
++    struct pair *impl = impl_from_key_value( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl->value;
++    return S_OK;
++}
++
++static const IKeyValuePair_HSTRING_AppCapabilityAccessStatusVtbl pair_vtbl =
++{
++    pair_QueryInterface,
++    pair_AddRef,
++    pair_Release,
++    /* IInspectable methods */
++    pair_GetIids,
++    pair_GetRuntimeClassName,
++    pair_GetTrustLevel,
++    /* IKeyValuePair<HSTRING, AppCapabilityAccessStatus> methods */
++    pair_get_Key,
++    pair_get_Value,
++};
++
++static HRESULT pair_create( HSTRING key, AppCapabilityAccessStatus value, key_value **out )
++{
++    struct pair *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->key_value_iface.lpVtbl = &pair_vtbl;
++    impl->ref = 1;
++    impl->value = value;
++    if (FAILED(hr = WindowsDuplicateString( key, &impl->key )))
++    {
++        free( impl );
++        return hr;
++    }
++    *out = &impl->key_value_iface;
++    return S_OK;
++}
++
++/* an iterator over the pairs */
++
++struct iterator
++{
++    pair_iterator pair_iterator_iface;
++    LONG ref;
++    struct status_map *map;
++    UINT32 index;
++};
++
++static inline struct iterator *impl_from_pair_iterator( pair_iterator *iface )
++{
++    return CONTAINING_RECORD( iface, struct iterator, pair_iterator_iface );
++}
++
++static HRESULT WINAPI iterator_QueryInterface( pair_iterator *iface, REFIID iid, void **out )
++{
++    struct iterator *impl = impl_from_pair_iterator( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus ))
++    {
++        IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_AddRef( (*out = &impl->pair_iterator_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_AddRef( pair_iterator *iface )
++{
++    struct iterator *impl = impl_from_pair_iterator( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI iterator_Release( pair_iterator *iface )
++{
++    struct iterator *impl = impl_from_pair_iterator( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IMapView_HSTRING_AppCapabilityAccessStatus_Release( &impl->map->map_view_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetIids( pair_iterator *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus };
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI iterator_GetRuntimeClassName( pair_iterator *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.Foundation.Collections.IIterator`1<Windows.Foundation.Collections.IKeyValuePair`2<String, "
++                                L"Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>>";
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI iterator_GetTrustLevel( pair_iterator *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_Current( pair_iterator *iface, key_value **value )
++{
++    struct iterator *impl = impl_from_pair_iterator( iface );
++    struct status_map *map = impl->map;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (impl->index >= map->count) return E_BOUNDS;
++    return pair_create( map->keys[impl->index], map->values[impl->index], value );
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( pair_iterator *iface, boolean *value )
++{
++    struct iterator *impl = impl_from_pair_iterator( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl->index < impl->map->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( pair_iterator *iface, boolean *value )
++{
++    struct iterator *impl = impl_from_pair_iterator( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (impl->index < impl->map->count) impl->index++;
++    return iterator_get_HasCurrent( iface, value );
++}
++
++static HRESULT WINAPI iterator_GetMany( pair_iterator *iface, UINT32 items_size, key_value **items, UINT32 *count )
++{
++    struct iterator *impl = impl_from_pair_iterator( iface );
++    struct status_map *map = impl->map;
++    UINT32 i = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, items_size %u, items %p, count %p.\n", iface, items_size, items, count );
++
++    if (!count) return E_POINTER;
++    for (; i < items_size && impl->index + i < map->count; i++)
++    {
++        if (FAILED(hr = pair_create( map->keys[impl->index + i], map->values[impl->index + i], items + i )))
++        {
++            while (i) IKeyValuePair_HSTRING_AppCapabilityAccessStatus_Release( items[--i] );
++            *count = 0;
++            return hr;
++        }
++    }
++    *count = i;
++    return S_OK;
++}
++
++static const IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatusVtbl iterator_vtbl =
++{
++    iterator_QueryInterface,
++    iterator_AddRef,
++    iterator_Release,
++    /* IInspectable methods */
++    iterator_GetIids,
++    iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel,
++    /* IIterator<IKeyValuePair<HSTRING, AppCapabilityAccessStatus>*> methods */
++    iterator_get_Current,
++    iterator_get_HasCurrent,
++    iterator_MoveNext,
++    iterator_GetMany,
++};
++
++/* the map */
++
++static inline struct status_map *impl_from_map_view( map_view *iface )
++{
++    return CONTAINING_RECORD( iface, struct status_map, map_view_iface );
++}
++
++static HRESULT WINAPI map_QueryInterface( map_view *iface, REFIID iid, void **out )
++{
++    struct status_map *impl = impl_from_map_view( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMapView_HSTRING_AppCapabilityAccessStatus ))
++    {
++        IMapView_HSTRING_AppCapabilityAccessStatus_AddRef( (*out = &impl->map_view_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus ))
++    {
++        IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_AddRef( (*out = &impl->pair_iterable_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI map_AddRef( map_view *iface )
++{
++    struct status_map *impl = impl_from_map_view( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI map_Release( map_view *iface )
++{
++    struct status_map *impl = impl_from_map_view( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->count; i++) WindowsDeleteString( impl->keys[i] );
++        free( impl->keys );
++        free( impl->values );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI map_GetIids( map_view *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] =
++    {
++        &IID_IMapView_HSTRING_AppCapabilityAccessStatus,
++        &IID_IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus,
++    };
++    return get_iids( iid_count, iids, list, ARRAY_SIZE(list) );
++}
++
++static HRESULT WINAPI map_GetRuntimeClassName( map_view *iface, HSTRING *class_name )
++{
++    static const WCHAR name[] = L"Windows.Foundation.Collections.IMapView`2<String, "
++                                L"Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>";
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI map_GetTrustLevel( map_view *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++/* the index of key, or where it would go to keep the keys sorted */
++static BOOL map_find( struct status_map *impl, HSTRING key, UINT32 *index )
++{
++    UINT32 lo = 0, hi = impl->count;
++    INT32 order;
++
++    while (lo < hi)
++    {
++        UINT32 mid = (lo + hi) / 2;
++        WindowsCompareStringOrdinal( impl->keys[mid], key, &order );
++        if (!order)
++        {
++            *index = mid;
++            return TRUE;
++        }
++        if (order < 0) lo = mid + 1;
++        else hi = mid;
++    }
++    *index = lo;
++    return FALSE;
++}
++
++static HRESULT WINAPI map_Lookup( map_view *iface, HSTRING key, AppCapabilityAccessStatus *value )
++{
++    struct status_map *impl = impl_from_map_view( iface );
++    UINT32 index;
++
++    TRACE( "iface %p, key %s, value %p.\n", iface, debugstr_hstring( key ), value );
++
++    if (!value) return E_POINTER;
++    if (!map_find( impl, key, &index )) return E_BOUNDS;
++    *value = impl->values[index];
++    return S_OK;
++}
++
++static HRESULT WINAPI map_get_Size( map_view *iface, UINT32 *size )
++{
++    struct status_map *impl = impl_from_map_view( iface );
++
++    TRACE( "iface %p, size %p.\n", iface, size );
++
++    if (!size) return E_POINTER;
++    *size = impl->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_HasKey( map_view *iface, HSTRING key, boolean *found )
++{
++    struct status_map *impl = impl_from_map_view( iface );
++    UINT32 index;
++
++    TRACE( "iface %p, key %s, found %p.\n", iface, debugstr_hstring( key ), found );
++
++    if (!found) return E_POINTER;
++    *found = map_find( impl, key, &index );
++    return S_OK;
++}
++
++static HRESULT WINAPI map_Split( map_view *iface, map_view **first, map_view **second )
++{
++    TRACE( "iface %p, first %p, second %p.\n", iface, first, second );
++
++    /* a view this small is not split: both halves are null, as the interface allows */
++    if (!first || !second) return E_POINTER;
++    *first = *second = NULL;
++    return S_OK;
++}
++
++static const IMapView_HSTRING_AppCapabilityAccessStatusVtbl map_vtbl =
++{
++    map_QueryInterface,
++    map_AddRef,
++    map_Release,
++    /* IInspectable methods */
++    map_GetIids,
++    map_GetRuntimeClassName,
++    map_GetTrustLevel,
++    /* IMapView<HSTRING, AppCapabilityAccessStatus> methods */
++    map_Lookup,
++    map_get_Size,
++    map_HasKey,
++    map_Split,
++};
++
++DEFINE_IINSPECTABLE_( map_iterable, pair_iterable, struct status_map, map_from_pair_iterable, pair_iterable_iface,
++                      &impl->map_view_iface )
++
++static HRESULT WINAPI map_iterable_First( pair_iterable *iface, pair_iterator **value )
++{
++    struct status_map *impl = map_from_pair_iterable( iface );
++    struct iterator *iterator;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if (!(iterator = calloc( 1, sizeof(*iterator) ))) return E_OUTOFMEMORY;
++    iterator->pair_iterator_iface.lpVtbl = &iterator_vtbl;
++    iterator->ref = 1;
++    iterator->map = impl;
++    IMapView_HSTRING_AppCapabilityAccessStatus_AddRef( &impl->map_view_iface );
++
++    *value = &iterator->pair_iterator_iface;
++    return S_OK;
++}
++
++static const IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatusVtbl map_iterable_vtbl =
++{
++    map_iterable_QueryInterface,
++    map_iterable_AddRef,
++    map_iterable_Release,
++    /* IInspectable methods */
++    map_iterable_GetIids,
++    map_iterable_GetRuntimeClassName,
++    map_iterable_GetTrustLevel,
++    /* IIterable<IKeyValuePair<HSTRING, AppCapabilityAccessStatus>*> methods */
++    map_iterable_First,
++};
++
++HRESULT status_map_create( struct status_map **out )
++{
++    struct status_map *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->map_view_iface.lpVtbl = &map_vtbl;
++    impl->pair_iterable_iface.lpVtbl = &map_iterable_vtbl;
++    impl->ref = 1;
++    *out = impl;
++    return S_OK;
++}
++
++/* adds a name, or sets its status again; the keys stay sorted */
++HRESULT status_map_set( struct status_map *map, HSTRING name, AppCapabilityAccessStatus status )
++{
++    UINT32 index;
++    HRESULT hr;
++
++    if (map_find( map, name, &index ))
++    {
++        map->values[index] = status;
++        return S_OK;
++    }
++    if (map->count == map->capacity)
++    {
++        UINT32 capacity = max( 4, map->capacity * 2 );
++        HSTRING *keys;
++        AppCapabilityAccessStatus *values;
++
++        if (!(keys = realloc( map->keys, capacity * sizeof(*keys) ))) return E_OUTOFMEMORY;
++        map->keys = keys;
++        if (!(values = realloc( map->values, capacity * sizeof(*values) ))) return E_OUTOFMEMORY;
++        map->values = values;
++        map->capacity = capacity;
++    }
++    memmove( map->keys + index + 1, map->keys + index, (map->count - index) * sizeof(*map->keys) );
++    memmove( map->values + index + 1, map->values + index, (map->count - index) * sizeof(*map->values) );
++    if (FAILED(hr = WindowsDuplicateString( name, &map->keys[index] )))
++    {
++        memmove( map->keys + index, map->keys + index + 1, (map->count - index) * sizeof(*map->keys) );
++        memmove( map->values + index, map->values + index + 1, (map->count - index) * sizeof(*map->values) );
++        return hr;
++    }
++    map->values[index] = status;
++    map->count++;
++    return S_OK;
++}
++
++IUnknown *status_map_unknown( struct status_map *map )
++{
++    return (IUnknown *)&map->map_view_iface;
++}
++
++struct status_map *status_map_from_unknown( IUnknown *unknown )
++{
++    return impl_from_map_view( (map_view *)unknown );
++}
++
++UINT32 status_map_size( struct status_map *map )
++{
++    return map->count;
++}
++
++HSTRING status_map_key( struct status_map *map, UINT32 index )
++{
++    return map->keys[index];
++}
++
++void status_map_set_value( struct status_map *map, UINT32 index, AppCapabilityAccessStatus status )
++{
++    map->values[index] = status;
++}
+diff --git a/dlls/capabilityaccessmanagerclient/private.h b/dlls/capabilityaccessmanagerclient/private.h
+new file mode 100644
+index 0000000..8ad1fb2
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/private.h
+@@ -0,0 +1,111 @@
++/* WinRT Windows.Security.Credentials.UI Implementation
++ *
++ * Copyright (C) 2023 Mohamad Al-Jaf
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_CAPABILITYACCESSMANAGERCLIENT_PRIVATE_H
++#define __WINE_CAPABILITYACCESSMANAGERCLIENT_PRIVATE_H
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0xf0000
++#include "activation.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Security_Authorization_AppCapabilityAccess
++#include "windows.security.authorization.appcapabilityaccess.h"
++
++#include "provider.h"
++
++typedef HRESULT (WINAPI *async_operation_callback)( IUnknown *invoker, IUnknown *param, PROPVARIANT *result );
++extern HRESULT async_operation_access_status_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
++                                                     IAsyncOperation_AppCapabilityAccessStatus **out );
++extern HRESULT async_operation_access_status_map_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
++                                                         IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus **out );
++
++/* map.c: a read-only map of capability names to their status */
++struct status_map;
++extern HRESULT status_map_create( struct status_map **out );
++extern HRESULT status_map_set( struct status_map *map, HSTRING name, AppCapabilityAccessStatus status );
++extern IUnknown *status_map_unknown( struct status_map *map );
++extern struct status_map *status_map_from_unknown( IUnknown *unknown );
++extern UINT32 status_map_size( struct status_map *map );
++extern HSTRING status_map_key( struct status_map *map, UINT32 index );
++extern void status_map_set_value( struct status_map *map, UINT32 index, AppCapabilityAccessStatus status );
++
++/* consent.c: the Windows consent store and the Linux desktop's permissions */
++struct capability_target
++{
++    WCHAR *capability;      /* as given, case kept */
++    WCHAR *family;          /* package family name, NULL for a program without a package */
++    DWORD pid;
++};
++extern BOOL capability_is_known( const WCHAR *capability );
++extern AppCapabilityAccessStatus capability_check( const struct capability_target *target );
++extern AppCapabilityAccessStatus capability_request( const struct capability_target *target, HSTRING message );
++extern void capability_watch( void (*changed)(void) );
++
++extern HRESULT get_iids( ULONG *iid_count, IID **iids, const IID *const *list, ULONG count );
++
++#define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
++    static inline impl_type *impl_from( iface_type *iface )                                        \
++    {                                                                                              \
++        return CONTAINING_RECORD( iface, impl_type, iface_mem );                                   \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_QueryInterface( (IInspectable *)(expr), iid, out );                    \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                          \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_AddRef( (IInspectable *)(expr) );                                      \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_Release( iface_type *iface )                                         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_Release( (IInspectable *)(expr) );                                     \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *iid_count, IID **iids )         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetIids( (IInspectable *)(expr), iid_count, iids );                    \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *class_name )      \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetRuntimeClassName( (IInspectable *)(expr), class_name );             \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *trust_level )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetTrustLevel( (IInspectable *)(expr), trust_level );                  \
++    }
++#define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
++#define DEFINE_IINSPECTABLE_OUTER( pfx, iface_type, impl_type, outer_iface )                       \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, impl->outer_iface )
++
++#endif
+diff --git a/dlls/capabilityaccessmanagerclient/provider.idl b/dlls/capabilityaccessmanagerclient/provider.idl
+new file mode 100644
+index 0000000..0976ce6
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/provider.idl
+@@ -0,0 +1,46 @@
++/*
++ * Copyright 2022 Rémi Bernon for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep header
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "propidl.idl";
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++
++namespace Windows.Security.Authorization.AppCapabilityAccess {
++    /* type-pruning version of AsyncOperationCompletedHandler<T> */
++    delegate HRESULT WineAsyncOperationCompletedHandler([in] IInspectable *async, [in] AsyncStatus status);
++
++    [
++        uuid(f466a346-33fe-41c8-b495-70c256576ad4)
++    ]
++    interface IWineAsyncInfoImpl : IUnknown
++    {
++        [propput] HRESULT Completed([in] WineAsyncOperationCompletedHandler *handler);
++        [propget] HRESULT Completed([out, retval] WineAsyncOperationCompletedHandler **handler);
++        [propget] HRESULT Result([out, retval] PROPVARIANT *result);
++        HRESULT Start();
++    }
++}
+diff --git a/dlls/capabilityaccessmanagerclient/tests/Makefile.in b/dlls/capabilityaccessmanagerclient/tests/Makefile.in
+new file mode 100644
+index 0000000..2bde754
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = capabilityaccessmanagerclient.dll
++IMPORTS   = combase advapi32
++
++SOURCES = \
++	appcapability.c
+diff --git a/dlls/capabilityaccessmanagerclient/tests/appcapability.c b/dlls/capabilityaccessmanagerclient/tests/appcapability.c
+new file mode 100644
+index 0000000..153e18a
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/tests/appcapability.c
+@@ -0,0 +1,491 @@
++/*
++ * Windows.Security.Authorization.AppCapabilityAccess.AppCapability tests
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0xf0000
++#include "initguid.h"
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winstring.h"
++
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Security_Authorization_AppCapabilityAccess
++#include "windows.security.authorization.appcapabilityaccess.h"
++
++#include "wine/test.h"
++
++static HSTRING hs( const WCHAR *str )
++{
++    HSTRING ret = NULL;
++    if (str) WindowsCreateString( str, wcslen( str ), &ret );
++    return ret;
++}
++
++static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
++{
++    IUnknown *iface = obj, *unk;
++    HRESULT hr = IUnknown_QueryInterface( iface, iid, (void **)&unk );
++    ok_(__FILE__, line)( hr == (supported ? S_OK : E_NOINTERFACE), "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++}
++#define check_interface( obj, iid, supported ) check_interface_( __LINE__, obj, iid, supported )
++
++/* waits for an operation without a completion handler */
++static AsyncStatus wait_async( IUnknown *operation )
++{
++    AsyncStatus status = Started;
++    IAsyncInfo *info;
++    int i;
++
++    if (FAILED(IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info ))) return Error;
++    for (i = 0; i < 200; i++)
++    {
++        IAsyncInfo_get_Status( info, &status );
++        if (status != Started) break;
++        Sleep( 10 );
++    }
++    IAsyncInfo_Release( info );
++    return status;
++}
++
++/* an AccessChanged handler that counts */
++struct handler
++{
++    ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs iface;
++    LONG invoked;
++    IAppCapability *sender;
++    HANDLE event;
++};
++
++static HRESULT WINAPI handler_QueryInterface( ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs *iface,
++                                              REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI handler_AddRef( ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs *iface ) { return 2; }
++static ULONG WINAPI handler_Release( ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs *iface ) { return 1; }
++
++static HRESULT WINAPI handler_Invoke( ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgs *iface,
++                                      IAppCapability *sender, IAppCapabilityAccessChangedEventArgs *args )
++{
++    struct handler *impl = CONTAINING_RECORD( iface, struct handler, iface );
++    ok( !!args, "got no args.\n" );
++    impl->sender = sender;
++    InterlockedIncrement( &impl->invoked );
++    SetEvent( impl->event );
++    return S_OK;
++}
++
++static const ITypedEventHandler_AppCapability_AppCapabilityAccessChangedEventArgsVtbl handler_vtbl =
++{
++    handler_QueryInterface, handler_AddRef, handler_Release, handler_Invoke,
++};
++
++/* an IIterable<HSTRING> over a fixed list */
++struct strings
++{
++    IIterable_HSTRING IIterable_HSTRING_iface;
++    IIterator_HSTRING IIterator_HSTRING_iface;
++    const WCHAR **names;
++    UINT count, pos;
++};
++
++static HRESULT WINAPI iterable_QueryInterface( IIterable_HSTRING *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterable_HSTRING ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iterable_AddRef( IIterable_HSTRING *iface ) { return 2; }
++static ULONG WINAPI iterable_Release( IIterable_HSTRING *iface ) { return 1; }
++static HRESULT WINAPI iterable_GetIids( IIterable_HSTRING *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_GetRuntimeClassName( IIterable_HSTRING *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_GetTrustLevel( IIterable_HSTRING *iface, TrustLevel *level ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_First( IIterable_HSTRING *iface, IIterator_HSTRING **out )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterable_HSTRING_iface );
++    impl->pos = 0;
++    *out = &impl->IIterator_HSTRING_iface;
++    return S_OK;
++}
++static const IIterable_HSTRINGVtbl iterable_vtbl =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, iterable_GetIids,
++    iterable_GetRuntimeClassName, iterable_GetTrustLevel, iterable_First,
++};
++
++static HRESULT WINAPI iterator_QueryInterface( IIterator_HSTRING *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_HSTRING ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iterator_AddRef( IIterator_HSTRING *iface ) { return 2; }
++static ULONG WINAPI iterator_Release( IIterator_HSTRING *iface ) { return 1; }
++static HRESULT WINAPI iterator_GetIids( IIterator_HSTRING *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_HSTRING *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_HSTRING *iface, TrustLevel *level ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_get_Current( IIterator_HSTRING *iface, HSTRING *value )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterator_HSTRING_iface );
++    if (impl->pos >= impl->count) return E_BOUNDS;
++    return WindowsCreateString( impl->names[impl->pos], wcslen( impl->names[impl->pos] ), value );
++}
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_HSTRING *iface, boolean *value )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterator_HSTRING_iface );
++    *value = impl->pos < impl->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_MoveNext( IIterator_HSTRING *iface, boolean *value )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterator_HSTRING_iface );
++    if (impl->pos < impl->count) impl->pos++;
++    *value = impl->pos < impl->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_GetMany( IIterator_HSTRING *iface, UINT32 size, HSTRING *items, UINT32 *count ) { return E_NOTIMPL; }
++static const IIterator_HSTRINGVtbl iterator_vtbl =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, iterator_GetIids, iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++static void test_create( IAppCapabilityStatics *statics )
++{
++    static const WCHAR *names[] = { L"microphone", L"webcam", L"Microphone", L"bogusCapability" };
++    IAppCapability *capability;
++    IAppCapability2 *capability2;
++    AppCapabilityAccessStatus status;
++    IInspectable *user;
++    HSTRING str, name;
++    INT32 order;
++    unsigned int i;
++    HRESULT hr;
++
++    hr = IAppCapabilityStatics_Create( statics, NULL, &capability );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    str = hs( L"" );
++    hr = IAppCapabilityStatics_Create( statics, str, &capability );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        winetest_push_context( "%s", wine_dbgstr_w( names[i] ) );
++        name = hs( names[i] );
++        hr = IAppCapabilityStatics_Create( statics, name, &capability );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        check_interface( capability, &IID_IAgileObject, TRUE );
++        check_interface( capability, &IID_IAppCapability2, TRUE );
++        check_interface( capability, &IID_IMarshal, TRUE );
++
++        /* the name as given, case kept */
++        hr = IAppCapability_get_CapabilityName( capability, &str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        WindowsCompareStringOrdinal( str, name, &order );
++        ok( !order, "got name %s.\n", debugstr_hstring( str ) );
++        WindowsDeleteString( str );
++
++        user = (void *)0xdeadbeef;
++        hr = IAppCapability_get_User( capability, (void *)&user );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( !user, "got user %p.\n", user );
++
++        hr = IInspectable_GetRuntimeClassName( (IInspectable *)capability, &str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability ),
++            "got class %s.\n", debugstr_hstring( str ) );
++        WindowsDeleteString( str );
++
++        status = 0xdeadbeef;
++        hr = IAppCapability_CheckAccess( capability, &status );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( status <= AppCapabilityAccessStatus_Allowed, "got status %u.\n", status );
++        /* a name Windows does not know has nothing to deny it */
++        if (i == 3) ok( status == AppCapabilityAccessStatus_Allowed, "got status %u.\n", status );
++
++        /* the message is kept only for a capability Windows knows */
++        IAppCapability_QueryInterface( capability, &IID_IAppCapability2, (void **)&capability2 );
++        str = (void *)0xdeadbeef;
++        hr = IAppCapability2_get_DisplayMessage( capability2, &str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( !str, "got message %s.\n", debugstr_hstring( str ) );
++        str = hs( L"test message" );
++        hr = IAppCapability2_put_DisplayMessage( capability2, str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        WindowsDeleteString( str );
++        hr = IAppCapability2_get_DisplayMessage( capability2, &str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        if (i == 3) ok( !str, "got message %s.\n", debugstr_hstring( str ) );
++        else ok( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"test message" ), "got message %s.\n", debugstr_hstring( str ) );
++        WindowsDeleteString( str );
++        IAppCapability2_Release( capability2 );
++
++        IAppCapability_Release( capability );
++        WindowsDeleteString( name );
++        winetest_pop_context();
++    }
++
++    name = hs( L"microphone" );
++    hr = IAppCapabilityStatics_CreateWithProcessIdForUser( statics, NULL, name, GetCurrentProcessId(), &capability );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IAppCapability_Release( capability );
++    hr = IAppCapabilityStatics_CreateWithProcessIdForUser( statics, NULL, name, 0, &capability );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    hr = IAppCapabilityStatics_CreateWithProcessIdForUser( statics, NULL, name, 0x7ffffff0, &capability );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    WindowsDeleteString( name );
++}
++
++static void test_request( IAppCapabilityStatics *statics )
++{
++    static const WCHAR *names[] = { L"zzzCapability", L"aaaCapability", L"mmmCapability", L"aaaCapability" };
++    static const WCHAR *sorted[] = { L"aaaCapability", L"mmmCapability", L"zzzCapability" };
++    struct strings list = { { &iterable_vtbl }, { &iterator_vtbl }, names, ARRAY_SIZE(names) };
++    IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus *map_operation;
++    IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus *iterable;
++    IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus *iterator;
++    IAsyncOperation_AppCapabilityAccessStatus *operation;
++    IMapView_HSTRING_AppCapabilityAccessStatus *map;
++    AppCapabilityAccessStatus status, checked;
++    IAppCapability *capability;
++    boolean has, found;
++    UINT32 size, i, j, seen = 0;
++    HSTRING name;
++    HRESULT hr;
++
++    /* a made-up name: no prompt, and the request answers what CheckAccess does */
++    name = hs( L"bogusCapability" );
++    hr = IAppCapabilityStatics_Create( statics, name, &capability );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( name );
++    IAppCapability_CheckAccess( capability, &checked );
++    hr = IAppCapability_RequestAccessAsync( capability, &operation );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_interface( operation, &IID_IAgileObject, TRUE );
++    ok( wait_async( (IUnknown *)operation ) == Completed, "not completed.\n" );
++    status = 0xdeadbeef;
++    hr = IAsyncOperation_AppCapabilityAccessStatus_GetResults( operation, &status );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( status == checked, "got status %u, checked %u.\n", status, checked );
++    IAsyncOperation_AppCapabilityAccessStatus_Release( operation );
++    IAppCapability_Release( capability );
++
++    /* every name once */
++    hr = IAppCapabilityStatics_RequestAccessForCapabilitiesAsync( statics, &list.IIterable_HSTRING_iface, &map_operation );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( wait_async( (IUnknown *)map_operation ) == Completed, "not completed.\n" );
++    map = NULL;
++    hr = IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_GetResults( map_operation, &map );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IAsyncOperation_IMapView_HSTRING_AppCapabilityAccessStatus_Release( map_operation );
++    if (!map) return;
++
++    hr = IMapView_HSTRING_AppCapabilityAccessStatus_get_Size( map, &size );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( size == ARRAY_SIZE(sorted), "got size %u.\n", size );
++    name = hs( L"mmmCapability" );
++    found = FALSE;
++    IMapView_HSTRING_AppCapabilityAccessStatus_HasKey( map, name, &found );
++    ok( found, "not found.\n" );
++    status = 0xdeadbeef;
++    hr = IMapView_HSTRING_AppCapabilityAccessStatus_Lookup( map, name, &status );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( status == AppCapabilityAccessStatus_Allowed, "got status %u.\n", status );
++    WindowsDeleteString( name );
++    name = hs( L"notAsked" );
++    hr = IMapView_HSTRING_AppCapabilityAccessStatus_Lookup( map, name, &status );
++    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
++    WindowsDeleteString( name );
++
++    hr = IMapView_HSTRING_AppCapabilityAccessStatus_QueryInterface( map, &IID_IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus,
++                                                                    (void **)&iterable );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_First( iterable, &iterator );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    has = FALSE;
++    IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_get_HasCurrent( iterator, &has );
++    for (i = 0; has; i++)
++    {
++        IKeyValuePair_HSTRING_AppCapabilityAccessStatus *pair;
++        HSTRING key;
++
++        hr = IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_get_Current( iterator, &pair );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        IKeyValuePair_HSTRING_AppCapabilityAccessStatus_get_Key( pair, &key );
++        /* in no particular order (Windows' is a hash table's), each name once */
++        for (j = 0; j < ARRAY_SIZE(sorted); j++)
++            if (!wcscmp( WindowsGetStringRawBuffer( key, NULL ), sorted[j] )) break;
++        ok( j < ARRAY_SIZE(sorted) && !(seen & (1 << j)), "%u: got key %s.\n", i, debugstr_hstring( key ) );
++        if (j < ARRAY_SIZE(sorted)) seen |= 1 << j;
++        WindowsDeleteString( key );
++        IKeyValuePair_HSTRING_AppCapabilityAccessStatus_Release( pair );
++        IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_MoveNext( iterator, &has );
++    }
++    ok( i == ARRAY_SIZE(sorted), "got %u pairs.\n", i );
++    IIterator_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_Release( iterator );
++    IIterable_IKeyValuePair_HSTRING_AppCapabilityAccessStatus_Release( iterable );
++    IMapView_HSTRING_AppCapabilityAccessStatus_Release( map );
++}
++
++static void set_consent( HKEY root, const WCHAR *path, const WCHAR *value )
++{
++    HKEY key;
++
++    if (!value)
++    {
++        RegDeleteKeyW( root, path );
++        return;
++    }
++    if (RegCreateKeyExW( root, path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL )) return;
++    RegSetValueExW( key, L"Value", 0, REG_SZ, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++    RegCloseKey( key );
++}
++
++static void test_access_changed( IAppCapabilityStatics *statics )
++{
++    static const WCHAR store[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\"
++                                 L"microphone\\NonPackaged";
++    struct handler handler = { { &handler_vtbl } };
++    EventRegistrationToken token, token2;
++    AppCapabilityAccessStatus status;
++    IAppCapability *capability;
++    HSTRING name;
++    HRESULT hr;
++    DWORD ret;
++
++    name = hs( L"microphone" );
++    hr = IAppCapabilityStatics_Create( statics, name, &capability );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( name );
++
++    hr = IAppCapability_add_AccessChanged( capability, NULL, &token );
++    ok( hr == E_INVALIDARG || hr == E_POINTER, "got hr %#lx.\n", hr );
++    hr = IAppCapability_add_AccessChanged( capability, &handler.iface, &token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IAppCapability_add_AccessChanged( capability, &handler.iface, &token2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( token.value != token2.value, "got the same token.\n" );
++    hr = IAppCapability_remove_AccessChanged( capability, token2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* a token Windows does not know is not an error */
++    hr = IAppCapability_remove_AccessChanged( capability, token2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    /* Windows answers from its capability access service, which does not read the registry
++     * again; Wine reads the consent store and notices its changes */
++    if (strcmp( winetest_platform, "wine" ))
++    {
++        skip( "the consent store is the service's on Windows\n" );
++        IAppCapability_remove_AccessChanged( capability, token );
++        IAppCapability_Release( capability );
++        return;
++    }
++
++    handler.event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    set_consent( HKEY_CURRENT_USER, store, L"Deny" );
++    ret = WaitForSingleObject( handler.event, 2000 );
++    ok( !ret, "no notification.\n" );
++    ok( handler.invoked == 1, "invoked %ld times.\n", handler.invoked );
++    ok( handler.sender == capability, "got sender %p.\n", handler.sender );
++    IAppCapability_CheckAccess( capability, &status );
++    ok( status == AppCapabilityAccessStatus_DeniedByUser, "got status %u.\n", status );
++
++    set_consent( HKEY_CURRENT_USER, store, NULL );
++    ret = WaitForSingleObject( handler.event, 2000 );
++    ok( !ret, "no notification.\n" );
++    ok( handler.invoked == 2, "invoked %ld times.\n", handler.invoked );
++    IAppCapability_CheckAccess( capability, &status );
++    ok( status == AppCapabilityAccessStatus_Allowed, "got status %u.\n", status );
++
++    /* no notification after the handler is removed */
++    hr = IAppCapability_remove_AccessChanged( capability, token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    set_consent( HKEY_CURRENT_USER, store, L"Deny" );
++    ret = WaitForSingleObject( handler.event, 500 );
++    ok( ret == WAIT_TIMEOUT, "got notification.\n" );
++    set_consent( HKEY_CURRENT_USER, store, NULL );
++
++    CloseHandle( handler.event );
++    IAppCapability_Release( capability );
++}
++
++START_TEST(appcapability)
++{
++    static const WCHAR *class_name = RuntimeClass_Windows_Security_Authorization_AppCapabilityAccess_AppCapability;
++    IAppCapabilityStatics *statics;
++    IActivationFactory *factory;
++    IInspectable *inspectable;
++    HSTRING str;
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    str = hs( class_name );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
++    if (hr != S_OK)
++    {
++        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( class_name ) );
++        RoUninitialize();
++        return;
++    }
++
++    check_interface( factory, &IID_IAgileObject, TRUE );
++    check_interface( factory, &IID_IAppCapabilityStatics, TRUE );
++    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IAppCapabilityStatics, (void **)&statics );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_create( statics );
++    test_request( statics );
++    test_access_changed( statics );
++    IAppCapabilityStatics_Release( statics );
++    IActivationFactory_Release( factory );
++
++    RoUninitialize();
++}
+diff --git a/dlls/capabilityaccessmanagerclient/unixlib.c b/dlls/capabilityaccessmanagerclient/unixlib.c
+new file mode 100644
+index 0000000..2e78461
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/unixlib.c
+@@ -0,0 +1,515 @@
++/*
++ * The Linux desktop's answer for a capability (camera, microphone): unix side
++ *
++ * A program in a Flatpak sandbox gets the camera through the desktop's camera portal, which asks
++ * the user once and keeps the answer in the permission store (table "devices", id "camera"); the
++ * microphone through the sound server's socket, which the sandbox may not have, and (on GNOME) a
++ * "microphone" entry in the same table. A program outside a sandbox has no such rule: the
++ * portals let it through without asking. What can still stop it is the system: camera device
++ * nodes it may not open. When the Windows consent store asks for a prompt, the user is asked
++ * with the desktop's own access dialog (the portal backend's org.freedesktop.impl.portal.Access,
++ * the dialog the camera portal shows), so the question looks like every other on the desktop.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <ctype.h>
++#include <dirent.h>
++#include <dlfcn.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#ifdef SONAME_LIBDBUS_1
++# include <dbus/dbus.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "unixlib.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capability);
++
++/* a program in a Flatpak sandbox, and its application id */
++static BOOL sandbox_app_id( char *id, size_t size )
++{
++    char line[512];
++    BOOL in_app = FALSE, found = FALSE;
++    FILE *f;
++
++    if (!(f = fopen( "/.flatpak-info", "r" ))) return FALSE;
++    while (fgets( line, sizeof(line), f ))
++    {
++        line[strcspn( line, "\r\n" )] = 0;
++        if (line[0] == '[') in_app = !strcmp( line, "[Application]" );
++        else if (in_app && !strncmp( line, "name=", 5 ))
++        {
++            snprintf( id, size, "%.*s", (int)size - 1, line + 5 );
++            found = TRUE;
++            break;
++        }
++    }
++    fclose( f );
++    if (!found) snprintf( id, size, "%s", "" );
++    return TRUE;
++}
++
++/* camera nodes that exist but none of which this user may open: a system restriction */
++static BOOL cameras_inaccessible(void)
++{
++    BOOL any = FALSE, usable = FALSE;
++    struct dirent *de;
++    char path[300];
++    DIR *dir;
++
++    if (!(dir = opendir( "/dev" ))) return FALSE;
++    while ((de = readdir( dir )))
++    {
++        if (strncmp( de->d_name, "video", 5 ) || !isdigit( (unsigned char)de->d_name[5] )) continue;
++        snprintf( path, sizeof(path), "/dev/%s", de->d_name );
++        any = TRUE;
++        /* access(), not open(): opening a node may already wake the camera */
++        if (!access( path, R_OK | W_OK )) usable = TRUE;
++    }
++    closedir( dir );
++    return any && !usable;
++}
++
++/* the sound server's socket, which a sandbox may not have */
++static BOOL sound_server_reachable(void)
++{
++    const char *runtime = getenv( "XDG_RUNTIME_DIR" );
++    char path[512];
++
++    if (getenv( "PULSE_SERVER" )) return TRUE;
++    if (!runtime) return FALSE;
++    snprintf( path, sizeof(path), "%s/pulse/native", runtime );
++    if (!access( path, W_OK )) return TRUE;
++    snprintf( path, sizeof(path), "%s/pipewire-0", runtime );
++    return !access( path, W_OK );
++}
++
++#ifdef SONAME_LIBDBUS_1
++
++#define DBUS_FUNCS \
++    DO_FUNC(dbus_bus_add_match); \
++    DO_FUNC(dbus_bus_get_private); \
++    DO_FUNC(dbus_bus_get_unique_name); \
++    DO_FUNC(dbus_bus_name_has_owner); \
++    DO_FUNC(dbus_connection_close); \
++    DO_FUNC(dbus_connection_pop_message); \
++    DO_FUNC(dbus_connection_read_write_dispatch); \
++    DO_FUNC(dbus_connection_send_with_reply_and_block); \
++    DO_FUNC(dbus_connection_set_exit_on_disconnect); \
++    DO_FUNC(dbus_connection_unref); \
++    DO_FUNC(dbus_error_free); \
++    DO_FUNC(dbus_error_init); \
++    DO_FUNC(dbus_error_is_set); \
++    DO_FUNC(dbus_message_append_args); \
++    DO_FUNC(dbus_message_get_path); \
++    DO_FUNC(dbus_message_is_signal); \
++    DO_FUNC(dbus_message_iter_append_basic); \
++    DO_FUNC(dbus_message_iter_close_container); \
++    DO_FUNC(dbus_message_iter_get_arg_type); \
++    DO_FUNC(dbus_message_iter_get_basic); \
++    DO_FUNC(dbus_message_iter_init); \
++    DO_FUNC(dbus_message_iter_init_append); \
++    DO_FUNC(dbus_message_iter_next); \
++    DO_FUNC(dbus_message_iter_open_container); \
++    DO_FUNC(dbus_message_iter_recurse); \
++    DO_FUNC(dbus_message_new_method_call); \
++    DO_FUNC(dbus_message_unref); \
++    DO_FUNC(dbus_threads_init_default)
++
++#define DO_FUNC(f) static typeof(f) * p_##f
++DBUS_FUNCS;
++#undef DO_FUNC
++
++static BOOL load_dbus(void)
++{
++    static int loaded = -1;
++    void *handle;
++
++    if (loaded != -1) return loaded;
++    loaded = 0;
++    if (!(handle = dlopen( SONAME_LIBDBUS_1, RTLD_NOW ))) return FALSE;
++#define DO_FUNC(f) if (!(p_##f = dlsym( handle, #f ))) return FALSE
++    DBUS_FUNCS;
++#undef DO_FUNC
++    p_dbus_threads_init_default();
++    loaded = 1;
++    return TRUE;
++}
++
++#define PORTAL_NAME        "org.freedesktop.portal.Desktop"
++#define PORTAL_PATH        "/org/freedesktop/portal/desktop"
++#define STORE_NAME         "org.freedesktop.impl.portal.PermissionStore"
++#define STORE_PATH         "/org/freedesktop/impl/portal/PermissionStore"
++#define STORE_IFACE        "org.freedesktop.impl.portal.PermissionStore"
++#define ACCESS_IFACE       "org.freedesktop.impl.portal.Access"
++#define BACKEND_PREFIX     "org.freedesktop.impl.portal.desktop."
++#define USER_WAIT_MS       (5 * 60 * 1000)
++
++/* a connection of its own for each caller: queries come from any thread, the watcher blocks */
++static DBusConnection *open_connection(void)
++{
++    DBusConnection *conn;
++    DBusError err;
++
++    if (!load_dbus()) return NULL;
++    p_dbus_error_init( &err );
++    if (!(conn = p_dbus_bus_get_private( DBUS_BUS_SESSION, &err )))
++    {
++        TRACE( "no session bus\n" );
++        p_dbus_error_free( &err );
++        return NULL;
++    }
++    p_dbus_connection_set_exit_on_disconnect( conn, FALSE );
++    return conn;
++}
++
++static void close_connection( DBusConnection *conn )
++{
++    p_dbus_connection_close( conn );
++    p_dbus_connection_unref( conn );
++}
++
++static DBusMessage *call( DBusConnection *conn, DBusMessage *msg, int timeout )
++{
++    DBusMessage *reply;
++    DBusError err;
++
++    p_dbus_error_init( &err );
++    reply = p_dbus_connection_send_with_reply_and_block( conn, msg, timeout, &err );
++    if (p_dbus_error_is_set( &err ))
++    {
++        TRACE( "%s: %s\n", err.name, err.message );
++        p_dbus_error_free( &err );
++    }
++    p_dbus_message_unref( msg );
++    return reply;
++}
++
++/* the permission store's answer for this sandboxed app: "yes", "no", or none */
++static enum desktop_state store_lookup( DBusConnection *conn, const char *id, const char *app )
++{
++    const char *table = "devices";
++    enum desktop_state ret = DESKTOP_ASK;
++    DBusMessageIter iter, dict, entry, values;
++    DBusMessage *msg, *reply;
++
++    if (!(msg = p_dbus_message_new_method_call( STORE_NAME, STORE_PATH, STORE_IFACE, "Lookup" ))) return DESKTOP_UNAVAILABLE;
++    p_dbus_message_append_args( msg, DBUS_TYPE_STRING, &table, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID );
++    /* an error ("No entry for camera") means nothing has been decided for anyone */
++    if (!(reply = call( conn, msg, 5000 ))) return DESKTOP_ASK;
++    if (p_dbus_message_iter_init( reply, &iter ) && p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_ARRAY)
++    {
++        p_dbus_message_iter_recurse( &iter, &dict );
++        while (p_dbus_message_iter_get_arg_type( &dict ) == DBUS_TYPE_DICT_ENTRY)
++        {
++            const char *key = NULL, *value = NULL;
++
++            p_dbus_message_iter_recurse( &dict, &entry );
++            p_dbus_message_iter_get_basic( &entry, &key );
++            if (key && !strcmp( key, app ) && p_dbus_message_iter_next( &entry ) &&
++                p_dbus_message_iter_get_arg_type( &entry ) == DBUS_TYPE_ARRAY)
++            {
++                p_dbus_message_iter_recurse( &entry, &values );
++                if (p_dbus_message_iter_get_arg_type( &values ) == DBUS_TYPE_STRING)
++                {
++                    p_dbus_message_iter_get_basic( &values, &value );
++                    ret = !strcmp( value, "yes" ) ? DESKTOP_ALLOWED : DESKTOP_DENIED_BY_USER;
++                }
++            }
++            p_dbus_message_iter_next( &dict );
++        }
++    }
++    p_dbus_message_unref( reply );
++    return ret;
++}
++
++static void append_option( DBusMessageIter *dict, const char *key, const char *value )
++{
++    DBusMessageIter entry, variant;
++
++    if (!value || !value[0]) return;
++    p_dbus_message_iter_open_container( dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry );
++    p_dbus_message_iter_append_basic( &entry, DBUS_TYPE_STRING, &key );
++    p_dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, "s", &variant );
++    p_dbus_message_iter_append_basic( &variant, DBUS_TYPE_STRING, &value );
++    p_dbus_message_iter_close_container( &entry, &variant );
++    p_dbus_message_iter_close_container( dict, &entry );
++}
++
++/* the request object path the portal will use for this connection and token */
++static void request_path( DBusConnection *conn, const char *token, char *path, size_t size )
++{
++    const char *unique = p_dbus_bus_get_unique_name( conn );
++    char sender[128], *p;
++
++    snprintf( sender, sizeof(sender), "%s", unique && unique[0] == ':' ? unique + 1 : (unique ? unique : "") );
++    for (p = sender; *p; p++) if (*p == '.') *p = '_';
++    snprintf( path, size, "%s/request/%s/%s", PORTAL_PATH, sender, token );
++}
++
++/* the Response signal of a portal request: 0 granted, 1 denied, 2 dismissed */
++static enum desktop_state wait_response( DBusConnection *conn, const char *path )
++{
++    time_t end = time( NULL ) + USER_WAIT_MS / 1000;
++
++    while (time( NULL ) < end)
++    {
++        DBusMessage *msg;
++
++        while ((msg = p_dbus_connection_pop_message( conn )))
++        {
++            DBusMessageIter iter;
++            dbus_uint32_t response = 2;
++            const char *from = p_dbus_message_get_path( msg );
++            BOOL mine = p_dbus_message_is_signal( msg, "org.freedesktop.portal.Request", "Response" ) &&
++                        from && !strcmp( from, path );
++
++            if (mine && p_dbus_message_iter_init( msg, &iter ) &&
++                p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_UINT32)
++                p_dbus_message_iter_get_basic( &iter, &response );
++            p_dbus_message_unref( msg );
++            if (mine) return response == 0 ? DESKTOP_ALLOWED : DESKTOP_DENIED_BY_USER;
++        }
++        if (!p_dbus_connection_read_write_dispatch( conn, 1000 )) break;
++    }
++    return DESKTOP_UNAVAILABLE;
++}
++
++/* the camera portal asks the user and keeps the answer in the permission store */
++static enum desktop_state camera_portal_request( DBusConnection *conn )
++{
++    DBusMessageIter iter, dict;
++    DBusMessage *msg, *reply;
++    char token[64], path[256], match[512];
++
++    snprintf( token, sizeof(token), "wine%u_%lu", (unsigned)getpid(), (unsigned long)time( NULL ) );
++    request_path( conn, token, path, sizeof(path) );
++    /* listen before asking, so the answer cannot come first */
++    snprintf( match, sizeof(match), "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='%s'", path );
++    p_dbus_bus_add_match( conn, match, NULL );
++
++    if (!(msg = p_dbus_message_new_method_call( PORTAL_NAME, PORTAL_PATH, "org.freedesktop.portal.Camera", "AccessCamera" )))
++        return DESKTOP_UNAVAILABLE;
++    p_dbus_message_iter_init_append( msg, &iter );
++    p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &dict );
++    append_option( &dict, "handle_token", token );
++    p_dbus_message_iter_close_container( &iter, &dict );
++    if (!(reply = call( conn, msg, 5000 ))) return DESKTOP_UNAVAILABLE;
++    p_dbus_message_unref( reply );
++    return wait_response( conn, path );
++}
++
++/* the portal backend that shows access dialogs: the desktop's own, as the portal would pick it */
++static BOOL find_access_backend( DBusConnection *conn, char *name, size_t size )
++{
++    static const char *fallback[] = { "kde", "gnome", "gtk", "lxqt", "xapp" };
++    const char *desktops = getenv( "XDG_CURRENT_DESKTOP" );
++    char list[256], *tok, *save = NULL;
++    unsigned int i;
++
++    /* the desktop's own backend first (KDE -> kde, GNOME -> gnome) */
++    snprintf( list, sizeof(list), "%s", desktops ? desktops : "" );
++    for (tok = strtok_r( list, ":", &save ); tok; tok = strtok_r( NULL, ":", &save ))
++    {
++        char *p;
++        for (p = tok; *p; p++) *p = tolower( (unsigned char)*p );
++        snprintf( name, size, BACKEND_PREFIX "%s", tok );
++        if (p_dbus_bus_name_has_owner( conn, name, NULL )) return TRUE;
++    }
++    for (i = 0; i < ARRAY_SIZE(fallback); i++)
++    {
++        snprintf( name, size, BACKEND_PREFIX "%s", fallback[i] );
++        if (p_dbus_bus_name_has_owner( conn, name, NULL )) return TRUE;
++    }
++    return FALSE;
++}
++
++/* the desktop's access dialog, as the camera portal shows it; for a program outside a sandbox */
++static enum desktop_state access_dialog( DBusConnection *conn, const struct desktop_request_params *params )
++{
++    const char *app_id = "", *parent = params->parent, *title = params->title;
++    const char *subtitle = params->subtitle, *body = params->body;
++    const char *icon = params->capability == DESKTOP_CAMERA ? "camera-web" : "audio-input-microphone";
++    DBusMessageIter iter, dict;
++    DBusMessage *msg, *reply;
++    dbus_uint32_t response = 2;
++    char backend[128], token[64], path[256];
++    const char *handle = path;
++
++    if (!find_access_backend( conn, backend, sizeof(backend) ))
++    {
++        TRACE( "no portal backend with an access dialog\n" );
++        return DESKTOP_UNAVAILABLE;
++    }
++    snprintf( token, sizeof(token), "wine%u_%lu", (unsigned)getpid(), (unsigned long)time( NULL ) );
++    request_path( conn, token, path, sizeof(path) );
++    TRACE( "asking through %s\n", backend );
++
++    if (!(msg = p_dbus_message_new_method_call( backend, PORTAL_PATH, ACCESS_IFACE, "AccessDialog" ))) return DESKTOP_UNAVAILABLE;
++    p_dbus_message_iter_init_append( msg, &iter );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_OBJECT_PATH, &handle );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &app_id );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &parent );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &title );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &subtitle );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &body );
++    p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &dict );
++    append_option( &dict, "grant_label", params->grant );
++    append_option( &dict, "deny_label", params->deny );
++    append_option( &dict, "icon", icon );
++    p_dbus_message_iter_close_container( &iter, &dict );
++
++    if (!(reply = call( conn, msg, USER_WAIT_MS ))) return DESKTOP_UNAVAILABLE;
++    if (p_dbus_message_iter_init( reply, &iter ) && p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_UINT32)
++        p_dbus_message_iter_get_basic( &iter, &response );
++    p_dbus_message_unref( reply );
++    TRACE( "response %u\n", response );
++    return response == 0 ? DESKTOP_ALLOWED : DESKTOP_DENIED_BY_USER;
++}
++
++#endif /* SONAME_LIBDBUS_1 */
++
++static enum desktop_state query( enum desktop_capability capability )
++{
++    char app[256];
++
++    if (!sandbox_app_id( app, sizeof(app) ))
++    {
++        /* outside a sandbox: only the system can stand in the way */
++        if (capability == DESKTOP_CAMERA && cameras_inaccessible()) return DESKTOP_DENIED_BY_SYSTEM;
++        return DESKTOP_UNRESTRICTED;
++    }
++    if (capability == DESKTOP_MICROPHONE && !sound_server_reachable()) return DESKTOP_DENIED_BY_SYSTEM;
++#ifdef SONAME_LIBDBUS_1
++    {
++        DBusConnection *conn;
++        enum desktop_state ret;
++
++        if (!(conn = open_connection())) return DESKTOP_UNAVAILABLE;
++        ret = store_lookup( conn, capability == DESKTOP_CAMERA ? "camera" : "microphone", app );
++        close_connection( conn );
++        /* the microphone has no portal that asks: undecided means the sandbox's socket decides */
++        if (capability == DESKTOP_MICROPHONE && ret == DESKTOP_ASK) ret = DESKTOP_UNRESTRICTED;
++        return ret;
++    }
++#else
++    return capability == DESKTOP_CAMERA ? DESKTOP_UNAVAILABLE : DESKTOP_UNRESTRICTED;
++#endif
++}
++
++static NTSTATUS desktop_query( void *args )
++{
++    struct desktop_query_params *params = args;
++
++    params->result = query( params->capability );
++    TRACE( "capability %u -> %u\n", params->capability, params->result );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS desktop_request( void *args )
++{
++    struct desktop_request_params *params = args;
++#ifdef SONAME_LIBDBUS_1
++    DBusConnection *conn;
++    char app[256];
++
++    params->result = DESKTOP_UNAVAILABLE;
++    if (!(conn = open_connection())) return STATUS_SUCCESS;
++    if (sandbox_app_id( app, sizeof(app) ) && params->capability == DESKTOP_CAMERA)
++        params->result = camera_portal_request( conn );
++    else
++        params->result = access_dialog( conn, params );
++    close_connection( conn );
++#else
++    params->result = DESKTOP_UNAVAILABLE;
++#endif
++    return STATUS_SUCCESS;
++}
++
++/* returns when the permission store's device permissions change; only a sandbox has any */
++static NTSTATUS desktop_wait( void *args )
++{
++    struct desktop_wait_params *params = args;
++#ifdef SONAME_LIBDBUS_1
++    static DBusConnection *conn;
++    char app[256];
++
++    params->changed = FALSE;
++    if (!sandbox_app_id( app, sizeof(app) )) return STATUS_SUCCESS;
++    if (!conn)
++    {
++        if (!(conn = open_connection())) return STATUS_SUCCESS;
++        p_dbus_bus_add_match( conn, "type='signal',interface='" STORE_IFACE "',member='Changed',arg0='devices'", NULL );
++    }
++    for (;;)
++    {
++        DBusMessage *msg;
++
++        while ((msg = p_dbus_connection_pop_message( conn )))
++        {
++            BOOL changed = p_dbus_message_is_signal( msg, STORE_IFACE, "Changed" );
++            p_dbus_message_unref( msg );
++            if (changed)
++            {
++                params->changed = TRUE;
++                return STATUS_SUCCESS;
++            }
++        }
++        if (!p_dbus_connection_read_write_dispatch( conn, -1 )) return STATUS_SUCCESS;
++    }
++#else
++    params->changed = FALSE;
++    return STATUS_SUCCESS;
++#endif
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    desktop_query,
++    desktop_request,
++    desktop_wait,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    desktop_query,
++    desktop_request,
++    desktop_wait,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
++
++#endif
+diff --git a/dlls/capabilityaccessmanagerclient/unixlib.h b/dlls/capabilityaccessmanagerclient/unixlib.h
+new file mode 100644
+index 0000000..10e9816
+--- /dev/null
++++ b/dlls/capabilityaccessmanagerclient/unixlib.h
+@@ -0,0 +1,76 @@
++/*
++ * The Linux desktop's answer for a capability (camera, microphone)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_CAPABILITYACCESSMANAGERCLIENT_UNIXLIB_H
++#define __WINE_CAPABILITYACCESSMANAGERCLIENT_UNIXLIB_H
++
++#include "wine/unixlib.h"
++
++enum desktop_capability
++{
++    DESKTOP_MICROPHONE,
++    DESKTOP_CAMERA,
++};
++
++enum desktop_state
++{
++    /* the desktop has no rule for this program (a program outside a sandbox) */
++    DESKTOP_UNRESTRICTED,
++    DESKTOP_ALLOWED,
++    DESKTOP_DENIED_BY_USER,
++    /* the device cannot be reached at all (no sound server, camera nodes not accessible) */
++    DESKTOP_DENIED_BY_SYSTEM,
++    /* sandboxed and not decided yet: the desktop asks when access is requested */
++    DESKTOP_ASK,
++    /* no answer: no session bus, no portal, the dialog could not be shown */
++    DESKTOP_UNAVAILABLE,
++};
++
++struct desktop_query_params
++{
++    UINT32 capability;
++    UINT32 result;
++};
++
++/* asks the user: the camera portal for a sandboxed program, the desktop's access dialog otherwise */
++struct desktop_request_params
++{
++    UINT32 capability;
++    UINT32 result;
++    char parent[64];    /* "x11:<window>" or "" */
++    char title[256];
++    char subtitle[512];
++    char body[1024];
++    char grant[64];
++    char deny[64];
++};
++
++struct desktop_wait_params
++{
++    UINT32 changed;     /* FALSE: there is nothing to watch */
++};
++
++enum unix_funcs
++{
++    unix_desktop_query,
++    unix_desktop_request,
++    unix_desktop_wait,
++    unix_funcs_count,
++};
++
++#endif /* __WINE_CAPABILITYACCESSMANAGERCLIENT_UNIXLIB_H */
+diff --git a/include/appmodel.h b/include/appmodel.h
+index e4a4700..ed6d072 100644
+--- a/include/appmodel.h
++++ b/include/appmodel.h
+@@ -141,6 +141,7 @@ LONG WINAPI FindPackagesByPackageFamily(const WCHAR *family_name, UINT32 filters
+ LONG WINAPI GetApplicationUserModelId(HANDLE process, UINT32 *length, WCHAR *id);
+ LONG WINAPI GetCurrentApplicationUserModelId(UINT32 *length, WCHAR *id);
+ LONG WINAPI GetCurrentPackageFamilyName(UINT32 *length, WCHAR *name);
++LONG WINAPI GetPackageFamilyName(HANDLE process, UINT32 *length, WCHAR *name);
+ LONG WINAPI ClosePackageInfo(PACKAGE_INFO_REFERENCE ref);
+ LONG WINAPI GetCurrentPackageInfo(const UINT32 flags, UINT32 *buffer_length, BYTE *buffer, UINT32 *count);
+ LONG WINAPI GetCurrentPackageInfo2(const UINT32 flags, PackagePathType path_type, UINT32 *buffer_length, BYTE *buffer, UINT32 *count);
