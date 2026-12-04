@@ -1,0 +1,72 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Report the screen read rate with WINEDEBUG=+kwincast.
+
+Every 5 seconds while a program reads the screen, the kwincast channel
+reports how often the screen was read and how many new pictures each
+screen's KWin screencast delivered. It shows whether a slow screen share
+comes from the program reading rarely or from the screen not changing
+(Teams read about 1.9 times a second during a share).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/winex11.drv/sg_kwincast.c b/dlls/winex11.drv/sg_kwincast.c
+index 683727f..6fa1548 100644
+--- a/dlls/winex11.drv/sg_kwincast.c
++++ b/dlls/winex11.drv/sg_kwincast.c
+@@ -63,6 +63,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
++WINE_DECLARE_DEBUG_CHANNEL(kwincast);
+ 
+ #ifdef SONAME_LIBPIPEWIRE_0_3
+ 
+@@ -130,6 +131,7 @@ struct cast
+     /* its latest picture, BGRX, width * 4 a row (frame_mutex) */
+     UINT *frame;
+     int width, height;
++    unsigned int frames;       /* pictures received, for the statistics */
+ };
+ 
+ static pthread_mutex_t cast_mutex = PTHREAD_MUTEX_INITIALIZER;    /* the session */
+@@ -222,6 +224,7 @@ static void stream_process( void *data )
+                     else for (x = 0; x < width; x++)
+                         out[x] = (in[x] & 0xff00ff00) | ((in[x] >> 16) & 0xff) | ((in[x] & 0xff) << 16);
+                 }
++                c->frames++;
+             }
+             pthread_mutex_unlock( &frame_mutex );
+         }
+@@ -525,6 +528,32 @@ BOOL x11drv_kwin_capture( const RECT *rect, BYTE *bits, int stride )
+     else dispatch_events();
+     cast_last_read = now_ms();
+ 
++    /* every 5 s: how often the screen was read, and how often each screen changed */
++    if (TRACE_ON(kwincast))
++    {
++        static ULONGLONG since;
++        static unsigned int reads, last_frames[MAX_CASTS];
++
++        reads++;
++        if (!since) since = cast_last_read;
++        else if (cast_last_read - since >= 5000)
++        {
++            double secs = (cast_last_read - since) / 1000.0;
++            char buf[512];
++            int len = 0;
++
++            for (i = 0; i < cast_count; i++)
++            {
++                len += snprintf( buf + len, sizeof(buf) - len, " %s %.1f/s", casts[i].name,
++                                 (casts[i].frames - last_frames[i]) / secs );
++                last_frames[i] = casts[i].frames;
++            }
++            TRACE_(kwincast)( "reads %.1f/s, new pictures:%s\n", reads / secs, buf );
++            reads = 0;
++            since = cast_last_read;
++        }
++    }
++
+     for (row = 0; row < rect->bottom - rect->top; row++)
+         memset( bits + row * stride, 0, (rect->right - rect->left) * 4 );
+     pthread_mutex_lock( &frame_mutex );
