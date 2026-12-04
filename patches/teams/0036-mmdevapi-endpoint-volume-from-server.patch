@@ -1,0 +1,779 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mmdevapi: Make the endpoint volume the sound server's volume of the device.
+
+IAudioEndpointVolume kept its own volume, starting at full: Teams' speaker
+slider stood where Wine put it, not at the desktop's volume, and moving the
+desktop's slider changed nothing in Teams (nor Teams' slider the desktop).
+On Windows the endpoint volume is the device's system volume.
+
+The endpoint volume now reads and writes the sink's or source's volume and
+mute through new driver calls (endpoint_volume_get/set; winepulse
+implements them, the other drivers answer not implemented and keep the old
+behaviour). A change on the server (a sink or source change event) is read
+again and notified to the registered callbacks with GUID_NULL, as Windows
+notifies another program's change. The scalar is the server's volume; the
+level in dB follows from it. QueryHardwareSupport reports the device's own
+volume and mute controls. A read just after a write keeps the written value
+while the server applies it.
+
+mmdevapi:render's new test_endpointvolume_shared checks that two objects
+share the volume and mute, that a change is notified once to the other
+object with the caller's context, and that a higher scalar is a higher
+level; it passes on Windows 11 and Wine.
+---
+diff --git a/dlls/mmdevapi/audiovolume.c b/dlls/mmdevapi/audiovolume.c
+index 81fc481..2e079fe 100644
+--- a/dlls/mmdevapi/audiovolume.c
++++ b/dlls/mmdevapi/audiovolume.c
+@@ -56,6 +56,15 @@ struct endpoint_volume {
+     float master_db;
+     float channel_db[MAX_CHANNELS];
+     BOOL mute;
++    /* wine-teams: the volume is the sound server's (the desktop's slider for the output
++     * or input), read when the object is made and again when the server reports a
++     * change; hw is what the server says the hardware does */
++    BOOL driver;
++    DWORD hw;
++    LONG gen;   /* counts the process's own changes: a server read from before one is stale */
++    /* after a change of its own, until the server reports it (PipeWire applies a volume a
++     * moment after acknowledging it) or this time passes, other values read are stale */
++    ULONGLONG own_until;
+     IAudioEndpointVolumeCallback *notify[MAX_NOTIFY];
+     /* the endpoint meter: the peaks of what this process's streams on the
+      * endpoint played or recorded, and when they were last measured */
+@@ -77,16 +86,138 @@ typedef struct AEVImpl {
+     struct endpoint_volume *vol;
+ } AEVImpl;
+ 
++/* The scalar is the volume as the desktop shows it: the sound server's percentage, which
++ * PulseAudio and PipeWire scale cubically, so its attenuation is 60 log10 of it (60% is
++ * -13.3 dB). Windows' own taper is similar (0.6 is -7.7 dB there); a slider set to the
++ * same position on the desktop and in a program then means the same volume. */
+ static float db_from_scalar(float level)
+ {
+     if (level <= 0.f) return MIN_DB;
+-    return max(MIN_DB, 20.f * log10f(level));
++    return max(MIN_DB, 60.f * log10f(level));
+ }
+ 
+ static float scalar_from_db(float db)
+ {
+     if (db <= MIN_DB) return 0.f;
+-    return min(1.f, powf(10.f, db / 20.f));
++    return min(1.f, powf(10.f, db / 60.f));
++}
++
++extern WCHAR *get_application_name(void);
++extern HRESULT main_loop_start(void);
++extern void sessions_lock(void);
++extern void sessions_unlock(void);
++
++/* the sound server's volume of the device: get or set (endpoint_volume_get/set) */
++static BOOL driver_endpoint_volume(MMDevice *device, UINT func, struct endpoint_volume_params *params)
++{
++    static WCHAR *app_name;
++    EDataFlow flow;
++    char *name;
++
++    if (!drvs.module_unixlib || !drvs.pget_device_name_from_guid(&device->devguid, &name, &flow))
++        return FALSE;
++    lstrcpynA(params->device, name, sizeof(params->device));
++    free(name);
++    params->flow = flow;
++    if (!app_name)
++    {
++        WCHAR *n = get_application_name();
++        if (n && InterlockedCompareExchangePointer((void **)&app_name, n, NULL)) free(n);
++    }
++    if (app_name) lstrcpynW(params->name, app_name, ARRAY_SIZE(params->name));
++    /* the driver's main loop, which a program with no stream yet has not started */
++    sessions_lock();
++    main_loop_start();
++    sessions_unlock();
++    params->result = E_NOTIMPL;
++    if (__wine_unix_call(drvs.module_unixlib, func, params)) return FALSE;
++    return params->result == S_OK;
++}
++
++/* take the server's volume (the loudest channel is the master, the others relative
++ * to it, as the desktop shows them); TRUE if it differs from what the process had */
++static BOOL apply_driver_volume(struct endpoint_volume *vol, const struct endpoint_volume_params *params)
++{
++    float loudest = 0.f, old, now;
++    BOOL changed;
++    UINT i;
++
++    for (i = 0; i < params->channels; i++) loudest = max(loudest, params->volumes[i]);
++    old = scalar_from_db(vol->master_db);
++    vol->master_db = db_from_scalar(loudest);
++    changed = fabsf(old - scalar_from_db(vol->master_db)) > 0.0005f;
++    for (i = 0; i < vol->channels; i++)
++    {
++        float level = params->channels ? params->volumes[min(i, params->channels - 1)] : loudest;
++        old = scalar_from_db(vol->channel_db[i]);
++        vol->channel_db[i] = db_from_scalar(loudest > 0.f ? min(1.f, level / loudest) : 1.f);
++        now = scalar_from_db(vol->channel_db[i]);
++        if (fabsf(old - now) > 0.0005f) changed = TRUE;
++    }
++    if (vol->mute != !!params->mute) changed = TRUE;
++    vol->mute = !!params->mute;
++    vol->hw = params->hw;
++    return changed;
++}
++
++/* apply a server read unless it is stale; TRUE if the process's volume changed */
++static BOOL take_driver_volume(struct endpoint_volume *vol, const struct endpoint_volume_params *params, LONG gen)
++{
++    struct endpoint_volume copy;
++
++    if (vol->gen != gen) return FALSE;
++    if (vol->own_until)
++    {
++        copy = *vol;
++        if (apply_driver_volume(&copy, params) && GetTickCount64() < vol->own_until)
++            return FALSE;   /* not yet what the process set */
++        vol->own_until = 0;
++    }
++    return apply_driver_volume(vol, params);
++}
++
++static void read_driver_volume(struct endpoint_volume *vol)
++{
++    struct endpoint_volume_params params;
++
++    LONG gen;
++
++    memset(&params, 0, sizeof(params));
++    EnterCriticalSection(&volume_cs);
++    gen = vol->gen;
++    LeaveCriticalSection(&volume_cs);
++    if (!driver_endpoint_volume(vol->device, endpoint_volume_get, &params)) return;
++    EnterCriticalSection(&volume_cs);
++    take_driver_volume(vol, &params, gen);
++    vol->driver = TRUE;
++    LeaveCriticalSection(&volume_cs);
++    /* and hear of the server's changes */
++    session_volume_watch();
++}
++
++/* hand the process's volume or mute to the server */
++static void write_driver_volume(struct endpoint_volume *vol, UINT32 what)
++{
++    struct endpoint_volume_params params;
++    float master;
++    UINT i;
++
++    if (!vol->driver) return;
++    memset(&params, 0, sizeof(params));
++    EnterCriticalSection(&volume_cs);
++    master = scalar_from_db(vol->master_db);
++    params.channels = min(vol->channels, ENDPOINT_VOLUME_MAX_CHANNELS);
++    for (i = 0; i < params.channels; i++) params.volumes[i] = master * scalar_from_db(vol->channel_db[i]);
++    params.mute = vol->mute;
++    LeaveCriticalSection(&volume_cs);
++    params.set = what;
++    if (!driver_endpoint_volume(vol->device, endpoint_volume_set, &params))
++        WARN("could not set the server's volume: %#lx\n", params.result);
++    /* a server read sent before the write reached the server is stale too */
++    EnterCriticalSection(&volume_cs);
++    vol->gen++;
++    vol->own_until = GetTickCount64() + 500;
++    LeaveCriticalSection(&volume_cs);
+ }
+ 
+ /* how many channels the endpoint plays: its mix format's (stereo if it has none) */
+@@ -120,6 +251,9 @@ static struct endpoint_volume *endpoint_volume_for(MMDevice *device)
+         vol->channels = channels;
+         list_add_tail(&endpoint_volumes, &vol->entry);
+     }
++    LeaveCriticalSection(&volume_cs);
++    if (vol) read_driver_volume(vol);
++    return vol;
+ done:
+     LeaveCriticalSection(&volume_cs);
+     return vol;
+@@ -161,8 +295,13 @@ static HRESULT set_db(AEVImpl *This, int chan, float db, const GUID *ctx)
+     slot = chan < 0 ? &vol->master_db : &vol->channel_db[chan];
+     changed = *slot != db;
+     *slot = db;
++    if (changed) vol->gen++;
+     LeaveCriticalSection(&volume_cs);
+-    if (changed) notify_change(vol, ctx);
++    if (changed)
++    {
++        write_driver_volume(vol, ENDPOINT_VOLUME_SET_LEVELS);
++        notify_change(vol, ctx);
++    }
+     return S_OK;
+ }
+ 
+@@ -282,6 +421,7 @@ static HRESULT WINAPI AEV_GetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, fl
+     if (!leveldb)
+         return E_POINTER;
+     *leveldb = This->vol->master_db;
++    TRACE("-> %f dB\n", *leveldb);
+     return S_OK;
+ }
+ 
+@@ -292,6 +432,7 @@ static HRESULT WINAPI AEV_GetMasterVolumeLevelScalar(IAudioEndpointVolumeEx *ifa
+     if (!level)
+         return E_POINTER;
+     *level = scalar_from_db(This->vol->master_db);
++    TRACE("-> %f\n", *level);
+     return S_OK;
+ }
+ 
+@@ -345,8 +486,13 @@ static HRESULT WINAPI AEV_SetMute(IAudioEndpointVolumeEx *iface, BOOL mute, cons
+     EnterCriticalSection(&volume_cs);
+     changed = This->vol->mute != !!mute;
+     This->vol->mute = !!mute;
++    if (changed) This->vol->gen++;
+     LeaveCriticalSection(&volume_cs);
+-    if (changed) notify_change(This->vol, ctx);
++    if (changed)
++    {
++        write_driver_volume(This->vol, ENDPOINT_VOLUME_SET_MUTE);
++        notify_change(This->vol, ctx);
++    }
+     return changed ? S_OK : S_FALSE;
+ }
+ 
+@@ -357,6 +503,7 @@ static HRESULT WINAPI AEV_GetMute(IAudioEndpointVolumeEx *iface, BOOL *mute)
+     if (!mute)
+         return E_POINTER;
+     *mute = This->vol->mute;
++    TRACE("-> %d\n", *mute);
+     return S_OK;
+ }
+ 
+@@ -387,10 +534,13 @@ static HRESULT WINAPI AEV_VolumeStepDown(IAudioEndpointVolumeEx *iface, const GU
+ 
+ static HRESULT WINAPI AEV_QueryHardwareSupport(IAudioEndpointVolumeEx *iface, DWORD *mask)
+ {
++    AEVImpl *This = impl_from_IAudioEndpointVolumeEx(iface);
+     TRACE("(%p)->(%p)\n", iface, mask);
+     if (!mask)
+         return E_POINTER;
+-    *mask = 0;      /* volume and mute are done in software, as a USB headset's often are */
++    /* what the sound server says the hardware does (its mixer controls); without one,
++     * software, as a USB headset's volume often is */
++    *mask = This->vol->hw;
+     return S_OK;
+ }
+ 
+@@ -632,3 +782,32 @@ HRESULT AudioMeterInformation_Create(MMDevice *parent, IAudioMeterInformation **
+     *ppv = &This->IAudioMeterInformation_iface;
+     return S_OK;
+ }
++
++/* wine-teams: the sound server changed an output's or input's volume or mute (the desktop's
++ * slider, or another program): read the endpoints of that flow again and tell their
++ * callbacks, as Windows tells every process of a change to an endpoint's volume */
++void endpoint_volume_driver_changed(EDataFlow flow)
++{
++    struct endpoint_volume_params params;
++    struct endpoint_volume *vol, *vols[64];
++    UINT i, n = 0;
++
++    EnterCriticalSection(&volume_cs);
++    LIST_FOR_EACH_ENTRY(vol, &endpoint_volumes, struct endpoint_volume, entry)
++        if (vol->driver && vol->device->flow == flow && n < ARRAY_SIZE(vols)) vols[n++] = vol;
++    LeaveCriticalSection(&volume_cs);
++    for (i = 0; i < n; i++)
++    {
++        BOOL changed = FALSE;
++        LONG gen;
++        memset(&params, 0, sizeof(params));
++        EnterCriticalSection(&volume_cs);
++        gen = vols[i]->gen;
++        LeaveCriticalSection(&volume_cs);
++        if (!driver_endpoint_volume(vols[i]->device, endpoint_volume_get, &params)) continue;
++        EnterCriticalSection(&volume_cs);
++        changed = take_driver_volume(vols[i], &params, gen);
++        LeaveCriticalSection(&volume_cs);
++        if (changed) notify_change(vols[i], &GUID_NULL);
++    }
++}
+diff --git a/dlls/mmdevapi/session.c b/dlls/mmdevapi/session.c
+index 10e7a42..a3c1d44 100644
+--- a/dlls/mmdevapi/session.c
++++ b/dlls/mmdevapi/session.c
+@@ -178,6 +178,7 @@ static void session_external_volume(stream_handle stream, float level, BOOL mute
+ extern WCHAR *get_application_name(void);
+ extern void driver_devices_changed(EDataFlow flow);
+ extern void session_ducking_changed(UINT32 count);
++extern void endpoint_volume_driver_changed(EDataFlow flow);
+ extern HRESULT main_loop_start(void);
+ 
+ static DWORD WINAPI session_volume_thread(void *arg)
+@@ -204,6 +205,10 @@ static DWORD WINAPI session_volume_thread(void *arg)
+             driver_devices_changed(eRender);
+         else if (params.kind == SESSION_EVENT_DEFAULT_CAPTURE || params.kind == SESSION_EVENT_DEVICES_CAPTURE)
+             driver_devices_changed(eCapture);
++        else if (params.kind == SESSION_EVENT_ENDPOINT_RENDER)
++            endpoint_volume_driver_changed(eRender);
++        else if (params.kind == SESSION_EVENT_ENDPOINT_CAPTURE)
++            endpoint_volume_driver_changed(eCapture);
+         else if (params.kind == SESSION_EVENT_DUCK)
+             session_ducking_changed((UINT32)params.level);
+         else
+diff --git a/dlls/mmdevapi/tests/render.c b/dlls/mmdevapi/tests/render.c
+index f25d52c..938a29b 100644
+--- a/dlls/mmdevapi/tests/render.c
++++ b/dlls/mmdevapi/tests/render.c
+@@ -2635,6 +2635,147 @@ static void test_marshal(void)
+ 
+ }
+ 
++struct volume_callback
++{
++    IAudioEndpointVolumeCallback IAudioEndpointVolumeCallback_iface;
++    LONG count;
++    GUID context;
++    float scalar;
++    BOOL mute;
++    HANDLE event;
++};
++
++static struct volume_callback *impl_from_IAudioEndpointVolumeCallback(IAudioEndpointVolumeCallback *iface)
++{
++    return CONTAINING_RECORD(iface, struct volume_callback, IAudioEndpointVolumeCallback_iface);
++}
++
++static HRESULT WINAPI volume_callback_QueryInterface(IAudioEndpointVolumeCallback *iface, REFIID riid, void **ppv)
++{
++    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IAudioEndpointVolumeCallback))
++    {
++        *ppv = iface;
++        return S_OK;
++    }
++    *ppv = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI volume_callback_AddRef(IAudioEndpointVolumeCallback *iface)
++{
++    return 2;
++}
++
++static ULONG WINAPI volume_callback_Release(IAudioEndpointVolumeCallback *iface)
++{
++    return 1;
++}
++
++static HRESULT WINAPI volume_callback_OnNotify(IAudioEndpointVolumeCallback *iface, AUDIO_VOLUME_NOTIFICATION_DATA *data)
++{
++    struct volume_callback *cb = impl_from_IAudioEndpointVolumeCallback(iface);
++
++    cb->context = data->guidEventContext;
++    cb->scalar = data->fMasterVolume;
++    cb->mute = data->bMuted;
++    InterlockedIncrement(&cb->count);
++    SetEvent(cb->event);
++    return S_OK;
++}
++
++static const IAudioEndpointVolumeCallbackVtbl volume_callback_vtbl =
++{
++    volume_callback_QueryInterface,
++    volume_callback_AddRef,
++    volume_callback_Release,
++    volume_callback_OnNotify,
++};
++
++/* the endpoint's volume is one value: two objects for the same endpoint share it, and a change
++ * through one is notified once to the callbacks on the other, with the caller's context */
++static void test_endpointvolume_shared(void)
++{
++    static const GUID context = {0x1b2a3c4d,0x5e6f,0x4a1b,{0x9c,0x8d,0x7e,0x6f,0x5a,0x4b,0x3c,0x2d}};
++    struct volume_callback cb = {{&volume_callback_vtbl}};
++    IAudioEndpointVolume *aev, *aev2;
++    float saved, scalar, low_db, high_db, mindb, maxdb, inc;
++    BOOL saved_mute, mute;
++    DWORD hw = 0xdeadbeef;
++    HRESULT hr;
++
++    hr = IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_INPROC_SERVER, NULL, (void **)&aev);
++    ok(hr == S_OK, "Activate returned %#lx\n", hr);
++    if (hr != S_OK) return;
++    hr = IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_INPROC_SERVER, NULL, (void **)&aev2);
++    ok(hr == S_OK, "Activate returned %#lx\n", hr);
++    if (hr != S_OK)
++    {
++        IAudioEndpointVolume_Release(aev);
++        return;
++    }
++
++    hr = IAudioEndpointVolume_QueryHardwareSupport(aev, &hw);
++    ok(hr == S_OK, "QueryHardwareSupport returned %#lx\n", hr);
++    ok(!(hw & ~(ENDPOINT_HARDWARE_SUPPORT_VOLUME | ENDPOINT_HARDWARE_SUPPORT_MUTE | ENDPOINT_HARDWARE_SUPPORT_METER)),
++       "hardware support %#lx\n", hw);
++    hr = IAudioEndpointVolume_GetVolumeRange(aev, &mindb, &maxdb, &inc);
++    ok(hr == S_OK, "GetVolumeRange returned %#lx\n", hr);
++    ok(mindb < maxdb && inc > 0, "range %f..%f step %f\n", mindb, maxdb, inc);
++
++    IAudioEndpointVolume_GetMasterVolumeLevelScalar(aev, &saved);
++    IAudioEndpointVolume_GetMute(aev, &saved_mute);
++
++    /* a higher scalar is a higher level */
++    hr = IAudioEndpointVolume_SetMasterVolumeLevelScalar(aev, 0.25f, NULL);
++    ok(hr == S_OK, "SetMasterVolumeLevelScalar returned %#lx\n", hr);
++    IAudioEndpointVolume_GetMasterVolumeLevel(aev, &low_db);
++    IAudioEndpointVolume_SetMasterVolumeLevelScalar(aev, 0.75f, NULL);
++    IAudioEndpointVolume_GetMasterVolumeLevel(aev, &high_db);
++    ok(low_db < high_db, "0.25 is %f dB, 0.75 is %f dB\n", low_db, high_db);
++    ok(low_db >= mindb && high_db <= maxdb, "levels %f, %f outside %f..%f\n", low_db, high_db, mindb, maxdb);
++
++    /* the other object reads the same value */
++    hr = IAudioEndpointVolume_GetMasterVolumeLevelScalar(aev2, &scalar);
++    ok(hr == S_OK, "GetMasterVolumeLevelScalar returned %#lx\n", hr);
++    ok(fabsf(scalar - 0.75f) < 0.01f, "second object reads %f\n", scalar);
++
++    cb.event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    hr = IAudioEndpointVolume_RegisterControlChangeNotify(aev2, &cb.IAudioEndpointVolumeCallback_iface);
++    ok(hr == S_OK, "RegisterControlChangeNotify returned %#lx\n", hr);
++
++    hr = IAudioEndpointVolume_SetMasterVolumeLevelScalar(aev, 0.5f, &context);
++    ok(hr == S_OK, "SetMasterVolumeLevelScalar returned %#lx\n", hr);
++    ok(!WaitForSingleObject(cb.event, 2000), "no notification\n");
++    Sleep(300);
++    ok(cb.count == 1, "%ld notifications\n", cb.count);
++    ok(IsEqualGUID(&cb.context, &context), "context %s\n", wine_dbgstr_guid(&cb.context));
++    ok(fabsf(cb.scalar - 0.5f) < 0.01f, "notified scalar %f\n", cb.scalar);
++    IAudioEndpointVolume_GetMasterVolumeLevelScalar(aev2, &scalar);
++    ok(fabsf(scalar - 0.5f) < 0.01f, "second object reads %f\n", scalar);
++
++    /* mute is shared and notified the same way */
++    cb.count = 0;
++    hr = IAudioEndpointVolume_SetMute(aev, !saved_mute, &context);
++    ok(hr == S_OK, "SetMute returned %#lx\n", hr);
++    ok(!WaitForSingleObject(cb.event, 2000), "no notification\n");
++    Sleep(300);
++    ok(cb.count == 1, "%ld notifications\n", cb.count);
++    ok(cb.mute == !saved_mute, "notified mute %d\n", cb.mute);
++    IAudioEndpointVolume_GetMute(aev2, &mute);
++    ok(mute == !saved_mute, "second object reads mute %d\n", mute);
++
++    /* setting the same value again changes nothing */
++    hr = IAudioEndpointVolume_SetMute(aev, !saved_mute, &context);
++    ok(hr == S_FALSE, "SetMute returned %#lx\n", hr);
++
++    IAudioEndpointVolume_UnregisterControlChangeNotify(aev2, &cb.IAudioEndpointVolumeCallback_iface);
++    IAudioEndpointVolume_SetMute(aev, saved_mute, NULL);
++    IAudioEndpointVolume_SetMasterVolumeLevelScalar(aev, saved, NULL);
++    CloseHandle(cb.event);
++    IAudioEndpointVolume_Release(aev2);
++    IAudioEndpointVolume_Release(aev);
++}
++
+ static void test_endpointvolume(void)
+ {
+     HRESULT hr;
+@@ -2921,6 +3062,7 @@ START_TEST(render)
+     test_session_creation();
+     test_worst_case();
+     test_endpointvolume();
++    test_endpointvolume_shared();
+     test_audio_clock_adjustment();
+ 
+     IMMDevice_Release(dev);
+diff --git a/dlls/mmdevapi/unixlib.h b/dlls/mmdevapi/unixlib.h
+index 4adf13c..adf3de0 100644
+--- a/dlls/mmdevapi/unixlib.h
++++ b/dlls/mmdevapi/unixlib.h
+@@ -254,6 +254,28 @@ struct session_volume_wait_params
+ #define SESSION_EVENT_DEVICES_CAPTURE 4
+ /* wine-sg 9717: the number of communications streams open (level) changed */
+ #define SESSION_EVENT_DUCK            5
++/* wine-teams: an output's or input's own volume or mute changed in the sound server
++ * (the desktop's volume slider): Windows' endpoint volume */
++#define SESSION_EVENT_ENDPOINT_RENDER  6
++#define SESSION_EVENT_ENDPOINT_CAPTURE 7
++
++/* wine-teams: the sound server's volume and mute of an output or input, which is what
++ * Windows' endpoint volume (IAudioEndpointVolume) is. No pointers: the same on wow64. */
++#define ENDPOINT_VOLUME_MAX_CHANNELS 32
++#define ENDPOINT_VOLUME_SET_LEVELS   1
++#define ENDPOINT_VOLUME_SET_MUTE     2
++struct endpoint_volume_params
++{
++    char device[256];
++    WCHAR name[64];     /* the program's name, when the call has to connect first */
++    EDataFlow flow;
++    UINT32 channels;
++    float volumes[ENDPOINT_VOLUME_MAX_CHANNELS];   /* 1.0 is the server's 100% */
++    BOOL mute;
++    UINT32 hw;          /* ENDPOINT_HARDWARE_SUPPORT_VOLUME, _MUTE */
++    UINT32 set;         /* endpoint_volume_set: ENDPOINT_VOLUME_SET_* */
++    HRESULT result;
++};
+ 
+ struct set_event_handle_params
+ {
+@@ -388,5 +410,7 @@ enum unix_funcs
+     midi_notify_wait,
+     aux_message,
+     session_volume_wait,
++    endpoint_volume_get,
++    endpoint_volume_set,
+     funcs_count
+ };
+diff --git a/dlls/winealsa.drv/alsa.c b/dlls/winealsa.drv/alsa.c
+index afd6fce..1582e26 100644
+--- a/dlls/winealsa.drv/alsa.c
++++ b/dlls/winealsa.drv/alsa.c
+@@ -2509,6 +2509,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     alsa_midi_notify_wait,
+     alsa_not_implemented,
+     alsa_not_implemented,
++    alsa_not_implemented,
++    alsa_not_implemented,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
+@@ -2968,6 +2970,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     alsa_wow64_midi_notify_wait,
+     alsa_not_implemented,
+     alsa_not_implemented,
++    alsa_not_implemented,
++    alsa_not_implemented,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index edf6f85..4b5ad66 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -1859,6 +1859,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     unix_midi_notify_wait,
+     unix_not_implemented,
+     unix_not_implemented,
++    unix_not_implemented,
++    unix_not_implemented,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
+@@ -2317,6 +2319,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     unix_wow64_midi_notify_wait,
+     unix_not_implemented,
+     unix_not_implemented,
++    unix_not_implemented,
++    unix_not_implemented,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
+diff --git a/dlls/wineoss.drv/oss.c b/dlls/wineoss.drv/oss.c
+index 4015a83..3a39120 100644
+--- a/dlls/wineoss.drv/oss.c
++++ b/dlls/wineoss.drv/oss.c
+@@ -1713,6 +1713,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     oss_midi_notify_wait,
+     oss_aux_message,
+     oss_not_implemented,
++    oss_not_implemented,
++    oss_not_implemented,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
+@@ -2211,6 +2213,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     oss_wow64_midi_notify_wait,
+     oss_wow64_aux_message,
+     oss_not_implemented,
++    oss_not_implemented,
++    oss_not_implemented,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+index 89f65a1..45d74a1 100644
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -163,6 +163,8 @@ static BOOL default_known, default_render_changed, default_capture_changed;
+  * came or went since the device list was last read */
+ static char *probe_default_sink, *probe_default_source;
+ static BOOL devices_render_changed, devices_capture_changed;
++/* wine-teams: an output's or input's volume or mute changed (the desktop's slider) */
++static BOOL endpoint_render_changed, endpoint_capture_changed;
+ /* Stained Glass OS (wine-sg 9717): communications activity. Windows lowers the
+  * other sessions' sound while a communications stream is open (a call), by the
+  * person's choice in Sound > Communications. A Windows program's communications
+@@ -732,6 +734,15 @@ static void pulse_subscribe_cb(pa_context *c, pa_subscription_event_type_t t, ui
+                 devices_capture_changed = TRUE;
+             pthread_cond_broadcast(&volume_cond);
+         }
++        else if ((t & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_CHANGE)
++        {
++            /* the server says only that something changed; mmdevapi reads the volume again */
++            if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SINK)
++                endpoint_render_changed = TRUE;
++            else
++                endpoint_capture_changed = TRUE;
++            pthread_cond_broadcast(&volume_cond);
++        }
+         return;
+     }
+     if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) != PA_SUBSCRIPTION_EVENT_SINK_INPUT
+@@ -3400,6 +3411,15 @@ static NTSTATUS pulse_session_volume_wait(void *args)
+             pulse_unlock();
+             return STATUS_SUCCESS;
+         }
++        if (endpoint_render_changed || endpoint_capture_changed)
++        {
++            params->kind = endpoint_render_changed ? SESSION_EVENT_ENDPOINT_RENDER : SESSION_EVENT_ENDPOINT_CAPTURE;
++            if (endpoint_render_changed) endpoint_render_changed = FALSE;
++            else endpoint_capture_changed = FALSE;
++            params->result = S_OK;
++            pulse_unlock();
++            return STATUS_SUCCESS;
++        }
+         if (default_render_changed || default_capture_changed)
+         {
+             params->kind = default_render_changed ? SESSION_EVENT_DEFAULT_RENDER : SESSION_EVENT_DEFAULT_CAPTURE;
+@@ -3430,6 +3450,129 @@ static NTSTATUS pulse_session_volume_wait(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
++/* wine-teams: Windows' endpoint volume is the sound server's volume of the output or input
++ * (the desktop's slider); 1.0 is the server's 100%, as the desktop shows it */
++#ifndef ENDPOINT_HARDWARE_SUPPORT_VOLUME
++#define ENDPOINT_HARDWARE_SUPPORT_VOLUME 0x1
++#define ENDPOINT_HARDWARE_SUPPORT_MUTE   0x2
++#endif
++
++struct endpoint_info_ctx
++{
++    struct endpoint_volume_params *params;
++    BOOL found;
++};
++
++static void endpoint_fill(struct endpoint_info_ctx *ctx, const pa_cvolume *cv, int mute, BOOL hw_volume, BOOL hw_mute)
++{
++    struct endpoint_volume_params *params = ctx->params;
++    unsigned int i;
++
++    params->channels = min(cv->channels, ENDPOINT_VOLUME_MAX_CHANNELS);
++    for (i = 0; i < params->channels; i++)
++        params->volumes[i] = min(1.0, (double)cv->values[i] / PA_VOLUME_NORM);
++    params->mute = !!mute;
++    params->hw = (hw_volume ? ENDPOINT_HARDWARE_SUPPORT_VOLUME : 0) | (hw_mute ? ENDPOINT_HARDWARE_SUPPORT_MUTE : 0);
++    ctx->found = TRUE;
++}
++
++static void endpoint_op_cb(pa_context *c, int success, void *user)
++{
++    *(int *)user = success;
++    pulse_broadcast();
++}
++
++static void endpoint_sink_info_cb(pa_context *c, const pa_sink_info *i, int eol, void *user)
++{
++    if (i) endpoint_fill(user, &i->volume, i->mute, !!(i->flags & PA_SINK_HW_VOLUME_CTRL), !!(i->flags & PA_SINK_HW_MUTE_CTRL));
++    pulse_broadcast();
++}
++
++static void endpoint_source_info_cb(pa_context *c, const pa_source_info *i, int eol, void *user)
++{
++    if (i) endpoint_fill(user, &i->volume, i->mute, !!(i->flags & PA_SOURCE_HW_VOLUME_CTRL), !!(i->flags & PA_SOURCE_HW_MUTE_CTRL));
++    pulse_broadcast();
++}
++
++/* connected to the server, connecting with the program's name if needed */
++static BOOL endpoint_connect(struct endpoint_volume_params *params)
++{
++    char *name;
++    HRESULT hr;
++
++    if (pulse_ctx && PA_CONTEXT_IS_GOOD(pa_context_get_state(pulse_ctx))) return TRUE;
++    if (!pulse_ml) return FALSE;
++    params->name[ARRAY_SIZE(params->name) - 1] = 0;
++    name = wstr_to_str(params->name);
++    hr = pulse_connect(name);
++    free(name);
++    return SUCCEEDED(hr);
++}
++
++static NTSTATUS pulse_endpoint_volume_get(void *args)
++{
++    struct endpoint_volume_params *params = args;
++    struct endpoint_info_ctx ctx = { params, FALSE };
++    pa_operation *o;
++
++    params->device[sizeof(params->device) - 1] = 0;
++    params->result = E_FAIL;
++    if (!params->device[0]) return STATUS_SUCCESS;
++    pulse_lock();
++    if (endpoint_connect(params))
++    {
++        if (params->flow == eRender)
++            o = pa_context_get_sink_info_by_name(pulse_ctx, params->device, endpoint_sink_info_cb, &ctx);
++        else
++            o = pa_context_get_source_info_by_name(pulse_ctx, params->device, endpoint_source_info_cb, &ctx);
++        if (wait_pa_operation_complete(o) && ctx.found) params->result = S_OK;
++    }
++    pulse_unlock();
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS pulse_endpoint_volume_set(void *args)
++{
++    struct endpoint_volume_params *params = args;
++    BOOL success = TRUE;
++    int ok = 0;
++    pa_cvolume cv;
++    unsigned int i;
++
++    params->device[sizeof(params->device) - 1] = 0;
++    params->result = E_FAIL;
++    if (!params->device[0] || !params->channels || params->channels > ENDPOINT_VOLUME_MAX_CHANNELS
++            || params->channels > PA_CHANNELS_MAX)
++        return STATUS_SUCCESS;
++    pa_cvolume_init(&cv);
++    cv.channels = params->channels;
++    for (i = 0; i < cv.channels; i++)
++        cv.values[i] = lrint(max(0.0, min(1.0, (double)params->volumes[i])) * PA_VOLUME_NORM);
++    pulse_lock();
++    if (endpoint_connect(params))
++    {
++        params->result = S_OK;
++        if (params->set & ENDPOINT_VOLUME_SET_LEVELS)
++        {
++            if (params->flow == eRender)
++                success = wait_pa_operation_complete(pa_context_set_sink_volume_by_name(pulse_ctx, params->device, &cv, endpoint_op_cb, &ok));
++            else
++                success = wait_pa_operation_complete(pa_context_set_source_volume_by_name(pulse_ctx, params->device, &cv, endpoint_op_cb, &ok));
++            if (!success || !ok) params->result = E_FAIL;
++        }
++        if (params->set & ENDPOINT_VOLUME_SET_MUTE)
++        {
++            if (params->flow == eRender)
++                success = wait_pa_operation_complete(pa_context_set_sink_mute_by_name(pulse_ctx, params->device, params->mute, endpoint_op_cb, &ok));
++            else
++                success = wait_pa_operation_complete(pa_context_set_source_mute_by_name(pulse_ctx, params->device, params->mute, endpoint_op_cb, &ok));
++            if (!success || !ok) params->result = E_FAIL;
++        }
++    }
++    pulse_unlock();
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS pulse_set_event_handle(void *args)
+ {
+     struct set_event_handle_params *params = args;
+@@ -3674,6 +3817,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     pulse_not_implemented,
+     pulse_not_implemented,
+     pulse_session_volume_wait,
++    pulse_endpoint_volume_get,
++    pulse_endpoint_volume_set,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
+@@ -4184,6 +4329,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     pulse_not_implemented,
+     pulse_not_implemented,
+     pulse_session_volume_wait,
++    pulse_endpoint_volume_get,
++    pulse_endpoint_volume_set,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
