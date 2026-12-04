@@ -1,0 +1,161 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winepulse.drv: Take device formats from the server, without a test stream per device.
+
+At every start, test_connect opened a capture and a render stream on each
+device to read its format and periods: 44 capture streams for Teams'
+engine, and each one lit the desktop's microphone indicator (the status
+bar flashed while Teams started). Windows reads no audio while enumerating.
+
+The format of each sink and source is now taken from the server's
+description of it (its rate and channel map, as 32-bit float), remembered
+when the device is listed; dummy entries take the default device's. The
+periods come from one probe of the defaults. Teams now opens no capture
+stream at start. mmdevapi:capture and mmdevapi:render pass.
+---
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+index dabe8cb..89f65a1 100644
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -132,6 +132,10 @@ typedef struct _PhysDevice {
+     BOOL present;   /* wine-sg 9714: the sound server has it now */
+     GUID container; /* DEVPKEY_Device_ContainerId: the hardware the endpoint belongs to */
+     BOOL loopback;  /* a monitor: captures what a sink plays */
++    /* wine-teams: the server's own format for the device (from its sink or source info) */
++    BOOL have_spec;
++    pa_sample_spec spec;
++    pa_channel_map map;
+     char pulse_name[0];
+ } PhysDevice;
+ 
+@@ -1037,6 +1041,7 @@ static void pulse_add_device(struct list *list, pa_proplist *proplist, int index
+     fill_device_info(dev, proplist);
+     fill_container(dev, proplist, pulse_name);
+     dev->loopback = (list == &g_phys_sources && form == LineLevel);
++    dev->have_spec = FALSE;
+     memcpy(dev->pulse_name, pulse_name, len + 1);
+ 
+     list_add_tail(list, &dev->entry);
+@@ -1044,6 +1049,19 @@ static void pulse_add_device(struct list *list, pa_proplist *proplist, int index
+     TRACE("%s\n", debugstr_w(dev->name));
+ }
+ 
++/* wine-teams: the device just added keeps the server's format for it */
++static void remember_spec(struct list *list, const char *name, const pa_sample_spec *ss, const pa_channel_map *map)
++{
++    PhysDevice *dev;
++
++    if (list_empty(list)) return;
++    dev = LIST_ENTRY(list_tail(list), PhysDevice, entry);
++    if (strcmp(dev->pulse_name, name)) return;
++    dev->spec = *ss;
++    dev->map = *map;
++    dev->have_spec = TRUE;
++}
++
+ static void pulse_phys_speakers_cb(pa_context *c, const pa_sink_info *i, int eol, void *userdata)
+ {
+     struct list *speaker;
+@@ -1060,6 +1078,7 @@ static void pulse_phys_speakers_cb(pa_context *c, const pa_sink_info *i, int eol
+         LIST_ENTRY(speaker, PhysDevice, entry)->channel_mask |= channel_mask;
+ 
+     pulse_add_device(&g_phys_speakers, i->proplist, i->index, Speakers, channel_mask, i->name, i->description);
++    remember_spec(&g_phys_speakers, i->name, &i->sample_spec, &i->channel_map);
+ }
+ 
+ static void pulse_phys_sources_cb(pa_context *c, const pa_source_info *i, int eol, void *userdata)
+@@ -1068,6 +1087,7 @@ static void pulse_phys_sources_cb(pa_context *c, const pa_source_info *i, int eo
+         return;
+     pulse_add_device(&g_phys_sources, i->proplist, i->index,
+         (i->monitor_of_sink == PA_INVALID_INDEX) ? Microphone : LineLevel, 0, i->name, i->description);
++    remember_spec(&g_phys_sources, i->name, &i->sample_spec, &i->channel_map);
+ }
+ 
+ /* For most hardware on Windows, users must choose a configuration with an even
+@@ -1249,11 +1269,27 @@ struct refresh_ctx
+     BOOL done;
+ };
+ 
++/* as the format probe finds it: the server mixes in 32-bit float at the device's rate,
++ * with its channels */
++static void device_format_from_spec(WAVEFORMATEXTENSIBLE *fmt, const pa_sample_spec *ss, const pa_channel_map *map)
++{
++    WAVEFORMATEX *wfx = &fmt->Format;
++
++    wfx->wFormatTag = WAVE_FORMAT_EXTENSIBLE;
++    wfx->cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
++    convert_channel_map(map, fmt);
++    wfx->wBitsPerSample = 32;
++    wfx->nSamplesPerSec = ss->rate;
++    wfx->nBlockAlign = wfx->nChannels * 4;
++    wfx->nAvgBytesPerSec = wfx->nSamplesPerSec * wfx->nBlockAlign;
++    fmt->Samples.wValidBitsPerSample = 32;
++    fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
++}
++
+ static void refresh_add(struct list *list, pa_proplist *proplist, int index, EndpointFormFactor form,
+                         const pa_sample_spec *ss, const pa_channel_map *map, const char *name, const char *desc)
+ {
+     PhysDevice *dev, *ref = NULL;
+-    WAVEFORMATEX *wfx;
+ 
+     LIST_FOR_EACH_ENTRY(dev, list, PhysDevice, entry) {
+         if (!ref && dev->def_period) ref = dev;
+@@ -1267,18 +1303,7 @@ static void refresh_add(struct list *list, pa_proplist *proplist, int index, End
+         return;
+     dev->def_period = ref ? ref->def_period : 100000;
+     dev->min_period = ref ? ref->min_period : 100000;
+-    /* as the format probe finds it: the server mixes in 32-bit float at the
+-     * device's rate, with its channels */
+-    wfx = &dev->fmt.Format;
+-    wfx->wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+-    wfx->cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+-    convert_channel_map(map, &dev->fmt);
+-    wfx->wBitsPerSample = 32;
+-    wfx->nSamplesPerSec = ss->rate;
+-    wfx->nBlockAlign = wfx->nChannels * 4;
+-    wfx->nAvgBytesPerSec = wfx->nSamplesPerSec * wfx->nBlockAlign;
+-    dev->fmt.Samples.wValidBitsPerSample = 32;
+-    dev->fmt.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
++    device_format_from_spec(&dev->fmt, ss, map);
+     TRACE("new device %s\n", debugstr_a(name));
+ }
+ 
+@@ -1416,12 +1441,33 @@ static NTSTATUS pulse_test_connect(void *args)
+         pa_operation_unref(o);
+     }
+ 
+-    LIST_FOR_EACH_ENTRY(dev, &g_phys_speakers, PhysDevice, entry) {
+-        pulse_probe_settings(1, dev->pulse_name, &dev->fmt, &dev->def_period, &dev->min_period);
+-    }
++    /* wine-teams: one probe stream, a corked playback stream on the default output, for the
++     * server's period, which is the same for all its devices; each device's format is the
++     * server's own for it. A record stream on every input (and an output stream on every
++     * output) in every process that loads the driver made the desktop show each input as
++     * in use, again and again, while a program started. */
++    {
++        WAVEFORMATEXTENSIBLE probed;
++        REFERENCE_TIME def_period = 0, min_period = 0;
++        const PhysDevice *def_dev[2] = { NULL, NULL };
++        struct list *lists[2] = { &g_phys_speakers, &g_phys_sources };
++        const char *def_name[2] = { probe_default_sink, probe_default_source };
++        int k;
+ 
+-    LIST_FOR_EACH_ENTRY(dev, &g_phys_sources, PhysDevice, entry) {
+-        pulse_probe_settings(0, dev->pulse_name, &dev->fmt, &dev->def_period, &dev->min_period);
++        pulse_probe_settings(1, NULL, &probed, &def_period, &min_period);
++        for (k = 0; k < 2; k++)
++        {
++            LIST_FOR_EACH_ENTRY(dev, lists[k], PhysDevice, entry)
++                if (dev->have_spec && (!def_dev[k] || (def_name[k] && !strcmp(dev->pulse_name, def_name[k]))))
++                    def_dev[k] = dev;
++            LIST_FOR_EACH_ENTRY(dev, lists[k], PhysDevice, entry)
++            {
++                const PhysDevice *src = dev->have_spec ? dev : def_dev[k];
++                if (src) device_format_from_spec(&dev->fmt, &src->spec, &src->map);
++                else dev->fmt = probed;
++                if (def_period) { dev->def_period = def_period; dev->min_period = min_period; }
++            }
++        }
+     }
+ 
+     pa_context_unref(pulse_ctx);
