@@ -1,0 +1,931 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mmdevapi, winepulse: Endpoint identity, topology filter and names as on Windows.
+
+Teams' calling engine (RtmPal.dll) identifies audio devices by the endpoint's
+container and jack and by the adapter's PnP identity, read from the KS
+topology filter its connector reports. On Wine that filter did not open, the
+container and jack properties were missing, and PulseAudio monitors were
+offered as microphones. Compared with Windows 11 (endpoints probe):
+
+- A PulseAudio monitor is a disabled capture endpoint, as Stereo Mix is on
+  Windows (a private driver property tells mmdevapi); loopback capture goes
+  through the render endpoint.
+- PKEY_AudioEndpoint_JackSubType is a VT_LPWSTR GUID string
+  (KSNODETYPE_MICROPHONE or KSNODETYPE_SPEAKER).
+- DEVPKEY_Device_ContainerId is a VT_CLSID: the computer's container for
+  built-in hardware, a stable name-based GUID per USB or Bluetooth device and
+  per network receiver. GUID properties are kept as REG_BINARY.
+- IMMDeviceEnumerator::GetDevice opens the topology filter
+  ("{2}.\\?\...\topology"): active, no IMMEndpoint or IAudioClient, opens
+  IDeviceTopology, and has the filter's properties (Device_InstanceId,
+  DeviceInterface_ClassGuid KSCATEGORY_AUDIO, the reference string, the
+  endpoint's container). Without Device_InstanceId Teams crashed.
+- A sound card's endpoint is named "<jack> (<adapter>)" as on Windows:
+  "Speakers (ADAM Audio D3V)" from the USB product string, "Microphone
+  (Ryzen HD Audio Controller)", the display's name for HDMI. Monitors,
+  network and virtual devices keep PipeWire's description.
+
+New tests in dlls/mmdevapi/tests/mmdevenum.c (container, jack subtype, the
+filter device) pass on Windows 11 and on Wine (128 tests, 0 failures). Teams
+then lists only the real microphones, shows the desktop's defaults as
+"Microphone (Sandberg 134-40)" and "Speakers (ADAM Audio D3V)", and its
+engine records the USB and HD Audio identities.
+---
+diff --git a/dlls/mmdevapi/devenum.c b/dlls/mmdevapi/devenum.c
+index 965c8e8..524903e 100644
+--- a/dlls/mmdevapi/devenum.c
++++ b/dlls/mmdevapi/devenum.c
+@@ -144,6 +144,12 @@ static HRESULT MMDevPropStore_OpenPropKey(const GUID *guid, DWORD flow, HKEY *pr
+     return S_OK;
+ }
+ 
++/* properties whose value is a GUID (VT_CLSID), kept as its bytes in the registry */
++static BOOL is_guid_key(const PROPERTYKEY *key)
++{
++    return IsEqualPropertyKey(*key, *(const PROPERTYKEY *)&DEVPKEY_Device_ContainerId);
++}
++
+ static HRESULT MMDevice_GetPropValue(const GUID *devguid, DWORD flow, REFPROPERTYKEY key, PROPVARIANT *pv)
+ {
+     WCHAR buffer[80];
+@@ -188,6 +194,15 @@ static HRESULT MMDevice_GetPropValue(const GUID *devguid, DWORD flow, REFPROPERT
+         }
+         case REG_BINARY:
+         {
++            if (size == sizeof(GUID) && is_guid_key(key))
++            {
++                pv->vt = VT_CLSID;
++                if (!(pv->puuid = CoTaskMemAlloc(sizeof(GUID))))
++                    hr = E_OUTOFMEMORY;
++                else
++                    RegGetValueW(regkey, NULL, buffer, RRF_RT_REG_BINARY, NULL, (BYTE*)pv->puuid, &size);
++                break;
++            }
+             pv->vt = VT_BLOB;
+             pv->blob.cbSize = size;
+             pv->blob.pBlobData = CoTaskMemAlloc(size);
+@@ -239,6 +254,12 @@ static HRESULT MMDevice_SetPropValue(const GUID *devguid, DWORD flow, REFPROPERT
+             ret = RegSetValueExW(regkey, buffer, 0, REG_SZ, (const BYTE*)pv->pwszVal, sizeof(WCHAR)*(1+lstrlenW(pv->pwszVal)));
+             break;
+         }
++        case VT_CLSID:
++        {
++            /* the GUID's bytes; MMDevice_GetPropValue reads them back as VT_CLSID for GUID keys */
++            ret = RegSetValueExW(regkey, buffer, 0, REG_BINARY, (const BYTE*)pv->puuid, sizeof(GUID));
++            break;
++        }
+         default:
+             ret = 0;
+             FIXME("Unhandled type %u\n", pv->vt);
+@@ -250,7 +271,8 @@ static HRESULT MMDevice_SetPropValue(const GUID *devguid, DWORD flow, REFPROPERT
+     return hr;
+ }
+ 
+-static HRESULT set_driver_prop_value(GUID *id, const EDataFlow flow, const PROPERTYKEY *prop)
++/* a property of the endpoint as the driver gives it */
++static HRESULT get_driver_prop_value(GUID *id, const EDataFlow flow, const PROPERTYKEY *prop, PROPVARIANT *out)
+ {
+     struct get_prop_value_params params;
+     PROPVARIANT pv;
+@@ -288,12 +310,41 @@ static HRESULT set_driver_prop_value(GUID *id, const EDataFlow flow, const PROPE
+ 
+     free(dev_name);
+ 
+-    if (SUCCEEDED(params.result)) {
++    if (SUCCEEDED(params.result))
++        *out = pv;
++
++    return params.result;
++}
++
++static HRESULT set_driver_prop_value(GUID *id, const EDataFlow flow, const PROPERTYKEY *prop)
++{
++    PROPVARIANT pv;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = get_driver_prop_value(id, flow, prop, &pv))) {
+         MMDevice_SetPropValue(id, flow, prop, &pv);
+         PropVariantClear(&pv);
+     }
++    return hr;
++}
+ 
+-    return params.result;
++/* Wine's private property: the driver's endpoint captures what an output plays (a PulseAudio
++ * monitor). Windows lists such an input (Stereo Mix) disabled until the user enables it; loopback
++ * capture goes through the render endpoint (AUDCLNT_STREAMFLAGS_LOOPBACK). */
++static const PROPERTYKEY wine_loopback_source_key =
++    {{0x8ad8f3b1, 0x3d5e, 0x4c7a, {0x9a, 0x51, 0x6e, 0x1c, 0x0b, 0x2f, 0x4d, 0x77}}, 0};
++
++static DWORD driver_device_state(GUID *id, EDataFlow flow)
++{
++    PROPVARIANT pv;
++    DWORD state = DEVICE_STATE_ACTIVE;
++
++    if (flow == eCapture && SUCCEEDED(get_driver_prop_value(id, flow, &wine_loopback_source_key, &pv)))
++    {
++        if (pv.vt == VT_UI4 && pv.ulVal) state = DEVICE_STATE_DISABLED;
++        PropVariantClear(&pv);
++    }
++    return state;
+ }
+ 
+ struct product_name_overrides
+@@ -331,7 +382,11 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
+     MMDevice *device, *cur = NULL;
+     WCHAR guidstr[39];
+ 
+-    static const PROPERTYKEY deviceinterface_key = {
++    /* PKEY_AudioEndpoint_JackSubType */
++static const PROPERTYKEY PKEY_AudioEndpoint_JackSubType_key =
++    {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 8};
++
++static const PROPERTYKEY deviceinterface_key = {
+         {0x233164c8, 0x1b2c, 0x4c7d, {0xbc, 0x68, 0xb6, 0x71, 0x68, 0x7a, 0x25, 0x67}}, 1
+     };
+ 
+@@ -406,6 +461,10 @@ static MMDevice *MMDevice_Create(const WCHAR *name, GUID *id, EDataFlow flow, DW
+             pv.pwszVal = guidstr;
+             MMDevice_SetPropValue(id, flow, &deviceinterface_key, &pv);
+ 
++            /* the hardware the endpoint belongs to, and its jack's type, as Windows reports them */
++            set_driver_prop_value(id, flow, (const PROPERTYKEY *)&DEVPKEY_Device_ContainerId);
++            set_driver_prop_value(id, flow, &PKEY_AudioEndpoint_JackSubType_key);
++
+             if (FAILED(set_driver_prop_value(id, flow, &PKEY_AudioEndpoint_FormFactor)))
+             {
+                 pv.vt = VT_UI4;
+@@ -566,7 +625,7 @@ HRESULT load_driver_devices(EDataFlow flow)
+ 
+         drvs.pget_device_guid(flow, dev_name, &guid);
+ 
+-        dev = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE, params.default_idx == i);
++        dev = MMDevice_Create(name, &guid, flow, driver_device_state(&guid, flow), params.default_idx == i);
+         set_format(dev);
+     }
+ 
+@@ -1200,6 +1259,27 @@ static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHA
+         }
+         CoTaskMemFree(str);
+     }
++    /* the topology filter an endpoint's connector is connected to ("{2}.\\?\...\topology") */
++    if (!wcsncmp(name, L"{2}.", 4))
++    {
++        LIST_FOR_EACH_ENTRY(impl, &device_list, MMDevice, entry)
++        {
++            WCHAR *str;
++            const WCHAR *guid;
++            BOOL match;
++
++            if (FAILED(IMMDevice_GetId(&impl->IMMDevice_iface, &str)) || !str) continue;
++            guid = wcsrchr(str, '{');
++            match = guid && wcsstr(name, guid);
++            if (match && SUCCEEDED(TopologyFilter_Create(&impl->IMMDevice_iface, name, device)))
++            {
++                CoTaskMemFree(str);
++                LeaveCriticalSection(&devices_cs);
++                return S_OK;
++            }
++            CoTaskMemFree(str);
++        }
++    }
+     LeaveCriticalSection(&devices_cs);
+     TRACE("Could not find device %s\n", debugstr_w(name));
+     return E_INVALIDARG;
+@@ -1317,22 +1397,24 @@ static void refresh_driver_devices(EDataFlow flow)
+         const WCHAR *name = (WCHAR *)((char *)params.endpoints + params.endpoints[i].name);
+         const char *dev_name = (char *)params.endpoints + params.endpoints[i].device;
+         MMDevice *found = NULL;
++        DWORD state;
+         GUID guid;
+ 
+         drvs.pget_device_guid(flow, dev_name, &guid);
+         LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry)
+             if (dev->flow == flow && IsEqualGUID(&dev->devguid, &guid)) { found = dev; break; }
++        state = driver_device_state(&guid, flow);
+         if (!found)
+         {
+-            if ((found = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE, FALSE)) && changes)
++            if ((found = MMDevice_Create(name, &guid, flow, state, FALSE)) && changes)
+             {
+                 changes[nchanges].dev = found;
+                 changes[nchanges++].added = TRUE;
+             }
+         }
+-        else if (found->state != DEVICE_STATE_ACTIVE)
++        else if (found->state != state)
+         {
+-            set_device_state(found, DEVICE_STATE_ACTIVE);
++            set_device_state(found, state);
+             if (changes) changes[nchanges++].dev = found;
+         }
+         if (!found) continue;
+@@ -1341,7 +1423,7 @@ static void refresh_driver_devices(EDataFlow flow)
+     }
+     LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry)
+     {
+-        if (dev->flow != flow || dev->seen || dev->state != DEVICE_STATE_ACTIVE)
++        if (dev->flow != flow || dev->seen || !(dev->state & (DEVICE_STATE_ACTIVE | DEVICE_STATE_DISABLED)))
+             continue;
+         set_device_state(dev, DEVICE_STATE_NOTPRESENT);
+         if (changes) changes[nchanges++].dev = dev;
+diff --git a/dlls/mmdevapi/mmdevapi_private.h b/dlls/mmdevapi/mmdevapi_private.h
+index 6d18b63..c83be2f 100644
+--- a/dlls/mmdevapi/mmdevapi_private.h
++++ b/dlls/mmdevapi/mmdevapi_private.h
+@@ -92,3 +92,4 @@ extern HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count)
+ 
+ /* topology.c (Stained Glass OS 1666) */
+ extern HRESULT DeviceTopology_Create(IMMDevice *device, IDeviceTopology **ppv);
++extern HRESULT TopologyFilter_Create(IMMDevice *endpoint, const WCHAR *id, IMMDevice **out);
+diff --git a/dlls/mmdevapi/tests/mmdevenum.c b/dlls/mmdevapi/tests/mmdevenum.c
+index 3bceefb..72d53af 100644
+--- a/dlls/mmdevapi/tests/mmdevenum.c
++++ b/dlls/mmdevapi/tests/mmdevenum.c
+@@ -447,6 +447,143 @@ cleanup:
+         IMMDevice_Release(dev);
+ }
+ 
++static const PROPERTYKEY jack_subtype_key = /* PKEY_AudioEndpoint_JackSubType */
++    {{0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 8};
++static const GUID ks_category_audio = /* KSCATEGORY_AUDIO */
++    {0x6994ad04, 0x93ef, 0x11d0, {0xa3, 0xcc, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96}};
++
++/* An endpoint's container and jack, and the KS topology filter its connector reports, which
++ * GetDevice opens as a device of its own (applications read the adapter's PnP identity there). */
++static void test_topology_filter(IMMDeviceEnumerator *mme, EDataFlow flow)
++{
++    IMMDevice *dev, *filter;
++    IMMEndpoint *endpoint;
++    IAudioClient *client;
++    IPropertyStore *store;
++    IDeviceTopology *dt;
++    IConnector *connector;
++    PROPVARIANT pv;
++    GUID container = GUID_NULL, guid;
++    WCHAR *id, *filter_id;
++    const WCHAR *ref;
++    DWORD state;
++    UINT count;
++    HRESULT hr;
++
++    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(mme, flow, eConsole, &dev);
++    if (hr != S_OK)
++    {
++        skip("no default %s endpoint: %#lx\n", flow == eRender ? "render" : "capture", hr);
++        return;
++    }
++
++    hr = IMMDevice_OpenPropertyStore(dev, STGM_READ, &store);
++    ok(hr == S_OK, "OpenPropertyStore returned %#lx\n", hr);
++    PropVariantInit(&pv);
++    hr = IPropertyStore_GetValue(store, (const PROPERTYKEY *)&DEVPKEY_Device_ContainerId, &pv);
++    ok(hr == S_OK, "GetValue(ContainerId) returned %#lx\n", hr);
++    ok(pv.vt == VT_CLSID, "ContainerId has type %u\n", pv.vt);
++    if (pv.vt == VT_CLSID) container = *pv.puuid;
++    PropVariantClear(&pv);
++    hr = IPropertyStore_GetValue(store, &jack_subtype_key, &pv);
++    ok(hr == S_OK, "GetValue(JackSubType) returned %#lx\n", hr);
++    ok(pv.vt == VT_EMPTY || pv.vt == VT_LPWSTR, "JackSubType has type %u\n", pv.vt);
++    if (pv.vt == VT_LPWSTR)
++        ok(CLSIDFromString(pv.pwszVal, &guid) == S_OK, "JackSubType %s is not a GUID\n", wine_dbgstr_w(pv.pwszVal));
++    PropVariantClear(&pv);
++    IPropertyStore_Release(store);
++
++    hr = IMMDevice_Activate(dev, &IID_IDeviceTopology, CLSCTX_INPROC_SERVER, NULL, (void **)&dt);
++    ok(hr == S_OK, "Activate(IDeviceTopology) returned %#lx\n", hr);
++    IMMDevice_Release(dev);
++    if (hr != S_OK) return;
++    hr = IDeviceTopology_GetConnector(dt, 0, &connector);
++    ok(hr == S_OK, "GetConnector returned %#lx\n", hr);
++    IDeviceTopology_Release(dt);
++    if (hr != S_OK) return;
++    hr = IConnector_GetDeviceIdConnectedTo(connector, &id);
++    IConnector_Release(connector);
++    if (hr != S_OK)
++    {
++        skip("endpoint connector not connected: %#lx\n", hr);
++        return;
++    }
++    ok(!wcsncmp(id, L"{2}.", 4), "connected to %s\n", wine_dbgstr_w(id));
++
++    hr = IMMDeviceEnumerator_GetDevice(mme, id, &filter);
++    ok(hr == S_OK, "GetDevice(%s) returned %#lx\n", wine_dbgstr_w(id), hr);
++    if (hr != S_OK)
++    {
++        CoTaskMemFree(id);
++        return;
++    }
++
++    hr = IMMDevice_GetId(filter, &filter_id);
++    ok(hr == S_OK, "GetId returned %#lx\n", hr);
++    if (hr == S_OK)
++    {
++        ok(!wcsicmp(filter_id, id), "filter id %s, expected %s\n", wine_dbgstr_w(filter_id), wine_dbgstr_w(id));
++        CoTaskMemFree(filter_id);
++    }
++    state = 0;
++    hr = IMMDevice_GetState(filter, &state);
++    ok(hr == S_OK && state == DEVICE_STATE_ACTIVE, "GetState returned %#lx, state %#lx\n", hr, state);
++    endpoint = (void *)0xdeadbeef;
++    hr = IMMDevice_QueryInterface(filter, &IID_IMMEndpoint, (void **)&endpoint);
++    ok(hr == E_NOINTERFACE, "QueryInterface(IMMEndpoint) returned %#lx\n", hr);
++    ok(!endpoint, "got %p\n", endpoint);
++    hr = IMMDevice_Activate(filter, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&client);
++    ok(hr == E_NOINTERFACE, "Activate(IAudioClient) returned %#lx\n", hr);
++    if (hr == S_OK) IAudioClient_Release(client);
++
++    hr = IMMDevice_OpenPropertyStore(filter, STGM_READ, &store);
++    ok(hr == S_OK, "filter OpenPropertyStore returned %#lx\n", hr);
++    if (hr == S_OK)
++    {
++        hr = IPropertyStore_GetValue(store, (const PROPERTYKEY *)&DEVPKEY_Device_InstanceId, &pv);
++        ok(hr == S_OK && pv.vt == VT_LPWSTR && pv.pwszVal[0], "InstanceId: %#lx, type %u\n", hr, pv.vt);
++        PropVariantClear(&pv);
++        hr = IPropertyStore_GetValue(store, (const PROPERTYKEY *)&DEVPKEY_DeviceInterface_ClassGuid, &pv);
++        ok(hr == S_OK && pv.vt == VT_CLSID, "ClassGuid: %#lx, type %u\n", hr, pv.vt);
++        if (pv.vt == VT_CLSID)
++            ok(IsEqualGUID(pv.puuid, &ks_category_audio), "ClassGuid %s\n", wine_dbgstr_guid(pv.puuid));
++        PropVariantClear(&pv);
++        hr = IPropertyStore_GetValue(store, (const PROPERTYKEY *)&DEVPKEY_DeviceInterface_ReferenceString, &pv);
++        ok(hr == S_OK && pv.vt == VT_LPWSTR, "ReferenceString: %#lx, type %u\n", hr, pv.vt);
++        ref = wcsrchr(id, '\\');
++        if (pv.vt == VT_LPWSTR && ref)
++            ok(!wcsicmp(pv.pwszVal, ref + 1), "ReferenceString %s, id %s\n", wine_dbgstr_w(pv.pwszVal), wine_dbgstr_w(id));
++        PropVariantClear(&pv);
++        hr = IPropertyStore_GetValue(store, (const PROPERTYKEY *)&DEVPKEY_Device_ContainerId, &pv);
++        ok(hr == S_OK && pv.vt == VT_CLSID, "filter ContainerId: %#lx, type %u\n", hr, pv.vt);
++        if (pv.vt == VT_CLSID)
++            ok(IsEqualGUID(pv.puuid, &container), "filter container %s, endpoint %s\n",
++               wine_dbgstr_guid(pv.puuid), wine_dbgstr_guid(&container));
++        PropVariantClear(&pv);
++        IPropertyStore_Release(store);
++    }
++
++    hr = IMMDevice_Activate(filter, &IID_IDeviceTopology, CLSCTX_INPROC_SERVER, NULL, (void **)&dt);
++    ok(hr == S_OK, "filter Activate(IDeviceTopology) returned %#lx\n", hr);
++    if (hr == S_OK)
++    {
++        hr = IDeviceTopology_GetDeviceId(dt, &filter_id);
++        ok(hr == S_OK, "GetDeviceId returned %#lx\n", hr);
++        if (hr == S_OK)
++        {
++            ok(!wcsicmp(filter_id, id), "topology id %s, expected %s\n", wine_dbgstr_w(filter_id), wine_dbgstr_w(id));
++            CoTaskMemFree(filter_id);
++        }
++        count = 0;
++        hr = IDeviceTopology_GetConnectorCount(dt, &count);
++        ok(hr == S_OK && count >= 1, "GetConnectorCount returned %#lx, %u\n", hr, count);
++        IDeviceTopology_Release(dt);
++    }
++
++    IMMDevice_Release(filter);
++    CoTaskMemFree(id);
++}
++
+ /* Only do parameter tests here, the actual MMDevice testing should be a separate test */
+ START_TEST(mmdevenum)
+ {
+@@ -544,6 +681,8 @@ START_TEST(mmdevenum)
+     ok(hr == E_NOTFOUND, "UnregisterEndpointNotificationCallback failed: %08lx\n", hr);
+ 
+     test_DeviceTopology(mme);
++    test_topology_filter(mme, eRender);
++    test_topology_filter(mme, eCapture);
+ 
+     IMMDeviceEnumerator_Release(mme);
+ 
+diff --git a/dlls/mmdevapi/topology.c b/dlls/mmdevapi/topology.c
+index 8f04a66..2a68eaa 100644
+--- a/dlls/mmdevapi/topology.c
++++ b/dlls/mmdevapi/topology.c
+@@ -1520,14 +1520,14 @@ static HRESULT create_topology( struct model *model, BOOL adapter, IDeviceTopolo
+     return S_OK;
+ }
+ 
+-HRESULT DeviceTopology_Create( IMMDevice *device, IDeviceTopology **out )
++/* both topologies of an endpoint */
++static HRESULT create_model( IMMDevice *device, struct model **out )
+ {
+     IMMEndpoint *endpoint;
+     IPropertyStore *store;
+     struct model *model;
+     PROPVARIANT pv;
+     WCHAR *id = NULL;
+-    HRESULT hr;
+ 
+     if (!(model = calloc( 1, sizeof(*model) ))) return E_OUTOFMEMORY;
+     model->ref = 1;
+@@ -1572,7 +1572,316 @@ HRESULT DeviceTopology_Create( IMMDevice *device, IDeviceTopology **out )
+         IPropertyStore_Release( store );
+     }
+     if (model->flow == eCapture && model->form_factor == Speakers) model->form_factor = Microphone;
++    *out = model;
++    return S_OK;
++}
++
++HRESULT DeviceTopology_Create( IMMDevice *device, IDeviceTopology **out )
++{
++    struct model *model;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = create_model( device, &model ))) return hr;
+     hr = create_topology( model, FALSE, out );
+     model_release( model );
+     return hr;
+ }
++
++/* The adapter's topology filter as a device, as IMMDeviceEnumerator::GetDevice returns it for the
++ * id IConnector::GetDeviceIdConnectedTo gives ("{2}.\\?\...\topology"). On Windows it is active,
++ * is no endpoint, activates only IDeviceTopology (the adapter's), and has properties without a
++ * name but with the hardware's container id. */
++struct filter_device
++{
++    IMMDevice IMMDevice_iface;
++    IPropertyStore IPropertyStore_iface;
++    LONG ref;
++    IMMDevice *endpoint;
++    WCHAR id[300];
++};
++
++static inline struct filter_device *impl_from_filter_IMMDevice( IMMDevice *iface )
++{
++    return CONTAINING_RECORD( iface, struct filter_device, IMMDevice_iface );
++}
++
++static inline struct filter_device *impl_from_filter_IPropertyStore( IPropertyStore *iface )
++{
++    return CONTAINING_RECORD( iface, struct filter_device, IPropertyStore_iface );
++}
++
++static HRESULT WINAPI filter_QueryInterface( IMMDevice *iface, REFIID riid, void **out )
++{
++    struct filter_device *This = impl_from_filter_IMMDevice( iface );
++
++    TRACE( "(%p)->(%s, %p)\n", This, debugstr_guid( riid ), out );
++
++    if (!out) return E_POINTER;
++    if (IsEqualIID( riid, &IID_IUnknown ) || IsEqualIID( riid, &IID_IMMDevice ))
++    {
++        *out = iface;
++        IMMDevice_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI filter_AddRef( IMMDevice *iface )
++{
++    struct filter_device *This = impl_from_filter_IMMDevice( iface );
++    ULONG ref = InterlockedIncrement( &This->ref );
++    TRACE( "(%p) ref %lu\n", This, ref );
++    return ref;
++}
++
++static ULONG WINAPI filter_Release( IMMDevice *iface )
++{
++    struct filter_device *This = impl_from_filter_IMMDevice( iface );
++    ULONG ref = InterlockedDecrement( &This->ref );
++
++    TRACE( "(%p) ref %lu\n", This, ref );
++    if (!ref)
++    {
++        IMMDevice_Release( This->endpoint );
++        free( This );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI filter_Activate( IMMDevice *iface, REFIID riid, DWORD clsctx, PROPVARIANT *params, void **out )
++{
++    struct filter_device *This = impl_from_filter_IMMDevice( iface );
++    struct model *model;
++    HRESULT hr;
++
++    TRACE( "(%p)->(%s, %#lx, %p, %p)\n", This, debugstr_guid( riid ), clsctx, params, out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!IsEqualIID( riid, &IID_IDeviceTopology )) return E_NOINTERFACE;
++    if (FAILED(hr = create_model( This->endpoint, &model ))) return hr;
++    hr = create_topology( model, TRUE, (IDeviceTopology **)out );
++    model_release( model );
++    return hr;
++}
++
++static HRESULT WINAPI filter_OpenPropertyStore( IMMDevice *iface, DWORD access, IPropertyStore **store )
++{
++    struct filter_device *This = impl_from_filter_IMMDevice( iface );
++
++    TRACE( "(%p)->(%#lx, %p)\n", This, access, store );
++
++    if (!store) return E_POINTER;
++    *store = &This->IPropertyStore_iface;
++    IMMDevice_AddRef( iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_GetId( IMMDevice *iface, WCHAR **id )
++{
++    struct filter_device *This = impl_from_filter_IMMDevice( iface );
++
++    TRACE( "(%p)->(%p)\n", This, id );
++
++    if (!id) return E_POINTER;
++    return (*id = co_strdup( This->id )) ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI filter_GetState( IMMDevice *iface, DWORD *state )
++{
++    TRACE( "(%p)->(%p)\n", iface, state );
++
++    if (!state) return E_POINTER;
++    *state = DEVICE_STATE_ACTIVE;
++    return S_OK;
++}
++
++static const IMMDeviceVtbl filter_device_vtbl =
++{
++    filter_QueryInterface,
++    filter_AddRef,
++    filter_Release,
++    filter_Activate,
++    filter_OpenPropertyStore,
++    filter_GetId,
++    filter_GetState,
++};
++
++static HRESULT WINAPI filter_props_QueryInterface( IPropertyStore *iface, REFIID riid, void **out )
++{
++    struct filter_device *This = impl_from_filter_IPropertyStore( iface );
++
++    if (!out) return E_POINTER;
++    if (IsEqualIID( riid, &IID_IUnknown ) || IsEqualIID( riid, &IID_IPropertyStore ))
++    {
++        *out = iface;
++        IPropertyStore_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    TRACE( "(%p) no interface %s\n", This, debugstr_guid( riid ) );
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI filter_props_AddRef( IPropertyStore *iface )
++{
++    return filter_AddRef( &impl_from_filter_IPropertyStore( iface )->IMMDevice_iface );
++}
++
++static ULONG WINAPI filter_props_Release( IPropertyStore *iface )
++{
++    return filter_Release( &impl_from_filter_IPropertyStore( iface )->IMMDevice_iface );
++}
++
++/* The filter's properties, as Windows lists them (and in its order): the interface's name, that it
++ * is enabled, the hardware's instance id (the endpoint's device path without "{1}."), the name for
++ * display, the interface class (KSCATEGORY_AUDIO), the reference string, and the container id. */
++static const PROPERTYKEY filter_keys[] =
++{
++    {{0x026e516e,0xb814,0x414b,{0x83,0xcd,0x85,0x6d,0x6f,0xef,0x48,0x22}}, 2},   /* DeviceInterface_FriendlyName */
++    {{0x026e516e,0xb814,0x414b,{0x83,0xcd,0x85,0x6d,0x6f,0xef,0x48,0x22}}, 3},   /* DeviceInterface_Enabled */
++    {{0x78c34fc8,0x104a,0x4aca,{0x9e,0xa4,0x52,0x4d,0x52,0x99,0x6e,0x57}}, 256}, /* Device_InstanceId */
++    {{0xb725f130,0x47ef,0x101a,{0xa5,0xf1,0x02,0x60,0x8c,0x9e,0xeb,0xac}}, 10},  /* ItemNameDisplay */
++    {{0x026e516e,0xb814,0x414b,{0x83,0xcd,0x85,0x6d,0x6f,0xef,0x48,0x22}}, 4},   /* DeviceInterface_ClassGuid */
++    {{0x026e516e,0xb814,0x414b,{0x83,0xcd,0x85,0x6d,0x6f,0xef,0x48,0x22}}, 5},   /* DeviceInterface_ReferenceString */
++    {{0x8c7ed206,0x3f8a,0x4827,{0xb3,0xab,0xae,0x9e,0x1f,0xae,0xfc,0x6c}}, 2},   /* Device_ContainerId */
++};
++enum { FILTER_NAME, FILTER_ENABLED, FILTER_INSTANCE, FILTER_DISPLAY_NAME, FILTER_CLASS, FILTER_REFERENCE, FILTER_CONTAINER };
++
++static const GUID ks_category_audio = {0x6994ad04,0x93ef,0x11d0,{0xa3,0xcc,0x00,0xa0,0xc9,0x22,0x31,0x96}};
++
++static HRESULT WINAPI filter_props_GetCount( IPropertyStore *iface, DWORD *count )
++{
++    if (!count) return E_POINTER;
++    *count = ARRAY_SIZE(filter_keys);
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_props_GetAt( IPropertyStore *iface, DWORD index, PROPERTYKEY *key )
++{
++    if (!key) return E_POINTER;
++    if (index >= ARRAY_SIZE(filter_keys)) return E_INVALIDARG;
++    *key = filter_keys[index];
++    return S_OK;
++}
++
++/* a property of the endpoint the filter belongs to */
++static HRESULT endpoint_value( struct filter_device *filter, const PROPERTYKEY *key, PROPVARIANT *pv )
++{
++    IPropertyStore *store;
++    HRESULT hr;
++
++    PropVariantInit( pv );
++    if (FAILED(hr = IMMDevice_OpenPropertyStore( filter->endpoint, STGM_READ, &store ))) return hr;
++    hr = IPropertyStore_GetValue( store, key, pv );
++    IPropertyStore_Release( store );
++    return hr;
++}
++
++static HRESULT set_string( PROPVARIANT *pv, const WCHAR *str )
++{
++    pv->vt = VT_LPWSTR;
++    return (pv->pwszVal = co_strdup( str )) ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI filter_props_GetValue( IPropertyStore *iface, REFPROPERTYKEY key, PROPVARIANT *pv )
++{
++    static const PROPERTYKEY devicepath_key =   /* the endpoint's "{1}.<instance id>" */
++        {{0xb3f8fa53,0x0004,0x438e,{0x90,0x03,0x51,0xa4,0x6e,0x13,0x9b,0xfc}}, 2};
++    static const PROPERTYKEY interface_name_key =
++        {{0x026e516e,0xb814,0x414b,{0x83,0xcd,0x85,0x6d,0x6f,0xef,0x48,0x22}}, 2};
++    struct filter_device *This = impl_from_filter_IPropertyStore( iface );
++    PROPVARIANT value;
++    const WCHAR *str;
++    HRESULT hr;
++    UINT i;
++
++    TRACE( "(%p)->(%s,%lu, %p)\n", This, key ? debugstr_guid( &key->fmtid ) : "", key ? key->pid : 0, pv );
++
++    if (!key || !pv) return E_POINTER;
++    PropVariantInit( pv );
++    for (i = 0; i < ARRAY_SIZE(filter_keys); i++)
++        if (IsEqualPropertyKey( *key, filter_keys[i] )) break;
++    switch (i)
++    {
++    case FILTER_NAME:
++    case FILTER_DISPLAY_NAME:
++        if (FAILED(hr = endpoint_value( This, &interface_name_key, &value ))) return hr;
++        hr = value.vt == VT_LPWSTR ? set_string( pv, value.pwszVal ) : S_OK;
++        PropVariantClear( &value );
++        return hr;
++    case FILTER_ENABLED:
++        /* DEVPROP_TRUE as a byte, as Windows passes it on: 0xff, not VARIANT_TRUE */
++        pv->vt = VT_BOOL;
++        pv->boolVal = 0xff;
++        return S_OK;
++    case FILTER_INSTANCE:
++        if (FAILED(hr = endpoint_value( This, &devicepath_key, &value ))) return hr;
++        if (value.vt == VT_LPWSTR)
++        {
++            str = value.pwszVal;
++            if (!wcsncmp( str, L"{1}.", 4 )) str += 4;
++            hr = set_string( pv, str );
++        }
++        PropVariantClear( &value );
++        return hr;
++    case FILTER_CLASS:
++        pv->vt = VT_CLSID;
++        if (!(pv->puuid = CoTaskMemAlloc( sizeof(GUID) ))) return E_OUTOFMEMORY;
++        *pv->puuid = ks_category_audio;
++        return S_OK;
++    case FILTER_REFERENCE:
++        str = wcsrchr( This->id, '\\' );
++        return set_string( pv, str ? str + 1 : This->id );
++    case FILTER_CONTAINER:
++        return endpoint_value( This, key, pv );
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_props_SetValue( IPropertyStore *iface, REFPROPERTYKEY key, REFPROPVARIANT pv )
++{
++    return STG_E_ACCESSDENIED;
++}
++
++static HRESULT WINAPI filter_props_Commit( IPropertyStore *iface )
++{
++    return STG_E_ACCESSDENIED;
++}
++
++static const IPropertyStoreVtbl filter_props_vtbl =
++{
++    filter_props_QueryInterface,
++    filter_props_AddRef,
++    filter_props_Release,
++    filter_props_GetCount,
++    filter_props_GetAt,
++    filter_props_GetValue,
++    filter_props_SetValue,
++    filter_props_Commit,
++};
++
++/* the topology filter ENDPOINT's connector is connected to, if ID names it */
++HRESULT TopologyFilter_Create( IMMDevice *endpoint, const WCHAR *id, IMMDevice **out )
++{
++    struct filter_device *filter;
++    struct model *model;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = create_model( endpoint, &model ))) return hr;
++    hr = wcsicmp( model->adapter_id, id ) ? E_INVALIDARG : S_OK;
++    model_release( model );
++    if (FAILED(hr)) return hr;
++    if (!(filter = calloc( 1, sizeof(*filter) ))) return E_OUTOFMEMORY;
++    filter->IMMDevice_iface.lpVtbl = &filter_device_vtbl;
++    filter->IPropertyStore_iface.lpVtbl = &filter_props_vtbl;
++    filter->ref = 1;
++    filter->endpoint = endpoint;
++    IMMDevice_AddRef( endpoint );
++    lstrcpynW( filter->id, id, ARRAY_SIZE(filter->id) );
++    *out = &filter->IMMDevice_iface;
++    return S_OK;
++}
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+index f889bc1..c68669a 100644
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -126,6 +126,8 @@ typedef struct _PhysDevice {
+     REFERENCE_TIME min_period, def_period;
+     WAVEFORMATEXTENSIBLE fmt;
+     BOOL present;   /* wine-sg 9714: the sound server has it now */
++    GUID container; /* DEVPKEY_Device_ContainerId: the hardware the endpoint belongs to */
++    BOOL loopback;  /* a monitor: captures what a sink plays */
+     char pulse_name[0];
+ } PhysDevice;
+ 
+@@ -894,6 +896,58 @@ static WCHAR *get_device_name(const char *desc, pa_proplist *proplist)
+     return name;
+ }
+ 
++/* Windows puts built-in and software devices in the computer's container */
++static const GUID local_container = {0x00000000,0x0000,0x0000,{0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff}};
++
++/* a container for external hardware, the same for all its endpoints (and its other functions,
++ * such as a webcam's camera), and stable across sessions: a name-based GUID from its identity */
++static void container_from_identity(GUID *guid, const char *kind, const char *identity)
++{
++    UINT64 h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
++    const char *parts[] = { "wine-container:", kind, ":", identity }, *c;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(parts); i++)
++        for (c = parts[i]; *c; c++)
++        {
++            h1 = (h1 ^ (unsigned char)*c) * 0x100000001b3ull;
++            h2 = (h2 ^ (unsigned char)*c) * 0x100000001b3ull + (h1 >> 29);
++        }
++    guid->Data1 = h1 >> 32;
++    guid->Data2 = h1 >> 16;
++    guid->Data3 = (h1 & 0x0fff) | 0x5000;   /* version 5: name based */
++    for (i = 0; i < 8; i++) guid->Data4[i] = h2 >> (56 - 8 * i);
++    guid->Data4[0] = (guid->Data4[0] & 0x3f) | 0x80;
++}
++
++static void fill_container(PhysDevice *dev, pa_proplist *p, const char *pulse_name)
++{
++    const char *bus = p ? pa_proplist_gets(p, PA_PROP_DEVICE_BUS) : NULL, *id;
++    char name[256];
++    size_t len;
++
++    dev->container = local_container;
++    if (!p) return;
++    if (bus && (!strcmp(bus, "usb") || !strcmp(bus, "bluetooth")))
++    {
++        if ((id = pa_proplist_gets(p, PA_PROP_DEVICE_SERIAL)) && id[0]) ;
++        else if ((id = pa_proplist_gets(p, "api.bluez5.address")) && id[0]) ;
++        else if ((id = pa_proplist_gets(p, PA_PROP_DEVICE_BUS_PATH)) && id[0]) ;
++        else return;
++        container_from_identity(&dev->container, bus, id);
++        return;
++    }
++    /* network receivers (AirPlay and the like): one container per receiver */
++    if (!strncmp(pulse_name, "raop_", 5) || ((id = pa_proplist_gets(p, "device.api")) && !strcmp(id, "raop")))
++    {
++        snprintf(name, sizeof(name), "%s", pulse_name);
++        if ((len = strlen(name)) > 8 && !strcmp(name + len - 8, ".monitor")) name[len - 8] = 0;
++        if (!strncmp(name, "raop_source.", 12)) memmove(name + 5, name + 12, strlen(name + 12) + 1);
++        else if (!strncmp(name, "raop_sink.", 10)) memmove(name + 5, name + 10, strlen(name + 10) + 1);
++        container_from_identity(&dev->container, "network", name);
++    }
++}
++
+ static void fill_device_info(PhysDevice *dev, pa_proplist *p)
+ {
+     const char *buffer;
+@@ -919,15 +973,52 @@ static void fill_device_info(PhysDevice *dev, pa_proplist *p)
+         dev->product_id = strtol(buffer, NULL, 16);
+ }
+ 
++/* Windows names a sound card's endpoint "<jack> (<adapter>)": "Speakers (ADAM Audio D3V)" (a USB
++ * device's product string), "Microphone (High Definition Audio Device)", and for HDMI or DisplayPort
++ * the display's name, "LG HDR 4K (...)". PipeWire's description names the chip and the profile
++ * ("PCM2704 16-bit stereo audio DAC Analog Stereo"); monitors, network and virtual devices keep it. */
++static const char *windows_device_name(char *buf, size_t size, BOOL capture, pa_proplist *p, const char *desc)
++{
++    const char *class, *bus, *adapter, *profile, *nick, *jack;
++
++    if (!p || !pa_proplist_gets(p, "alsa.card")) return desc;
++    if ((class = pa_proplist_gets(p, PA_PROP_DEVICE_CLASS)) && strcmp(class, "sound")) return desc;
++
++    bus = pa_proplist_gets(p, PA_PROP_DEVICE_BUS);
++    if (bus && !strcmp(bus, "usb"))
++    {
++        if (!(adapter = pa_proplist_gets(p, "alsa.card_name")) || !adapter[0])
++            adapter = pa_proplist_gets(p, PA_PROP_DEVICE_PRODUCT_NAME);
++    }
++    else if (!(adapter = pa_proplist_gets(p, PA_PROP_DEVICE_PRODUCT_NAME)) || !adapter[0])
++        adapter = pa_proplist_gets(p, "alsa.card_name");
++    if (!adapter || !adapter[0]) return desc;
++
++    profile = pa_proplist_gets(p, PA_PROP_DEVICE_PROFILE_NAME);
++    nick = pa_proplist_gets(p, "node.nick");
++    if (profile && (strstr(profile, "hdmi") || strstr(profile, "displayport")))
++        jack = nick && nick[0] && strcmp(nick, adapter) ? nick : "Digital Audio (HDMI)";
++    else if (profile && strstr(profile, "iec958"))
++        jack = "Digital Audio (S/PDIF)";
++    else
++        jack = capture ? "Microphone" : "Speakers";
++
++    snprintf(buf, size, "%s (%s)", jack, adapter);
++    return buf;
++}
++
+ static void pulse_add_device(struct list *list, pa_proplist *proplist, int index, EndpointFormFactor form,
+                              UINT channel_mask, const char *pulse_name, const char *desc)
+ {
+     size_t len = strlen(pulse_name);
+     PhysDevice *dev = malloc(FIELD_OFFSET(PhysDevice, pulse_name[len + 1]));
+ 
++    char windows_name[256];
++
+     if (!dev)
+         return;
+ 
++    desc = windows_device_name(windows_name, sizeof(windows_name), list == &g_phys_sources, proplist, desc);
+     if (!(dev->name = get_device_name(desc, proplist))) {
+         free(dev);
+         return;
+@@ -939,6 +1030,8 @@ static void pulse_add_device(struct list *list, pa_proplist *proplist, int index
+     dev->min_period = 0;
+     dev->present = TRUE;
+     fill_device_info(dev, proplist);
++    fill_container(dev, proplist, pulse_name);
++    dev->loopback = (list == &g_phys_sources && form == LineLevel);
+     memcpy(dev->pulse_name, pulse_name, len + 1);
+ 
+     list_add_tail(list, &dev->entry);
+@@ -3399,6 +3492,12 @@ static NTSTATUS pulse_get_prop_value(void *args)
+     static const PROPERTYKEY devicepath_key = { /* undocumented? - {b3f8fa53-0004-438e-9003-51a46e139bfc},2 */
+         {0xb3f8fa53, 0x0004, 0x438e, {0x90, 0x03, 0x51, 0xa4, 0x6e, 0x13, 0x9b, 0xfc}}, 2
+     };
++    static const PROPERTYKEY container_key = { /* DEVPKEY_Device_ContainerId */
++        {0x8c7ed206, 0x3f8a, 0x4827, {0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c}}, 2
++    };
++    static const PROPERTYKEY loopback_key = { /* Wine's: the source is a monitor (mmdevapi's devenum.c) */
++        {0x8ad8f3b1, 0x3d5e, 0x4c7a, {0x9a, 0x51, 0x6e, 0x1c, 0x0b, 0x2f, 0x4d, 0x77}}, 0
++    };
+     struct get_prop_value_params *params = args;
+     struct list *list = (params->flow == eRender) ? &g_phys_speakers : &g_phys_sources;
+     PhysDevice *dev;
+@@ -3409,6 +3508,40 @@ static NTSTATUS pulse_get_prop_value(void *args)
+         if (IsEqualPropertyKey(*params->prop, devicepath_key)) {
+             get_device_path(dev, params);
+             return STATUS_SUCCESS;
++        } else if (IsEqualPropertyKey(*params->prop, loopback_key)) {
++            params->value->vt = VT_UI4;
++            params->value->ulVal = dev->loopback;
++            params->result = S_OK;
++            return STATUS_SUCCESS;
++        } else if (IsEqualPropertyKey(*params->prop, container_key)) {
++            /* VT_CLSID, as on Windows; the GUID goes in the caller's buffer */
++            if (*params->buffer_size < sizeof(GUID)) {
++                *params->buffer_size = sizeof(GUID);
++                params->result = E_NOT_SUFFICIENT_BUFFER;
++                return STATUS_SUCCESS;
++            }
++            memcpy(params->buffer, &dev->container, sizeof(GUID));
++            params->value->vt = VT_CLSID;
++            params->value->puuid = params->buffer;
++            params->result = S_OK;
++            return STATUS_SUCCESS;
++        } else if (IsEqualGUID(&params->prop->fmtid, &PKEY_AudioEndpoint_GUID) && params->prop->pid == 8) {
++            /* JackSubType: the KSNODETYPE of the jack as a string, as on Windows, and the subtype
++             * the endpoint's jack part reports in its device topology */
++            static const char speaker[] = "{DFF21CE1-F70F-11D0-B917-00A0C9223196}";
++            static const char microphone[] = "{DFF21BE1-F70F-11D0-B917-00A0C9223196}";
++            const char *jack = params->flow == eCapture ? microphone : speaker;
++
++            if (*params->buffer_size < sizeof(speaker) * sizeof(WCHAR)) {
++                *params->buffer_size = sizeof(speaker) * sizeof(WCHAR);
++                params->result = E_NOT_SUFFICIENT_BUFFER;
++                return STATUS_SUCCESS;
++            }
++            ntdll_umbstowcs(jack, sizeof(speaker), params->buffer, sizeof(speaker));
++            params->value->vt = VT_LPWSTR;
++            params->value->pwszVal = params->buffer;
++            params->result = S_OK;
++            return STATUS_SUCCESS;
+         } else if (IsEqualGUID(&params->prop->fmtid, &PKEY_AudioEndpoint_GUID)) {
+             switch (params->prop->pid) {
+             case 0:   /* FormFactor */
+@@ -3935,6 +4068,7 @@ static NTSTATUS pulse_wow64_get_prop_value(void *args)
+             value32->ulVal = value.ulVal;
+             break;
+         case VT_LPWSTR:
++        case VT_CLSID:
+             value32->ptr = params32->buffer;
+             break;
+         default:
