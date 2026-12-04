@@ -1,0 +1,837 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] kernelbase: A packaged process's child processes have its package identity.
+
+On Windows a process started by a packaged process has the parent's package identity, and so do
+its own children, unless it was created with PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY's
+BREAKAWAY_ENABLE_PROCESS_TREE, which leaves it and its descendants without one
+(BREAKAWAY_DISABLE_PROCESS_TREE and BREAKAWAY_OVERRIDE keep it). Teams' WebView2
+(msedgewebview2.exe from the Evergreen runtime, outside the package) runs with
+MSTeams_8wekyb3d8bbwe's on Windows; wine-sg gave a process a package only by its program's
+folder, so WebView2's privacy checks (AppCapability) asked as an unpackaged program.
+
+The server now keeps each process's package full name, which kernelbase sets once it has found
+the process's package, and passes it to new processes at creation (wineserver protocol 887:
+set_process_package, get_process_package, and the creation policy's desktop app policy). A
+process created to break away is marked, and neither its program's folder nor its parent gives it
+or its descendants a package. The desktop's shell and system processes (services) have none.
+GetPackageFullName and GetPackageFamilyName on another process answer from the server, also
+before the process has run. NtQueryInformationProcess/NtSetInformationProcess carry it with the
+Wine-private class ProcessWinePackage.
+
+The kernel32 version test checks children, grandchildren, each policy flag and the cross-process
+query: on Windows 11 inside Teams' package (Invoke-CommandInDesktopPackage) and outside any
+package, and on Wine with a package the test deploys for itself. With Teams running, every
+msedgewebview2.exe and ms-teams.exe reports MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe on
+Wine and on the Windows guest.
+---
+diff --git a/dlls/kernel32/tests/version.c b/dlls/kernel32/tests/version.c
+index 0bcf093..bbee17b 100644
+--- a/dlls/kernel32/tests/version.c
++++ b/dlls/kernel32/tests/version.c
+@@ -22,6 +22,8 @@
+ #define WIN32_NO_STATUS
+ #include "wine/test.h"
+ #include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
+ #include "winternl.h"
+ #include "appmodel.h"
+ 
+@@ -36,6 +38,8 @@ static LONG (WINAPI * pVerifyPackageFamilyName)(const WCHAR *);
+ static LONG (WINAPI * pVerifyPackageRelativeApplicationId)(const WCHAR *);
+ static NTSTATUS (WINAPI * pNtQuerySystemInformation)(SYSTEM_INFORMATION_CLASS, void *, ULONG, ULONG *);
+ static NTSTATUS (WINAPI * pRtlGetVersion)(RTL_OSVERSIONINFOEXW *);
++static LONG (WINAPI * pGetCurrentPackageFullName)(UINT32 *, WCHAR *);
++static LONG (WINAPI * pGetPackageFullName)(HANDLE, UINT32 *, WCHAR *);
+ 
+ #define GET_PROC(func)                                     \
+     p##func = (void *)GetProcAddress(hmod, #func);
+@@ -57,6 +61,8 @@ static void init_function_pointers(void)
+     GET_PROC(PackageIdFromFullName);
+     GET_PROC(FormatApplicationUserModelId);
+     GET_PROC(ParseApplicationUserModelId);
++    GET_PROC(GetCurrentPackageFullName);
++    GET_PROC(GetPackageFullName);
+ 
+     hmod = GetModuleHandleA("kernelbase.dll");
+ 
+@@ -1238,6 +1244,170 @@ static void test_pe_os_version(void)
+     }
+ }
+ 
++/* Package identity of processes started by a packaged process: each has its parent's, as do their
++ * own children, unless created with PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY's
++ * BREAKAWAY_ENABLE_PROCESS_TREE, which leaves it and its children without one. The children are
++ * started from a program outside the package. On Windows the packaged part runs when the test is
++ * started inside a package (Invoke-CommandInDesktopPackage); on Wine the test deploys a package of
++ * its own and starts a copy of itself from the package's folder. */
++#define TEST_PACKAGE L"WineTest.PackageIdentity_1.0.0.0_x64__8wekyb3d8bbwe"
++
++
++static void check_current_package( const char *expect )
++{
++    WCHAR name[256], expectW[256];
++    UINT32 len = ARRAY_SIZE(name);
++    LONG ret = pGetCurrentPackageFullName( &len, name );
++
++    if (!strcmp( expect, "none" ))
++    {
++        ok( ret == APPMODEL_ERROR_NO_PACKAGE, "got %ld, %s\n", ret, ret ? "" : debugstr_w(name) );
++        return;
++    }
++    MultiByteToWideChar( CP_ACP, 0, expect, -1, expectW, ARRAY_SIZE(expectW) );
++    ok( !ret, "got %ld\n", ret );
++    if (!ret) ok( !wcscmp( name, expectW ), "got %s, expected %s\n", debugstr_w(name), debugstr_w(expectW) );
++}
++
++/* start "program version package_child <expect> [<spawn expect>]", with a desktop app policy unless ~0 */
++static void start_package_child( const char *program, DWORD policy, const char *expect, const char *spawn,
++                                 const WCHAR *package )
++{
++    STARTUPINFOEXA si = {{ sizeof(si) }};
++    PROCESS_INFORMATION pi;
++    char cmd[MAX_PATH * 2];
++    WCHAR name[256];
++    UINT32 len = ARRAY_SIZE(name);
++    SIZE_T size = 0;
++    LONG ret;
++    BOOL res;
++
++    sprintf( cmd, "\"%s\" version package_child %s %s", program, expect, spawn ? spawn : "" );
++    if (policy != ~0u)
++    {
++        InitializeProcThreadAttributeList( NULL, 1, 0, &size );
++        si.lpAttributeList = HeapAlloc( GetProcessHeap(), 0, size );
++        InitializeProcThreadAttributeList( si.lpAttributeList, 1, 0, &size );
++        res = UpdateProcThreadAttribute( si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
++                                         &policy, sizeof(policy), NULL, NULL );
++        ok( res, "UpdateProcThreadAttribute failed, error %lu\n", GetLastError() );
++    }
++    res = CreateProcessA( NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED | (policy != ~0u ? EXTENDED_STARTUPINFO_PRESENT : 0),
++                          NULL, NULL, &si.StartupInfo, &pi );
++    ok( res, "CreateProcess failed, error %lu\n", GetLastError() );
++    if (si.lpAttributeList)
++    {
++        DeleteProcThreadAttributeList( si.lpAttributeList );
++        HeapFree( GetProcessHeap(), 0, si.lpAttributeList );
++    }
++    if (!res) return;
++
++    /* another process's identity, before it has run */
++    ret = pGetPackageFullName( pi.hProcess, &len, name );
++    if (!package) ok( ret == APPMODEL_ERROR_NO_PACKAGE, "%#lx: got %ld\n", policy, ret );
++    else
++    {
++        ok( !ret, "%#lx: got %ld\n", policy, ret );
++        if (!ret) ok( !wcscmp( name, package ), "%#lx: got %s\n", policy, debugstr_w(name) );
++    }
++    ResumeThread( pi.hThread );
++    wait_child_process( pi.hProcess );
++    CloseHandle( pi.hProcess );
++    CloseHandle( pi.hThread );
++}
++
++static void test_package_child( int argc, char **argv )
++{
++    WCHAR package[256];
++    char **mainargv;
++
++    winetest_get_mainargs( &mainargv );
++    check_current_package( argv[3] );
++    if (argc <= 4) return;
++    MultiByteToWideChar( CP_ACP, 0, argv[4], -1, package, ARRAY_SIZE(package) );
++    start_package_child( mainargv[0], ~0u, argv[4], NULL, strcmp( argv[4], "none" ) ? package : NULL );
++}
++
++/* the packaged part: children from program (outside the package) */
++static void test_package_parent( const char *program )
++{
++    WCHAR package[256];
++    char packageA[256];
++    UINT32 len = ARRAY_SIZE(package);
++    LONG ret;
++
++    ret = pGetCurrentPackageFullName( &len, package );
++    ok( !ret, "got %ld\n", ret );
++    if (ret) return;
++    WideCharToMultiByte( CP_ACP, 0, package, -1, packageA, sizeof(packageA), NULL, NULL );
++
++    start_package_child( program, ~0u, packageA, packageA, package );
++    start_package_child( program, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE, packageA, packageA, package );
++    start_package_child( program, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE, packageA, packageA, package );
++    start_package_child( program, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE, "none", "none", NULL );
++}
++
++static void test_package_inheritance(void)
++{
++    static const WCHAR key_path[] = L"Software\\Wine\\AppModel\\Packages\\" TEST_PACKAGE;
++    WCHAR name[256], folder[MAX_PATH], program[MAX_PATH], cmd[MAX_PATH * 3];
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    UINT32 len = ARRAY_SIZE(name);
++    char **argv;
++    HKEY key;
++    LONG ret;
++
++    winetest_get_mainargs( &argv );
++    if (!pGetCurrentPackageFullName || !pGetPackageFullName)
++    {
++        win_skip( "no package identity functions\n" );
++        return;
++    }
++
++    /* an unpackaged process's children have none, the attribute or not */
++    ret = pGetCurrentPackageFullName( &len, name );
++    if (ret == APPMODEL_ERROR_NO_PACKAGE)
++    {
++        start_package_child( argv[0], ~0u, "none", "none", NULL );
++        start_package_child( argv[0], PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE, "none", NULL, NULL );
++        start_package_child( argv[0], PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE, "none", NULL, NULL );
++    }
++    else
++    {
++        test_package_parent( argv[0] );
++        return;
++    }
++
++    if (strcmp( winetest_platform, "wine" ))
++    {
++        skip( "not started inside a package (Invoke-CommandInDesktopPackage), packaged part skipped\n" );
++        return;
++    }
++
++    /* Wine: a package of the test's own, its folder holding a copy of the test */
++    GetTempPathW( ARRAY_SIZE(folder), folder );
++    wcscat( folder, TEST_PACKAGE );
++    CreateDirectoryW( folder, NULL );
++    swprintf( program, ARRAY_SIZE(program), L"%s\\packaged.exe", folder );
++    MultiByteToWideChar( CP_ACP, 0, argv[0], -1, name, ARRAY_SIZE(name) );
++    ok( CopyFileW( name, program, FALSE ), "CopyFile failed, error %lu\n", GetLastError() );
++    ret = RegCreateKeyExW( HKEY_CURRENT_USER, key_path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL );
++    ok( !ret, "RegCreateKeyEx failed, %ld\n", ret );
++    RegSetValueExW( key, L"InstallLocation", 0, REG_SZ, (BYTE *)folder, (wcslen( folder ) + 1) * sizeof(WCHAR) );
++    RegCloseKey( key );
++
++    swprintf( cmd, ARRAY_SIZE(cmd), L"\"%s\" version package_parent \"%s\"", program, name );
++    ok( CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ), "CreateProcess failed, error %lu\n", GetLastError() );
++    wait_child_process( pi.hProcess );
++    CloseHandle( pi.hProcess );
++    CloseHandle( pi.hThread );
++
++    RegDeleteKeyW( HKEY_CURRENT_USER, key_path );
++    DeleteFileW( program );
++    RemoveDirectoryW( folder );
++}
++
+ START_TEST(version)
+ {
+     char **argv;
+@@ -1249,6 +1419,8 @@ START_TEST(version)
+ 
+     if (argc >= 4)
+     {
++        if (!strcmp(argv[2], "package_child")) test_package_child(argc, argv);
++        if (!strcmp(argv[2], "package_parent")) test_package_parent(argv[3]);
+         if (!strcmp(argv[2], "pe_os_version"))
+         {
+             unsigned int test;
+@@ -1266,4 +1438,5 @@ START_TEST(version)
+     test_pe_os_version();
+     test_SystemFirmwareTable();
+     test_PackageIdFromFullName();
++    test_package_inheritance();
+ }
+diff --git a/dlls/kernelbase/kernelbase.h b/dlls/kernelbase/kernelbase.h
+index 7961e7c..1ac9ce5 100644
+--- a/dlls/kernelbase/kernelbase.h
++++ b/dlls/kernelbase/kernelbase.h
+@@ -37,6 +37,7 @@ extern void init_global_data(void);
+ extern void init_startup_info( RTL_USER_PROCESS_PARAMETERS *params );
+ extern void init_locale( HMODULE module );
+ extern void init_console(void);
++extern void init_package_identity(void);
+ extern void app_hives_process_exit(void);
+ extern BOOL alloc_shell_console(void);
+ extern DWORD sg_admin_request( const WCHAR *verb, const WCHAR *arg );
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 7470976..21c161c 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -370,11 +370,12 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
+                                    const struct proc_thread_attr *handle_list,
+                                    const struct proc_thread_attr *job_list,
+                                    const struct proc_thread_attr *mitigation,
+-                                   const struct proc_thread_attr *child_policy)
++                                   const struct proc_thread_attr *child_policy,
++                                   const struct proc_thread_attr *desktop_app_policy)
+ {
+     OBJECT_ATTRIBUTES process_attr, thread_attr;
+     PS_CREATE_INFO create_info;
+-    ULONG_PTR buffer[offsetof( PS_ATTRIBUTE_LIST, Attributes[11] ) / sizeof(ULONG_PTR)];
++    ULONG_PTR buffer[offsetof( PS_ATTRIBUTE_LIST, Attributes[12] ) / sizeof(ULONG_PTR)];
+     PS_ATTRIBUTE_LIST *attr = (PS_ATTRIBUTE_LIST *)buffer;
+     UNICODE_STRING nameW;
+     NTSTATUS status;
+@@ -461,6 +462,14 @@ static NTSTATUS create_nt_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBUT
+             pos++;
+         }
+ #endif
++        if (desktop_app_policy)
++        {
++            attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_DESKTOP_APP_POLICY;
++            attr->Attributes[pos].Size         = desktop_app_policy->size;
++            attr->Attributes[pos].ValuePtr     = desktop_app_policy->value;
++            attr->Attributes[pos].ReturnLength = NULL;
++            pos++;
++        }
+         if (machine)
+         {
+             attr->Attributes[pos].Attribute    = PS_ATTRIBUTE_MACHINE_TYPE;
+@@ -510,7 +519,7 @@ static NTSTATUS create_vdm_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBU
+               winevdm, params->ImagePathName.Buffer, params->CommandLine.Buffer );
+     RtlInitUnicodeString( &params->ImagePathName, winevdm );
+     RtlInitUnicodeString( &params->CommandLine, newcmdline );
+-    status = create_nt_process( token, debug, psa, tsa, flags, params, info, 0, 0, NULL, NULL, NULL, NULL );
++    status = create_nt_process( token, debug, psa, tsa, flags, params, info, 0, 0, NULL, NULL, NULL, NULL, NULL );
+     HeapFree( GetProcessHeap(), 0, newcmdline );
+     return status;
+ }
+@@ -539,7 +548,7 @@ static NTSTATUS create_cmd_process( HANDLE token, HANDLE debug, SECURITY_ATTRIBU
+     swprintf( newcmdline, len, L"%s /s/c \"%s\"", comspec, params->CommandLine.Buffer );
+     RtlInitUnicodeString( &params->ImagePathName, comspec );
+     RtlInitUnicodeString( &params->CommandLine, newcmdline );
+-    status = create_nt_process( token, debug, psa, tsa, flags, params, info, 0, 0, NULL, NULL, NULL, NULL );
++    status = create_nt_process( token, debug, psa, tsa, flags, params, info, 0, 0, NULL, NULL, NULL, NULL, NULL );
+     RtlFreeHeap( GetProcessHeap(), 0, newcmdline );
+     return status;
+ }
+@@ -1289,6 +1298,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+                                                       PROCESS_INFORMATION *info, HANDLE *new_token )
+ {
+     const struct proc_thread_attr *handle_list = NULL, *job_list = NULL, *mitigation = NULL, *child_policy = NULL;
++    const struct proc_thread_attr *desktop_app_policy = NULL;
+     WCHAR name[MAX_PATH], alias_target[MAX_PATH];
+     WCHAR *p, *tidy_cmdline = cmd_line;
+     RTL_USER_PROCESS_PARAMETERS *params = NULL;
+@@ -1467,7 +1477,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+                                   *(DWORD *)attrs->attrs[i].value );
+                         break;
+                     case PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY:
+-                        /* only packaged (desktop bridge) processes are affected */
++                        /* whether the child breaks away from a packaged parent's identity */
++                        desktop_app_policy = &attrs->attrs[i];
+                         TRACE( "PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY %#lx.\n", *(DWORD *)attrs->attrs[i].value );
+                         break;
+                     default:
+@@ -1483,9 +1494,11 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+     if (flags & CREATE_BREAKAWAY_FROM_JOB) nt_flags |= PROCESS_CREATE_FLAGS_BREAKAWAY;
+     if (flags & CREATE_SUSPENDED) nt_flags |= PROCESS_CREATE_FLAGS_SUSPENDED;
+ 
++    /* the server passes this process's package identity on to the child */
++    init_package_identity();
+     status = create_nt_process( token, debug, process_attr, thread_attr,
+                                 nt_flags, params, &rtl_info, parent, machine, handle_list, job_list,
+-                                mitigation, child_policy );
++                                mitigation, child_policy, desktop_app_policy );
+     switch (status)
+     {
+     case STATUS_SUCCESS:
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+index 8ca21c9..117ee93 100644
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -1658,13 +1658,36 @@ static BOOL external_program_of( const UNICODE_STRING *image, const WCHAR *full_
+     return sparseid_manifest_names_package( LockResource( data ), SizeofResource( module, res ), name, publisher );
+ }
+ 
++/* the package identity the server holds for a process: the one it set, or its parent's; *breakaway
++ * tells that it was created to have none */
++static BOOL server_process_package( HANDLE process, WCHAR *full_name, DWORD size, BOOL *breakaway )
++{
++    struct { ULONG flags; WCHAR name[256]; } info;
++
++    *breakaway = FALSE;
++    if (NtQueryInformationProcess( process, ProcessWinePackage, &info, sizeof(info), NULL )) return FALSE;
++    *breakaway = info.flags & 1;
++    if (!info.name[0]) return FALSE;
++    lstrcpynW( full_name, info.name, size );
++    return TRUE;
++}
++
++/* A process has the package identity of the package whose folder holds its program (or whose
++ * external location holds it and whose manifest it names). Any other process started by a packaged
++ * process has its parent's, as on Windows: Teams' WebView2 (msedgewebview2.exe from the Evergreen
++ * runtime) runs with MSTeams_8wekyb3d8bbwe's, unless it was created to break away
++ * (PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY). The server keeps the identity and passes it on. */
+ static BOOL CALLBACK init_current_package( INIT_ONCE *once, void *param, void **context )
+ {
+     const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+-    WCHAR name[256], path[MAX_PATH];
++    WCHAR name[256], path[MAX_PATH], inherited[256];
++    BOOL breakaway = FALSE, have_inherited = FALSE;
+     DWORD index = 0;
+ 
+-    while (enum_deployed_package( index++, name, ARRAY_SIZE(name) ))
++#ifndef SG_MUTANT_NO_PACKAGE_INHERIT
++    have_inherited = server_process_package( GetCurrentProcess(), inherited, ARRAY_SIZE(inherited), &breakaway );
++#endif
++    while (!breakaway && enum_deployed_package( index++, name, ARRAY_SIZE(name) ))
+     {
+         if (!package_location( name, path, ARRAY_SIZE(path) )) continue;
+         if (image_in_folder( image, path ) || external_program_of( image, name ))
+@@ -1674,6 +1697,23 @@ static BOOL CALLBACK init_current_package( INIT_ONCE *once, void *param, void **
+             break;
+         }
+     }
++#ifndef SG_MUTANT_NO_PACKAGE_INHERIT
++    if (current_package_name[0])
++    {
++        if (!have_inherited || wcscmp( inherited, current_package_name ))
++            NtSetInformationProcess( GetCurrentProcess(), ProcessWinePackage, current_package_name,
++                                     wcslen( current_package_name ) * sizeof(WCHAR) );
++    }
++    else if (have_inherited)
++    {
++        if (package_location( inherited, path, ARRAY_SIZE(path) ))
++        {
++            wcscpy( current_package_name, inherited );
++            wcscpy( current_package_path, path );
++        }
++        else NtSetInformationProcess( GetCurrentProcess(), ProcessWinePackage, NULL, 0 );   /* removed since */
++    }
++#endif
+     TRACE( "%s: package %s\n", debugstr_wn( image->Buffer, image->Length / sizeof(WCHAR) ), debugstr_w( current_package_name ) );
+     return TRUE;
+ }
+@@ -1685,6 +1725,12 @@ static const WCHAR *current_package(void)
+     return current_package_name[0] ? current_package_name : NULL;
+ }
+ 
++/* before a process starts another: the server then holds this one's identity for the child */
++void init_package_identity(void)
++{
++    current_package();
++}
++
+ static LONG copy_package_string( const WCHAR *str, UINT32 *length, WCHAR *buffer )
+ {
+     UINT32 len = wcslen( str ) + 1;
+@@ -2205,6 +2251,15 @@ static LONG process_package( HANDLE process, WCHAR *full_name, DWORD size )
+         lstrcpynW( full_name, own, size );
+         return ERROR_SUCCESS;
+     }
++#ifndef SG_MUTANT_NO_PACKAGE_INHERIT
++    /* the identity it found or inherited (a process that has not looked yet: by its program) */
++    {
++        BOOL breakaway;
++
++        if (server_process_package( process, full_name, size, &breakaway )) return ERROR_SUCCESS;
++        if (breakaway) return APPMODEL_ERROR_NO_PACKAGE;
++    }
++#endif
+     if (!QueryFullProcessImageNameW( process, 0, image, &len )) return GetLastError();
+     RtlInitUnicodeString( &str, image );
+     while (enum_deployed_package( index++, name, ARRAY_SIZE(name) ))
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 58b283c..98daa83 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -922,6 +922,11 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
+             policy.child_policy = *(ULONG *)ps_attr->Attributes[i].ValuePtr;
+             have_policy = TRUE;
+             break;
++        case PS_ATTRIBUTE_DESKTOP_APP_POLICY:
++            if (ps_attr->Attributes[i].Size != sizeof(ULONG)) return STATUS_INVALID_PARAMETER;
++            policy.desktop_app_policy = *(ULONG *)ps_attr->Attributes[i].ValuePtr;
++            have_policy = TRUE;
++            break;
+         case PS_ATTRIBUTE_MITIGATION_AUDIT_OPTIONS:
+         case PS_ATTRIBUTE_COMPONENT_FILTER:
+             /* auditing and the component filter (which only keeps KTM from
+@@ -2279,6 +2284,30 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+         else ret = STATUS_INFO_LENGTH_MISMATCH;
+         break;
+ 
++    case ProcessWinePackage:
++        /* a ULONG (1: it broke away from a package, and has none) and the process's package full
++         * name, nul-terminated; an empty string for none */
++        if (size < sizeof(ULONG) + sizeof(WCHAR)) return STATUS_INFO_LENGTH_MISMATCH;
++        SERVER_START_REQ( get_process_package )
++        {
++            WCHAR *name = (WCHAR *)((ULONG *)info + 1);
++
++            req->handle = wine_server_obj_handle( handle );
++            wine_server_set_reply( req, name, size - sizeof(ULONG) - sizeof(WCHAR) );
++            if (!(ret = wine_server_call( req )))
++            {
++                len = sizeof(ULONG) + reply->total + sizeof(WCHAR);
++                if (size < len) ret = STATUS_BUFFER_TOO_SMALL;
++                else
++                {
++                    *(ULONG *)info = reply->breakaway ? 1 : 0;
++                    name[reply->total / sizeof(WCHAR)] = 0;
++                }
++            }
++        }
++        SERVER_END_REQ;
++        break;
++
+     case ProcessWineLdtCopy:
+         if (handle == NtCurrentProcess())
+         {
+@@ -2777,6 +2806,17 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class,
+         SERVER_END_REQ;
+         return ret;
+ 
++    case ProcessWinePackage:
++        /* the current process's package full name (size bytes, no terminator; 0 for none) */
++        if (handle != NtCurrentProcess()) return STATUS_INVALID_PARAMETER;
++        SERVER_START_REQ( set_process_package )
++        {
++            wine_server_add_data( req, info, size );
++            ret = wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        break;
++
+     case ProcessWineGrantAdminToken:
+         SERVER_START_REQ( grant_process_admin_token )
+         {
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 9b71c39..2effb57 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -572,6 +572,7 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+     case ProcessLUIDDeviceMapsEnabled:  /* ULONG */
+     case ProcessIoPriority:  /* ULONG */
+     case ProcessProtectionInformation:  /* PS_PROTECTION */
++    case ProcessWinePackage:  /* WCHAR[] */
+     case ProcessWorkingSetWatch:  /* never enabled: nothing to return */
+     case ProcessHandleTracing:  /* never enabled: nothing to return */
+         /* FIXME: check buffer alignment */
+@@ -964,6 +965,7 @@ NTSTATUS WINAPI wow64_NtSetInformationProcess( UINT *args )
+     case ProcessIoPriority:   /* ULONG (wine-sg 8288) */
+ #endif
+     case ProcessWineGrantAdminToken:   /* NULL */
++    case ProcessWinePackage:   /* WCHAR[] */
+         return NtSetInformationProcess( handle, class, ptr, len );
+ 
+     case ProcessQuotaLimits:   /* QUOTA_LIMITS(_EX) */
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index aa04179..2f05c0c 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -36,7 +36,7 @@ typedef unsigned __int64 affinity_t;
+ struct process_creation_policy
+ {
+     unsigned int     child_policy;
+-    unsigned int     __pad;
++    unsigned int     desktop_app_policy;
+     unsigned __int64 mitigation[2];
+ };
+ 
+@@ -1289,6 +1289,34 @@ struct get_process_creation_policy_reply
+ 
+ 
+ 
++struct set_process_package_request
++{
++    struct request_header __header;
++    /* VARARG(name,unicode_str); */
++    char __pad_12[4];
++};
++struct set_process_package_reply
++{
++    struct reply_header __header;
++};
++
++
++
++struct get_process_package_request
++{
++    struct request_header __header;
++    obj_handle_t handle;
++};
++struct get_process_package_reply
++{
++    struct reply_header __header;
++    data_size_t  total;
++    int          breakaway;
++    /* VARARG(name,unicode_str); */
++};
++
++
++
+ struct get_process_debug_info_request
+ {
+     struct request_header __header;
+@@ -6583,6 +6611,8 @@ enum request
+     REQ_set_process_dpi_context,
+     REQ_get_process_dpi_context,
+     REQ_get_process_creation_policy,
++    REQ_set_process_package,
++    REQ_get_process_package,
+     REQ_get_process_debug_info,
+     REQ_get_process_image_name,
+     REQ_get_process_vm_counters,
+@@ -6920,6 +6950,8 @@ union generic_request
+     struct set_process_dpi_context_request set_process_dpi_context_request;
+     struct get_process_dpi_context_request get_process_dpi_context_request;
+     struct get_process_creation_policy_request get_process_creation_policy_request;
++    struct set_process_package_request set_process_package_request;
++    struct get_process_package_request get_process_package_request;
+     struct get_process_debug_info_request get_process_debug_info_request;
+     struct get_process_image_name_request get_process_image_name_request;
+     struct get_process_vm_counters_request get_process_vm_counters_request;
+@@ -7255,6 +7287,8 @@ union generic_reply
+     struct set_process_dpi_context_reply set_process_dpi_context_reply;
+     struct get_process_dpi_context_reply get_process_dpi_context_reply;
+     struct get_process_creation_policy_reply get_process_creation_policy_reply;
++    struct set_process_package_reply set_process_package_reply;
++    struct get_process_package_reply get_process_package_reply;
+     struct get_process_debug_info_reply get_process_debug_info_reply;
+     struct get_process_image_name_reply get_process_image_name_reply;
+     struct get_process_vm_counters_reply get_process_vm_counters_reply;
+@@ -7574,6 +7608,6 @@ union generic_reply
+     struct get_hive_file_reply get_hive_file_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 886
++#define SERVER_PROTOCOL_VERSION 888
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/include/winternl.h b/include/winternl.h
+index 5489542..c93b189 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -1940,6 +1940,7 @@ typedef enum _PROCESSINFOCLASS {
+     ProcessWineMakeProcessSystem = 1000,
+     ProcessWineLdtCopy,
+     ProcessWineGrantAdminToken,
++    ProcessWinePackage,
+ #endif
+ } PROCESSINFOCLASS;
+ 
+diff --git a/server/process.c b/server/process.c
+index 572583e..a4b3c71 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -738,6 +738,9 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->child_policy    = 0;
+     process->mitigation[0]   = 0;
+     process->mitigation[1]   = 0;
++    process->package         = NULL;
++    process->package_len     = 0;
++    process->package_breakaway = 0;
+     memset( &process->image_info, 0, sizeof(process->image_info) );
+     list_init( &process->rawinput_entry );
+     list_init( &process->kernel_object );
+@@ -866,6 +869,7 @@ static void process_destroy( struct object *obj )
+     list_remove( &process->rawinput_entry );
+     free( process->rawinput_devices );
+     free( process->uipi_allow );
++    free( process->package );
+     free( process->dir_cache );
+     free( process->image );
+ }
+@@ -1547,6 +1551,15 @@ DECL_HANDLER(new_process)
+         process->child_policy = policy.child_policy | PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+     process->mitigation[0] = policy.mitigation[0];
+     process->mitigation[1] = policy.mitigation[1];
++    /* a packaged process's children have its package identity, as on Windows, unless created
++     * to break away from it (PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY); the desktop's shell,
++     * which Windows does not start from a program, has none */
++    if (req->flags & PROCESS_CREATE_FLAGS_WINE_DESKTOP_SHELL) ;
++    else if (parent->package_len && (policy.desktop_app_policy & PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE))
++        process->package_breakaway = 1;   /* nor does its program's folder give it one */
++    else if (parent->package_len && (process->package = memdup( parent->package, parent->package_len )))
++        process->package_len = parent->package_len;
++    else if (!parent->package_len) process->package_breakaway = parent->package_breakaway;
+ 
+     job = parent->job;
+ #ifndef SG_MUTANT_SHELL_IN_JOB
+@@ -1767,6 +1780,31 @@ DECL_HANDLER(get_process_creation_policy)
+     release_object( process );
+ }
+ 
++/* set the package identity of the current process */
++DECL_HANDLER(set_process_package)
++{
++    struct process *process = current->process;
++    data_size_t len = get_req_data_size() & ~(sizeof(WCHAR) - 1);
++    WCHAR *name = NULL;
++
++    if (len && !(name = memdup( get_req_data(), len ))) return;
++    free( process->package );
++    process->package = name;
++    process->package_len = len;
++}
++
++/* retrieve the package identity of a process */
++DECL_HANDLER(get_process_package)
++{
++    struct process *process;
++
++    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
++    reply->total = process->package_len;
++    reply->breakaway = process->package_breakaway;
++    set_reply_data( process->package, min( process->package_len, get_reply_max_size() ));
++    release_object( process );
++}
++
+ /* retrieve debug information about a process */
+ DECL_HANDLER(get_process_debug_info)
+ {
+@@ -2094,6 +2132,12 @@ DECL_HANDLER(make_process_system)
+         LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
+             release_thread_desktop( thread, 0 );
+         process->is_system = 1;
++        /* a system process (services.exe, a service started on a program's behalf) is no
++         * program's: no package identity for it or the services it starts */
++        free( process->package );
++        process->package = NULL;
++        process->package_len = 0;
++        process->package_breakaway = 0;
+         if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
+             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+     }
+diff --git a/server/process.h b/server/process.h
+index 7e2b789..a071f93 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -92,6 +92,9 @@ struct process
+     unsigned int         dpi_context;     /* DPI awareness context the process set, 0 for none (Stained Glass) */
+     unsigned __int64     mitigation[2];   /* PROCESS_CREATION_MITIGATION_POLICY(2)_* it was created with */
+     unsigned char       *uipi_allow;      /* Stained Glass OS: ChangeWindowMessageFilter's messages (a bit each) */
++    WCHAR               *package;         /* package identity's full name, inherited by child processes */
++    data_size_t          package_len;     /* its length in bytes */
++    int                  package_breakaway; /* created (or its ancestor) to break away from a package */
+ };
+ 
+ /* process functions */
+diff --git a/server/protocol.def b/server/protocol.def
+index 19c85d6..8ba59c1 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -52,7 +52,7 @@ typedef unsigned __int64 affinity_t;
+ struct process_creation_policy
+ {
+     unsigned int     child_policy;
+-    unsigned int     __pad;
++    unsigned int     desktop_app_policy;   /* PROCESS_CREATION_DESKTOP_APP_* */
+     unsigned __int64 mitigation[2];
+ };
+ 
+@@ -1223,6 +1223,22 @@ struct obj_locator
+ @END
+ 
+ 
++/* Set the package identity of the current process (an empty name for none) */
++@REQ(set_process_package)
++    VARARG(name,unicode_str);      /* package full name */
++@END
++
++
++/* Retrieve the package identity of a process: set by the process itself, or inherited from its parent */
++@REQ(get_process_package)
++    obj_handle_t handle;           /* process handle */
++@REPLY
++    data_size_t  total;            /* length of the full name in bytes */
++    int          breakaway;        /* it or an ancestor was created to break away from its package */
++    VARARG(name,unicode_str);      /* package full name */
++@END
++
++
+ /* Retrieve debug information about a process */
+ @REQ(get_process_debug_info)
+     obj_handle_t handle;           /* process handle */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 181b5ef..ef2fde6 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -20,6 +20,8 @@ DECL_HANDLER(get_process_info);
+ DECL_HANDLER(set_process_dpi_context);
+ DECL_HANDLER(get_process_dpi_context);
+ DECL_HANDLER(get_process_creation_policy);
++DECL_HANDLER(set_process_package);
++DECL_HANDLER(get_process_package);
+ DECL_HANDLER(get_process_debug_info);
+ DECL_HANDLER(get_process_image_name);
+ DECL_HANDLER(get_process_vm_counters);
+@@ -354,6 +356,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_set_process_dpi_context,
+     (req_handler)req_get_process_dpi_context,
+     (req_handler)req_get_process_creation_policy,
++    (req_handler)req_set_process_package,
++    (req_handler)req_get_process_package,
+     (req_handler)req_get_process_debug_info,
+     (req_handler)req_get_process_image_name,
+     (req_handler)req_get_process_vm_counters,
+@@ -819,6 +823,12 @@ C_ASSERT( offsetof(struct get_process_creation_policy_reply, child_policy) == 8
+ C_ASSERT( offsetof(struct get_process_creation_policy_reply, mitigation) == 16 );
+ C_ASSERT( offsetof(struct get_process_creation_policy_reply, mitigation2) == 24 );
+ C_ASSERT( sizeof(struct get_process_creation_policy_reply) == 32 );
++C_ASSERT( sizeof(struct set_process_package_request) == 16 );
++C_ASSERT( offsetof(struct get_process_package_request, handle) == 12 );
++C_ASSERT( sizeof(struct get_process_package_request) == 16 );
++C_ASSERT( offsetof(struct get_process_package_reply, total) == 8 );
++C_ASSERT( offsetof(struct get_process_package_reply, breakaway) == 12 );
++C_ASSERT( sizeof(struct get_process_package_reply) == 16 );
+ C_ASSERT( offsetof(struct get_process_debug_info_request, handle) == 12 );
+ C_ASSERT( sizeof(struct get_process_debug_info_request) == 16 );
+ C_ASSERT( offsetof(struct get_process_debug_info_reply, debug) == 8 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 247d84f..d2733df 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -237,6 +237,23 @@ static void dump_get_process_creation_policy_reply( const struct get_process_cre
+     dump_uint64( ", mitigation2=", &req->mitigation2 );
+ }
+ 
++static void dump_set_process_package_request( const struct set_process_package_request *req )
++{
++    dump_varargs_unicode_str( " name=", cur_size );
++}
++
++static void dump_get_process_package_request( const struct get_process_package_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++}
++
++static void dump_get_process_package_reply( const struct get_process_package_reply *req )
++{
++    fprintf( stderr, " total=%u", req->total );
++    fprintf( stderr, ", breakaway=%d", req->breakaway );
++    dump_varargs_unicode_str( ", name=", cur_size );
++}
++
+ static void dump_get_process_debug_info_request( const struct get_process_debug_info_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
+@@ -3802,6 +3819,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_set_process_dpi_context_request,
+     (dump_func)dump_get_process_dpi_context_request,
+     (dump_func)dump_get_process_creation_policy_request,
++    (dump_func)dump_set_process_package_request,
++    (dump_func)dump_get_process_package_request,
+     (dump_func)dump_get_process_debug_info_request,
+     (dump_func)dump_get_process_image_name_request,
+     (dump_func)dump_get_process_vm_counters_request,
+@@ -4136,6 +4155,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     NULL,
+     (dump_func)dump_get_process_dpi_context_reply,
+     (dump_func)dump_get_process_creation_policy_reply,
++    NULL,
++    (dump_func)dump_get_process_package_reply,
+     (dump_func)dump_get_process_debug_info_reply,
+     (dump_func)dump_get_process_image_name_reply,
+     (dump_func)dump_get_process_vm_counters_reply,
+@@ -4470,6 +4491,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "set_process_dpi_context",
+     "get_process_dpi_context",
+     "get_process_creation_policy",
++    "set_process_package",
++    "get_process_package",
+     "get_process_debug_info",
+     "get_process_image_name",
+     "get_process_vm_counters",
