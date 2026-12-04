@@ -1,0 +1,94 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u, winex11: Start a display's own DC at its monitor.
+
+A DC created for one display (CreateDC("\\.\DISPLAY2")) covers that monitor
+on Windows, its origin the monitor's top left corner. Wine gave it the whole
+virtual screen from its origin, so a read of the second monitor through its
+DC showed the first.
+
+win32u sizes the DC's visible rectangle to the display, and winex11 places
+the DC's drawable rectangle on the monitor (the display's name only: gdi32
+passes "\\.\DISPLAY2" out of "\\.\DISPLAY2\Monitor0" without a terminator).
+Checked with two monitors: a read of each through its display DC matches the
+same area read through the screen DC.
+---
+diff --git a/dlls/win32u/dc.c b/dlls/win32u/dc.c
+index 32f809f..e941e2f 100644
+--- a/dlls/win32u/dc.c
++++ b/dlls/win32u/dc.c
+@@ -716,6 +716,21 @@ BOOL WINAPI NtGdiRestoreDC( HDC hdc, INT level )
+ }
+ 
+ 
++/* the device's whole surface; a DC of one display ("\\.\DISPLAY2") covers
++ * that monitor, as on Windows, the driver placing its origin there */
++static void set_display_vis_rect( DC *dc )
++{
++    RECT rect = {0};
++
++    if (dc->is_display && dc->display[0]) rect = get_display_rect( dc->display );
++    if (IsRectEmpty( &rect ))
++        SetRect( &rect, 0, 0, NtGdiGetDeviceCaps( dc->hSelf, DESKTOPHORZRES ),
++                 NtGdiGetDeviceCaps( dc->hSelf, DESKTOPVERTRES ) );
++    else OffsetRect( &rect, -rect.left, -rect.top );
++    dc->attr->vis_rect = rect;
++}
++
++
+ /***********************************************************************
+  *           NtGdiOpenDCW    (win32u.@)
+  */
+@@ -768,11 +783,8 @@ HDC WINAPI NtGdiOpenDCW( UNICODE_STRING *device, const DEVMODEW *devmode, UNICOD
+ 
+     }
+ 
+-    dc->attr->vis_rect.left   = 0;
+-    dc->attr->vis_rect.top    = 0;
+-    dc->attr->vis_rect.right  = NtGdiGetDeviceCaps( hdc, DESKTOPHORZRES );
+-    dc->attr->vis_rect.bottom = NtGdiGetDeviceCaps( hdc, DESKTOPVERTRES );
+     dc->is_display            = !!is_display;
++    set_display_vis_rect( dc );
+ 
+     DC_InitDC( dc );
+     release_dc_ptr( dc );
+@@ -852,10 +864,7 @@ BOOL WINAPI NtGdiResetDC( HDC hdc, const DEVMODEW *devmode, BOOL *banding,
+         if (ret)  /* reset the visible region */
+         {
+             dc->dirty = 0;
+-            dc->attr->vis_rect.left   = 0;
+-            dc->attr->vis_rect.top    = 0;
+-            dc->attr->vis_rect.right  = NtGdiGetDeviceCaps( hdc, DESKTOPHORZRES );
+-            dc->attr->vis_rect.bottom = NtGdiGetDeviceCaps( hdc, DESKTOPVERTRES );
++            set_display_vis_rect( dc );
+             if (dc->hVisRgn) NtGdiDeleteObjectApp( dc->hVisRgn );
+             dc->hVisRgn = 0;
+             update_dc_clipping( dc );
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index d3dd236..91b6322 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -107,6 +107,24 @@ static BOOL X11DRV_CreateDC( PHYSDEV *pdev, LPCWSTR device, LPCWSTR output, cons
+     physDev->color_shifts  = &X11DRV_PALETTE_default_shifts;
+     physDev->dc_rect       = NtUserGetVirtualScreenRect( MDT_DEFAULT );
+     OffsetRect( &physDev->dc_rect, -physDev->dc_rect.left, -physDev->dc_rect.top );
++    /* a DC of one display ("\\.\DISPLAY2") shows that monitor, its
++     * origin the monitor's top left corner, as on Windows */
++    if (device && !wcsnicmp( device, u"\\\\.\\DISPLAY", 11 ))
++    {
++        RECT virtual = NtUserGetVirtualScreenRect( MDT_DEFAULT );
++        UNICODE_STRING name = { .Buffer = (WCHAR *)device };
++        DEVMODEW mode = { .dmSize = sizeof(mode) };
++        const WCHAR *end = device + 11;
++
++        /* the display's name only, as in "\\.\DISPLAY2\Monitor0" */
++        while (*end >= '0' && *end <= '9') end++;
++        name.Length = name.MaximumLength = (end - device) * sizeof(WCHAR);
++        if (NtUserEnumDisplaySettings( &name, ENUM_CURRENT_SETTINGS, &mode, 0 ) &&
++            (mode.dmFields & DM_POSITION) && mode.dmPelsWidth && mode.dmPelsHeight)
++            SetRect( &physDev->dc_rect, mode.dmPosition.x - virtual.left, mode.dmPosition.y - virtual.top,
++                     mode.dmPosition.x - virtual.left + mode.dmPelsWidth,
++                     mode.dmPosition.y - virtual.top + mode.dmPelsHeight );
++    }
+     push_dc_driver( pdev, &physDev->dev, &x11drv_funcs.dc_funcs );
+     if (xrender_funcs && !xrender_funcs->pCreateDC( pdev, device, output, initData )) return FALSE;
+     return TRUE;
