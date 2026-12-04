@@ -1,0 +1,113 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winepulse.drv: Know this process's own exclusive streams, not from the server's list.
+
+Releasing an exclusive stream and opening the next one on the same device
+failed with AUDCLNT_E_DEVICE_IN_USE: the stream had terminated (libpulse
+state TERMINATED), but PipeWire's pulse server still listed its sink input
+for a moment, and the in-use check (wine-sg 9715) read that list. Every
+second exclusive Initialize in mmdevapi:render's test_formats failed, and
+the shared-mode tests after it (8 failures).
+
+The process's own exclusive streams are now kept in a list, taken off it
+when released; the server's list is asked only about other programs'
+streams (its client index differs from this context's). mmdevapi:render
+passes with 0 failures, twice in a row; the in-use check across processes
+is unchanged.
+---
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+index c68669a..dabe8cb 100644
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -92,6 +92,10 @@ struct pulse_stream
+      * volume a mixer shows), as Windows' Volume Mixer shows the session's */
+     struct list volume_entry;
+     BOOL volume_listed, volume_known, volume_pending;
++    /* an exclusive stream of this process, and the sound server's device it holds */
++    struct list exclusive_entry;
++    BOOL exclusive_listed;
++    uint32_t exclusive_device;
+     uint32_t sink_input;
+     float want_level, pa_level;
+     BOOL want_mute, pa_mute;
+@@ -142,6 +146,7 @@ static pthread_cond_t pulse_cond = PTHREAD_COND_INITIALIZER;
+ 
+ /* wine-sg 9416: the render streams whose volume follows the sound server's */
+ static struct list g_volume_streams = LIST_INIT(g_volume_streams);
++static struct list g_exclusive_streams = LIST_INIT(g_exclusive_streams);
+ static pthread_cond_t volume_cond = PTHREAD_COND_INITIALIZER;
+ static BOOL volume_quit;
+ 
+@@ -1674,7 +1679,7 @@ static HRESULT exclusive_format_ok(EDataFlow flow, const char *pulse_name, const
+ 
+ struct in_use_ctx
+ {
+-    uint32_t device;
++    uint32_t device, own_client;
+     BOOL exclusive, done;
+ };
+ 
+@@ -1699,7 +1704,7 @@ static void in_use_sink_input_cb(pa_context *c, const pa_sink_input_info *i, int
+     struct in_use_ctx *ctx = userdata;
+     const char *v;
+     if (eol) ctx->done = TRUE;
+-    else if (i && i->sink == ctx->device && (v = pa_proplist_gets(i->proplist, EXCLUSIVE_PROP)) && !strcmp(v, "1"))
++    else if (i && i->sink == ctx->device && i->client != ctx->own_client && (v = pa_proplist_gets(i->proplist, EXCLUSIVE_PROP)) && !strcmp(v, "1"))
+         ctx->exclusive = TRUE;
+     pulse_broadcast();
+ }
+@@ -1709,7 +1714,7 @@ static void in_use_source_output_cb(pa_context *c, const pa_source_output_info *
+     struct in_use_ctx *ctx = userdata;
+     const char *v;
+     if (eol) ctx->done = TRUE;
+-    else if (i && i->source == ctx->device && (v = pa_proplist_gets(i->proplist, EXCLUSIVE_PROP)) && !strcmp(v, "1"))
++    else if (i && i->source == ctx->device && i->client != ctx->own_client && (v = pa_proplist_gets(i->proplist, EXCLUSIVE_PROP)) && !strcmp(v, "1"))
+         ctx->exclusive = TRUE;
+     pulse_broadcast();
+ }
+@@ -1725,8 +1730,9 @@ static void wait_ctx(pa_operation *o, BOOL *done)
+ /* TRUE if a program has the device (pulse_name, "" for the default) exclusively */
+ static BOOL device_held_exclusively(EDataFlow flow, const char *pulse_name)
+ {
+-    struct in_use_ctx ctx = { PA_INVALID_INDEX, FALSE, FALSE };
++    struct in_use_ctx ctx = { PA_INVALID_INDEX, PA_INVALID_INDEX, FALSE, FALSE };
+     const char *name = pulse_name[0] ? pulse_name : current_default(flow);
++    struct pulse_stream *stream;
+ 
+ #ifdef SG_MUTANT_PULSE_EXCLUSIVE_NO_IN_USE
+     return FALSE;
+@@ -1739,6 +1745,13 @@ static BOOL device_held_exclusively(EDataFlow flow, const char *pulse_name)
+         wait_ctx(pa_context_get_source_info_by_name(pulse_ctx, name, in_use_source_cb, &ctx), &ctx.done);
+     if (ctx.device == PA_INVALID_INDEX)
+         return FALSE;
++    /* this process's own exclusive streams are known here; the sound server may still list one
++     * that was just released (PipeWire removes its node after answering), so its list is asked
++     * only about other programs' streams */
++    LIST_FOR_EACH_ENTRY(stream, &g_exclusive_streams, struct pulse_stream, exclusive_entry)
++        if (stream->dataflow == flow && stream->exclusive_device == ctx.device)
++            return TRUE;
++    ctx.own_client = pa_context_get_index(pulse_ctx);
+     ctx.done = FALSE;
+     if (flow == eRender)
+         wait_ctx(pa_context_get_sink_input_info_list(pulse_ctx, in_use_sink_input_cb, &ctx), &ctx.done);
+@@ -2006,6 +2019,12 @@ static NTSTATUS pulse_create_stream(void *args)
+ 
+     *params->channel_count = stream->ss.channels;
+     *params->stream = (stream_handle)(UINT_PTR)stream;
++    if (stream->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
++    {
++        stream->exclusive_device = pa_stream_get_device_index(stream->stream);
++        list_add_tail(&g_exclusive_streams, &stream->exclusive_entry);
++        stream->exclusive_listed = TRUE;
++    }
+ 
+ exit:
+     if (FAILED(params->result = hr)) {
+@@ -2038,6 +2057,8 @@ static NTSTATUS pulse_release_stream(void *args)
+     pulse_lock();
+     if (stream->volume_listed)
+         list_remove(&stream->volume_entry);
++    if (stream->exclusive_listed)
++        list_remove(&stream->exclusive_entry);
+     if (PA_STREAM_IS_GOOD(pa_stream_get_state(stream->stream))) {
+         pa_stream_disconnect(stream->stream);
+         while (PA_STREAM_IS_GOOD(pa_stream_get_state(stream->stream)))
