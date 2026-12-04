@@ -1,0 +1,980 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Read the screen through KWin's screencast under KDE Plasma.
+
+Rootless XWayland has no picture of its root window, so under KDE Plasma's
+Wayland session every screen read was black: BitBlt from the screen DC,
+Windows.Graphics.Capture (which reads through it), Teams' screen previews and
+its screen share (DXGI duplication is missing in DXVK, so Teams falls back to
+GDI). The compositor capture only knew wlr-screencopy, which KWin does not
+offer.
+
+Without wlr-screencopy, the screen now comes from KWin's own screencast
+interface (zkde_screencast_unstable_v1), which KWin offers programs outside a
+sandbox with no dialog of its own (the consent is GraphicsCaptureAccess'): a
+PipeWire stream of each screen, opened on the first read and closed five
+seconds after the last, so the desktop shows the recording indicator only
+while the screen is read. XWayland names its outputs as KWin does; each
+stream is placed on the X screen of that name, as in a scaled desktop X's
+layout is in the screens' pixels, not KWin's logical layout. Several threads
+may read at once (Teams loads its screen previews in parallel).
+
+KWin leaves the windows of the process that requested the screencast out of
+its pictures; on Windows a program's own windows are in its screen reads (an
+open difference).
+
+Checked on KDE Plasma 6.8 with two 4K screens at 170%: every screen read
+through the screen DC and display DCs shows that screen, also from parallel
+threads, and a window of another process shows up within 300 ms; Teams'
+previews of both screens show them and the shared screen reaches the meeting.
+---
+diff --git a/configure b/configure
+index 4b02229..88cc5d6 100755
+--- a/configure
++++ b/configure
+@@ -16900,6 +16900,81 @@ fi
+ CPPFLAGS=$ac_save_CPPFLAGS
+ 
+ fi
++
++rm -f conftest.err
++if ${PIPEWIRE_CFLAGS:+false} :
++then :
++  if test ${PKG_CONFIG+y}
++then :
++  PIPEWIRE_CFLAGS=`$PKG_CONFIG --cflags libpipewire-0.3 2>conftest.err`
++fi
++fi
++
++if ${PIPEWIRE_LIBS:+false} :
++then :
++  if test ${PKG_CONFIG+y}
++then :
++  PIPEWIRE_LIBS=`$PKG_CONFIG --libs libpipewire-0.3 2>/dev/null`
++fi
++fi
++
++printf "%s\n" "$as_me:${as_lineno-$LINENO}: libpipewire-0.3 cflags: $PIPEWIRE_CFLAGS" >&5
++printf "%s\n" "$as_me:${as_lineno-$LINENO}: libpipewire-0.3 libs: $PIPEWIRE_LIBS" >&5
++rm -f conftest.err
++ac_save_CPPFLAGS=$CPPFLAGS
++CPPFLAGS="$CPPFLAGS $PIPEWIRE_CFLAGS"
++ac_fn_c_check_header_compile "$LINENO" "pipewire/pipewire.h" "ac_cv_header_pipewire_pipewire_h" "$ac_includes_default"
++if test "x$ac_cv_header_pipewire_pipewire_h" = xyes
++then :
++  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for -lpipewire-0.3" >&5
++printf %s "checking for -lpipewire-0.3... " >&6; }
++if test ${ac_cv_lib_soname_pipewire_0_3+y}
++then :
++  printf %s "(cached) " >&6
++else case e in #(
++  e) ac_check_soname_save_LIBS=$LIBS
++LIBS="-lpipewire-0.3 $PIPEWIRE_LIBS $LIBS"
++  cat confdefs.h - <<_ACEOF >conftest.$ac_ext
++/* end confdefs.h.  */
++char pw_init (void);
++int
++main (void)
++{
++return pw_init ();
++  ;
++  return 0;
++}
++_ACEOF
++if ac_fn_c_try_link "$LINENO"
++then :
++  ac_cv_lib_soname_pipewire_0_3=`$READELF -d conftest$ac_exeext | grep "NEEDED.*libpipewire-0\\.3\\.$LIBEXT" | sed -e "s/^.*\\[\\(libpipewire-0\\.3\\.$LIBEXT[^	 ]*\\)\\].*$/\1/"';2,$d'`
++else case e in #(
++  e) ac_cv_lib_soname_pipewire_0_3= ;;
++esac
++fi
++rm -f core conftest.err conftest.$ac_objext conftest.beam \
++    conftest$ac_exeext conftest.$ac_ext
++  LIBS=$ac_check_soname_save_LIBS ;;
++esac
++fi
++if ${ac_cv_lib_soname_pipewire_0_3:+false} :
++then :
++  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: not found" >&5
++printf "%s\n" "not found" >&6; }
++       PIPEWIRE_CFLAGS=""
++else case e in #(
++  e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $ac_cv_lib_soname_pipewire_0_3" >&5
++printf "%s\n" "$ac_cv_lib_soname_pipewire_0_3" >&6; }
++
++printf "%s\n" "#define SONAME_LIBPIPEWIRE_0_3 \"$ac_cv_lib_soname_pipewire_0_3\"" >>confdefs.h
++        ;;
++esac
++fi
++else case e in #(
++  e) PIPEWIRE_CFLAGS="" ;;
++esac
++fi
++CPPFLAGS=$ac_save_CPPFLAGS
+ case $host_os in
+   darwin*|macosx*) ;;
+   *) if test "x$ac_cv_lib_soname_dbus_1" = "x"
+@@ -24429,6 +24504,8 @@ INOTIFY_CFLAGS = $INOTIFY_CFLAGS
+ INOTIFY_LIBS = $INOTIFY_LIBS
+ DBUS_CFLAGS = $DBUS_CFLAGS
+ DBUS_LIBS = $DBUS_LIBS
++PIPEWIRE_CFLAGS = $PIPEWIRE_CFLAGS
++PIPEWIRE_LIBS = $PIPEWIRE_LIBS
+ GNUTLS_CFLAGS = $GNUTLS_CFLAGS
+ GNUTLS_LIBS = $GNUTLS_LIBS
+ SANE_CFLAGS = $SANE_CFLAGS
+diff --git a/configure.ac b/configure.ac
+index c9623dd..31dfc82 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1458,6 +1458,12 @@ then
+             [WINE_CHECK_SONAME(dbus-1, dbus_connection_close,,[DBUS_CFLAGS=""],[$DBUS_LIBS])],
+             [DBUS_CFLAGS=""])])
+ fi
++
++dnl **** Check for libpipewire (reading the screen through KWin's screencast) ****
++WINE_PACKAGE_FLAGS(PIPEWIRE,[libpipewire-0.3],,,,
++    [AC_CHECK_HEADER([pipewire/pipewire.h],
++        [WINE_CHECK_SONAME(pipewire-0.3, pw_init,,[PIPEWIRE_CFLAGS=""],[$PIPEWIRE_LIBS])],
++        [PIPEWIRE_CFLAGS=""])])
+ case $host_os in
+   darwin*|macosx*) ;;
+   *) WINE_NOTICE_WITH(dbus,[test "x$ac_cv_lib_soname_dbus_1" = "x"],
+diff --git a/dlls/winex11.drv/Makefile.in b/dlls/winex11.drv/Makefile.in
+index 283707d..54c63f9 100644
+--- a/dlls/winex11.drv/Makefile.in
++++ b/dlls/winex11.drv/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = winex11.drv
+ UNIXLIB   = winex11.so
+ IMPORTS   = uuid user32 gdi32 win32u
+-UNIX_CFLAGS  = $(X_CFLAGS) $(XKBCOMMON_CFLAGS) $(WAYLAND_CLIENT_CFLAGS)
++UNIX_CFLAGS  = $(X_CFLAGS) $(XKBCOMMON_CFLAGS) $(WAYLAND_CLIENT_CFLAGS) $(PIPEWIRE_CFLAGS)
+ UNIX_LIBS    = -lwin32u $(X_LIBS) $(XKBCOMMON_LIBS) $(WAYLAND_CLIENT_LIBS) $(PTHREAD_LIBS) -lm
+ 
+ SOURCES = \
+@@ -21,6 +21,7 @@ SOURCES = \
+ 	pen.c \
+ 	sg_dragsrc.c \
+ 	sg_embed.c \
++	sg_kwincast.c \
+ 	sg_wlcapture.c \
+ 	sg_wlinject.c \
+ 	version.rc \
+@@ -35,6 +36,7 @@ SOURCES = \
+ 	xim.c \
+ 	xinerama.c \
+ 	xkbtables.c \
++	zkde-screencast-unstable-v1.xml \
+ 	xrandr.c \
+ 	xrender.c \
+ 	xvidmode.c
+diff --git a/dlls/winex11.drv/sg_kwincast.c b/dlls/winex11.drv/sg_kwincast.c
+new file mode 100644
+index 0000000..683727f
+--- /dev/null
++++ b/dlls/winex11.drv/sg_kwincast.c
+@@ -0,0 +1,566 @@
++/*
++ * The screen through KWin's screencast interface
++ *
++ * Rootless XWayland has no picture of its root window, so a Windows program
++ * reading the screen under KDE Plasma's Wayland session (BitBlt from the
++ * screen DC, Windows.Graphics.Capture, a meeting program's screen previews
++ * and screen share) got black. KWin offers programs outside a sandbox its
++ * own screencast interface (zkde_screencast_unstable_v1): a PipeWire stream
++ * of each screen, with no dialog of its own -- the program's picker chooses
++ * what is shared, as on Windows (whose consent, GraphicsCaptureAccess, the
++ * capability service asks first).
++ *
++ * The streams open on the first read and close a few seconds after the last,
++ * so the desktop shows the screen being recorded only while it is. Each
++ * keeps its latest picture; a read takes the part of each screen it covers.
++ * XWayland names its outputs as KWin does, which places each stream on the
++ * X screen of the same name: in a scaled desktop X's layout is in the
++ * screens' pixels, not KWin's logical layout.
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <dlfcn.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++/* before Wine's headers: they define "interface", a name the Wayland ones use */
++#ifdef SONAME_LIBPIPEWIRE_0_3
++# include <pipewire/pipewire.h>
++# include <spa/param/video/format-utils.h>
++# include <spa/param/buffers.h>
++#endif
++#include <wayland-client.h>
++#include "xdg-output-unstable-v1-client-protocol.h"
++#include "zkde-screencast-unstable-v1-client-protocol.h"
++
++#include "x11drv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
++
++#ifdef SONAME_LIBPIPEWIRE_0_3
++
++#define MAX_CASTS 16
++#define IDLE_MS 5000         /* the streams close this long after the last read */
++#define FIRST_FRAME_MS 1500  /* how long a read waits for a new session's pictures */
++
++#define PW_FUNCS \
++    DO_FUNC(pw_context_connect); \
++    DO_FUNC(pw_context_destroy); \
++    DO_FUNC(pw_context_new); \
++    DO_FUNC(pw_core_disconnect); \
++    DO_FUNC(pw_init); \
++    DO_FUNC(pw_properties_new); \
++    DO_FUNC(pw_stream_add_listener); \
++    DO_FUNC(pw_stream_connect); \
++    DO_FUNC(pw_stream_dequeue_buffer); \
++    DO_FUNC(pw_stream_destroy); \
++    DO_FUNC(pw_stream_new); \
++    DO_FUNC(pw_stream_queue_buffer); \
++    DO_FUNC(pw_stream_update_params); \
++    DO_FUNC(pw_thread_loop_destroy); \
++    DO_FUNC(pw_thread_loop_get_loop); \
++    DO_FUNC(pw_thread_loop_lock); \
++    DO_FUNC(pw_thread_loop_new); \
++    DO_FUNC(pw_thread_loop_start); \
++    DO_FUNC(pw_thread_loop_stop); \
++    DO_FUNC(pw_thread_loop_unlock)
++
++#define DO_FUNC(f) static typeof(f) * p_##f
++PW_FUNCS;
++#undef DO_FUNC
++
++static BOOL load_pipewire(void)
++{
++    static int loaded = -1;
++    void *pw;
++
++    if (loaded != -1) return loaded;
++    loaded = 0;
++    if (!(pw = dlopen( SONAME_LIBPIPEWIRE_0_3, RTLD_NOW ))) return FALSE;
++#define DO_FUNC(f) if (!(p_##f = dlsym( pw, #f ))) return FALSE
++    PW_FUNCS;
++#undef DO_FUNC
++    p_pw_init( NULL, NULL );
++    loaded = 1;
++    return TRUE;
++}
++
++struct cast
++{
++    /* the screen */
++    struct wl_output *output;
++    struct zxdg_output_v1 *xdg;
++    char name[64];
++    RECT logical;              /* in KWin's layout */
++    RECT rect;                 /* in the X server's root coordinates */
++    /* its stream */
++    struct zkde_screencast_stream_unstable_v1 *kwin_stream;
++    unsigned int node;         /* 0 not yet made, ~0u failed */
++    struct pw_stream *stream;
++    struct spa_hook listener;
++    struct spa_video_info_raw info;
++    BOOL have_format;
++    /* its latest picture, BGRX, width * 4 a row (frame_mutex) */
++    UINT *frame;
++    int width, height;
++};
++
++static pthread_mutex_t cast_mutex = PTHREAD_MUTEX_INITIALIZER;    /* the session */
++static pthread_mutex_t frame_mutex = PTHREAD_MUTEX_INITIALIZER;   /* the pictures */
++static BOOL cast_unavailable;    /* KWin offers no screencast to this process (cast_mutex) */
++static BOOL cast_open;
++static ULONGLONG cast_last_read;
++static BOOL reaper_started;
++static struct wl_display *cast_display;
++static struct wl_registry *cast_registry;
++static struct zxdg_output_manager_v1 *cast_xdg_manager;
++static struct zkde_screencast_unstable_v1 *cast_screencast;
++static struct pw_thread_loop *cast_loop;
++static struct pw_context *cast_context;
++static struct pw_core *cast_core;
++static struct cast casts[MAX_CASTS];
++static int cast_count;
++
++static ULONGLONG now_ms(void)
++{
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++/* PipeWire's thread: not a Wine thread, so no tracing here */
++static void stream_param_changed( void *data, uint32_t id, const struct spa_pod *param )
++{
++    struct cast *c = data;
++    uint8_t buffer[256];
++    struct spa_pod_builder b = SPA_POD_BUILDER_INIT( buffer, sizeof(buffer) );
++    const struct spa_pod *params[1];
++    uint32_t media_type, media_subtype;
++
++    if (!param || id != SPA_PARAM_Format) return;
++    if (spa_format_parse( param, &media_type, &media_subtype ) < 0 ||
++        media_type != SPA_MEDIA_TYPE_video || media_subtype != SPA_MEDIA_SUBTYPE_raw) return;
++    if (spa_format_video_raw_parse( param, &c->info ) < 0) return;
++    c->have_format = TRUE;
++
++    /* pictures in memory this process can read */
++    params[0] = spa_pod_builder_add_object( &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
++            SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int( (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr) ) );
++    p_pw_stream_update_params( c->stream, params, 1 );
++}
++
++static void stream_process( void *data )
++{
++    struct cast *c = data;
++    struct pw_buffer *b, *last = NULL;
++    struct spa_data *d;
++    int width, height, stride, x, y;
++    BOOL swap;
++
++    while ((b = p_pw_stream_dequeue_buffer( c->stream )))
++    {
++        if (last) p_pw_stream_queue_buffer( c->stream, last );
++        last = b;
++    }
++    if (!last) return;
++
++    d = &last->buffer->datas[0];
++    if (c->have_format && d->data && d->chunk && d->chunk->size && !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED))
++    {
++        width = c->info.size.width;
++        height = c->info.size.height;
++        stride = d->chunk->stride ? d->chunk->stride : width * 4;
++        swap = c->info.format == SPA_VIDEO_FORMAT_RGBx || c->info.format == SPA_VIDEO_FORMAT_RGBA;
++        if (width > 0 && height > 0 && stride >= width * 4 &&
++            (size_t)d->chunk->offset + (size_t)stride * (height - 1) + width * 4 <= d->maxsize)
++        {
++            const BYTE *src = (const BYTE *)d->data + d->chunk->offset;
++
++            pthread_mutex_lock( &frame_mutex );
++            if (c->width != width || c->height != height)
++            {
++                free( c->frame );
++                c->frame = malloc( (size_t)width * height * 4 );
++                c->width = c->frame ? width : 0;
++                c->height = c->frame ? height : 0;
++            }
++            if (c->frame)
++            {
++                for (y = 0; y < height; y++)
++                {
++                    const UINT *in = (const UINT *)(src + (size_t)y * stride);
++                    UINT *out = c->frame + (size_t)y * width;
++
++                    if (!swap) memcpy( out, in, width * 4 );
++                    else for (x = 0; x < width; x++)
++                        out[x] = (in[x] & 0xff00ff00) | ((in[x] >> 16) & 0xff) | ((in[x] & 0xff) << 16);
++                }
++            }
++            pthread_mutex_unlock( &frame_mutex );
++        }
++    }
++    p_pw_stream_queue_buffer( c->stream, last );
++}
++
++static const struct pw_stream_events stream_events =
++{
++    PW_VERSION_STREAM_EVENTS,
++    .param_changed = stream_param_changed,
++    .process = stream_process,
++};
++
++static void xdg_position( void *data, struct zxdg_output_v1 *xdg, int32_t x, int32_t y )
++{
++    struct cast *c = data;
++    OffsetRect( &c->logical, x - c->logical.left, y - c->logical.top );
++}
++
++static void xdg_size( void *data, struct zxdg_output_v1 *xdg, int32_t width, int32_t height )
++{
++    struct cast *c = data;
++    c->logical.right = c->logical.left + width;
++    c->logical.bottom = c->logical.top + height;
++}
++
++static void xdg_done( void *data, struct zxdg_output_v1 *xdg ) {}
++
++static void xdg_name( void *data, struct zxdg_output_v1 *xdg, const char *name )
++{
++    struct cast *c = data;
++    snprintf( c->name, sizeof(c->name), "%s", name );
++}
++
++static void xdg_description( void *data, struct zxdg_output_v1 *xdg, const char *description ) {}
++
++static const struct zxdg_output_v1_listener xdg_listener =
++{
++    xdg_position, xdg_size, xdg_done, xdg_name, xdg_description,
++};
++
++static void registry_global( void *data, struct wl_registry *registry, uint32_t name, const char *iface,
++                             uint32_t version )
++{
++    if (!strcmp( iface, wl_output_interface.name ) && cast_count < MAX_CASTS)
++        casts[cast_count++].output = wl_registry_bind( registry, name, &wl_output_interface, 1 );
++    else if (!strcmp( iface, zxdg_output_manager_v1_interface.name ))
++        /* version 2: the output's name */
++        cast_xdg_manager = wl_registry_bind( registry, name, &zxdg_output_manager_v1_interface, min( version, 2 ) );
++    else if (!strcmp( iface, zkde_screencast_unstable_v1_interface.name ))
++        /* version 5: "created" names the stream's node */
++        cast_screencast = wl_registry_bind( registry, name, &zkde_screencast_unstable_v1_interface, min( version, 5 ) );
++}
++
++static void registry_global_remove( void *data, struct wl_registry *registry, uint32_t name ) {}
++
++static const struct wl_registry_listener registry_listener = { registry_global, registry_global_remove };
++
++static void kwin_stream_closed( void *data, struct zkde_screencast_stream_unstable_v1 *stream ) {}
++
++static void kwin_stream_created( void *data, struct zkde_screencast_stream_unstable_v1 *stream, uint32_t node )
++{
++    struct cast *c = data;
++    c->node = node;
++}
++
++static void kwin_stream_failed( void *data, struct zkde_screencast_stream_unstable_v1 *stream, const char *error )
++{
++    struct cast *c = data;
++    WARN( "KWin could not stream %s: %s\n", c->name, error );
++    c->node = ~0u;
++}
++
++static const struct zkde_screencast_stream_unstable_v1_listener kwin_stream_listener =
++{
++    kwin_stream_closed, kwin_stream_created, kwin_stream_failed,
++};
++
++/* the compositor's events that came in, without waiting */
++static void dispatch_events(void)
++{
++    struct pollfd pfd = { wl_display_get_fd( cast_display ), POLLIN };
++
++    while (wl_display_prepare_read( cast_display ) != 0)
++        if (wl_display_dispatch_pending( cast_display ) < 0) return;
++    wl_display_flush( cast_display );
++    if (poll( &pfd, 1, 0 ) > 0) wl_display_read_events( cast_display );
++    else wl_display_cancel_read( cast_display );
++    wl_display_dispatch_pending( cast_display );
++}
++
++static void close_session(void)
++{
++    int i;
++
++    if (cast_loop) p_pw_thread_loop_lock( cast_loop );
++    for (i = 0; i < cast_count; i++)
++        if (casts[i].stream) p_pw_stream_destroy( casts[i].stream );
++    if (cast_core) p_pw_core_disconnect( cast_core );
++    cast_core = NULL;
++    if (cast_loop)
++    {
++        p_pw_thread_loop_unlock( cast_loop );
++        p_pw_thread_loop_stop( cast_loop );
++    }
++    if (cast_context) p_pw_context_destroy( cast_context );
++    cast_context = NULL;
++    if (cast_loop) p_pw_thread_loop_destroy( cast_loop );
++    cast_loop = NULL;
++
++    pthread_mutex_lock( &frame_mutex );
++    for (i = 0; i < cast_count; i++)
++    {
++        struct cast *c = &casts[i];
++
++        if (c->kwin_stream) zkde_screencast_stream_unstable_v1_close( c->kwin_stream );
++        if (c->xdg) zxdg_output_v1_destroy( c->xdg );
++        if (c->output) wl_output_destroy( c->output );
++        free( c->frame );
++        memset( c, 0, sizeof(*c) );
++    }
++    cast_count = 0;
++    pthread_mutex_unlock( &frame_mutex );
++
++    if (cast_screencast) zkde_screencast_unstable_v1_destroy( cast_screencast );
++    cast_screencast = NULL;
++    if (cast_xdg_manager) zxdg_output_manager_v1_destroy( cast_xdg_manager );
++    cast_xdg_manager = NULL;
++    if (cast_registry) wl_registry_destroy( cast_registry );
++    cast_registry = NULL;
++    if (cast_display)
++    {
++        wl_display_flush( cast_display );
++        wl_display_disconnect( cast_display );
++    }
++    cast_display = NULL;
++    if (cast_open) TRACE( "screen streams closed\n" );
++    cast_open = FALSE;
++}
++
++static BOOL connect_streams(void)
++{
++    int i, connected = 0;
++
++    if (!(cast_loop = p_pw_thread_loop_new( "wine-screen", NULL ))) return FALSE;
++    if (!(cast_context = p_pw_context_new( p_pw_thread_loop_get_loop( cast_loop ), NULL, 0 ))) return FALSE;
++    if (p_pw_thread_loop_start( cast_loop ) < 0) return FALSE;
++    p_pw_thread_loop_lock( cast_loop );
++    if (!(cast_core = p_pw_context_connect( cast_context, NULL, 0 )))
++    {
++        p_pw_thread_loop_unlock( cast_loop );
++        WARN( "cannot connect to PipeWire\n" );
++        return FALSE;
++    }
++    for (i = 0; i < cast_count; i++)
++    {
++        struct cast *c = &casts[i];
++        uint8_t buffer[1024];
++        struct spa_pod_builder b = SPA_POD_BUILDER_INIT( buffer, sizeof(buffer) );
++        const struct spa_pod *params[1];
++
++        if (!c->node || c->node == ~0u) continue;
++        c->stream = p_pw_stream_new( cast_core, "wine-screen",
++                                     p_pw_properties_new( PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
++                                                          PW_KEY_MEDIA_ROLE, "Screen", NULL ) );
++        if (!c->stream) continue;
++        p_pw_stream_add_listener( c->stream, &c->listener, &stream_events, c );
++        params[0] = spa_pod_builder_add_object( &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
++                SPA_FORMAT_mediaType, SPA_POD_Id( SPA_MEDIA_TYPE_video ),
++                SPA_FORMAT_mediaSubtype, SPA_POD_Id( SPA_MEDIA_SUBTYPE_raw ),
++                SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id( 5, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
++                        SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA ),
++                SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle( &SPA_RECTANGLE( 1920, 1080 ),
++                        &SPA_RECTANGLE( 1, 1 ), &SPA_RECTANGLE( 16384, 16384 ) ),
++                SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction( &SPA_FRACTION( 60, 1 ),
++                        &SPA_FRACTION( 0, 1 ), &SPA_FRACTION( 1000, 1 ) ) );
++        if (p_pw_stream_connect( c->stream, PW_DIRECTION_INPUT, c->node,
++                                 PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, 1 ) < 0)
++            WARN( "stream of %s not connected\n", c->name );
++        else connected++;
++    }
++    p_pw_thread_loop_unlock( cast_loop );
++    return connected > 0;
++}
++
++/* a stream of each screen; FALSE when KWin offers none (then never again) */
++static BOOL open_session(void)
++{
++    ULONGLONG end;
++    int i, pending;
++
++    if (!(cast_display = wl_display_connect( NULL ))) return FALSE;
++    cast_registry = wl_display_get_registry( cast_display );
++    wl_registry_add_listener( cast_registry, &registry_listener, NULL );
++    wl_display_roundtrip( cast_display );
++    if (!cast_screencast || !cast_xdg_manager || !cast_count)
++    {
++        TRACE( "KWin offers no screencast to this process\n" );
++        cast_unavailable = TRUE;
++        return FALSE;
++    }
++    for (i = 0; i < cast_count; i++)
++    {
++        casts[i].xdg = zxdg_output_manager_v1_get_xdg_output( cast_xdg_manager, casts[i].output );
++        zxdg_output_v1_add_listener( casts[i].xdg, &xdg_listener, &casts[i] );
++    }
++    wl_display_roundtrip( cast_display );
++
++    for (i = 0; i < cast_count; i++)
++    {
++        struct cast *c = &casts[i];
++
++        if (!x11drv_xrandr_output_rect( c->name, &c->rect )) c->rect = c->logical;
++        /* the pointer hidden: a screen read shows no cursor on Windows either */
++        c->kwin_stream = zkde_screencast_unstable_v1_stream_output( cast_screencast, c->output, 1 );
++        zkde_screencast_stream_unstable_v1_add_listener( c->kwin_stream, &kwin_stream_listener, c );
++    }
++    /* each stream names its node once KWin has made it */
++    end = now_ms() + 2000;
++    do
++    {
++        wl_display_roundtrip( cast_display );
++        for (i = pending = 0; i < cast_count; i++) if (!casts[i].node) pending++;
++        if (pending) usleep( 10000 );
++    } while (pending && now_ms() < end);
++
++    for (i = 0; i < cast_count; i++)
++        TRACE( "screen %s: KWin %s, X %s, node %d\n", casts[i].name, wine_dbgstr_rect( &casts[i].logical ),
++               wine_dbgstr_rect( &casts[i].rect ), (int)casts[i].node );
++    return connect_streams();
++}
++
++/* closes the streams once nobody has read the screen for a while */
++static void *reaper( void *arg )
++{
++    for (;;)
++    {
++        sleep( 1 );
++        pthread_mutex_lock( &cast_mutex );
++        if (cast_open && now_ms() - cast_last_read > IDLE_MS) close_session();
++        pthread_mutex_unlock( &cast_mutex );
++    }
++    return NULL;
++}
++
++static BOOL have_pictures(void)
++{
++    BOOL ret = TRUE;
++    int i;
++
++    pthread_mutex_lock( &frame_mutex );
++    for (i = 0; i < cast_count; i++)
++        if (casts[i].stream && !casts[i].frame) ret = FALSE;
++    pthread_mutex_unlock( &frame_mutex );
++    return ret;
++}
++
++/***********************************************************************
++ *           x11drv_kwin_capture
++ *
++ * The rectangle of the X server's root window as KWin shows it, 32 bits a
++ * pixel (BGRX), parts on no screen black. FALSE: KWin streams no screen to
++ * this process; read the X server.
++ */
++BOOL x11drv_kwin_capture( const RECT *rect, BYTE *bits, int stride )
++{
++    BOOL ret = FALSE;
++    int i, row, col;
++
++    /* a program may read several screens at once, from several threads */
++    pthread_mutex_lock( &cast_mutex );
++    if (!cast_unavailable &&
++        (!getenv( "WAYLAND_DISPLAY" ) || !*getenv( "WAYLAND_DISPLAY" ) || !load_pipewire()))
++        cast_unavailable = TRUE;
++    if (cast_unavailable)
++    {
++        pthread_mutex_unlock( &cast_mutex );
++        return FALSE;
++    }
++    if (!cast_open)
++    {
++        pthread_t thread;
++        ULONGLONG end;
++
++        if (!(cast_open = open_session()))
++        {
++            close_session();
++            pthread_mutex_unlock( &cast_mutex );
++            return FALSE;
++        }
++        TRACE( "screen streams open\n" );
++        if (!reaper_started && !pthread_create( &thread, NULL, reaper, NULL ))
++        {
++            pthread_detach( thread );
++            reaper_started = TRUE;
++        }
++        end = now_ms() + FIRST_FRAME_MS;
++        while (!have_pictures() && now_ms() < end) usleep( 10000 );
++    }
++    else dispatch_events();
++    cast_last_read = now_ms();
++
++    for (row = 0; row < rect->bottom - rect->top; row++)
++        memset( bits + row * stride, 0, (rect->right - rect->left) * 4 );
++    pthread_mutex_lock( &frame_mutex );
++    for (i = 0; i < cast_count; i++)
++    {
++        struct cast *c = &casts[i];
++        int w = c->rect.right - c->rect.left, h = c->rect.bottom - c->rect.top;
++        RECT part;
++
++        if (!c->frame || w <= 0 || h <= 0) continue;
++        ret = TRUE;
++        if (!intersect_rect( &part, &c->rect, rect )) continue;
++        /* the picture is in the screen's pixels, which may differ from X's */
++        for (row = part.top; row < part.bottom; row++)
++        {
++            int sy = min( (row - c->rect.top) * c->height / h, c->height - 1 );
++            const UINT *src = c->frame + (size_t)sy * c->width;
++            UINT *dst = (UINT *)(bits + (row - rect->top) * stride) + (part.left - rect->left);
++
++            if (c->width == w)
++                for (col = part.left; col < part.right; col++) *dst++ = src[col - c->rect.left] & 0xffffff;
++            else
++                for (col = part.left; col < part.right; col++)
++                    *dst++ = src[min( (col - c->rect.left) * c->width / w, c->width - 1 )] & 0xffffff;
++        }
++    }
++    pthread_mutex_unlock( &frame_mutex );
++    pthread_mutex_unlock( &cast_mutex );
++    return ret;
++}
++
++#else  /* SONAME_LIBPIPEWIRE_0_3 */
++
++BOOL x11drv_kwin_capture( const RECT *rect, BYTE *bits, int stride )
++{
++    return FALSE;
++}
++
++#endif  /* SONAME_LIBPIPEWIRE_0_3 */
+diff --git a/dlls/winex11.drv/sg_wlcapture.c b/dlls/winex11.drv/sg_wlcapture.c
+index c14bcb7..ce7fda9 100644
+--- a/dlls/winex11.drv/sg_wlcapture.c
++++ b/dlls/winex11.drv/sg_wlcapture.c
+@@ -8,8 +8,10 @@
+  * was up. Under the session's compositor (sg-compositor) the pixels now come
+  * from its screen capture for ordinary programs, the same any program gets
+  * (its public wlr-screencopy: the secure screens -- lock, consent, the
+- * security screen -- black). Without a compositor that offers it (no
+- * WAYLAND_DISPLAY, a plain X server) the X server's picture is used as before.
++ * security screen -- black). Under KDE Plasma, which offers no wlr-screencopy,
++ * they come from KWin's screencast (sg_kwincast.c). Without a compositor that
++ * offers either (no WAYLAND_DISPLAY, a plain X server) the X server's picture
++ * is used as before.
+  *
+  * Copyright 2026 Stained Glass OS contributors
+  *
+@@ -378,11 +380,17 @@ static BOOL capture_from_output( struct capture_output *out, int x, int y, int w
+  */
+ BOOL x11drv_compositor_capture( const RECT *rect, BYTE *bits, int stride, BOOL cursor )
+ {
+-    BOOL ret = FALSE;
++    BOOL ret = FALSE, have_capture;
+     int i, row;
+ 
+     pthread_mutex_lock( &capture_mutex );
+-    if (capture_init())
++    if (!(have_capture = capture_init()))
++    {
++        /* KDE Plasma offers no wlr-screencopy, but its own screencast */
++        pthread_mutex_unlock( &capture_mutex );
++        return x11drv_kwin_capture( rect, bits, stride );
++    }
++    if (have_capture)
+     {
+         for (row = 0; row < rect->bottom - rect->top; row++)
+             memset( bits + row * stride, 0, (rect->right - rect->left) * 4 );
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index ca6ad67..28befb6 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -165,6 +165,8 @@ extern BOOL X11DRV_FillPath( PHYSDEV dev );
+ extern BOOL X11DRV_GetDeviceGammaRamp( PHYSDEV dev, LPVOID ramp );
+ extern BOOL X11DRV_GetICMProfile( PHYSDEV dev, BOOL allow_default, LPDWORD size, LPWSTR filename );
+ extern BOOL x11drv_compositor_capture( const RECT *rect, BYTE *bits, int stride, BOOL cursor );
++extern BOOL x11drv_kwin_capture( const RECT *rect, BYTE *bits, int stride );
++extern BOOL x11drv_xrandr_output_rect( const char *name, RECT *rect );
+ extern DWORD X11DRV_GetImage( PHYSDEV dev, BITMAPINFO *info,
+                               struct gdi_image_bits *bits, struct bitblt_coords *src );
+ extern COLORREF X11DRV_GetNearestColor( PHYSDEV dev, COLORREF color );
+diff --git a/dlls/winex11.drv/xrandr.c b/dlls/winex11.drv/xrandr.c
+index e9a177d..b9905a5 100644
+--- a/dlls/winex11.drv/xrandr.c
++++ b/dlls/winex11.drv/xrandr.c
+@@ -1823,6 +1823,48 @@ void X11DRV_XRandR_Init(void)
+ #endif
+ }
+ 
++/***********************************************************************
++ *           x11drv_xrandr_output_rect
++ *
++ * Stained Glass OS: where the X server shows the output of this name, in
++ * root coordinates. XWayland names its outputs as the compositor does, while
++ * their places (in a scaled desktop's pixels) need not match the compositor's
++ * logical layout.
++ */
++BOOL x11drv_xrandr_output_rect( const char *name, RECT *rect )
++{
++#ifdef HAVE_XRRGETPROVIDERRESOURCES
++    XRRScreenResources *resources;
++    BOOL ret = FALSE;
++    int i;
++
++    if (!pXRRGetOutputInfo || !pXRRGetScreenResourcesCurrent) return FALSE;
++    if (!(resources = xrandr_get_screen_resources())) return FALSE;
++    for (i = 0; i < resources->noutput && !ret; i++)
++    {
++        XRROutputInfo *output = pXRRGetOutputInfo( gdi_display, resources, resources->outputs[i] );
++        XRRCrtcInfo *crtc;
++
++        if (!output) continue;
++        if (output->connection == RR_Connected && output->crtc && !strcmp( output->name, name ) &&
++            (crtc = pXRRGetCrtcInfo( gdi_display, resources, output->crtc )))
++        {
++            if (crtc->mode)
++            {
++                SetRect( rect, crtc->x, crtc->y, crtc->x + crtc->width, crtc->y + crtc->height );
++                ret = TRUE;
++            }
++            pXRRFreeCrtcInfo( crtc );
++        }
++        pXRRFreeOutputInfo( output );
++    }
++    pXRRFreeScreenResources( resources );
++    return ret;
++#else
++    return FALSE;
++#endif
++}
++
+ #else /* SONAME_LIBXRANDR */
+ 
+ void X11DRV_XRandR_Init(void)
+@@ -1830,4 +1872,9 @@ void X11DRV_XRandR_Init(void)
+     TRACE("XRandR support not compiled in.\n");
+ }
+ 
++BOOL x11drv_xrandr_output_rect( const char *name, RECT *rect )
++{
++    return FALSE;
++}
++
+ #endif /* SONAME_LIBXRANDR */
+diff --git a/dlls/winex11.drv/zkde-screencast-unstable-v1.xml b/dlls/winex11.drv/zkde-screencast-unstable-v1.xml
+new file mode 100644
+index 0000000..aa32a91
+--- /dev/null
++++ b/dlls/winex11.drv/zkde-screencast-unstable-v1.xml
+@@ -0,0 +1,105 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="zkde_screencast_unstable_v1">
++  <copyright><![CDATA[
++      SPDX-FileCopyrightText: 2020-2021 Aleix Pol Gonzalez <aleixpol@kde.org>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++  ]]></copyright>
++    <interface name="zkde_screencast_unstable_v1" version="6">
++        <description summary="Protocol for managing PipeWire feeds of the different displays and windows">
++            Warning! The protocol described in this file is a desktop environment
++            implementation detail. Regular clients must not use this protocol.
++            Backward incompatible changes may be added without bumping the major
++            version of the extension.
++        </description>
++
++        <enum name="pointer">
++            <description summary="Stream consumer attachment attributes" />
++            <entry name="hidden" value="1" summary="No cursor"/>
++            <entry name="embedded" value="2" summary="Render the cursor on the stream"/>
++            <entry name="metadata" value="4" summary="Send metadata about where the cursor is through PipeWire"/>
++        </enum>
++
++        <request name="stream_output">
++            <description summary="requests a feed from a given source"/>
++            <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
++            <arg name="output" type="object" interface="wl_output"/>
++            <arg name="pointer" type="uint" summary="Requested pointer mode"/>
++        </request>
++        <request name="stream_window">
++            <description summary="requests a feed from a given source"/>
++            <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
++            <arg name="window_uuid" type="string" summary="window Identifier"/>
++            <arg name="pointer" type="uint" summary="Requested pointer mode"/>
++        </request>
++
++        <request name="destroy" type="destructor">
++            <description summary="Destroy the zkde_screencast_unstable_v1">
++                Destroy the zkde_screencast_unstable_v1 object.
++            </description>
++        </request>
++
++        <request name="stream_virtual_output" since="2">
++            <description summary="requests a feed from a new virtual output"/>
++            <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
++            <arg name="name" type="string" summary="name of the created output"/>
++            <arg name="width" type="int" summary="Logical width resolution"/>
++            <arg name="height" type="int" summary="Logical height resolution"/>
++            <arg name="scale" type="fixed" summary="Scaling factor of the display where it's to be displayed"/>
++            <arg name="pointer" type="uint" summary="Requested pointer mode"/>
++        </request>
++
++        <request name="stream_region" since="3">
++            <description summary="requests a feed from region in the workspace">
++                Since version 5, the compositor will choose the highest scale
++                factor for the region if the given scale is 0.0.
++            </description>
++            <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
++
++            <arg name="x" type="int" summary="Logical left position"/>
++            <arg name="y" type="int" summary="Logical top position"/>
++            <arg name="width" type="uint" summary="Logical width resolution"/>
++            <arg name="height" type="uint" summary="Logical height resolution"/>
++            <arg name="scale" type="fixed" summary="Scaling factor of the output recording"/>
++            <arg name="pointer" type="uint" summary="Requested pointer mode"/>
++        </request>
++
++        <request name="stream_virtual_output_with_description" since="4">
++            <description summary="requests a feed from a new virtual output"/>
++            <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
++            <arg name="name" type="string" summary="name of the created output"/>
++            <arg name="description" type="string" summary="user visible description of the created output"/>
++            <arg name="width" type="int" summary="Logical width resolution"/>
++            <arg name="height" type="int" summary="Logical height resolution"/>
++            <arg name="scale" type="fixed" summary="Scaling factor of the display where it's to be displayed"/>
++            <arg name="pointer" type="uint" summary="Requested pointer mode"/>
++        </request>
++    </interface>
++
++    <interface name="zkde_screencast_stream_unstable_v1" version="6">
++        <request name="close" type="destructor">
++            <description summary="Indicates we are done with the stream and the communication is over."/>
++        </request>
++        <event name="closed">
++            <description summary="Notifies that the server has stopped the stream. Clients should now call close."/>
++        </event>
++        <event name="created" deprecated-since="6">
++            <description summary="Notifies about a pipewire feed being created">
++                Deprecated since version 6, use the object serial from the serial event instead
++            </description>
++            <arg name="node" type="uint" summary="node of the pipewire buffer"/>
++        </event>
++        <event name="failed">
++            <description summary="Offers an error message so the client knows the created event will not arrive, and the client should close the resource."/>
++            <arg name="error" type="string" summary="A human readable translated error message."/>
++        </event>
++        <event name="serial" since="6">
++            <description summary="the pipewire object serial">
++                The pipewire object serial of the stream. Should be preferred over the node id which is prone to id reuse.
++                Will be sent before the created event.
++            </description>
++            <arg name="object_serial_hi" type="uint" summary="high bits of the pipewire object serial"/>
++            <arg name="object_serial_low" type="uint" summary="low bits of the pipewire object serial"/>
++        </event>
++    </interface>
++</protocol>
+diff --git a/include/config.h.in b/include/config.h.in
+index 6033d86..77259f3 100644
+--- a/include/config.h.in
++++ b/include/config.h.in
+@@ -771,6 +771,9 @@
+ /* Define to the soname of the libOSMesa library. */
+ #undef SONAME_LIBOSMESA
+ 
++/* Define to the soname of the libpipewire-0.3 library. */
++#undef SONAME_LIBPIPEWIRE_0_3
++
+ /* Define to the soname of the libSDL2 library. */
+ #undef SONAME_LIBSDL2
+ 
