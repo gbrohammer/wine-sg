@@ -1,0 +1,77 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] capabilityaccessmanagerclient: Name a packaged program by its package's display name when asking.
+
+Windows asks "Let Microsoft Teams access your microphone?" for a packaged app, with the app's
+display name. The prompt named the program instead (its file description or file name), which for
+a program inside a package is not what the user knows it by. A packaged program is now named by
+its package's DisplayName from the package record; a program without a package keeps its file
+description. appmodel.h declares GetPackageFullName.
+
+Checked by the user with experiments/test-permission-dialog.sh: KDE's access dialog asked "Let
+Microsoft Teams access your microphone?", and Yes stored Allow.
+---
+diff --git a/dlls/capabilityaccessmanagerclient/consent.c b/dlls/capabilityaccessmanagerclient/consent.c
+index 76c4f04..07de410 100644
+--- a/dlls/capabilityaccessmanagerclient/consent.c
++++ b/dlls/capabilityaccessmanagerclient/consent.c
+@@ -34,6 +34,7 @@
+ 
+ #include "private.h"
+ #include "winreg.h"
++#include "appmodel.h"
+ #include "winuser.h"
+ #include "winver.h"
+ #include "wine/debug.h"
+@@ -149,6 +150,30 @@ AppCapabilityAccessStatus capability_check( const struct capability_target *targ
+ }
+ 
+ /* the program's name as the user knows it: its file description ("Microsoft Teams") */
++/* a packaged program's name as Windows shows it, its package's display name ("Microsoft Teams"),
++ * from the package's record */
++static BOOL package_display_name( DWORD pid, WCHAR *name, DWORD size )
++{
++    WCHAR full_name[256], key[512];
++    UINT32 len = ARRAY_SIZE(full_name);
++    DWORD bytes = size * sizeof(WCHAR);
++    HANDLE process;
++    LONG ret;
++
++    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) return FALSE;
++    ret = GetPackageFullName( process, &len, full_name );
++    CloseHandle( process );
++    if (ret) return FALSE;
++    swprintf( key, ARRAY_SIZE(key), L"Software\\Wine\\AppModel\\Packages\\%s", full_name );
++    if (RegGetValueW( HKEY_CURRENT_USER, key, L"DisplayName", RRF_RT_REG_SZ, NULL, name, &bytes ))
++    {
++        bytes = size * sizeof(WCHAR);
++        if (RegGetValueW( HKEY_LOCAL_MACHINE, key, L"DisplayName", RRF_RT_REG_SZ, NULL, name, &bytes )) return FALSE;
++    }
++    /* an unresolved resource reference is no name to show */
++    return name[0] && wcsnicmp( name, L"ms-resource:", 12 );
++}
++
+ static void program_name( DWORD pid, WCHAR *name, DWORD size )
+ {
+     WCHAR path[MAX_PATH], query[64], *description;
+@@ -227,7 +252,8 @@ static enum desktop_state ask_user( const struct capability_target *target, enum
+     WCHAR name[128], title[256];
+     const WCHAR *what = capability == DESKTOP_CAMERA ? L"camera" : L"microphone";
+ 
+-    program_name( target->pid, name, ARRAY_SIZE(name) );
++    if (!target->family || !package_display_name( target->pid, name, ARRAY_SIZE(name) ))
++        program_name( target->pid, name, ARRAY_SIZE(name) );
+     if (!name[0]) lstrcpyW( name, L"This app" );
+     /* Windows' question: "Let Microsoft Teams access your microphone?", with the program's message */
+     swprintf( title, ARRAY_SIZE(title), L"Let %s access your %s?", name, what );
+diff --git a/include/appmodel.h b/include/appmodel.h
+index ed6d072..404223d 100644
+--- a/include/appmodel.h
++++ b/include/appmodel.h
+@@ -142,6 +142,7 @@ LONG WINAPI GetApplicationUserModelId(HANDLE process, UINT32 *length, WCHAR *id)
+ LONG WINAPI GetCurrentApplicationUserModelId(UINT32 *length, WCHAR *id);
+ LONG WINAPI GetCurrentPackageFamilyName(UINT32 *length, WCHAR *name);
+ LONG WINAPI GetPackageFamilyName(HANDLE process, UINT32 *length, WCHAR *name);
++LONG WINAPI GetPackageFullName(HANDLE process, UINT32 *length, WCHAR *name);
+ LONG WINAPI ClosePackageInfo(PACKAGE_INFO_REFERENCE ref);
+ LONG WINAPI GetCurrentPackageInfo(const UINT32 flags, UINT32 *buffer_length, BYTE *buffer, UINT32 *count);
+ LONG WINAPI GetCurrentPackageInfo2(const UINT32 flags, PackagePathType path_type, UINT32 *buffer_length, BYTE *buffer, UINT32 *count);
