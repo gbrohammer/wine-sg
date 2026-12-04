@@ -1,0 +1,199 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] appxdeploymentclient: Set consent to Prompt for a package's declared capabilities.
+
+At registration Windows writes Prompt into the consent store for each
+declared capability that needs the user's consent (graphicsCaptureProgrammatic,
+graphicsCaptureWithoutBorder, humanPresence, location, locationHistory,
+microphone, webcam), unless an answer is there already. Without it, Wine
+allowed Teams everything it declared without asking.
+
+The package's manifest is read at the three registration sites and the
+default is written for the registering user (not for the system). The test,
+on a test package declaring graphicsCaptureProgrammatic, microphone and
+radios, passes on Windows 11 and Wine: Prompt for the first two, no entry for
+radios or the undeclared webcam.
+---
+diff --git a/dlls/appxdeploymentclient/deploy.c b/dlls/appxdeploymentclient/deploy.c
+index e7814a0..3b845cd 100644
+--- a/dlls/appxdeploymentclient/deploy.c
++++ b/dlls/appxdeploymentclient/deploy.c
+@@ -1185,6 +1185,69 @@ done:
+     IStream_Release( stream );
+ }
+ 
++/* The consent store's first answer for a package (the per-user ConsentStore keys AppCapability
++ * reads). Windows 11 starts a package at "Prompt" for each capability it declares that asks every
++ * full-trust program on its own (UserConsentPromptRequired and PerAppConsentForFullTrustApps under
++ * CapabilityAccessManager\Capabilities: these), so the program is asked once when it first
++ * requests access. An answer the user has already given is kept, as on an update. */
++static const WCHAR *const prompt_capabilities[] =
++{
++    L"graphicsCaptureProgrammatic", L"graphicsCaptureWithoutBorder", L"humanPresence", L"location",
++    L"locationHistory", L"microphone", L"webcam",
++};
++
++static void write_consent_default( const WCHAR *capability, const WCHAR *family )
++{
++    static const WCHAR store[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore";
++    WCHAR path[512];
++    DWORD disposition;
++    HKEY key;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s\\%s", store, capability, family );
++    if (RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, &disposition )) return;
++    if (RegQueryValueExW( key, L"Value", NULL, NULL, NULL, NULL ))
++    {
++        TRACE( "%s for %s: Prompt\n", debugstr_w( capability ), debugstr_w( family ) );
++        RegSetValueExW( key, L"Value", 0, REG_SZ, (const BYTE *)L"Prompt", sizeof(L"Prompt") );
++    }
++    RegCloseKey( key );
++}
++
++static void write_consent_defaults( IAppxManifestReader *manifest, const struct package_record *rec )
++{
++    IXmlReader *reader = NULL;
++    IStream *stream = NULL;
++    LARGE_INTEGER zero = {{ 0 }};
++    XmlNodeType type;
++    unsigned int i;
++
++    if (caller_is_system() || !rec->family_name) return;
++    if (FAILED(IAppxManifestReader_GetStream( manifest, &stream ))) return;
++    IStream_Seek( stream, zero, STREAM_SEEK_SET, NULL );
++    if (FAILED(CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL ))) goto done;
++    IXmlReader_SetProperty( reader, XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit );
++    if (FAILED(IXmlReader_SetInput( reader, (IUnknown *)stream ))) goto done;
++
++    while (IXmlReader_Read( reader, &type ) == S_OK)
++    {
++        const WCHAR *name;
++        WCHAR *capability;
++
++        if (type != XmlNodeType_Element) continue;
++        IXmlReader_GetLocalName( reader, &name, NULL );
++        if (wcscmp( name, L"Capability" ) && wcscmp( name, L"DeviceCapability" )) continue;
++        if (!(capability = xml_attribute( reader, L"Name" ))) continue;
++        for (i = 0; i < ARRAY_SIZE(prompt_capabilities); i++)
++            if (!wcsicmp( capability, prompt_capabilities[i] ))
++                write_consent_default( prompt_capabilities[i], rec->family_name );
++        free( capability );
++    }
++
++done:
++    if (reader) IXmlReader_Release( reader );
++    IStream_Release( stream );
++}
++
+ /* The classes registered for a package, recorded with it. */
+ static void record_com_classes( const WCHAR *full_name, const struct strlist *list )
+ {
+@@ -2663,6 +2726,7 @@ static HRESULT install_package_ex( IAppxPackageReader *reader, DeploymentOptions
+         create_aliases( manifest, &rec, &aliases );
+         register_com_servers( manifest, &rec, &classes );
+         register_integration( manifest, &rec, &integration );
++        write_consent_defaults( manifest, &rec );
+     }
+     if (FAILED(hr = write_record( &rec, &shortcuts, &aliases, resources )))
+         set_error( error_text, L"The package could not be registered", NULL );
+@@ -3218,6 +3282,7 @@ HRESULT register_package_work( const WCHAR *path, DeploymentOptions options, WCH
+         create_aliases( manifest, &rec, &aliases );
+         register_com_servers( manifest, &rec, &classes );
+         register_integration( manifest, &rec, &integration );
++        write_consent_defaults( manifest, &rec );
+     }
+     if (FAILED(hr = write_record( &rec, &shortcuts, &aliases, NULL )))
+         set_error( error_text, L"The package could not be registered", NULL );
+@@ -3420,6 +3485,7 @@ static HRESULT register_staged_one( const WCHAR *full_name, WCHAR **error_text )
+         create_aliases( manifest, &rec, &aliases );
+         register_com_servers( manifest, &rec, &classes );
+         register_integration( manifest, &rec, &integration );
++        write_consent_defaults( manifest, &rec );
+     }
+ #ifndef SG_MUTANT_AX_REGISTER
+     rec.staged = FALSE;
+diff --git a/dlls/windows.applicationmodel/tests/appxmanifest.xml b/dlls/windows.applicationmodel/tests/appxmanifest.xml
+index 33cf6ae..69d9cff 100644
+--- a/dlls/windows.applicationmodel/tests/appxmanifest.xml
++++ b/dlls/windows.applicationmodel/tests/appxmanifest.xml
+@@ -1,6 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
++         xmlns:uap11="http://schemas.microsoft.com/appx/manifest/uap/windows10/11"
+          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities">
+     <Identity Name="WineTest" Publisher="CN=Wine, O=The Wine Project, C=US" Version="1.0.0.0" ProcessorArchitecture="neutral" />
+     <Properties>
+@@ -16,7 +17,10 @@
+         <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.0.0" MaxVersionTested="10.0.65535.0" />
+     </Dependencies>
+     <Capabilities>
++        <uap11:Capability Name="graphicsCaptureProgrammatic" />
+         <rescap:Capability Name="runFullTrust" />
++        <DeviceCapability Name="microphone" />
++        <DeviceCapability Name="radios" />
+     </Capabilities>
+     <Applications>
+         <Application Id="WineTest" Executable="application.exe" EntryPoint="Windows.FullTrustApplication">
+diff --git a/dlls/windows.applicationmodel/tests/model.c b/dlls/windows.applicationmodel/tests/model.c
+index d31b894..892ea40 100644
+--- a/dlls/windows.applicationmodel/tests/model.c
++++ b/dlls/windows.applicationmodel/tests/model.c
+@@ -23,6 +23,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winstring.h"
++#include "winreg.h"
+ 
+ #include "roapi.h"
+ 
+@@ -223,6 +224,42 @@ static HRESULT uri_create( const WCHAR *uri, IUriRuntimeClass **out )
+     return hr;
+ }
+ 
++/* the package's answer in the consent store, as registration left it */
++static BOOL consent_value( const WCHAR *capability, WCHAR *value, DWORD size )
++{
++    WCHAR path[256], name[256];
++    DWORD len, bytes, i;
++    BOOL found = FALSE;
++    HKEY key;
++
++    swprintf( path, ARRAY_SIZE(path), L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\%s", capability );
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_READ, &key )) return FALSE;
++    for (i = 0; !found && (len = ARRAY_SIZE(name), !RegEnumKeyExW( key, i, name, &len, NULL, NULL, NULL, NULL )); i++)
++    {
++        if (wcsncmp( name, L"WineTest_", 9 )) continue;
++        bytes = size * sizeof(WCHAR);
++        found = !RegGetValueW( key, name, L"Value", RRF_RT_REG_SZ, NULL, value, &bytes );
++    }
++    RegCloseKey( key );
++    return found;
++}
++
++static void test_consent_defaults(void)
++{
++    WCHAR value[32];
++
++    /* a capability that asks every full-trust program on its own starts at "Prompt" */
++    ok( consent_value( L"microphone", value, ARRAY_SIZE(value) ), "no microphone entry\n" );
++    ok( !wcscmp( value, L"Prompt" ), "microphone: got %s\n", debugstr_w( value ) );
++    value[0] = 0;
++    ok( consent_value( L"graphicsCaptureProgrammatic", value, ARRAY_SIZE(value) ), "no graphicsCaptureProgrammatic entry\n" );
++    ok( !wcscmp( value, L"Prompt" ), "graphicsCaptureProgrammatic: got %s\n", debugstr_w( value ) );
++    /* one that asks no full-trust program on its own gets no entry */
++    ok( !consent_value( L"radios", value, ARRAY_SIZE(value) ), "radios: got %s\n", debugstr_w( value ) );
++    /* a capability the package does not declare gets none either */
++    ok( !consent_value( L"webcam", value, ARRAY_SIZE(value) ), "webcam: got %s\n", debugstr_w( value ) );
++}
++
+ static HRESULT test_register_package( IPackageManager *manager, IPackage **out )
+ {
+     static const WCHAR app_model_unlock[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock";
+@@ -306,6 +343,7 @@ static HRESULT test_register_package( IPackageManager *manager, IPackage **out )
+     }
+ 
+     IDeploymentResult_Release( result );
++    test_consent_defaults();
+ 
+     hr = WindowsCreateString( L"WineTest", wcslen( L"WineTest" ), &name );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
