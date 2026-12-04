@@ -1,0 +1,81 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mmdevapi: Give endpoint ids in lower case, and find them in either case.
+
+Windows' endpoint ids are "{0.0.1.00000000}.{83adae2b-8aa6-...}", in lower
+case; Wine gave the GUID in upper case. Programs that keep ids (Teams'
+device cache) compare them with what Windows wrote. GetDevice now matches
+ids case-insensitively, as Windows does, including the topology filter's.
+
+mmdevapi:mmdevenum checks both; it passes on Windows 11 and Wine.
+---
+diff --git a/dlls/mmdevapi/devenum.c b/dlls/mmdevapi/devenum.c
+index 524903e..a066dc8 100644
+--- a/dlls/mmdevapi/devenum.c
++++ b/dlls/mmdevapi/devenum.c
+@@ -826,7 +826,8 @@ static HRESULT WINAPI MMDevice_GetId(IMMDevice *iface, WCHAR **itemid)
+     *itemid = str = CoTaskMemAlloc(56 * sizeof(WCHAR));
+     if (!str)
+         return E_OUTOFMEMORY;
+-    wsprintfW(str, L"{0.0.%u.00000000}.{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
++    /* lower case, as Windows' endpoint ids are */
++    wsprintfW(str, L"{0.0.%u.00000000}.{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+               This->flow, id->Data1, id->Data2, id->Data3,
+               id->Data4[0], id->Data4[1], id->Data4[2], id->Data4[3],
+               id->Data4[4], id->Data4[5], id->Data4[6], id->Data4[7]);
+@@ -1249,7 +1250,7 @@ static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHA
+             continue;
+         }
+ 
+-        if (str && !lstrcmpW(str, name))
++        if (str && !wcsicmp(str, name))
+         {
+             CoTaskMemFree(str);
+             IMMDevice_AddRef(dev);
+@@ -1262,6 +1263,10 @@ static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHA
+     /* the topology filter an endpoint's connector is connected to ("{2}.\\?\...\topology") */
+     if (!wcsncmp(name, L"{2}.", 4))
+     {
++        WCHAR lower[MAX_PATH];
++
++        lstrcpynW(lower, name, ARRAY_SIZE(lower));
++        wcslwr(lower);
+         LIST_FOR_EACH_ENTRY(impl, &device_list, MMDevice, entry)
+         {
+             WCHAR *str;
+@@ -1270,7 +1275,7 @@ static HRESULT WINAPI MMDevEnum_GetDevice(IMMDeviceEnumerator *iface, const WCHA
+ 
+             if (FAILED(IMMDevice_GetId(&impl->IMMDevice_iface, &str)) || !str) continue;
+             guid = wcsrchr(str, '{');
+-            match = guid && wcsstr(name, guid);
++            match = guid && wcsstr(lower, guid);
+             if (match && SUCCEEDED(TopologyFilter_Create(&impl->IMMDevice_iface, name, device)))
+             {
+                 CoTaskMemFree(str);
+diff --git a/dlls/mmdevapi/tests/mmdevenum.c b/dlls/mmdevapi/tests/mmdevenum.c
+index 72d53af..04aceb3 100644
+--- a/dlls/mmdevapi/tests/mmdevenum.c
++++ b/dlls/mmdevapi/tests/mmdevenum.c
+@@ -493,6 +493,23 @@ static void test_topology_filter(IMMDeviceEnumerator *mme, EDataFlow flow)
+     PropVariantClear(&pv);
+     IPropertyStore_Release(store);
+ 
++    /* the id's GUID is in lower case, and GetDevice takes it in either case */
++    hr = IMMDevice_GetId(dev, &id);
++    ok(hr == S_OK, "GetId returned %#lx\n", hr);
++    if (hr == S_OK)
++    {
++        WCHAR upper[64];
++        IMMDevice *dev2;
++        const WCHAR *p;
++        for (p = id; *p; p++) ok(!(*p >= 'A' && *p <= 'F'), "id %s has upper case\n", wine_dbgstr_w(id));
++        lstrcpynW(upper, id, ARRAY_SIZE(upper));
++        CharUpperW(upper);
++        hr = IMMDeviceEnumerator_GetDevice(mme, upper, &dev2);
++        ok(hr == S_OK, "GetDevice(%s) returned %#lx\n", wine_dbgstr_w(upper), hr);
++        if (hr == S_OK) IMMDevice_Release(dev2);
++        CoTaskMemFree(id);
++    }
++
+     hr = IMMDevice_Activate(dev, &IID_IDeviceTopology, CLSCTX_INPROC_SERVER, NULL, (void **)&dt);
+     ok(hr == S_OK, "Activate(IDeviceTopology) returned %#lx\n", hr);
+     IMMDevice_Release(dev);
