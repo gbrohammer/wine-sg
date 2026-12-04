@@ -1,0 +1,1361 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.ui, win32u, winex11, explorerframe: Show taskbar badges and overlay icons on the window's icon.
+
+Windows 11 shows a program's badge (BadgeUpdateManager) at the top right
+of its taskbar button and ITaskbarList3::SetOverlayIcon's icon at the
+bottom right. Wine had no BadgeUpdateManager, so packaged programs such
+as Teams got CLASS_E_CLASSNOTAVAILABLE, and the overlay icon only
+reached Wine's own explorer taskbar.
+
+windows.ui now implements BadgeUpdateManager, BadgeUpdater and
+BadgeNotification. Updates draw the badge as Windows 11 does, measured on
+the reference guest: status discs (available, away, busy, unavailable),
+accent discs with outline glyphs (activity, alarm, newMessage, paused,
+playing) and numbers (pills, "99+"), and red-orange discs with white
+marks (alert, attention, error). The accent shade follows the system
+mode as on Windows: the palette's second lightest in dark mode, the
+accent in light mode. The default AccentPalette is now Windows 11's.
+
+win32u keeps a copy of each overlay as a window property
+(NtUserSetTaskbarOverlay), and winex11 draws both into _NET_WM_ICON, so
+the desktop's taskbar shows them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/explorerframe/Makefile.in b/dlls/explorerframe/Makefile.in
+index aad44eb..ea697a0 100644
+--- a/dlls/explorerframe/Makefile.in
++++ b/dlls/explorerframe/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = explorerframe.dll
+-IMPORTS   = uuid ole32 comctl32 shell32 user32 gdi32 uxtheme
++IMPORTS   = uuid ole32 comctl32 shell32 user32 gdi32 uxtheme win32u
+ 
+ SOURCES = \
+ 	explorerframe.idl \
+diff --git a/dlls/explorerframe/taskbarlist.c b/dlls/explorerframe/taskbarlist.c
+index b8420fc..9309860 100644
+--- a/dlls/explorerframe/taskbarlist.c
++++ b/dlls/explorerframe/taskbarlist.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "explorerframe_main.h"
++#include "ntuser.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -568,6 +569,8 @@ static HRESULT STDMETHODCALLTYPE taskbar_list_SetOverlayIcon(ITaskbarList4 *ifac
+ 
+     /* NULL takes the overlay away; the description is for accessibility */
+     send_overlay_icon(hwnd, hIcon);
++    /* and on the host desktop's taskbar, over the window's own icon */
++    if (IsWindow(hwnd)) NtUserSetTaskbarOverlay(hwnd, hIcon, TASKBAR_OVERLAY_ICON);
+     return S_OK;
+ }
+ 
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 436fa20..e4c95b6 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -6718,6 +6718,39 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
+     }
+ }
+ 
++/* the window properties keeping the overlays, read by the display driver */
++static const WCHAR taskbar_overlay_props[][24] =
++{
++    {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','o','v','e','r','l','a','y',0},
++    {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','b','a','d','g','e',0},
++};
++
++static BOOL set_taskbar_overlay( HWND hwnd, const struct set_taskbar_overlay_params *params )
++{
++    HICON old, copy = 0;
++    WND *win;
++
++    if (params->kind > TASKBAR_OVERLAY_BADGE) return FALSE;
++    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP) return FALSE;
++    if (win == WND_OTHER_PROCESS)
++    {
++        FIXME( "window %p of another process\n", hwnd );
++        return FALSE;
++    }
++    release_win_ptr( win );
++
++    /* the caller may free its icon: keep a copy, as the taskbar does on Windows */
++    if (params->icon && !(copy = CopyImage( params->icon, IMAGE_ICON, 0, 0, 0 ))) return FALSE;
++    old = NtUserGetProp( hwnd, taskbar_overlay_props[params->kind] );
++    if (copy) NtUserSetProp( hwnd, taskbar_overlay_props[params->kind], copy );
++    else NtUserRemoveProp( hwnd, taskbar_overlay_props[params->kind] );
++    if (old) NtUserDestroyCursor( old, 0 );
++
++    TRACE( "hwnd %p, kind %u, icon %p\n", hwnd, params->kind, copy );
++    user_driver->pSetWindowIcon( hwnd, ICON_BIG, (HICON)send_message( hwnd, WM_GETICON, ICON_BIG, 0 ) );
++    return TRUE;
++}
++
+ /*****************************************************************************
+  *           NtUserCallHwndParam (win32u.@)
+  */
+@@ -6848,6 +6881,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
+         return set_raw_window_pos( hwnd, params->rect, params->flags, params->internal );
+     }
+ 
++    case NtUserCallHwndParam_SetTaskbarOverlay:
++        return set_taskbar_overlay( hwnd, (const struct set_taskbar_overlay_params *)param );
++
+     /* temporary exports */
+     case NtUserSetWindowStyle:
+         {
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index f49ce0c..36ad696 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -1,9 +1,10 @@
+ MODULE  = windows.ui.dll
+-IMPORTS = combase advapi32 user32 gdi32 oleaut32 uuid
++IMPORTS = combase advapi32 user32 gdi32 oleaut32 uuid win32u
+ DELAYIMPORTS = shell32 shlwapi version windowscodecs
+ 
+ SOURCES = \
+ 	accessibility.c \
++	badge.c \
+ 	classes.idl \
+ 	colors.c \
+ 	colors_classes.idl \
+diff --git a/dlls/windows.ui/badge.c b/dlls/windows.ui/badge.c
+new file mode 100644
+index 0000000..27f1c23
+--- /dev/null
++++ b/dlls/windows.ui/badge.c
+@@ -0,0 +1,1036 @@
++/*
++ * Windows.UI.Notifications badges
++ *
++ * A badge is the small number or glyph Windows shows over a program's
++ * taskbar button (and its Start tile): unread messages, or the user's
++ * presence in a chat program (Microsoft Teams shows available, away and busy
++ * this way). Here the badge becomes the overlay drawn over the taskbar icon
++ * of the program's windows, which the display driver puts in the icon the
++ * desktop's taskbar shows. The glyphs are Wine's own drawings of what each
++ * value means.
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <math.h>
++#include "private.h"
++#include "ntuser.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(badge);
++
++static WCHAR *badge_wcsdup_hstring( HSTRING str )
++{
++    UINT32 len;
++    const WCHAR *buf = WindowsGetStringRawBuffer( str, &len );
++    WCHAR *ret = malloc( (len + 1) * sizeof(WCHAR) );
++    if (ret)
++    {
++        memcpy( ret, buf, len * sizeof(WCHAR) );
++        ret[len] = 0;
++    }
++    return ret;
++}
++
++/***********************************************************************
++ * the glyphs
++ *
++ * Drawn as Windows 11's taskbar draws them: a disc (a pill for a number of
++ * two digits or more) in the status colour, or in the accent colour with a
++ * thin black (dark mode) or white (light mode) outline glyph, or in red-orange
++ * with a white mark. The shapes are measured on Windows at 150%, where the
++ * disc is 27 pixels across; they are given in those pixels, the disc's centre
++ * at (15.5, 15.5).
++ */
++
++#define DISC_PX   27.0f
++#define DISC_C    15.5f
++#define BADGE_H   64      /* the icon's height; the display driver scales it */
++#define SAMPLES   4
++
++enum badge_style
++{
++    STYLE_STATUS,   /* a plain disc */
++    STYLE_ACCENT,   /* the accent colour, a black or white glyph */
++    STYLE_ALERT,    /* red-orange, a white mark */
++};
++
++enum badge_shape
++{
++    SHAPE_NONE,
++    SHAPE_ACTIVITY,
++    SHAPE_ALARM,
++    SHAPE_ALERT,
++    SHAPE_ATTENTION,
++    SHAPE_ERROR,
++    SHAPE_MESSAGE,
++    SHAPE_PAUSED,
++    SHAPE_PLAYING,
++};
++
++struct badge_glyph
++{
++    const WCHAR *value;
++    enum badge_style style;
++    enum badge_shape shape;
++    COLORREF color;     /* a status disc's colour */
++};
++
++static const struct badge_glyph badge_glyphs[] =
++{
++    { L"activity",    STYLE_ACCENT, SHAPE_ACTIVITY },
++    { L"alarm",       STYLE_ACCENT, SHAPE_ALARM },
++    { L"alert",       STYLE_ALERT,  SHAPE_ALERT },
++    { L"attention",   STYLE_ALERT,  SHAPE_ATTENTION },
++    { L"available",   STYLE_STATUS, SHAPE_NONE, RGB(0x00, 0x81, 0x17) },
++    { L"away",        STYLE_STATUS, SHAPE_NONE, RGB(0xff, 0xc2, 0x0a) },
++    { L"busy",        STYLE_STATUS, SHAPE_NONE, RGB(0xd8, 0x21, 0x28) },
++    { L"error",       STYLE_ALERT,  SHAPE_ERROR },
++    { L"newMessage",  STYLE_ACCENT, SHAPE_MESSAGE },
++    { L"paused",      STYLE_ACCENT, SHAPE_PAUSED },
++    { L"playing",     STYLE_ACCENT, SHAPE_PLAYING },
++    { L"unavailable", STYLE_STATUS, SHAPE_NONE, RGB(0x99, 0x99, 0x99) },
++};
++
++#define ALERT_COLOR RGB(0xd7, 0x3b, 0x02)
++
++static float segment_distance( float px, float py, float ax, float ay, float bx, float by )
++{
++    float dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy, t;
++
++    t = len ? ((px - ax) * dx + (py - ay) * dy) / len : 0;
++    if (t < 0) t = 0;
++    if (t > 1) t = 1;
++    dx = px - (ax + t * dx);
++    dy = py - (ay + t * dy);
++    return sqrtf( dx * dx + dy * dy );
++}
++
++/* the distance to an arc running clockwise on screen from a0 to a1 degrees (0 = right, 90 = down) */
++static float arc_distance( float px, float py, float cx, float cy, float r, float a0, float a1 )
++{
++    float a = atan2f( py - cy, px - cx ) * 180.0f / (float)M_PI, x0, y0, x1, y1;
++
++    while (a < a0) a += 360.0f;
++    if (a - a0 <= a1 - a0) return fabsf( hypotf( px - cx, py - cy ) - r );
++    x0 = cx + r * cosf( a0 * (float)M_PI / 180.0f );
++    y0 = cy + r * sinf( a0 * (float)M_PI / 180.0f );
++    x1 = cx + r * cosf( a1 * (float)M_PI / 180.0f );
++    y1 = cy + r * sinf( a1 * (float)M_PI / 180.0f );
++    return min( hypotf( px - x0, py - y0 ), hypotf( px - x1, py - y1 ) );
++}
++
++#define SEG(ax, ay, bx, by) segment_distance( x, y, ax, ay, bx, by )
++
++/* the distance to the outline of a rounded rectangle */
++static float round_rect_distance( float x, float y, float l, float t, float r, float b, float radius )
++{
++    float d = min( min( SEG( l + radius, t, r - radius, t ), SEG( l + radius, b, r - radius, b ) ),
++                   min( SEG( l, t + radius, l, b - radius ), SEG( r, t + radius, r, b - radius ) ) );
++    d = min( d, arc_distance( x, y, l + radius, t + radius, radius, 180, 270 ) );
++    d = min( d, arc_distance( x, y, r - radius, t + radius, radius, 270, 360 ) );
++    d = min( d, arc_distance( x, y, r - radius, b - radius, radius, 0, 90 ) );
++    d = min( d, arc_distance( x, y, l + radius, b - radius, radius, 90, 180 ) );
++    return d;
++}
++
++/* whether a point, in the disc's pixels, lies in the glyph */
++static BOOL in_glyph( enum badge_shape shape, float x, float y )
++{
++    const float w = 0.6f;   /* half the outline glyphs' stroke */
++    float d;
++
++    switch (shape)
++    {
++    case SHAPE_ACTIVITY:
++        /* two arrows chasing each other round a circle */
++        d = min( arc_distance( x, y, 15.1f, 15.7f, 7.2f, 196, 346 ), arc_distance( x, y, 15.1f, 15.7f, 7.2f, 16, 166 ) );
++        d = min( d, min( SEG( 22.6f, 13.7f, 22.6f, 9.2f ), SEG( 22.6f, 13.7f, 18.4f, 13.7f ) ) );
++        d = min( d, min( SEG( 7.6f, 17.9f, 7.6f, 22.3f ), SEG( 7.6f, 17.9f, 11.8f, 17.9f ) ) );
++        return d < w;
++    case SHAPE_ALARM:
++        /* a bell */
++        d = arc_distance( x, y, 15.05f, 11.8f, 3.6f, 180, 360 );
++        d = min( d, min( SEG( 11.45f, 11.8f, 11.45f, 15.8f ), SEG( 18.65f, 11.8f, 18.65f, 15.8f ) ) );
++        d = min( d, min( SEG( 11.45f, 15.8f, 8.9f, 19.5f ), SEG( 18.65f, 15.8f, 21.2f, 19.5f ) ) );
++        d = min( d, SEG( 8.9f, 20.0f, 21.2f, 20.0f ) );
++        d = min( d, arc_distance( x, y, 15.05f, 21.0f, 2.1f, 0, 180 ) );
++        return d < w;
++    case SHAPE_MESSAGE:
++        /* an envelope */
++        d = round_rect_distance( x, y, 7.6f, 9.7f, 23.4f, 21.4f, 1.2f );
++        d = min( d, min( SEG( 8.0f, 11.0f, 15.5f, 16.4f ), SEG( 15.5f, 16.4f, 23.0f, 11.0f ) ) );
++        return d < w;
++    case SHAPE_PAUSED:
++        d = min( round_rect_distance( x, y, 8.9f, 9.5f, 12.1f, 21.4f, 1.0f ),
++                 round_rect_distance( x, y, 17.4f, 9.5f, 20.6f, 21.4f, 1.0f ) );
++        return d < w;
++    case SHAPE_PLAYING:
++        d = min( SEG( 9.6f, 8.8f, 9.6f, 22.2f ), SEG( 9.6f, 8.8f, 21.5f, 15.5f ) );
++        d = min( d, SEG( 9.6f, 22.2f, 21.5f, 15.5f ) );
++        return d < w;
++    case SHAPE_ALERT:
++        /* an asterisk of six arms */
++        d = min( SEG( 15.5f, 8.3f, 15.5f, 22.9f ), SEG( 8.9f, 11.7f, 22.1f, 19.3f ) );
++        d = min( d, SEG( 8.9f, 19.3f, 22.1f, 11.7f ) );
++        return d < 0.8f;
++    case SHAPE_ATTENTION:
++        return SEG( 15.5f, 8.7f, 15.5f, 16.3f ) < 1.25f || hypotf( x - 15.5f, y - 22.4f ) < 1.6f;
++    case SHAPE_ERROR:
++        d = min( SEG( 10.0f, 10.0f, 20.9f, 21.2f ), SEG( 20.7f, 10.0f, 9.8f, 21.2f ) );
++        return d < 0.75f;
++    default:
++        return FALSE;
++    }
++}
++
++#undef SEG
++
++static BOOL light_theme(void)
++{
++    DWORD value = 0, size = sizeof(value);
++
++    /* the taskbar follows the system's mode, not the programs' */
++    RegGetValueW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
++                  L"SystemUsesLightTheme", RRF_RT_REG_DWORD, NULL, &value, &size );
++    return value != 0;
++}
++
++/* the accent shade Windows' badges use: the palette's second lightest in dark mode, the accent itself in light mode */
++static COLORREF accent_color( BOOL light )
++{
++    static const DWORD defaults[] = { 0x00ffeb99, 0x00ffc24c, 0x00f89100, 0x00d47800 };
++    DWORD palette[8], size = sizeof(palette), index = light ? 3 : 1;
++
++    if (RegGetValueW( HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
++                      L"AccentPalette", RRF_RT_REG_BINARY, NULL, palette, &size ) || size <= index * sizeof(DWORD))
++        return defaults[index];
++    return palette[index] & 0xffffff;
++}
++
++/* the number's mask, drawn with GDI's smoothed text, one coverage byte a pixel */
++static BOOL draw_number_mask( const WCHAR *text, int width, BYTE *mask )
++{
++    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER), width, -BADGE_H, 1, 32, BI_RGB }};
++    int len = wcslen( text ), i;
++    RECT rect = { 0, 0, width, BADGE_H };
++    HFONT font, old_font;
++    DWORD *bits;
++    HBITMAP bmp;
++    HDC hdc;
++
++    if (!(hdc = CreateCompatibleDC( 0 ))) return FALSE;
++    if (!(bmp = CreateDIBSection( hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0 )))
++    {
++        DeleteDC( hdc );
++        return FALSE;
++    }
++    SelectObject( hdc, bmp );
++    font = CreateFontW( -BADGE_H * 19 / 27, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_SWISS,
++                        L"Segoe UI Variable Text" );
++    old_font = SelectObject( hdc, font );
++    SetBkColor( hdc, RGB(0, 0, 0) );
++    SetTextColor( hdc, RGB(255, 255, 255) );
++    DrawTextW( hdc, text, len, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX );
++    GdiFlush();
++    for (i = 0; i < width * BADGE_H; i++) mask[i] = max( (bits[i] >> 16) & 0xff, (bits[i] >> 8) & 0xff );
++    SelectObject( hdc, old_font );
++    DeleteObject( font );
++    DeleteObject( bmp );
++    DeleteDC( hdc );
++    return TRUE;
++}
++
++/* the width of a number's pill: as wide as the text with Windows' margins, at least a disc */
++static int number_width( const WCHAR *text )
++{
++    HFONT font, old_font;
++    SIZE size = {0};
++    HDC hdc;
++
++    if (!(hdc = CreateCompatibleDC( 0 ))) return BADGE_H;
++    font = CreateFontW( -BADGE_H * 19 / 27, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_SWISS,
++                        L"Segoe UI Variable Text" );
++    old_font = SelectObject( hdc, font );
++    GetTextExtentPoint32W( hdc, text, wcslen( text ), &size );
++    SelectObject( hdc, old_font );
++    DeleteObject( font );
++    DeleteDC( hdc );
++    return max( BADGE_H, size.cx + BADGE_H * 15 / 27 );
++}
++
++static HICON create_badge_icon( const struct badge_glyph *glyph, const WCHAR *number )
++{
++    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER), 0, -BADGE_H, 1, 32, BI_RGB }};
++    BOOL light = light_theme();
++    COLORREF fill, ink;
++    ICONINFO ii = { TRUE };
++    BYTE *number_mask = NULL;
++    int width = BADGE_H, x, y, sx, sy;
++    const float scale = DISC_PX / BADGE_H, radius = BADGE_H / 2.0f;
++    HICON icon = NULL;
++    DWORD *bits;
++    HDC hdc;
++
++    if (number)
++    {
++        width = number_width( number );
++        if (!(number_mask = malloc( width * BADGE_H )) || !draw_number_mask( number, width, number_mask ))
++        {
++            free( number_mask );
++            return NULL;
++        }
++        fill = accent_color( light );
++        ink = light ? RGB(255, 255, 255) : RGB(0, 0, 0);
++    }
++    else if (glyph->style == STYLE_STATUS) fill = ink = glyph->color;
++    else if (glyph->style == STYLE_ALERT)
++    {
++        fill = ALERT_COLOR;
++        ink = RGB(255, 255, 255);
++    }
++    else
++    {
++        fill = accent_color( light );
++        ink = light ? RGB(255, 255, 255) : RGB(0, 0, 0);
++    }
++
++    info.bmiHeader.biWidth = width;
++    if (!(hdc = GetDC( 0 ))) goto done;
++    ii.hbmColor = CreateDIBSection( hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
++    ii.hbmMask = CreateBitmap( width, BADGE_H, 1, 1, NULL );
++    ReleaseDC( 0, hdc );
++    if (!ii.hbmColor || !ii.hbmMask) goto done;
++
++    for (y = 0; y < BADGE_H; y++)
++    {
++        for (x = 0; x < width; x++)
++        {
++            float cover = 0, mark = 0, m, r, g, b;
++
++            for (sy = 0; sy < SAMPLES; sy++)
++                for (sx = 0; sx < SAMPLES; sx++)
++                {
++                    float px = x + (sx + 0.5f) / SAMPLES, py = y + (sy + 0.5f) / SAMPLES;
++                    /* a pill: a disc stretched by a straight middle */
++                    float cx = min( max( px, radius ), width - radius );
++
++                    if (hypotf( px - cx, py - radius ) >= radius) continue;
++                    cover++;
++                    if (!number && in_glyph( glyph->shape, DISC_C + (px - radius) * scale, DISC_C + (py - radius) * scale ))
++                        mark++;
++                }
++            cover /= SAMPLES * SAMPLES;
++            mark /= SAMPLES * SAMPLES;
++            if (number) mark = min( cover, number_mask[y * width + x] / 255.0f );
++
++            m = cover ? mark / cover : 0;
++            r = (1 - m) * GetRValue( fill ) + m * GetRValue( ink );
++            g = (1 - m) * GetGValue( fill ) + m * GetGValue( ink );
++            b = (1 - m) * GetBValue( fill ) + m * GetBValue( ink );
++            bits[y * width + x] = ((DWORD)(cover * 255 + 0.5f) << 24) | ((DWORD)(r + 0.5f) << 16) |
++                                  ((DWORD)(g + 0.5f) << 8) | (DWORD)(b + 0.5f);
++        }
++    }
++    icon = CreateIconIndirect( &ii );
++
++done:
++    if (ii.hbmColor) DeleteObject( ii.hbmColor );
++    if (ii.hbmMask) DeleteObject( ii.hbmMask );
++    free( number_mask );
++    return icon;
++}
++
++/* the icon for a badge's value: a number, a glyph's name, or nothing ("none", "0", empty) */
++static HICON badge_value_icon( const WCHAR *value )
++{
++    WCHAR number[8];
++    unsigned int i;
++    WCHAR *end;
++    ULONG n;
++
++    if (!value || !value[0] || !wcscmp( value, L"none" )) return NULL;
++    n = wcstoul( value, &end, 10 );
++    if (!*end && end != value)
++    {
++        if (!n) return NULL;
++        if (n > 99) lstrcpyW( number, L"99+" );
++        else swprintf( number, ARRAY_SIZE(number), L"%lu", n );
++        return create_badge_icon( NULL, number );
++    }
++    for (i = 0; i < ARRAY_SIZE(badge_glyphs); i++)
++        if (!wcscmp( value, badge_glyphs[i].value ))
++            return create_badge_icon( &badge_glyphs[i], NULL );
++
++    /* Windows shows nothing for a value it does not know */
++    WARN( "unknown badge value %s\n", debugstr_w(value) );
++    return NULL;
++}
++
++/* the badge's value from its XML: <badge value="..."/> */
++static WCHAR *badge_xml_value( IXmlDocument *content )
++{
++    IXmlNodeSerializer *serializer;
++    const WCHAR *xml, *p, *q;
++    WCHAR *ret = NULL, quote;
++    HSTRING str;
++
++    if (!content || FAILED(IXmlDocument_QueryInterface( content, &IID_IXmlNodeSerializer, (void **)&serializer )))
++        return NULL;
++    if (SUCCEEDED(IXmlNodeSerializer_GetXml( serializer, &str )))
++    {
++        xml = WindowsGetStringRawBuffer( str, NULL );
++        if ((p = wcsstr( xml, L"<badge" )) && (p = wcsstr( p, L"value" )))
++        {
++            p += 5;
++            while (*p == ' ' || *p == '=') p++;
++            if ((quote = *p) == '"' || quote == '\'')
++            {
++                p++;
++                if ((q = wcschr( p, quote )) && (ret = malloc( (q - p + 1) * sizeof(WCHAR) )))
++                {
++                    memcpy( ret, p, (q - p) * sizeof(WCHAR) );
++                    ret[q - p] = 0;
++                }
++            }
++        }
++        WindowsDeleteString( str );
++    }
++    IXmlNodeSerializer_Release( serializer );
++    return ret;
++}
++
++struct apply_badge
++{
++    DWORD pid;
++    HICON icon;
++};
++
++static BOOL CALLBACK apply_badge_proc( HWND hwnd, LPARAM lparam )
++{
++    struct apply_badge *apply = (struct apply_badge *)lparam;
++    DWORD pid;
++
++    /* the program's own top-level windows, the ones with taskbar buttons */
++    GetWindowThreadProcessId( hwnd, &pid );
++    if (pid != apply->pid || GetWindow( hwnd, GW_OWNER )) return TRUE;
++    if (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TOOLWINDOW) return TRUE;
++    NtUserSetTaskbarOverlay( hwnd, apply->icon, TASKBAR_OVERLAY_BADGE );
++    return TRUE;
++}
++
++static void show_badge( const WCHAR *value )
++{
++    struct apply_badge apply = { GetCurrentProcessId(), badge_value_icon( value ) };
++
++    TRACE( "value %s, icon %p\n", debugstr_w(value), apply.icon );
++    EnumWindows( apply_badge_proc, (LPARAM)&apply );
++    if (apply.icon) DestroyIcon( apply.icon );
++}
++
++/***********************************************************************
++ * BadgeNotification
++ */
++
++struct badge_notification
++{
++    IBadgeNotification IBadgeNotification_iface;
++    LONG ref;
++    IXmlDocument *content;
++    IReference_DateTime *expiration;
++};
++
++static inline struct badge_notification *impl_from_IBadgeNotification( IBadgeNotification *iface )
++{
++    return CONTAINING_RECORD( iface, struct badge_notification, IBadgeNotification_iface );
++}
++
++static HRESULT WINAPI notification_QueryInterface( IBadgeNotification *iface, REFIID iid, void **out )
++{
++    struct badge_notification *impl = impl_from_IBadgeNotification( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBadgeNotification ))
++    {
++        *out = &impl->IBadgeNotification_iface;
++        IInspectable_AddRef( (IInspectable *)*out );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI notification_AddRef( IBadgeNotification *iface )
++{
++    struct badge_notification *impl = impl_from_IBadgeNotification( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI notification_Release( IBadgeNotification *iface )
++{
++    struct badge_notification *impl = impl_from_IBadgeNotification( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->content) IXmlDocument_Release( impl->content );
++        if (impl->expiration) IReference_DateTime_Release( impl->expiration );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI notification_GetIids( IBadgeNotification *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IBadgeNotification );
++}
++
++static HRESULT WINAPI notification_GetRuntimeClassName( IBadgeNotification *iface, HSTRING *class_name )
++{
++    return inspectable_name( RuntimeClass_Windows_UI_Notifications_BadgeNotification, class_name );
++}
++
++static HRESULT WINAPI notification_GetTrustLevel( IBadgeNotification *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI notification_get_Content( IBadgeNotification *iface, IXmlDocument **value )
++{
++    struct badge_notification *impl = impl_from_IBadgeNotification( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if ((*value = impl->content)) IXmlDocument_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI notification_put_ExpirationTime( IBadgeNotification *iface, IReference_DateTime *value )
++{
++    struct badge_notification *impl = impl_from_IBadgeNotification( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (value) IReference_DateTime_AddRef( value );
++    if (impl->expiration) IReference_DateTime_Release( impl->expiration );
++    impl->expiration = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI notification_get_ExpirationTime( IBadgeNotification *iface, IReference_DateTime **value )
++{
++    struct badge_notification *impl = impl_from_IBadgeNotification( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if ((*value = impl->expiration)) IReference_DateTime_AddRef( *value );
++    return S_OK;
++}
++
++static const struct IBadgeNotificationVtbl notification_vtbl =
++{
++    notification_QueryInterface,
++    notification_AddRef,
++    notification_Release,
++    /* IInspectable methods */
++    notification_GetIids,
++    notification_GetRuntimeClassName,
++    notification_GetTrustLevel,
++    /* IBadgeNotification methods */
++    notification_get_Content,
++    notification_put_ExpirationTime,
++    notification_get_ExpirationTime,
++};
++
++struct notification_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IBadgeNotificationFactory IBadgeNotificationFactory_iface;
++    LONG ref;
++};
++
++static inline struct notification_statics *notification_statics_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct notification_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI notification_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct notification_statics *impl = notification_statics_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IBadgeNotificationFactory ))
++        *out = &impl->IBadgeNotificationFactory_iface;
++
++    if (!*out)
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI notification_factory_AddRef( IActivationFactory *iface )
++{
++    struct notification_statics *impl = notification_statics_from_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI notification_factory_Release( IActivationFactory *iface )
++{
++    struct notification_statics *impl = notification_statics_from_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI notification_factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IBadgeNotificationFactory );
++}
++
++static HRESULT WINAPI notification_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    return inspectable_name( RuntimeClass_Windows_UI_Notifications_BadgeNotification, class_name );
++}
++
++static HRESULT WINAPI notification_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI notification_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* made from its content only */
++    if (instance) *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl notification_factory_vtbl =
++{
++    notification_factory_QueryInterface,
++    notification_factory_AddRef,
++    notification_factory_Release,
++    /* IInspectable methods */
++    notification_factory_GetIids,
++    notification_factory_GetRuntimeClassName,
++    notification_factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    notification_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( notification_statics_factory, IBadgeNotificationFactory, struct notification_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI notification_statics_factory_CreateBadgeNotification( IBadgeNotificationFactory *iface, IXmlDocument *content,
++                                                                            IBadgeNotification **value )
++{
++    struct badge_notification *impl;
++
++    TRACE( "iface %p, content %p, value %p.\n", iface, content, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!content) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IBadgeNotification_iface.lpVtbl = &notification_vtbl;
++    impl->ref = 1;
++    impl->content = content;
++    IXmlDocument_AddRef( content );
++    *value = &impl->IBadgeNotification_iface;
++    return S_OK;
++}
++
++static const struct IBadgeNotificationFactoryVtbl notification_statics_factory_vtbl =
++{
++    notification_statics_factory_QueryInterface,
++    notification_statics_factory_AddRef,
++    notification_statics_factory_Release,
++    /* IInspectable methods */
++    notification_statics_factory_GetIids,
++    notification_statics_factory_GetRuntimeClassName,
++    notification_statics_factory_GetTrustLevel,
++    /* IBadgeNotificationFactory methods */
++    notification_statics_factory_CreateBadgeNotification,
++};
++
++static struct notification_statics notification_statics =
++{
++    {&notification_factory_vtbl},
++    {&notification_statics_factory_vtbl},
++    1,
++};
++
++IActivationFactory *badge_notification_factory = &notification_statics.IActivationFactory_iface;
++
++/***********************************************************************
++ * BadgeUpdater
++ */
++
++struct badge_updater
++{
++    IBadgeUpdater IBadgeUpdater_iface;
++    LONG ref;
++    WCHAR *aumid;
++    BOOL tile;      /* a secondary tile's: not on the taskbar */
++};
++
++static inline struct badge_updater *impl_from_IBadgeUpdater( IBadgeUpdater *iface )
++{
++    return CONTAINING_RECORD( iface, struct badge_updater, IBadgeUpdater_iface );
++}
++
++static HRESULT WINAPI updater_QueryInterface( IBadgeUpdater *iface, REFIID iid, void **out )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBadgeUpdater ))
++    {
++        *out = &impl->IBadgeUpdater_iface;
++        IInspectable_AddRef( (IInspectable *)*out );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI updater_AddRef( IBadgeUpdater *iface )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI updater_Release( IBadgeUpdater *iface )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        free( impl->aumid );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI updater_GetIids( IBadgeUpdater *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IBadgeUpdater );
++}
++
++static HRESULT WINAPI updater_GetRuntimeClassName( IBadgeUpdater *iface, HSTRING *class_name )
++{
++    return inspectable_name( RuntimeClass_Windows_UI_Notifications_BadgeUpdater, class_name );
++}
++
++static HRESULT WINAPI updater_GetTrustLevel( IBadgeUpdater *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI updater_Update( IBadgeUpdater *iface, IBadgeNotification *notification )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++    IXmlDocument *content;
++    WCHAR *value;
++
++    TRACE( "iface %p, notification %p.\n", iface, notification );
++
++    if (!notification) return E_POINTER;
++    if (FAILED(IBadgeNotification_get_Content( notification, &content ))) return E_INVALIDARG;
++    value = badge_xml_value( content );
++    if (content) IXmlDocument_Release( content );
++    if (!impl->tile) show_badge( value );
++    free( value );
++    return S_OK;
++}
++
++static HRESULT WINAPI updater_Clear( IBadgeUpdater *iface )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++
++    TRACE( "iface %p.\n", iface );
++
++    if (!impl->tile) show_badge( NULL );
++    return S_OK;
++}
++
++static HRESULT WINAPI updater_StartPeriodicUpdate( IBadgeUpdater *iface, IUriRuntimeClass *uri,
++                                                   PeriodicUpdateRecurrence interval )
++{
++    FIXME( "iface %p, uri %p, interval %d stub!\n", iface, uri, interval );
++    return S_OK;
++}
++
++static HRESULT WINAPI updater_StartPeriodicUpdateAtTime( IBadgeUpdater *iface, IUriRuntimeClass *uri, DateTime start,
++                                                         PeriodicUpdateRecurrence interval )
++{
++    FIXME( "iface %p, uri %p, interval %d stub!\n", iface, uri, interval );
++    return S_OK;
++}
++
++static HRESULT WINAPI updater_StopPeriodicUpdate( IBadgeUpdater *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static const struct IBadgeUpdaterVtbl updater_vtbl =
++{
++    updater_QueryInterface,
++    updater_AddRef,
++    updater_Release,
++    /* IInspectable methods */
++    updater_GetIids,
++    updater_GetRuntimeClassName,
++    updater_GetTrustLevel,
++    /* IBadgeUpdater methods */
++    updater_Update,
++    updater_Clear,
++    updater_StartPeriodicUpdate,
++    updater_StartPeriodicUpdateAtTime,
++    updater_StopPeriodicUpdate,
++};
++
++static HRESULT updater_create( const WCHAR *aumid, BOOL tile, IBadgeUpdater **out )
++{
++    struct badge_updater *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IBadgeUpdater_iface.lpVtbl = &updater_vtbl;
++    impl->ref = 1;
++    impl->tile = tile;
++    if (!(impl->aumid = wcsdup( aumid )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    *out = &impl->IBadgeUpdater_iface;
++    TRACE( "created updater %p for %s%s\n", *out, debugstr_w(aumid), tile ? " (secondary tile)" : "" );
++    return S_OK;
++}
++
++/***********************************************************************
++ * BadgeUpdateManager statics
++ */
++
++struct manager_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IBadgeUpdateManagerStatics IBadgeUpdateManagerStatics_iface;
++    LONG ref;
++};
++
++static inline struct manager_statics *manager_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI manager_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct manager_statics *impl = manager_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IBadgeUpdateManagerStatics ))
++        *out = &impl->IBadgeUpdateManagerStatics_iface;
++
++    if (!*out)
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI manager_factory_AddRef( IActivationFactory *iface )
++{
++    struct manager_statics *impl = manager_from_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI manager_factory_Release( IActivationFactory *iface )
++{
++    struct manager_statics *impl = manager_from_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI manager_factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IBadgeUpdateManagerStatics );
++}
++
++static HRESULT WINAPI manager_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    return inspectable_name( RuntimeClass_Windows_UI_Notifications_BadgeUpdateManager, class_name );
++}
++
++static HRESULT WINAPI manager_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* a class of statics only */
++    if (instance) *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl manager_factory_vtbl =
++{
++    manager_factory_QueryInterface,
++    manager_factory_AddRef,
++    manager_factory_Release,
++    /* IInspectable methods */
++    manager_factory_GetIids,
++    manager_factory_GetRuntimeClassName,
++    manager_factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    manager_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( manager_statics, IBadgeUpdateManagerStatics, struct manager_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI manager_statics_CreateBadgeUpdaterForApplication( IBadgeUpdateManagerStatics *iface, IBadgeUpdater **result )
++{
++    WCHAR aumid[256];
++    UINT32 len = ARRAY_SIZE(aumid);
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    /* the badge belongs to a packaged program's identity; Windows has none for other programs */
++    if (GetCurrentApplicationUserModelId( &len, aumid )) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++    return updater_create( aumid, FALSE, result );
++}
++
++static HRESULT WINAPI manager_statics_CreateBadgeUpdaterForApplicationWithId( IBadgeUpdateManagerStatics *iface, HSTRING id,
++                                                                              IBadgeUpdater **result )
++{
++    WCHAR *aumid;
++    HRESULT hr;
++
++    TRACE( "iface %p, id %s, result %p.\n", iface, debugstr_hstring( id ), result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!WindowsGetStringLen( id )) return E_INVALIDARG;
++    if (!(aumid = badge_wcsdup_hstring( id ))) return E_OUTOFMEMORY;
++    hr = updater_create( aumid, FALSE, result );
++    free( aumid );
++    return hr;
++}
++
++static HRESULT WINAPI manager_statics_CreateBadgeUpdaterForSecondaryTile( IBadgeUpdateManagerStatics *iface, HSTRING id,
++                                                                          IBadgeUpdater **result )
++{
++    WCHAR *tile;
++    HRESULT hr;
++
++    TRACE( "iface %p, id %s, result %p.\n", iface, debugstr_hstring( id ), result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!WindowsGetStringLen( id )) return E_INVALIDARG;
++    if (!(tile = badge_wcsdup_hstring( id ))) return E_OUTOFMEMORY;
++    hr = updater_create( tile, TRUE, result );
++    free( tile );
++    return hr;
++}
++
++static HRESULT WINAPI manager_statics_GetTemplateContent( IBadgeUpdateManagerStatics *iface, BadgeTemplateType type,
++                                                          IXmlDocument **result )
++{
++    static const WCHAR template[] = L"<badge value=\"\"/>";
++    IXmlDocumentIO *io;
++    HSTRING xml;
++    HRESULT hr;
++
++    TRACE( "iface %p, type %d, result %p.\n", iface, type, result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (type != BadgeTemplateType_BadgeGlyph && type != BadgeTemplateType_BadgeNumber) return E_INVALIDARG;
++    if (FAILED(hr = xml_document_create( result ))) return hr;
++    if (SUCCEEDED(hr = IXmlDocument_QueryInterface( *result, &IID_IXmlDocumentIO, (void **)&io )))
++    {
++        if (SUCCEEDED(hr = WindowsCreateString( template, wcslen( template ), &xml )))
++        {
++            hr = IXmlDocumentIO_LoadXml( io, xml );
++            WindowsDeleteString( xml );
++        }
++        IXmlDocumentIO_Release( io );
++    }
++    if (FAILED(hr))
++    {
++        IXmlDocument_Release( *result );
++        *result = NULL;
++    }
++    return hr;
++}
++
++static const struct IBadgeUpdateManagerStaticsVtbl manager_statics_vtbl =
++{
++    manager_statics_QueryInterface,
++    manager_statics_AddRef,
++    manager_statics_Release,
++    /* IInspectable methods */
++    manager_statics_GetIids,
++    manager_statics_GetRuntimeClassName,
++    manager_statics_GetTrustLevel,
++    /* IBadgeUpdateManagerStatics methods */
++    manager_statics_CreateBadgeUpdaterForApplication,
++    manager_statics_CreateBadgeUpdaterForApplicationWithId,
++    manager_statics_CreateBadgeUpdaterForSecondaryTile,
++    manager_statics_GetTemplateContent,
++};
++
++static struct manager_statics manager_statics =
++{
++    {&manager_factory_vtbl},
++    {&manager_statics_vtbl},
++    1,
++};
++
++IActivationFactory *badge_manager_factory = &manager_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index 09aa795..3054323 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -108,6 +108,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Notifications_ScheduledToastNotification ))
+         IActivationFactory_QueryInterface( scheduled_toast_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Notifications_BadgeUpdateManager ))
++        IActivationFactory_QueryInterface( badge_manager_factory, &IID_IActivationFactory, (void **)factory );
++
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Notifications_BadgeNotification ))
++        IActivationFactory_QueryInterface( badge_notification_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index 4413707..2f2229f 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -60,6 +60,8 @@ extern IActivationFactory *xml_load_settings_factory;
+ extern IActivationFactory *toast_manager_factory;
+ extern IActivationFactory *toast_notification_factory;
+ extern IActivationFactory *scheduled_toast_factory;
++extern IActivationFactory *badge_manager_factory;
++extern IActivationFactory *badge_notification_factory;
+ 
+ HRESULT xml_document_create( IXmlDocument **out );
+ IXMLDOMDocument *xml_document_dom( IXmlDocument *iface );
+diff --git a/dlls/windows.ui/uisettings.c b/dlls/windows.ui/uisettings.c
+index a10dafd..594ccd6 100644
+--- a/dlls/windows.ui/uisettings.c
++++ b/dlls/windows.ui/uisettings.c
+@@ -970,7 +970,8 @@ static DWORD get_app_theme(void)
+ 
+ static DWORD initialize_accent_palette( HKEY hkey, DWORD offset )
+ {
+-    DWORD palette[7] = { 0x00ffd8a6, 0x00edb976, 0x00e39c42, 0x00d77800, 0x009e5a00, 0x00754200, 0x00422600 };
++    /* Windows 11's default, for its default accent #0078d4; the last entry is the complementary colour */
++    DWORD palette[8] = { 0x00ffeb99, 0x00ffc24c, 0x00f89100, 0x00d47800, 0x00c06700, 0x00923e00, 0x00681a00, 0x000c63f7 };
+     DWORD len = sizeof(palette);
+ 
+     RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)&palette, len );
+@@ -987,7 +988,7 @@ static void dword_to_color( DWORD color, Color *out )
+ 
+ static void get_accent_palette_color( DWORD offset, Color *out )
+ {
+-    DWORD palette[7];
++    DWORD palette[8];
+     DWORD ret = 0, len = sizeof(palette), type;
+     HKEY hkey;
+ 
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 0a133d8..5cef44b 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -770,6 +770,88 @@ static HICON get_icon_info( HICON icon, ICONINFO *ii )
+     return icon && NtUserGetIconInfo( icon, ii, NULL, NULL, NULL, 0 ) ? icon : NULL;
+ }
+ 
++/***********************************************************************
++ *              draw_icon_overlay
++ *
++ * Draw one overlay over each of the window icon's images: ITaskbarList3::SetOverlayIcon's
++ * at the bottom right, the application's badge (a disc, or a pill for a long number)
++ * at the top right, as the Windows 11 taskbar shows them over the program's button.
++ */
++static void draw_icon_overlay( HDC hdc, HICON overlay, BOOL badge, unsigned long *bits, unsigned int size )
++{
++    unsigned int pos = 0, ov_size, ow, oh;
++    unsigned long *ov;
++    ICONINFO ii;
++
++    if (!overlay || !get_icon_info( overlay, &ii )) return;
++    ov = ii.hbmColor ? get_bitmap_argb( hdc, ii.hbmColor, ii.hbmMask, &ov_size ) : NULL;
++    if (ii.hbmColor) NtGdiDeleteObjectApp( ii.hbmColor );
++    NtGdiDeleteObjectApp( ii.hbmMask );
++    if (!ov) return;
++    ow = ov[0];
++    oh = ov[1];
++
++    while (pos + 2 <= size)
++    {
++        unsigned int w = bits[pos], h = bits[pos + 1], dw, dh, x0, y0, x, y;
++        unsigned long *px = bits + pos + 2;
++
++        if (!w || !h || pos + 2 + w * h > size) break;
++        dh = max( 8, (min( w, h ) * 9 + 8) / 16 );
++        if (dh > h) dh = h;
++        dw = badge ? min( w, (dh * ow + oh / 2) / oh ) : min( w, dh );
++        x0 = w - dw;
++        y0 = badge ? 0 : h - dh;
++
++        for (y = 0; y < dh; y++)
++        {
++            for (x = 0; x < dw; x++)
++            {
++                /* the overlay's pixels covering this one, premultiplied and averaged */
++                unsigned int sx0 = x * ow / dw, sx1 = max( sx0 + 1, (x + 1) * ow / dw );
++                unsigned int sy0 = y * oh / dh, sy1 = max( sy0 + 1, (y + 1) * oh / dh );
++                unsigned int sx, sy, n = 0, a = 0, r = 0, g = 0, b = 0, da, out_a;
++                unsigned long *dst = px + (y0 + y) * w + (x0 + x), d;
++
++                for (sy = sy0; sy < sy1 && sy < oh; sy++)
++                    for (sx = sx0; sx < sx1 && sx < ow; sx++)
++                    {
++                        unsigned long p = ov[2 + sy * ow + sx];
++                        unsigned int pa = (p >> 24) & 0xff;
++                        a += pa;
++                        r += ((p >> 16) & 0xff) * pa / 255;
++                        g += ((p >> 8) & 0xff) * pa / 255;
++                        b += (p & 0xff) * pa / 255;
++                        n++;
++                    }
++                if (!n || !(a /= n)) continue;
++                r /= n; g /= n; b /= n;
++
++                /* the overlay over the icon */
++                d = *dst;
++                da = (d >> 24) & 0xff;
++                out_a = a + da * (255 - a) / 255;
++                r = r + ((d >> 16) & 0xff) * da / 255 * (255 - a) / 255;
++                g = g + ((d >> 8) & 0xff) * da / 255 * (255 - a) / 255;
++                b = b + (d & 0xff) * da / 255 * (255 - a) / 255;
++                *dst = ((unsigned long)out_a << 24) | (min( 255, r * 255 / out_a ) << 16) |
++                       (min( 255, g * 255 / out_a ) << 8) | min( 255, b * 255 / out_a );
++            }
++        }
++        pos += 2 + w * h;
++    }
++    free( ov );
++}
++
++static void draw_taskbar_overlay( HWND hwnd, HDC hdc, unsigned long *bits, unsigned int size )
++{
++    static const WCHAR overlay_prop[] = {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','o','v','e','r','l','a','y',0};
++    static const WCHAR badge_prop[] = {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','b','a','d','g','e',0};
++
++    draw_icon_overlay( hdc, NtUserGetProp( hwnd, overlay_prop ), FALSE, bits, size );
++    draw_icon_overlay( hdc, NtUserGetProp( hwnd, badge_prop ), TRUE, bits, size );
++}
++
+ /***********************************************************************
+  *              fetch_icon_data
+  */
+@@ -828,6 +910,7 @@ static void fetch_icon_data( HWND hwnd, HICON icon_big, HICON icon_small )
+         NtGdiDeleteObjectApp( ii_small.hbmMask );
+     }
+ 
++    if (bits) draw_taskbar_overlay( hwnd, hDC, bits, size );
+     if (!create_icon_pixmaps( hDC, &ii, &icon_pixmap, &mask_pixmap )) icon_pixmap = mask_pixmap = 0;
+ 
+     NtGdiDeleteObjectApp( ii.hbmColor );
+diff --git a/include/ntuser.h b/include/ntuser.h
+index b352054..abfa727 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1655,6 +1655,7 @@ enum
+     NtUserCallHwndParam_GetWinMonitorDpi,
+     NtUserCallHwndParam_SetRawWindowPos,
+     NtUserCallHwndParam_SetWindowCloak,
++    NtUserCallHwndParam_SetTaskbarOverlay,
+     /* temporary exports */
+     NtUserSetWindowStyle,
+ };
+@@ -1913,6 +1914,26 @@ static inline BOOL NtUserSetRawWindowPos( HWND hwnd, RECT rect, UINT flags, BOOL
+     return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_SetRawWindowPos );
+ }
+ 
++/* the icon drawn over a window's taskbar icon: ITaskbarList3::SetOverlayIcon's,
++ * or else the application's badge (Windows.UI.Notifications.BadgeUpdater) */
++enum taskbar_overlay_kind
++{
++    TASKBAR_OVERLAY_ICON,
++    TASKBAR_OVERLAY_BADGE,
++};
++
++struct set_taskbar_overlay_params
++{
++    HICON icon;   /* copied; NULL removes it */
++    UINT  kind;
++};
++
++static inline BOOL NtUserSetTaskbarOverlay( HWND hwnd, HICON icon, UINT kind )
++{
++    struct set_taskbar_overlay_params params = {.icon = icon, .kind = kind};
++    return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_SetTaskbarOverlay );
++}
++
+ /* Stained Glass OS (wine-sg 9971): DisplayConfigGetDeviceInfo / DisplayConfigSetDeviceInfo
+  * types for a display's scale, as Windows has them (not in the SDK) */
+ #define SG_DISPLAYCONFIG_GET_DPI_SCALE (-3)
