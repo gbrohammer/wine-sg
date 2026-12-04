@@ -1,0 +1,459 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u, winex11: Take the last input time from the Wayland session
+
+GetLastInputInfo is the session's last input on Windows, whatever window it
+went to. Under a Wayland desktop XWayland, and so Wine, sees input only while
+it goes to an X window, so working in any other program looked like no input:
+Microsoft Teams showed the user away while they worked in other windows.
+
+winex11 now follows the compositor's idle notifications (ext_idle_notifier_v1
+version 2, input only, as GetLastInputInfo ignores what inhibits idling such
+as video; KWin, wlroots compositors and others offer it) with a one-second
+timeout, and win32u takes the later of the server's input time and the
+driver's (new user driver entry GetLastInputTime, driver version 105). The
+notifications arrive on a thread of its own, which logs nothing (it is not a
+Wine thread).
+
+Checked on KDE Plasma's Wayland session with a probe logging GetLastInputInfo
+twice a second: the idle time now falls to 0 within about a second of typing
+or moving the pointer in another program and counts up again when input stops
+(before, it kept counting). X11 sessions keep the server's input time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 4f32042..4a920dd 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -719,6 +719,11 @@ static BOOL nulldrv_GetCursorPos( LPPOINT pt )
+     return TRUE;
+ }
+ 
++static BOOL nulldrv_GetLastInputTime( DWORD *time )
++{
++    return FALSE;
++}
++
+ static BOOL nulldrv_SetCursorPos( INT x, INT y )
+ {
+     return TRUE;
+@@ -1150,6 +1155,11 @@ static BOOL loaderdrv_GetCursorPos( POINT *pt )
+     return load_driver()->pGetCursorPos( pt );
+ }
+ 
++static BOOL loaderdrv_GetLastInputTime( DWORD *time )
++{
++    return load_driver()->pGetLastInputTime( time );
++}
++
+ static BOOL loaderdrv_SetCursorPos( INT x, INT y )
+ {
+     return load_driver()->pSetCursorPos( x, y );
+@@ -1274,6 +1284,7 @@ static const struct user_driver_funcs lazy_load_driver =
+     nulldrv_DestroyCursorIcon,
+     loaderdrv_SetCursor,
+     loaderdrv_GetCursorPos,
++    loaderdrv_GetLastInputTime,
+     loaderdrv_SetCursorPos,
+     loaderdrv_ClipCursor,
+     /* systray functions */
+@@ -1377,6 +1388,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
+     SET_USER_FUNC(DestroyCursorIcon);
+     SET_USER_FUNC(SetCursor);
+     SET_USER_FUNC(GetCursorPos);
++    SET_USER_FUNC(GetLastInputTime);
+     SET_USER_FUNC(SetCursorPos);
+     SET_USER_FUNC(ClipCursor);
+     SET_USER_FUNC(NotifyIcon);
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index f80ac3c..ac19be8 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -948,7 +948,7 @@ DWORD get_input_state(void)
+  */
+ DWORD get_last_input_time(void)
+ {
+-    DWORD ret;
++    DWORD ret, session;
+ 
+     SERVER_START_REQ( get_last_input_time )
+     {
+@@ -956,6 +956,9 @@ DWORD get_last_input_time(void)
+         ret = reply->time;
+     }
+     SERVER_END_REQ;
++
++    /* the session's input, as on Windows, where the driver knows more than its own windows' input */
++    if (user_driver->pGetLastInputTime( &session ) && (int)(session - ret) > 0) ret = session;
+     return ret;
+ }
+ 
+diff --git a/dlls/winex11.drv/Makefile.in b/dlls/winex11.drv/Makefile.in
+index 54c63f9..0187cb6 100644
+--- a/dlls/winex11.drv/Makefile.in
++++ b/dlls/winex11.drv/Makefile.in
+@@ -12,6 +12,7 @@ SOURCES = \
+ 	display.c \
+ 	dllmain.c \
+ 	event.c \
++	ext-idle-notify-v1.xml \
+ 	graphics.c \
+ 	init.c \
+ 	keyboard.c \
+@@ -21,6 +22,7 @@ SOURCES = \
+ 	pen.c \
+ 	sg_dragsrc.c \
+ 	sg_embed.c \
++	sg_idle.c \
+ 	sg_kwincast.c \
+ 	sg_wlcapture.c \
+ 	sg_wlinject.c \
+diff --git a/dlls/winex11.drv/ext-idle-notify-v1.xml b/dlls/winex11.drv/ext-idle-notify-v1.xml
+new file mode 100644
+index 0000000..db7d9c1
+--- /dev/null
++++ b/dlls/winex11.drv/ext-idle-notify-v1.xml
+@@ -0,0 +1,131 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="ext_idle_notify_v1">
++  <copyright>
++    Copyright © 2015 Martin Gräßlin
++    Copyright © 2022 Simon Ser
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="ext_idle_notifier_v1" version="2">
++    <description summary="idle notification manager">
++      This interface allows clients to monitor user idle status.
++
++      After binding to this global, clients can create ext_idle_notification_v1
++      objects to get notified when the user is idle for a given amount of time.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the manager">
++        Destroy the manager object. All objects created via this interface
++        remain valid.
++      </description>
++    </request>
++
++    <request name="get_idle_notification">
++      <description summary="create a notification object">
++        Create a new idle notification object.
++
++        The notification object has a minimum timeout duration and is tied to a
++        seat. The client will be notified if the seat is inactive for at least
++        the provided timeout. See ext_idle_notification_v1 for more details.
++
++        A zero timeout is valid and means the client wants to be notified as
++        soon as possible when the seat is inactive.
++      </description>
++      <arg name="id" type="new_id" interface="ext_idle_notification_v1"/>
++      <arg name="timeout" type="uint" summary="minimum idle timeout in msec"/>
++      <arg name="seat" type="object" interface="wl_seat"/>
++    </request>
++
++    <!-- Version 2 additions -->
++
++    <request name="get_input_idle_notification" since="2">
++      <description summary="create a notification object">
++        Create a new idle notification object to track input from the
++        user, such as keyboard and mouse movement. Because this object is
++        meant to track user input alone, it ignores idle inhibitors.
++
++        The notification object has a minimum timeout duration and is tied to a
++        seat. The client will be notified if the seat is inactive for at least
++        the provided timeout. See ext_idle_notification_v1 for more details.
++
++        A zero timeout is valid and means the client wants to be notified as
++        soon as possible when the seat is inactive.
++      </description>
++      <arg name="id" type="new_id" interface="ext_idle_notification_v1"/>
++      <arg name="timeout" type="uint" summary="minimum idle timeout in msec"/>
++      <arg name="seat" type="object" interface="wl_seat"/>
++    </request>
++    
++  </interface>
++
++  <interface name="ext_idle_notification_v1" version="2">
++    <description summary="idle notification">
++      This interface is used by the compositor to send idle notification events
++      to clients.
++
++      Initially the notification object is not idle. The notification object
++      becomes idle when no user activity has happened for at least the timeout
++      duration, starting from the creation of the notification object. User
++      activity may include input events or a presence sensor, but is
++      compositor-specific.
++
++      How this notification responds to idle inhibitors depends on how
++      it was constructed. If constructed from the
++      get_idle_notification request, then if an idle inhibitor is
++      active (e.g. another client has created a zwp_idle_inhibitor_v1
++      on a visible surface), the compositor must not make the
++      notification object idle. However, if constructed from the
++      get_input_idle_notification request, then idle inhibitors are
++      ignored, and only input from the user, e.g. from a keyboard or
++      mouse, counts as activity.
++
++      When the notification object becomes idle, an idled event is sent. When
++      user activity starts again, the notification object stops being idle,
++      a resumed event is sent and the timeout is restarted.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the notification object">
++        Destroy the notification object.
++      </description>
++    </request>
++
++    <event name="idled">
++      <description summary="notification object is idle">
++        This event is sent when the notification object becomes idle.
++
++        It's a compositor protocol error to send this event twice without a
++        resumed event in-between.
++      </description>
++    </event>
++
++    <event name="resumed">
++      <description summary="notification object is no longer idle">
++        This event is sent when the notification object stops being idle.
++
++        It's a compositor protocol error to send this event twice without an
++        idled event in-between. It's a compositor protocol error to send this
++        event prior to any idled event.
++      </description>
++    </event>
++  </interface>
++</protocol>
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index 91b6322..ee00bb1 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -714,6 +714,7 @@ static const struct user_driver_funcs x11drv_funcs =
+     .pDestroyCursorIcon = X11DRV_DestroyCursorIcon,
+     .pSetCursor = X11DRV_SetCursor,
+     .pGetCursorPos = X11DRV_GetCursorPos,
++    .pGetLastInputTime = X11DRV_GetLastInputTime,
+     .pSetCursorPos = X11DRV_SetCursorPos,
+     .pClipCursor = X11DRV_ClipCursor,
+     .pSystrayDockInit = X11DRV_SystrayDockInit,
+diff --git a/dlls/winex11.drv/sg_idle.c b/dlls/winex11.drv/sg_idle.c
+new file mode 100644
+index 0000000..2b491e5
+--- /dev/null
++++ b/dlls/winex11.drv/sg_idle.c
+@@ -0,0 +1,161 @@
++/*
++ * The session's last input, from the Wayland compositor
++ *
++ * On Windows GetLastInputInfo is the session's last input, whatever window
++ * it went to; programs (meeting and chat programs among them) show the user
++ * away when it grows old. Under a Wayland desktop XWayland, and so Wine,
++ * sees input only while it goes to an X window: working in any other window
++ * looked like no input at all. The compositor's idle notifications
++ * (ext_idle_notifier_v1, offered by KWin, wlroots compositors and others)
++ * say when the seat has had no input for a second and when input comes
++ * again; the last input time follows from them to within that second.
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <poll.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <wayland-client.h>
++#include "ext-idle-notify-v1-client-protocol.h"
++
++#include "x11drv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(idle);
++
++#define IDLE_TIMEOUT 1000  /* ms without input before the compositor says idle */
++
++static pthread_once_t idle_once = PTHREAD_ONCE_INIT;
++static struct wl_display *idle_display;
++static struct wl_seat *idle_seat;
++static struct ext_idle_notifier_v1 *idle_notifier;
++static unsigned int idle_notifier_version;
++static BOOL idle_watching;         /* the compositor's notifications arrive */
++static BOOL idle_idle;             /* no input for IDLE_TIMEOUT */
++static DWORD idle_last_input;      /* the last input's tick count, while idle */
++
++static void registry_global( void *data, struct wl_registry *registry, uint32_t name, const char *iface,
++                             uint32_t version )
++{
++    if (!strcmp( iface, ext_idle_notifier_v1_interface.name ))
++    {
++        idle_notifier_version = min( version, 2 );
++        idle_notifier = wl_registry_bind( registry, name, &ext_idle_notifier_v1_interface, idle_notifier_version );
++    }
++    else if (!strcmp( iface, wl_seat_interface.name ) && !idle_seat)
++        idle_seat = wl_registry_bind( registry, name, &wl_seat_interface, 1 );
++}
++
++static void registry_global_remove( void *data, struct wl_registry *registry, uint32_t name ) {}
++
++static const struct wl_registry_listener registry_listener = { registry_global, registry_global_remove };
++
++static void notification_idled( void *data, struct ext_idle_notification_v1 *notification )
++{
++    __atomic_store_n( &idle_last_input, NtGetTickCount() - IDLE_TIMEOUT, __ATOMIC_RELAXED );
++    __atomic_store_n( &idle_idle, TRUE, __ATOMIC_RELEASE );
++}
++
++static void notification_resumed( void *data, struct ext_idle_notification_v1 *notification )
++{
++    __atomic_store_n( &idle_idle, FALSE, __ATOMIC_RELEASE );
++}
++
++static const struct ext_idle_notification_v1_listener notification_listener =
++{
++    notification_idled,
++    notification_resumed,
++};
++
++/* not a Wine thread: no debug output from here or the listeners */
++static void *idle_thread( void *arg )
++{
++    while (wl_display_dispatch( idle_display ) != -1);
++    __atomic_store_n( &idle_watching, FALSE, __ATOMIC_RELEASE );
++    return NULL;
++}
++
++static void idle_init(void)
++{
++    struct ext_idle_notification_v1 *notification;
++    struct wl_registry *registry;
++    pthread_t thread;
++
++    if (!getenv( "WAYLAND_DISPLAY" )) return;
++    if (!(idle_display = wl_display_connect( NULL ))) return;
++    registry = wl_display_get_registry( idle_display );
++    wl_registry_add_listener( registry, &registry_listener, NULL );
++    wl_display_roundtrip( idle_display );
++    if (!idle_notifier || !idle_seat)
++    {
++        TRACE( "the compositor offers no idle notifications\n" );
++        wl_display_disconnect( idle_display );
++        idle_display = NULL;
++        return;
++    }
++
++    /* input alone counts, as for GetLastInputInfo: not what inhibits idling (video playing) */
++    if (idle_notifier_version >= 2)
++        notification = ext_idle_notifier_v1_get_input_idle_notification( idle_notifier, IDLE_TIMEOUT, idle_seat );
++    else
++        notification = ext_idle_notifier_v1_get_idle_notification( idle_notifier, IDLE_TIMEOUT, idle_seat );
++    ext_idle_notification_v1_add_listener( notification, &notification_listener, NULL );
++    wl_display_roundtrip( idle_display );
++
++    idle_watching = TRUE;
++    if (pthread_create( &thread, NULL, idle_thread, NULL ))
++    {
++        idle_watching = FALSE;
++        return;
++    }
++    pthread_detach( thread );
++    TRACE( "watching the session's input (notifier version %u)\n", idle_notifier_version );
++}
++
++/***********************************************************************
++ *		X11DRV_GetLastInputTime
++ *
++ * The tick count of the session's last input, or FALSE when only X's input is known.
++ */
++BOOL X11DRV_GetLastInputTime( DWORD *time )
++{
++    static BOOL warned;
++    BOOL idle;
++
++    pthread_once( &idle_once, idle_init );
++    if (!__atomic_load_n( &idle_watching, __ATOMIC_ACQUIRE ))
++    {
++        if (idle_display && !warned++) WARN( "the Wayland connection ended: only X's input is known\n" );
++        return FALSE;
++    }
++
++    /* not idle: input came within the last IDLE_TIMEOUT */
++    idle = __atomic_load_n( &idle_idle, __ATOMIC_ACQUIRE );
++    if (!idle) *time = NtGetTickCount();
++    else *time = __atomic_load_n( &idle_last_input, __ATOMIC_RELAXED );
++    TRACE( "%s, last input %u\n", idle ? "idle" : "input within a second", *time );
++    return TRUE;
++}
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 28befb6..944410d 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -222,6 +222,7 @@ extern void X11DRV_DestroyCursorIcon( HCURSOR handle );
+ extern void X11DRV_SetCursor( HWND hwnd, HCURSOR handle );
+ extern BOOL X11DRV_SetCursorPos( INT x, INT y );
+ extern BOOL X11DRV_GetCursorPos( LPPOINT pos );
++extern BOOL X11DRV_GetLastInputTime( DWORD *time );
+ extern BOOL X11DRV_ClipCursor( const RECT *clip, BOOL reset );
+ extern void X11DRV_SystrayDockInit( HWND systray );
+ extern BOOL X11DRV_SystrayDockInsert( HWND owner, UINT cx, UINT cy, void *icon );
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 7d330ad..c47a723 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -223,7 +223,7 @@ struct gdi_dc_funcs
+ #define KBD_DEVICE_CURRENT (~0u)
+ 
+ /* increment this when you change the DC function table */
+-#define WINE_GDI_DRIVER_VERSION 104
++#define WINE_GDI_DRIVER_VERSION 105
+ 
+ #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
+ #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
+@@ -351,6 +351,7 @@ struct user_driver_funcs
+     void    (*pDestroyCursorIcon)(HCURSOR);
+     void    (*pSetCursor)(HWND,HCURSOR);
+     BOOL    (*pGetCursorPos)(LPPOINT);
++    BOOL    (*pGetLastInputTime)(DWORD*);
+     BOOL    (*pSetCursorPos)(INT,INT);
+     BOOL    (*pClipCursor)(const RECT*,BOOL);
+     /* notify icon functions */
