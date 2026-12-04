@@ -1,0 +1,605 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] graphicscapture: Add GraphicsCaptureAccess.RequestAccessAsync, asking as Windows does.
+
+Teams' screen capture (ssScreenVVS2.dll) calls
+GraphicsCaptureAccess.RequestAccessAsync(Programmatic) before a borderless
+Windows.Graphics.Capture session. Windows answers through the capability
+service: graphicsCaptureProgrammatic (Programmatic) or
+graphicsCaptureWithoutBorder (Borderless); a packaged program whose entry is
+Prompt is asked "Let <app> take screenshots or record the screen?" once, and
+the answer is kept; unpackaged programs are allowed.
+
+RequestAccessAsync returns AppCapability.RequestAccessAsync for that
+capability, so the consent store and the desktop's dialog (teams/0037,
+teams/0039) answer it. capabilityaccessmanagerclient learns the screen and
+location capabilities: the screen is asked about in Windows' words with a
+display icon; outside a sandbox under KWin, whose screencast streams without
+a dialog of its own, the desktop restricts nothing, while in a sandbox or on
+another desktop the ScreenCast portal will ask, so Wine allows it.
+
+The test passes on Windows 11 and Wine (factory, ActivateInstance, both kinds
+unpackaged). The dialog was tested by hand: Teams' package with Prompt asked,
+Yes stored Allow.
+---
+diff --git a/dlls/capabilityaccessmanagerclient/Makefile.in b/dlls/capabilityaccessmanagerclient/Makefile.in
+index 4696688..4c2c347 100644
+--- a/dlls/capabilityaccessmanagerclient/Makefile.in
++++ b/dlls/capabilityaccessmanagerclient/Makefile.in
+@@ -1,6 +1,7 @@
+ MODULE    = capabilityaccessmanagerclient.dll
+ UNIXLIB   = capabilityaccessmanagerclient.so
+-UNIX_CFLAGS = $(DBUS_CFLAGS)
++UNIX_CFLAGS = $(DBUS_CFLAGS) $(WAYLAND_CLIENT_CFLAGS)
++UNIX_LIBS = $(WAYLAND_CLIENT_LIBS)
+ IMPORTS   = combase advapi32 user32 version
+ 
+ SOURCES = \
+diff --git a/dlls/capabilityaccessmanagerclient/consent.c b/dlls/capabilityaccessmanagerclient/consent.c
+index 07de410..f660153 100644
+--- a/dlls/capabilityaccessmanagerclient/consent.c
++++ b/dlls/capabilityaccessmanagerclient/consent.c
+@@ -107,6 +107,9 @@ static BOOL desktop_capability( const WCHAR *capability, enum desktop_capability
+ {
+     if (!wcsicmp( capability, L"microphone" )) *out = DESKTOP_MICROPHONE;
+     else if (!wcsicmp( capability, L"webcam" )) *out = DESKTOP_CAMERA;
++    else if (!wcsicmp( capability, L"graphicsCaptureProgrammatic" ) ||
++             !wcsicmp( capability, L"graphicsCaptureWithoutBorder" )) *out = DESKTOP_SCREEN;
++    else if (!wcsicmp( capability, L"location" )) *out = DESKTOP_LOCATION;
+     else return FALSE;
+     return TRUE;
+ }
+@@ -250,13 +253,20 @@ static enum desktop_state ask_user( const struct capability_target *target, enum
+ {
+     struct desktop_request_params params = { 0 };
+     WCHAR name[128], title[256];
+-    const WCHAR *what = capability == DESKTOP_CAMERA ? L"camera" : L"microphone";
++    static const WCHAR *const questions[] =
++    {
++        [DESKTOP_MICROPHONE] = L"Let %s access your microphone?",
++        [DESKTOP_CAMERA]     = L"Let %s access your camera?",
++        /* Windows 11's question for graphicsCaptureProgrammatic and graphicsCaptureWithoutBorder */
++        [DESKTOP_SCREEN]     = L"Let %s take screenshots or record the screen?",
++        [DESKTOP_LOCATION]   = L"Let %s access your location?",
++    };
+ 
+     if (!target->family || !package_display_name( target->pid, name, ARRAY_SIZE(name) ))
+         program_name( target->pid, name, ARRAY_SIZE(name) );
+     if (!name[0]) lstrcpyW( name, L"This app" );
+     /* Windows' question: "Let Microsoft Teams access your microphone?", with the program's message */
+-    swprintf( title, ARRAY_SIZE(title), L"Let %s access your %s?", name, what );
++    swprintf( title, ARRAY_SIZE(title), questions[capability], name );
+     params.capability = capability;
+     to_utf8( title, params.title, sizeof(params.title) );
+     to_utf8( WindowsGetStringRawBuffer( message, NULL ), params.subtitle, sizeof(params.subtitle) );
+@@ -290,7 +300,7 @@ AppCapabilityAccessStatus capability_request( const struct capability_target *ta
+     if (status != AppCapabilityAccessStatus_UserPromptRequired) return status;
+     if (!desktop_capability( target->capability, &capability ))
+     {
+-        /* only the camera and the microphone have a question here; the others keep "Prompt" */
++        /* only these have a question here; the others keep "Prompt" */
+         return status;
+     }
+ 
+diff --git a/dlls/capabilityaccessmanagerclient/unixlib.c b/dlls/capabilityaccessmanagerclient/unixlib.c
+index 2e78461..656f1bf 100644
+--- a/dlls/capabilityaccessmanagerclient/unixlib.c
++++ b/dlls/capabilityaccessmanagerclient/unixlib.c
+@@ -10,6 +10,11 @@
+  * with the desktop's own access dialog (the portal backend's org.freedesktop.impl.portal.Access,
+  * the dialog the camera portal shows), so the question looks like every other on the desktop.
+  *
++ * The screen: KWin lets a program outside a sandbox capture through its own screencast interface
++ * without a dialog (graphicscapture uses it), so the consent store's answer is the only question,
++ * as on Windows. Everywhere else capture goes through the ScreenCast portal, whose dialog is the
++ * user's answer when capture starts; asking before it as well would be a second question.
++ *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+  * License as published by the Free Software Foundation; either
+@@ -43,6 +48,12 @@
+ #ifdef SONAME_LIBDBUS_1
+ # include <dbus/dbus.h>
+ #endif
++#ifdef __has_include
++# if __has_include(<wayland-client.h>)
++#  define HAVE_WAYLAND_CLIENT 1
++#  include <wayland-client.h>
++# endif
++#endif
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -358,7 +369,8 @@ static enum desktop_state access_dialog( DBusConnection *conn, const struct desk
+ {
+     const char *app_id = "", *parent = params->parent, *title = params->title;
+     const char *subtitle = params->subtitle, *body = params->body;
+-    const char *icon = params->capability == DESKTOP_CAMERA ? "camera-web" : "audio-input-microphone";
++    static const char *const icons[] = { "audio-input-microphone", "camera-web", "video-display", "find-location" };
++    const char *icon = params->capability < ARRAY_SIZE(icons) ? icons[params->capability] : "dialog-question";
+     DBusMessageIter iter, dict;
+     DBusMessage *msg, *reply;
+     dbus_uint32_t response = 2;
+@@ -398,10 +410,50 @@ static enum desktop_state access_dialog( DBusConnection *conn, const struct desk
+ 
+ #endif /* SONAME_LIBDBUS_1 */
+ 
++#ifdef HAVE_WAYLAND_CLIENT
++static void registry_global( void *data, struct wl_registry *registry, uint32_t name,
++                             const char *interface, uint32_t version )
++{
++    if (!strcmp( interface, "zkde_screencast_unstable_v1" )) *(BOOL *)data = TRUE;
++}
++
++static void registry_global_remove( void *data, struct wl_registry *registry, uint32_t name )
++{
++}
++
++static const struct wl_registry_listener registry_listener = { registry_global, registry_global_remove };
++#endif
++
++/* whether the compositor lets this program capture the screen without a dialog of its own: KWin
++ * offers its screencast interface only to programs outside a sandbox */
++static BOOL compositor_captures_unasked(void)
++{
++    BOOL offered = FALSE;
++#ifdef HAVE_WAYLAND_CLIENT
++    struct wl_registry *registry;
++    struct wl_display *display;
++
++    if (!getenv( "WAYLAND_DISPLAY" ) || !(display = wl_display_connect( NULL ))) return FALSE;
++    registry = wl_display_get_registry( display );
++    wl_registry_add_listener( registry, &registry_listener, &offered );
++    wl_display_roundtrip( display );
++    wl_registry_destroy( registry );
++    wl_display_disconnect( display );
++#endif
++    return offered;
++}
++
+ static enum desktop_state query( enum desktop_capability capability )
+ {
+     char app[256];
+ 
++    if (capability == DESKTOP_SCREEN)
++    {
++        /* the portal's dialog asks when capture starts */
++        if (sandbox_app_id( app, sizeof(app) ) || !compositor_captures_unasked()) return DESKTOP_ALLOWED;
++        return DESKTOP_UNRESTRICTED;
++    }
++    if (capability == DESKTOP_LOCATION) return DESKTOP_UNRESTRICTED;
+     if (!sandbox_app_id( app, sizeof(app) ))
+     {
+         /* outside a sandbox: only the system can stand in the way */
+diff --git a/dlls/capabilityaccessmanagerclient/unixlib.h b/dlls/capabilityaccessmanagerclient/unixlib.h
+index 10e9816..bb57d92 100644
+--- a/dlls/capabilityaccessmanagerclient/unixlib.h
++++ b/dlls/capabilityaccessmanagerclient/unixlib.h
+@@ -25,6 +25,8 @@ enum desktop_capability
+ {
+     DESKTOP_MICROPHONE,
+     DESKTOP_CAMERA,
++    DESKTOP_SCREEN,     /* graphicsCaptureProgrammatic, graphicsCaptureWithoutBorder */
++    DESKTOP_LOCATION,
+ };
+ 
+ enum desktop_state
+diff --git a/dlls/graphicscapture/Makefile.in b/dlls/graphicscapture/Makefile.in
+index a21ff64..94af9f6 100644
+--- a/dlls/graphicscapture/Makefile.in
++++ b/dlls/graphicscapture/Makefile.in
+@@ -3,6 +3,7 @@ UNIXLIB = graphicscapture.so
+ IMPORTS = combase dwmapi user32 gdi32
+ 
+ SOURCES = \
++	access.c \
+ 	capture.c \
+ 	classes.idl \
+ 	main.c \
+diff --git a/dlls/graphicscapture/access.c b/dlls/graphicscapture/access.c
+new file mode 100644
+index 0000000..6e131b5
+--- /dev/null
++++ b/dlls/graphicscapture/access.c
+@@ -0,0 +1,187 @@
++/*
++ * GraphicsCaptureAccess: whether a program may capture without the user's picker or without
++ * the capture border
++ *
++ * Windows answers from the consent store, as for the camera or the microphone: the capability
++ * graphicsCaptureProgrammatic (an item made for a window or a monitor, not picked by the user) or
++ * graphicsCaptureWithoutBorder (IsBorderRequired = FALSE). A packaged program that declares
++ * them starts with "Prompt" and is asked once; a program without a package is Allowed. The answer
++ * is AppCapability's, whose operation is returned as it is.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "roapi.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capture);
++
++struct access
++{
++    IActivationFactory IActivationFactory_iface;
++    IGraphicsCaptureAccessStatics IGraphicsCaptureAccessStatics_iface;
++    LONG ref;
++};
++
++static inline struct access *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct access, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct access *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IGraphicsCaptureAccessStatics ))
++    {
++        *out = &impl->IGraphicsCaptureAccessStatics_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct access *impl = impl_from_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct access *impl = impl_from_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    if (!iid_count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    **iids = IID_IActivationFactory;
++    *iid_count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureAccess,
++                                wcslen( RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureAccess ), class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* the class only has statics */
++    if (!instance) return E_POINTER;
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( access_statics, IGraphicsCaptureAccessStatics, struct access, IActivationFactory_iface )
++
++static HRESULT WINAPI access_statics_RequestAccessAsync( IGraphicsCaptureAccessStatics *iface, GraphicsCaptureAccessKind kind,
++                                                         IAsyncOperation_AppCapabilityAccessStatus **operation )
++{
++    static const WCHAR class_name[] = L"Windows.Security.Authorization.AppCapabilityAccess.AppCapability";
++    const WCHAR *name;
++    IAppCapabilityStatics *statics;
++    IAppCapability *capability;
++    HSTRING str;
++    HRESULT hr;
++
++    TRACE( "iface %p, kind %d, operation %p\n", iface, kind, operation );
++
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (kind == GraphicsCaptureAccessKind_Programmatic) name = L"graphicsCaptureProgrammatic";
++    else if (kind == GraphicsCaptureAccessKind_Borderless) name = L"graphicsCaptureWithoutBorder";
++    else return E_INVALIDARG;
++
++    if (FAILED(hr = WindowsCreateString( class_name, wcslen( class_name ), &str ))) return hr;
++    hr = RoGetActivationFactory( str, &IID_IAppCapabilityStatics, (void **)&statics );
++    WindowsDeleteString( str );
++    if (FAILED(hr)) return hr;
++
++    if (SUCCEEDED(hr = WindowsCreateString( name, wcslen( name ), &str )))
++    {
++        hr = IAppCapabilityStatics_Create( statics, str, &capability );
++        WindowsDeleteString( str );
++        if (SUCCEEDED(hr))
++        {
++            hr = IAppCapability_RequestAccessAsync( capability, operation );
++            IAppCapability_Release( capability );
++        }
++    }
++    IAppCapabilityStatics_Release( statics );
++    return hr;
++}
++
++static const struct IGraphicsCaptureAccessStaticsVtbl access_statics_vtbl =
++{
++    access_statics_QueryInterface,
++    access_statics_AddRef,
++    access_statics_Release,
++    /* IInspectable methods */
++    access_statics_GetIids,
++    access_statics_GetRuntimeClassName,
++    access_statics_GetTrustLevel,
++    /* IGraphicsCaptureAccessStatics methods */
++    access_statics_RequestAccessAsync,
++};
++
++static struct access access_statics =
++{
++    {&factory_vtbl},
++    {&access_statics_vtbl},
++    0,
++};
++
++IActivationFactory *access_factory = &access_statics.IActivationFactory_iface;
+diff --git a/dlls/graphicscapture/main.c b/dlls/graphicscapture/main.c
+index 51edd8b..1456e3b 100644
+--- a/dlls/graphicscapture/main.c
++++ b/dlls/graphicscapture/main.c
+@@ -50,6 +50,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( session_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem ))
+         IActivationFactory_QueryInterface( item_factory_iface, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureAccess ))
++        IActivationFactory_QueryInterface( access_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool ))
+         IActivationFactory_QueryInterface( frame_pool_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/graphicscapture/private.h b/dlls/graphicscapture/private.h
+index 321f7c6..31d90c1 100644
+--- a/dlls/graphicscapture/private.h
++++ b/dlls/graphicscapture/private.h
+@@ -41,6 +41,7 @@
+ #define WIDL_using_Windows_Graphics_DirectX_Direct3D11
+ #define WIDL_using_Windows_System
+ #define WIDL_using_Windows_UI_Composition
++#define WIDL_using_Windows_Security_Authorization_AppCapabilityAccess
+ #define WIDL_using_Windows_Graphics_Capture
+ #include "windows.graphics.capture.h"
+ #include "windows.graphics.capture.interop.h"
+@@ -56,6 +57,7 @@ HRESULT weak_holder_get_reference( struct weak_holder **holder, IUnknown *obj, L
+ void weak_holder_detach( struct weak_holder **holder );
+ extern IActivationFactory *item_factory_iface;
+ extern IActivationFactory *frame_pool_factory;
++extern IActivationFactory *access_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/graphicscapture/tests/graphicscapture.c b/dlls/graphicscapture/tests/graphicscapture.c
+index e69a80a..2f01e3d 100644
+--- a/dlls/graphicscapture/tests/graphicscapture.c
++++ b/dlls/graphicscapture/tests/graphicscapture.c
+@@ -27,6 +27,7 @@
+ 
+ #define WIDL_using_Windows_Foundation
+ #include "windows.foundation.h"
++#define WIDL_using_Windows_Security_Authorization_AppCapabilityAccess
+ #define WIDL_using_Windows_Graphics_Capture
+ #include "windows.graphics.capture.h"
+ 
+@@ -84,6 +85,81 @@ static void test_GraphicsCaptureSessionStatics(void)
+     ok( ref == 0, "got ref %ld.\n", ref );
+ }
+ 
++static AppCapabilityAccessStatus await_access( IAsyncOperation_AppCapabilityAccessStatus *operation )
++{
++    AppCapabilityAccessStatus status = 99;
++    AsyncStatus async = Started;
++    IAsyncInfo *info;
++    HRESULT hr;
++    int i;
++
++    hr = IAsyncOperation_AppCapabilityAccessStatus_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    for (i = 0; i < 50 && (IAsyncInfo_get_Status( info, &async ), async == Started); i++) Sleep( 100 );
++    ok( async == Completed, "got status %d.\n", async );
++    hr = IAsyncOperation_AppCapabilityAccessStatus_GetResults( operation, &status );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IAsyncInfo_Release( info );
++    return status;
++}
++
++static void test_GraphicsCaptureAccess(void)
++{
++    static const WCHAR *access_name = L"Windows.Graphics.Capture.GraphicsCaptureAccess";
++    IAsyncOperation_AppCapabilityAccessStatus *operation;
++    IGraphicsCaptureAccessStatics *access_statics;
++    AppCapabilityAccessStatus status;
++    IActivationFactory *factory;
++    IInspectable *instance;
++    HSTRING str;
++    HRESULT hr;
++    LONG ref;
++
++    hr = WindowsCreateString( access_name, wcslen( access_name ), &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ) /* before Windows 11 */, "got hr %#lx.\n", hr );
++    if (hr == REGDB_E_CLASSNOTREG)
++    {
++        win_skip( "%s runtimeclass not registered, skipping tests.\n", wine_dbgstr_w( access_name ) );
++        return;
++    }
++
++    check_interface( factory, &IID_IUnknown );
++    check_interface( factory, &IID_IInspectable );
++    check_interface( factory, &IID_IAgileObject );
++
++    instance = (IInspectable *)0xdeadbeef;
++    hr = IActivationFactory_ActivateInstance( factory, &instance );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IGraphicsCaptureAccessStatics, (void **)&access_statics );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    /* a program without a package may capture freely */
++    hr = IGraphicsCaptureAccessStatics_RequestAccessAsync( access_statics, GraphicsCaptureAccessKind_Programmatic, &operation );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr == S_OK)
++    {
++        status = await_access( operation );
++        ok( status == AppCapabilityAccessStatus_Allowed, "got status %d.\n", status );
++        IAsyncOperation_AppCapabilityAccessStatus_Release( operation );
++    }
++    hr = IGraphicsCaptureAccessStatics_RequestAccessAsync( access_statics, GraphicsCaptureAccessKind_Borderless, &operation );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr == S_OK)
++    {
++        status = await_access( operation );
++        ok( status == AppCapabilityAccessStatus_Allowed, "got status %d.\n", status );
++        IAsyncOperation_AppCapabilityAccessStatus_Release( operation );
++    }
++
++    ref = IGraphicsCaptureAccessStatics_Release( access_statics );
++    ok( ref == 1, "got ref %ld.\n", ref );
++    IActivationFactory_Release( factory );
++}
++
+ START_TEST(graphicscapture)
+ {
+     HRESULT hr;
+@@ -92,6 +168,7 @@ START_TEST(graphicscapture)
+     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
+ 
+     test_GraphicsCaptureSessionStatics();
++    test_GraphicsCaptureAccess();
+ 
+     RoUninitialize();
+ }
+diff --git a/include/windows.graphics.capture.idl b/include/windows.graphics.capture.idl
+index fc1c852..5c5fc9c 100644
+--- a/include/windows.graphics.capture.idl
++++ b/include/windows.graphics.capture.idl
+@@ -28,12 +28,13 @@ import "windows.foundation.idl";
+ import "windows.graphics.idl";
+ import "windows.graphics.directx.idl";
+ import "windows.graphics.directx.direct3d11.idl";
+-/* import "windows.security.authorization.appcapabilityaccess.idl"; */
++import "windows.security.authorization.appcapabilityaccess.idl";
+ import "windows.system.idl";
+ import "windows.ui.idl";
+ import "windows.ui.composition.idl";
+ 
+ namespace Windows.Graphics.Capture {
++    typedef enum GraphicsCaptureAccessKind GraphicsCaptureAccessKind;
+     typedef enum GraphicsCaptureDirtyRegionMode GraphicsCaptureDirtyRegionMode;
+ 
+     interface IDirect3D11CaptureFrame;
+@@ -41,6 +42,7 @@ namespace Windows.Graphics.Capture {
+     interface IDirect3D11CaptureFramePool;
+     interface IDirect3D11CaptureFramePoolStatics;
+     interface IDirect3D11CaptureFramePoolStatics2;
++    interface IGraphicsCaptureAccessStatics;
+     interface IGraphicsCaptureItem;
+     interface IGraphicsCaptureItemStatics;
+     interface IGraphicsCaptureItemStatics2;
+@@ -51,6 +53,7 @@ namespace Windows.Graphics.Capture {
+ 
+     runtimeclass Direct3D11CaptureFrame;
+     runtimeclass Direct3D11CaptureFramePool;
++    runtimeclass GraphicsCaptureAccess;
+     runtimeclass GraphicsCaptureItem;
+     runtimeclass GraphicsCaptureSession;
+ 
+@@ -61,6 +64,15 @@ namespace Windows.Graphics.Capture {
+         interface Windows.Foundation.TypedEventHandler<Windows.Graphics.Capture.GraphicsCaptureItem *, IInspectable *>;
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 12.0)
++    ]
++    enum GraphicsCaptureAccessKind
++    {
++        Borderless   = 0,
++        Programmatic = 1,
++    };
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 19.0)
+     ]
+@@ -230,6 +242,28 @@ namespace Windows.Graphics.Capture {
+         HRESULT IsSupported([out, retval] boolean *result);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 12.0),
++        exclusiveto(Windows.Graphics.Capture.GraphicsCaptureAccess),
++        uuid(743ed370-06ec-5040-a58a-901f0f757095)
++    ]
++    interface IGraphicsCaptureAccessStatics : IInspectable
++    {
++        HRESULT RequestAccessAsync(
++            [in] Windows.Graphics.Capture.GraphicsCaptureAccessKind request,
++            [out, retval] Windows.Foundation.IAsyncOperation<Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus> **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 12.0),
++        marshaling_behavior(agile),
++        static(Windows.Graphics.Capture.IGraphicsCaptureAccessStatics, Windows.Foundation.UniversalApiContract, 12.0),
++        threading(both)
++    ]
++    runtimeclass GraphicsCaptureAccess
++    {
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 6.0),
+         marshaling_behavior(agile)
