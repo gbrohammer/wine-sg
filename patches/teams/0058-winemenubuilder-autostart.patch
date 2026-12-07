@@ -1,0 +1,640 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winemenubuilder: Start the logon's programs from the Linux desktop's autostart.
+
+Each program a Windows logon starts -- the Run values (HKCU, HKLM and its
+32-bit view; a packaged application's enabled startup task is one) and
+the Startup folder's items, less what StartupApproved turned off -- gets
+its own $XDG_CONFIG_HOME/autostart/wine-startup-<hash>.desktop, named and
+drawn like the program (an app execution alias's target), so the
+desktop's autostart settings list it as Task Manager does. A program's
+own switch adds or removes its entry; an entry the person removes or
+hides there (Hidden, X-GNOME-Autostart-enabled) is turned off in
+StartupApproved as Task Manager does, which the program reads back.
+Written entries are recorded with their folder, so a changed or missing
+folder isn't taken for the person's choice. winemenubuilder -s syncs,
+-r also does and removes entries of prefixes that are gone; explorer
+runs -s when a Run key, StartupApproved, the Startup folder or the
+autostart folder changes. A prefix without winemenubuilder gets none.
+
+Exec arguments now escape backslashes for both the quoting and the
+string escapes (four in the file), also for the loader path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index 035791f..a0da8b3 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -4533,6 +4533,87 @@ static DWORD WINAPI unelevated_open_thread( void *arg )
+     }
+ }
+ 
++/* Stained Glass OS: the logon's programs as the Linux desktop's autostart
++ * entries (winemenubuilder.c). When a Run key, StartupApproved, the Startup
++ * folder or $XDG_CONFIG_HOME/autostart changes -- a program's own autostart
++ * switch, Task Manager, or the desktop's autostart settings -- winemenubuilder
++ * -s brings both sides into step. A prefix without winemenubuilder does
++ * nothing here. */
++static DWORD WINAPI startup_watch_thread( void *arg )
++{
++    static const struct { HKEY root; REGSAM view; const WCHAR *path; BOOL subtree; } keys[] =
++    {
++        { HKEY_CURRENT_USER, 0, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", FALSE },
++        { HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", FALSE },
++        { HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", FALSE },
++        { HKEY_CURRENT_USER, 0, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved", TRUE },
++        { HKEY_LOCAL_MACHINE, 0, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved", TRUE },
++    };
++    HANDLE events[ARRAY_SIZE(keys) + 2];
++    HKEY hkeys[ARRAY_SIZE(keys)];
++    WCHAR dir[MAX_PATH], cmd[MAX_PATH + 8], *p;
++    UINT count = 0, i, nkeys = 0;
++    DWORD ret;
++
++    for (i = 0; i < ARRAY_SIZE(keys); i++)
++    {
++        if (RegCreateKeyExW( keys[i].root, keys[i].path, 0, NULL, 0, KEY_NOTIFY | keys[i].view, NULL,
++                             &hkeys[nkeys], NULL ))
++            continue;
++        events[count] = CreateEventW( NULL, FALSE, FALSE, NULL );
++        RegNotifyChangeKeyValue( hkeys[nkeys], keys[i].subtree, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
++                                 events[count], TRUE );
++        count++;
++        nkeys++;
++    }
++    if (SUCCEEDED(SHGetFolderPathW( NULL, CSIDL_STARTUP | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, dir )) &&
++        (events[count] = FindFirstChangeNotificationW( dir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME |
++                                                       FILE_NOTIFY_CHANGE_LAST_WRITE )) != INVALID_HANDLE_VALUE)
++        count++;
++    if ((p = _wgetenv( L"XDG_CONFIG_HOME" )) && p[0] == '/') swprintf( dir, ARRAY_SIZE(dir), L"\\\\?\\unix%s/autostart", p );
++    else if ((p = _wgetenv( L"WINEHOMEDIR" ))) swprintf( dir, ARRAY_SIZE(dir), L"%s/.config/autostart", p );
++    else dir[0] = 0;
++    for (p = dir; *p; p++) if (*p == '/') *p = '\\';
++    if (dir[0] == '\\' && dir[1] == '?' ) dir[1] = '\\';  /* \??\ is NT's, \\?\ the same for Win32 */
++    if (dir[0]) CreateDirectoryW( dir, NULL );
++    if (dir[0] && (events[count] = FindFirstChangeNotificationW( dir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME |
++                                                                 FILE_NOTIFY_CHANGE_LAST_WRITE )) != INVALID_HANDLE_VALUE)
++        count++;
++    if (!count) return 0;
++
++    GetSystemDirectoryW( cmd, MAX_PATH );
++    wcscat( cmd, L"\\winemenubuilder.exe" );
++    for (;;)
++    {
++        STARTUPINFOW si = { sizeof(si) };
++        PROCESS_INFORMATION pi;
++        WCHAR line[MAX_PATH + 16];
++
++        ret = WaitForMultipleObjects( count, events, FALSE, INFINITE );
++        if (ret >= WAIT_OBJECT_0 + count) break;
++        /* a program writes several values at once: once they settle */
++        Sleep( 1000 );
++        for (i = 0; i < count; i++)
++        {
++            if (i < nkeys)
++            {
++                ResetEvent( events[i] );
++                RegNotifyChangeKeyValue( hkeys[i], keys[i].subtree, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
++                                         events[i], TRUE );
++            }
++            else while (WaitForSingleObject( events[i], 0 ) == WAIT_OBJECT_0) FindNextChangeNotification( events[i] );
++        }
++        swprintf( line, ARRAY_SIZE(line), L"\"%s\" -s", cmd );
++        if (CreateProcessW( cmd, line, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi ))
++        {
++            WaitForSingleObject( pi.hProcess, 30000 );
++            CloseHandle( pi.hProcess );
++            CloseHandle( pi.hThread );
++        }
++    }
++    return 0;
++}
++
+ static DWORD WINAPI device_watch_thread( void *arg )
+ {
+     DWORD serials[26] = {0}, mask = GetLogicalDrives(), i;
+@@ -4827,6 +4908,7 @@ void manage_desktop( WCHAR *arg )
+             CloseHandle( thread );
+         if (enable_shell && (thread = CreateThread( NULL, 0, unelevated_open_thread, NULL, 0, NULL )))
+             CloseHandle( thread );
++        if ((thread = CreateThread( NULL, 0, startup_watch_thread, NULL, 0, NULL ))) CloseHandle( thread );
+         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
+         ClipCursor( NULL );
+         initialize_display_settings( width, height );
+diff --git a/programs/winemenubuilder/Makefile.in b/programs/winemenubuilder/Makefile.in
+index 82e4462..d57670c 100644
+--- a/programs/winemenubuilder/Makefile.in
++++ b/programs/winemenubuilder/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = winemenubuilder.exe
+-IMPORTS   = uuid windowscodecs shell32 shlwapi ole32 user32 advapi32
++IMPORTS   = uuid windowscodecs shell32 shlwapi ole32 user32 advapi32 version
+ 
+ EXTRADLLFLAGS = -mwindows -municode
+ 
+diff --git a/programs/winemenubuilder/winemenubuilder.c b/programs/winemenubuilder/winemenubuilder.c
+index 46241ef..ba3b8d1 100644
+--- a/programs/winemenubuilder/winemenubuilder.c
++++ b/programs/winemenubuilder/winemenubuilder.c
+@@ -72,6 +72,7 @@
+ #include <windows.h>
+ #include <winternl.h>
+ #include <shlobj.h>
++#include <shellapi.h>
+ #include <objidl.h>
+ #include <shlguid.h>
+ #include <appmgmt.h>
+@@ -1270,11 +1271,13 @@ static const char *wine_loader(void)
+     if (ret) return ret;
+     loader = _wgetenv( L"WINELOADER" );
+     if (!loader || loader[0] != '/' || !(utf8 = wchars_to_utf8_chars( loader ))) return ret = (char *)"wine";
+-    ret = q = xmalloc( 3 * strlen( utf8 ) + 3 );
++    ret = q = xmalloc( 4 * strlen( utf8 ) + 3 );
+     *q++ = '"';
+     for (p = utf8; *p; p++)
+     {
+-        if (strchr( "\"`$\\", *p )) { *q++ = '\\'; *q++ = '\\'; }
++        /* the quoting's escape, then the string escapes double every backslash */
++        if (*p == '\\') { *q++ = '\\'; *q++ = '\\'; *q++ = '\\'; }
++        else if (strchr( "\"`$", *p )) { *q++ = '\\'; *q++ = '\\'; }
+         *q++ = *p;
+     }
+     *q++ = '"';
+@@ -2921,6 +2924,463 @@ static BOOL associations_enabled(void)
+     return ret;
+ }
+ 
++/* Stained Glass OS: the programs a Windows logon starts -- the Run values
++ * (HKCU, HKLM and its 32-bit view; a packaged application's enabled startup
++ * task is one too) and the Startup folder's items, less what Task Manager's
++ * Startup tab turned off (Explorer\StartupApproved) -- start at the Linux
++ * desktop's login: each has its own entry
++ * $XDG_CONFIG_HOME/autostart/wine-startup-<hash>.desktop, named and drawn
++ * like the program, so the desktop's autostart settings list it as Task
++ * Manager does. A program's own switch (a Run value it adds or removes)
++ * adds or removes its entry; an entry the person removes there, or hides
++ * (Hidden, X-GNOME-Autostart-enabled), is turned off in StartupApproved as
++ * Task Manager turns it off, which the program reads back (StartupTask's
++ * DisabledByUser). What was written is recorded under
++ * HKCU\Software\Wine\StartupEntries with the folder it went to, so a
++ * changed or missing folder isn't taken for the person's choice. Kept in step by winemenubuilder -s
++ * (explorer runs it when any of these change) and -r (each prefix start);
++ * entries whose prefix is gone are removed. */
++#define STARTUP_APPROVED L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\"
++#define STARTUP_RECORDS L"Software\\Wine\\StartupEntries"
++
++static BOOL startup_disabled( HKEY root, const WCHAR *list, const WCHAR *name )
++{
++    WCHAR path[128];
++    BYTE data[64];
++    DWORD size = sizeof(data);
++
++    swprintf( path, ARRAY_SIZE(path), STARTUP_APPROVED L"%s", list );
++    if (RegGetValueW( root, path, name, RRF_RT_REG_BINARY, NULL, data, &size ) || !size) return FALSE;
++    return data[0] & 1;
++}
++
++/* as Task Manager writes it: 3, then when, for off */
++static void startup_disable( HKEY root, const WCHAR *list, const WCHAR *name )
++{
++    BYTE data[12] = { 3 };
++    WCHAR path[128];
++    FILETIME now;
++
++    GetSystemTimeAsFileTime( &now );
++    memcpy( data + 4, &now, sizeof(now) );
++    swprintf( path, ARRAY_SIZE(path), STARTUP_APPROVED L"%s", list );
++    RegSetKeyValueW( root, path, name, REG_BINARY, data, sizeof(data) );
++}
++
++struct startup_item
++{
++    HKEY root;
++    const WCHAR *list;      /* StartupApproved's list: Run, Run32, StartupFolder */
++    WCHAR name[256];        /* the value or the file */
++    WCHAR command[1024];    /* the command line, or the item's path */
++    WCHAR file[64];         /* its entry's file name */
++};
++
++static void startup_file_name( const char *unix_prefix, struct startup_item *item )
++{
++    ULONGLONG hash = 0xcbf29ce484222325ull;
++    const WCHAR *strs[2] = { item->list, item->name }, *w;
++    const char *p;
++    UINT i;
++
++    for (p = unix_prefix; *p; p++) hash = (hash ^ (unsigned char)*p) * 0x100000001b3ull;
++    hash = (hash ^ (item->root == HKEY_LOCAL_MACHINE ? 'M' : 'U')) * 0x100000001b3ull;
++    for (i = 0; i < 2; i++)
++    {
++        hash = (hash ^ '|') * 0x100000001b3ull;
++        for (w = strs[i]; *w; w++)
++        {
++            WCHAR c = towlower( *w );
++            hash = (hash ^ (c & 0xff)) * 0x100000001b3ull;
++            hash = (hash ^ (c >> 8)) * 0x100000001b3ull;
++        }
++    }
++    swprintf( item->file, ARRAY_SIZE(item->file), L"wine-startup-%08lx%08lx.desktop", (DWORD)(hash >> 32), (DWORD)hash );
++}
++
++static void startup_add( struct startup_item **items, UINT *count, const struct startup_item *item )
++{
++    struct startup_item *new = realloc( *items, (*count + 1) * sizeof(*new) );
++    if (!new) return;
++    *items = new;
++    new[(*count)++] = *item;
++}
++
++static void startup_read_run( HKEY root, REGSAM view, const WCHAR *list, const char *unix_prefix,
++                              struct startup_item **items, UINT *count, BOOL enabled_only )
++{
++    struct startup_item item = { root, list };
++    DWORD i, name_len, data_len, type;
++    HKEY key;
++
++    if (RegOpenKeyExW( root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ | view, &key )) return;
++    for (i = 0; ; i++)
++    {
++        LSTATUS res;
++
++        name_len = ARRAY_SIZE(item.name);
++        data_len = sizeof(item.command) - sizeof(WCHAR);
++        memset( item.command, 0, sizeof(item.command) );
++        res = RegEnumValueW( key, i, item.name, &name_len, NULL, &type, (BYTE *)item.command, &data_len );
++        if (res == ERROR_NO_MORE_ITEMS) break;
++        if (res || type != REG_SZ || !item.command[0]) continue;
++        if (enabled_only && startup_disabled( root, list, item.name )) continue;
++        startup_file_name( unix_prefix, &item );
++        startup_add( items, count, &item );
++    }
++    RegCloseKey( key );
++}
++
++static void startup_read_folder( const char *unix_prefix, struct startup_item **items, UINT *count, BOOL enabled_only )
++{
++    struct startup_item item = { HKEY_CURRENT_USER, L"StartupFolder" };
++    WCHAR dir[MAX_PATH], pattern[MAX_PATH];
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++
++    if (FAILED(SHGetFolderPathW( NULL, CSIDL_STARTUP, NULL, SHGFP_TYPE_CURRENT, dir ))) return;
++    swprintf( pattern, ARRAY_SIZE(pattern), L"%s\\*", dir );
++    if ((find = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) return;
++    do
++    {
++        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++        if ((data.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ==
++            (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) || !wcsicmp( data.cFileName, L"desktop.ini" ))
++            continue;
++        if (enabled_only && startup_disabled( HKEY_CURRENT_USER, item.list, data.cFileName )) continue;
++        lstrcpynW( item.name, data.cFileName, ARRAY_SIZE(item.name) );
++        swprintf( item.command, ARRAY_SIZE(item.command), L"%s\\%s", dir, data.cFileName );
++        startup_file_name( unix_prefix, &item );
++        startup_add( items, count, &item );
++    } while (FindNextFileW( find, &data ));
++    FindClose( find );
++}
++
++/* all the logon's programs, or only those not turned off */
++static UINT startup_items( const char *unix_prefix, struct startup_item **items, BOOL enabled_only )
++{
++    UINT count = 0;
++
++    *items = NULL;
++    startup_read_run( HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, L"Run", unix_prefix, items, &count, enabled_only );
++    startup_read_run( HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, L"Run32", unix_prefix, items, &count, enabled_only );
++    startup_read_run( HKEY_CURRENT_USER, 0, L"Run", unix_prefix, items, &count, enabled_only );
++    startup_read_folder( unix_prefix, items, &count, enabled_only );
++    return count;
++}
++
++static WCHAR *autostart_dir(void)
++{
++    WCHAR *dir, *p;
++
++    if ((p = _wgetenv( L"XDG_CONFIG_HOME" )) && p[0] == '/') dir = heap_wprintf( L"\\??\\unix%s/autostart", p );
++    else dir = heap_wprintf( L"%s/.config/autostart", _wgetenv( L"WINEHOMEDIR" ) );
++    for (p = dir; *p; p++) if (*p == '/') *p = '\\';
++    return dir;
++}
++
++/* a quoted argument for Exec: ", `, $ and \ escaped, % doubled, then the string escapes */
++static void fput_exec_arg( FILE *file, const char *lead, const char *arg )
++{
++    const char *p;
++
++    fputc( '"', file );
++    for (p = lead; *p; p++) fputc( *p, file );
++    for (p = arg; *p; p++)
++    {
++        /* the quoting's escape, then the string escapes double every backslash */
++        if (*p == '\\') fputs( "\\\\\\\\", file );
++        else
++        {
++            if (strchr( "\"`$", *p )) fputs( "\\\\", file );
++            if (*p == '%') fputc( '%', file );
++            fputc( *p, file );
++        }
++    }
++    fputc( '"', file );
++}
++
++static void fput_exec_warg( FILE *file, const WCHAR *arg )
++{
++    char *utf8 = wchars_to_utf8_chars( arg );
++    fput_exec_arg( file, "", utf8 );
++    free( utf8 );
++}
++
++/* the program's name as Task Manager shows it: its file description, else its file name */
++static void startup_program_name( const WCHAR *exe, WCHAR *name, DWORD size )
++{
++    DWORD len = GetFileVersionInfoSizeW( exe, NULL ), *langs;
++    WCHAR key[64], *value, *p;
++    UINT value_len;
++    void *info;
++
++    lstrcpynW( name, PathFindFileNameW( exe ), size );
++    if ((p = wcsrchr( name, '.' ))) *p = 0;
++    if (!len || !(info = malloc( len ))) return;
++    if (GetFileVersionInfoW( exe, 0, len, info ) &&
++        VerQueryValueW( info, L"\\VarFileInfo\\Translation", (void **)&langs, &value_len ) && value_len >= 4)
++    {
++        swprintf( key, ARRAY_SIZE(key), L"\\StringFileInfo\\%04x%04x\\FileDescription", LOWORD(*langs), HIWORD(*langs) );
++        if (VerQueryValueW( info, key, (void **)&value, &value_len ) && value_len > 1 && value[0])
++            lstrcpynW( name, value, size );
++    }
++    free( info );
++}
++
++static BOOL same_file( const WCHAR *a, const WCHAR *b )
++{
++    char buf_a[4096], buf_b[4096];
++    size_t len_a, len_b;
++    BOOL same = FALSE;
++    FILE *fa, *fb;
++
++    if (!(fa = _wfopen( a, L"rb" ))) return FALSE;
++    if ((fb = _wfopen( b, L"rb" )))
++    {
++        for (;;)
++        {
++            len_a = fread( buf_a, 1, sizeof(buf_a), fa );
++            len_b = fread( buf_b, 1, sizeof(buf_b), fb );
++            if (len_a != len_b || memcmp( buf_a, buf_b, len_a )) break;
++            if (!len_a)
++            {
++                same = TRUE;
++                break;
++            }
++        }
++        fclose( fb );
++    }
++    fclose( fa );
++    return same;
++}
++
++/* the entry's text: Exec runs the command line as the logon would, in this prefix */
++static BOOL startup_write( const WCHAR *dir, const char *unix_prefix, const struct startup_item *item )
++{
++    WCHAR *path = heap_wprintf( L"%s\\%s", dir, item->file ), *temp = heap_wprintf( L"%s.new", path );
++    WCHAR program[MAX_PATH], name[MAX_PATH], **argv = NULL, *icon = NULL;
++    BOOL is_folder = !wcscmp( item->list, L"StartupFolder" ), ret = FALSE;
++    char *utf8;
++    FILE *file;
++    int argc = 0, i;
++
++    if (is_folder) lstrcpynW( program, item->command, ARRAY_SIZE(program) );
++    else if ((argv = CommandLineToArgvW( item->command, &argc )) && argc)
++        lstrcpynW( program, argv[0], ARRAY_SIZE(program) );
++    else goto done;
++
++    /* an app execution alias names its program: the name and icon are the program's */
++    if (!is_folder)
++    {
++        WCHAR target[MAX_PATH];
++        WIN32_FILE_ATTRIBUTE_DATA attr;
++
++        /* an alias is a few hundred bytes; programs aren't read as text */
++        if (GetFileAttributesExW( program, GetFileExInfoStandard, &attr ) && !attr.nFileSizeHigh &&
++            attr.nFileSizeLow < 4096 &&
++            GetPrivateProfileStringW( L"Stained Glass AppExecLink", L"Target", L"", target, ARRAY_SIZE(target), program ))
++            lstrcpynW( program, target, ARRAY_SIZE(program) );
++    }
++    startup_program_name( program, name, ARRAY_SIZE(name) );
++    if (!is_folder) icon = extract_icon( program, 0, NULL, FALSE );
++
++    if (!(file = _wfopen( temp, L"wb" ))) goto done;
++    fprintf( file, "[Desktop Entry]\nType=Application\nName=%s\n", (utf8 = wchars_to_utf8_chars( name )) );
++    free( utf8 );
++    fprintf( file, "Comment=Starts at logon in the Wine prefix %s\n", unix_prefix );
++    fprintf( file, "Exec=env " );
++    fput_exec_arg( file, "WINEPREFIX=", unix_prefix );
++    fprintf( file, " %s", wine_loader() );
++    if (is_folder)
++    {
++        /* a Startup item opens as wineboot opens it (ShellExecute) */
++        fprintf( file, " start /b " );
++        fput_exec_warg( file, item->command );
++    }
++    else for (i = 0; i < argc; i++)
++    {
++        fputc( ' ', file );
++        fput_exec_warg( file, argv[i] );
++    }
++    fprintf( file, "\nIcon=%s\n", icon ? (utf8 = wchars_to_utf8_chars( icon )) : (utf8 = NULL, "wine") );
++    free( utf8 );
++    fprintf( file, "Terminal=false\nX-Wine-Prefix=%s\n", unix_prefix );
++    /* where it comes from, for people: HKCU/Run/<value>; the spec's string escapes */
++    fprintf( file, "X-Wine-Startup=%s/", item->root == HKEY_LOCAL_MACHINE ? "HKLM" : "HKCU" );
++    fprintf( file, "%s/", (utf8 = wchars_to_utf8_chars( item->list )) );
++    free( utf8 );
++    utf8 = wchars_to_utf8_chars( item->name );
++    for (char *c = utf8; *c; c++) { if (*c == '\\') fputc( '\\', file ); fputc( *c, file ); }
++    fputc( '\n', file );
++    free( utf8 );
++    fclose( file );
++    /* unchanged entries stay as they are: explorer watches the folder */
++    if (same_file( temp, path ))
++    {
++        DeleteFileW( temp );
++        ret = TRUE;
++        goto done;
++    }
++    ret = MoveFileExW( temp, path, MOVEFILE_REPLACE_EXISTING );
++    if (!ret) DeleteFileW( temp );
++    else WINE_TRACE( "wrote %s for %s\n", wine_dbgstr_w(path), wine_dbgstr_w(item->name) );
++done:
++    LocalFree( argv );
++    free( icon );
++    free( temp );
++    free( path );
++    return ret;
++}
++
++/* the person turned the entry off on the Linux side: removed, or hidden */
++static BOOL startup_entry_turned_off( const WCHAR *path )
++{
++    char line[4096];
++    BOOL off = FALSE;
++    FILE *file;
++
++    if (!(file = _wfopen( path, L"rb" ))) return TRUE;
++    while (fgets( line, sizeof(line), file ))
++    {
++        line[strcspn( line, "\r\n" )] = 0;
++        if (!strcmp( line, "Hidden=true" ) || !strcmp( line, "X-GNOME-Autostart-enabled=false" )) off = TRUE;
++    }
++    fclose( file );
++    return off;
++}
++
++static void sync_autostart(void)
++{
++    const WCHAR *prefix = _wgetenv( L"WINECONFIGDIR" );
++    struct startup_item *all, *enabled;
++    UINT nall, nenabled, i, j;
++    WCHAR *dir, *path, file[64], record[MAX_PATH + 300];
++    DWORD index, file_len, record_len, type;
++    char *unix_prefix;
++    HKEY records;
++
++    if (!prefix || !(unix_prefix = wine_get_unix_file_name( prefix ))) return;
++    if (RegCreateKeyExW( HKEY_CURRENT_USER, STARTUP_RECORDS, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &records, NULL ))
++    {
++        heap_free( unix_prefix );
++        return;
++    }
++    dir = autostart_dir();
++
++    /* what the person turned off on the Linux side is turned off as Task Manager does */
++    nall = startup_items( unix_prefix, &all, FALSE );
++    for (index = 0; ; )
++    {
++        file_len = ARRAY_SIZE(file);
++        record_len = sizeof(record);
++        if (RegEnumValueW( records, index, file, &file_len, NULL, &type, (BYTE *)record, &record_len )) break;
++        /* an entry written to another folder (XDG_CONFIG_HOME changed) is forgotten, not taken
++         * as turned off; nor is anything while the folder itself is missing */
++        if (wcsncmp( record, dir, wcslen( dir ) ) || record[wcslen( dir )] != '|')
++        {
++            RegDeleteValueW( records, file );
++            continue;
++        }
++        if (GetFileAttributesW( dir ) == INVALID_FILE_ATTRIBUTES)
++        {
++            index++;
++            continue;
++        }
++        path = heap_wprintf( L"%s\\%s", dir, file );
++        if (startup_entry_turned_off( path ))
++        {
++            for (i = 0; i < nall; i++)
++                if (!wcsicmp( all[i].file, file ) && !startup_disabled( all[i].root, all[i].list, all[i].name ))
++                {
++                    WINE_TRACE( "%s was turned off on the desktop\n", wine_dbgstr_w(all[i].name) );
++                    startup_disable( all[i].root, all[i].list, all[i].name );
++                }
++            DeleteFileW( path );
++            RegDeleteValueW( records, file );
++        }
++        else index++;
++        free( path );
++    }
++    free( all );
++
++    /* an entry for each program that starts; none for the rest */
++    nenabled = startup_items( unix_prefix, &enabled, TRUE );
++    if (nenabled) create_directories( dir );
++    for (i = 0; i < nenabled; i++)
++    {
++        /* the folder it is in, then where it comes from */
++        swprintf( record, ARRAY_SIZE(record), L"%s|%s\\%s", dir, enabled[i].list, enabled[i].name );
++        if (startup_write( dir, unix_prefix, &enabled[i] ))
++            RegSetValueExW( records, enabled[i].file, 0, REG_SZ, (BYTE *)record, (wcslen( record ) + 1) * sizeof(WCHAR) );
++    }
++    for (index = 0; ; )
++    {
++        file_len = ARRAY_SIZE(file);
++        if (RegEnumValueW( records, index, file, &file_len, NULL, NULL, NULL, NULL )) break;
++        for (j = 0; j < nenabled; j++) if (!wcsicmp( enabled[j].file, file )) break;
++        if (j < nenabled)
++        {
++            index++;
++            continue;
++        }
++        path = heap_wprintf( L"%s\\%s", dir, file );
++        WINE_TRACE( "removing %s\n", wine_dbgstr_w(path) );
++        DeleteFileW( path );
++        free( path );
++        RegDeleteValueW( records, file );
++    }
++    free( enabled );
++    RegCloseKey( records );
++    free( dir );
++    heap_free( unix_prefix );
++}
++
++/* the entries of prefixes that are gone */
++static void prune_autostart(void)
++{
++    WCHAR *dir = autostart_dir(), *pattern, *path, *dos;
++    WIN32_FIND_DATAW data;
++    char line[4096];
++    HANDLE find;
++    FILE *file;
++
++    pattern = heap_wprintf( L"%s\\wine-startup-*.desktop", dir );
++    if ((find = FindFirstFileW( pattern, &data )) != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            BOOL gone = FALSE;
++
++            path = heap_wprintf( L"%s\\%s", dir, data.cFileName );
++            if ((file = _wfopen( path, L"rb" )))
++            {
++                while (fgets( line, sizeof(line), file ))
++                {
++                    if (strncmp( line, "X-Wine-Prefix=", 14 )) continue;
++                    line[strcspn( line, "\r\n" )] = 0;
++                    if ((dos = wine_get_dos_file_name( line + 14 )))
++                    {
++                        gone = GetFileAttributesW( dos ) == INVALID_FILE_ATTRIBUTES;
++                        HeapFree( GetProcessHeap(), 0, dos );
++                    }
++                    break;
++                }
++                fclose( file );
++            }
++            if (gone)
++            {
++                WINE_TRACE( "removing %s, its prefix is gone\n", wine_dbgstr_w(path) );
++                DeleteFileW( path );
++            }
++            free( path );
++        } while (FindNextFileW( find, &data ));
++        FindClose( find );
++    }
++    free( pattern );
++    free( dir );
++}
++
+ /* Stained Glass OS: programs' jump lists as desktop entries, written by
+  * shell32 (SGJumpListToDesktop) here, so a prefix without winemenubuilder
+  * gets none */
+@@ -2977,6 +3437,13 @@ int PASCAL wWinMain (HINSTANCE hInstance, HINSTANCE prev, LPWSTR cmdline, int sh
+         {
+             cleanup_menus();
+             jumplist_prune();
++            sync_autostart();
++            prune_autostart();
++            continue;
++        }
++        if( !wcscmp( token, L"-s" ) )
++        {
++            sync_autostart();
+             continue;
+         }
+         if( !wcscmp( token, L"-j" ) )
