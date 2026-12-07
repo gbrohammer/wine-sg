@@ -1,0 +1,1468 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.devices.bluetooth: Add BluetoothLEDevice statics and BluetoothLEAppearance.
+
+Teams activates Windows.Devices.Bluetooth.BluetoothLEDevice at start, which
+failed with "Failed to find library". It now has both statics interfaces,
+and BluetoothLEAppearance is new, all answering as Windows 11 does on the
+reference guest:
+
+- The device selectors are Windows' Bluetooth LE association-endpoint
+  queries, with the IssueInquiry clause True or False as Windows sets it.
+  GetDeviceSelector is the paired selector; any connection status but
+  Connected counts as Disconnected; a device name goes in without escaping
+  (NULL as empty); an address is 12 lowercase hex digits, one over 48 bits
+  gives ERROR_INVALID_DATA (checked before the type), an address type over
+  Unspecified E_INVALIDARG, Unspecified no type clause; an appearance gives
+  a category clause, a category and subcategory clause, or for 0 the whole
+  LE selector, and a subcategory without a category or a NULL appearance
+  E_INVALIDARG.
+- FromIdAsync with an empty id gives E_INVALIDARG. The lookups complete with
+  no device: Wine enumerates no LE devices yet, and that is what Windows
+  answers for an id or address it does not know.
+- An appearance is the raw GAP value (category = raw >> 6, subcategory =
+  raw & 0x3f); FromParts masks the parts. It is agile and its GetIids lists
+  IBluetoothLEAppearance and IWeakReferenceSource, as on Windows.
+
+The IDL gains the two enums, the appearance and device interfaces and the
+runtime classes; GATT types are not declared yet, so the two members that
+use them take IInspectable.
+
+Tests: new tests for both classes pass on Windows 11 and Wine. The existing
+radio test read asynchronous results without waiting, which fails on Windows,
+so it now waits as the new tests do; it still shows two differences in the
+Radio code (the radio list's GetIids count, FromIdAsync with a bogus id),
+left for a separate change. A probe of every selector and operation gives
+the same 73 lines on both.
+---
+diff --git a/dlls/windows.devices.bluetooth/Makefile.in b/dlls/windows.devices.bluetooth/Makefile.in
+index 754f312..d3b0a74 100644
+--- a/dlls/windows.devices.bluetooth/Makefile.in
++++ b/dlls/windows.devices.bluetooth/Makefile.in
+@@ -3,7 +3,9 @@ IMPORTS = combase setupapi
+ 
+ SOURCES = \
+ 	bluetoothadapter.c \
++	bluetoothledevice.c \
+ 	classes.idl \
+ 	radios.idl \
+ 	main.c \
+-	radio.c
++	radio.c \
++	weakref.c
+diff --git a/dlls/windows.devices.bluetooth/bluetoothledevice.c b/dlls/windows.devices.bluetooth/bluetoothledevice.c
+new file mode 100644
+index 0000000..9ae3c76
+--- /dev/null
++++ b/dlls/windows.devices.bluetooth/bluetoothledevice.c
+@@ -0,0 +1,763 @@
++/*
++ * WinRT Windows.Devices.Bluetooth BluetoothLEDevice statics and BluetoothLEAppearance
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdio.h>
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bluetooth);
++
++/* ---- completed async operations ---- */
++
++/* An IAsyncOperation<BluetoothLEDevice*> that has already completed: the result is known when it is created. */
++
++struct done_op
++{
++    IAsyncOperation_BluetoothLEDevice IAsyncOperation_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    IUnknown *result;
++    IAsyncOperationCompletedHandler_BluetoothLEDevice *handler;
++    BOOL closed;
++};
++
++static inline struct done_op *impl_from_op( IAsyncOperation_BluetoothLEDevice *iface )
++{
++    return CONTAINING_RECORD( iface, struct done_op, IAsyncOperation_iface );
++}
++
++static inline struct done_op *impl_from_info( IAsyncInfo *iface )
++{
++    return CONTAINING_RECORD( iface, struct done_op, IAsyncInfo_iface );
++}
++
++static HRESULT done_op_query_interface( struct done_op *op, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsyncOperation_BluetoothLEDevice ))
++    {
++        IAsyncOperation_BluetoothLEDevice_AddRef( (*out = &op->IAsyncOperation_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++    {
++        IAsyncInfo_AddRef( (*out = &op->IAsyncInfo_iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG done_op_add_ref( struct done_op *op )
++{
++    return InterlockedIncrement( &op->ref );
++}
++
++static ULONG done_op_release( struct done_op *op )
++{
++    ULONG ref = InterlockedDecrement( &op->ref );
++
++    if (!ref)
++    {
++        if (op->handler) IAsyncOperationCompletedHandler_BluetoothLEDevice_Release( op->handler );
++        if (op->result) IUnknown_Release( op->result );
++        free( op );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI op_QueryInterface( IAsyncOperation_BluetoothLEDevice *iface, REFIID iid, void **out )
++{
++    return done_op_query_interface( impl_from_op( iface ), iid, out );
++}
++
++static ULONG WINAPI op_AddRef( IAsyncOperation_BluetoothLEDevice *iface )
++{
++    return done_op_add_ref( impl_from_op( iface ) );
++}
++
++static ULONG WINAPI op_Release( IAsyncOperation_BluetoothLEDevice *iface )
++{
++    return done_op_release( impl_from_op( iface ) );
++}
++
++static HRESULT WINAPI op_GetIids( IAsyncOperation_BluetoothLEDevice *iface, ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    **iids = IID_IAsyncOperation_BluetoothLEDevice;
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI op_GetRuntimeClassName( IAsyncOperation_BluetoothLEDevice *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothLEDevice>";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI op_GetTrustLevel( IAsyncOperation_BluetoothLEDevice *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI op_put_Completed( IAsyncOperation_BluetoothLEDevice *iface, IAsyncOperationCompletedHandler_BluetoothLEDevice *handler )
++{
++    struct done_op *op = impl_from_op( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (op->closed) return E_ILLEGAL_METHOD_CALL;
++    if (op->handler) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    if (!handler) return S_OK;
++
++    IAsyncOperationCompletedHandler_BluetoothLEDevice_AddRef( (op->handler = handler) );
++    /* already completed: the handler runs at once */
++    IAsyncOperationCompletedHandler_BluetoothLEDevice_Invoke( handler, iface, Completed );
++    return S_OK;
++}
++
++static HRESULT WINAPI op_get_Completed( IAsyncOperation_BluetoothLEDevice *iface, IAsyncOperationCompletedHandler_BluetoothLEDevice **handler )
++{
++    struct done_op *op = impl_from_op( iface );
++
++    if (op->closed) return E_ILLEGAL_METHOD_CALL;
++    if ((*handler = op->handler)) IAsyncOperationCompletedHandler_BluetoothLEDevice_AddRef( *handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI op_GetResults( IAsyncOperation_BluetoothLEDevice *iface, IBluetoothLEDevice **results )
++{
++    struct done_op *op = impl_from_op( iface );
++
++    if (!results) return E_POINTER;
++    if (op->closed) return E_ILLEGAL_METHOD_CALL;
++    *results = NULL;
++    if (op->result) return IUnknown_QueryInterface( op->result, &IID_IBluetoothLEDevice, (void **)results );
++    return S_OK;
++}
++
++static const IAsyncOperation_BluetoothLEDeviceVtbl op_vtbl =
++{
++    op_QueryInterface, op_AddRef, op_Release, op_GetIids, op_GetRuntimeClassName, op_GetTrustLevel,
++    op_put_Completed, op_get_Completed, op_GetResults,
++};
++
++static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return done_op_query_interface( impl_from_info( iface ), iid, out );
++}
++
++static ULONG WINAPI info_AddRef( IAsyncInfo *iface )
++{
++    return done_op_add_ref( impl_from_info( iface ) );
++}
++
++static ULONG WINAPI info_Release( IAsyncInfo *iface )
++{
++    return done_op_release( impl_from_info( iface ) );
++}
++
++static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    **iids = IID_IAsyncInfo;
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name )
++{
++    return op_GetRuntimeClassName( &impl_from_info( iface )->IAsyncOperation_iface, name );
++}
++
++static HRESULT WINAPI info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    if (impl_from_info( iface )->closed) return E_ILLEGAL_METHOD_CALL;
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct done_op *op = impl_from_info( iface );
++    *status = op->closed ? 4 : Completed;
++    return op->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++}
++
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *code )
++{
++    struct done_op *op = impl_from_info( iface );
++    *code = op->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++    return *code;
++}
++
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
++{
++    return impl_from_info( iface )->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++}
++
++static HRESULT WINAPI info_Close( IAsyncInfo *iface )
++{
++    impl_from_info( iface )->closed = TRUE;
++    return S_OK;
++}
++
++static const IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface, info_AddRef, info_Release, info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close,
++};
++
++/* "result" may be NULL: the operation then completes with a null object */
++static HRESULT async_BluetoothLEDevice_create_completed( IUnknown *result, IAsyncOperation_BluetoothLEDevice **out )
++{
++    struct done_op *op;
++
++    *out = NULL;
++    if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
++    op->IAsyncOperation_iface.lpVtbl = &op_vtbl;
++    op->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    op->ref = 1;
++    if ((op->result = result)) IUnknown_AddRef( result );
++    *out = &op->IAsyncOperation_iface;
++    return S_OK;
++}
++
++
++/* ---- BluetoothLEAppearance ---- */
++
++/* An appearance is the 16-bit GAP Appearance value: a 10-bit category and a 6-bit subcategory. */
++
++struct appearance
++{
++    IBluetoothLEAppearance IBluetoothLEAppearance_iface;
++    struct weak_ref weak;
++    UINT16 raw;
++};
++
++static inline struct appearance *impl_from_IBluetoothLEAppearance( IBluetoothLEAppearance *iface )
++{
++    return CONTAINING_RECORD( iface, struct appearance, IBluetoothLEAppearance_iface );
++}
++
++static HRESULT WINAPI appearance_QueryInterface( IBluetoothLEAppearance *iface, REFIID iid, void **out )
++{
++    struct appearance *impl = impl_from_IBluetoothLEAppearance( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBluetoothLEAppearance ))
++    {
++        IBluetoothLEAppearance_AddRef( (*out = &impl->IBluetoothLEAppearance_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI appearance_AddRef( IBluetoothLEAppearance *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IBluetoothLEAppearance( iface )->weak );
++}
++
++static ULONG WINAPI appearance_Release( IBluetoothLEAppearance *iface )
++{
++    struct appearance *impl = impl_from_IBluetoothLEAppearance( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref) weak_ref_drop( &impl->weak );
++    return ref;
++}
++
++/* as on Windows: the interface and IWeakReferenceSource */
++static HRESULT WINAPI appearance_GetIids( IBluetoothLEAppearance *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IBluetoothLEAppearance;
++    (*iids)[1] = IID_IWeakReferenceSource;
++    *count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI appearance_GetRuntimeClassName( IBluetoothLEAppearance *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Devices.Bluetooth.BluetoothLEAppearance";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI appearance_GetTrustLevel( IBluetoothLEAppearance *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI appearance_get_RawValue( IBluetoothLEAppearance *iface, UINT16 *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IBluetoothLEAppearance( iface )->raw;
++    return S_OK;
++}
++
++static HRESULT WINAPI appearance_get_Category( IBluetoothLEAppearance *iface, UINT16 *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IBluetoothLEAppearance( iface )->raw >> 6;
++    return S_OK;
++}
++
++static HRESULT WINAPI appearance_get_SubCategory( IBluetoothLEAppearance *iface, UINT16 *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IBluetoothLEAppearance( iface )->raw & 0x3f;
++    return S_OK;
++}
++
++static const IBluetoothLEAppearanceVtbl appearance_vtbl =
++{
++    appearance_QueryInterface, appearance_AddRef, appearance_Release,
++    appearance_GetIids, appearance_GetRuntimeClassName, appearance_GetTrustLevel,
++    appearance_get_RawValue, appearance_get_Category, appearance_get_SubCategory,
++};
++
++static void appearance_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct appearance, weak ) );
++}
++
++static HRESULT appearance_create( UINT16 raw, IBluetoothLEAppearance **out )
++{
++    struct appearance *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IBluetoothLEAppearance_iface.lpVtbl = &appearance_vtbl;
++    impl->raw = raw;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IBluetoothLEAppearance_iface, appearance_free );
++    *out = &impl->IBluetoothLEAppearance_iface;
++    return S_OK;
++}
++
++struct appearance_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IBluetoothLEAppearanceStatics IBluetoothLEAppearanceStatics_iface;
++};
++
++static inline struct appearance_statics *appearance_statics_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct appearance_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI appearance_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct appearance_statics *impl = appearance_statics_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        IActivationFactory_AddRef( (*out = &impl->IActivationFactory_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IBluetoothLEAppearanceStatics ))
++    {
++        IBluetoothLEAppearanceStatics_AddRef( (*out = &impl->IBluetoothLEAppearanceStatics_iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI appearance_factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI appearance_factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI appearance_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p, count %p, iids %p stub!\n", iface, count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI appearance_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    FIXME( "iface %p, name %p stub!\n", iface, name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI appearance_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    FIXME( "iface %p, level %p stub!\n", iface, level );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI appearance_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl appearance_factory_vtbl =
++{
++    appearance_factory_QueryInterface, appearance_factory_AddRef, appearance_factory_Release,
++    appearance_factory_GetIids, appearance_factory_GetRuntimeClassName, appearance_factory_GetTrustLevel,
++    appearance_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( appearance_statics, IBluetoothLEAppearanceStatics, struct appearance_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI appearance_statics_FromRawValue( IBluetoothLEAppearanceStatics *iface, UINT16 raw, IBluetoothLEAppearance **appearance )
++{
++    TRACE( "iface %p, raw %#x, appearance %p.\n", iface, raw, appearance );
++    return appearance_create( raw, appearance );
++}
++
++/* the parts are masked to their bits, as on Windows (a category of 0x400 gives 0) */
++static HRESULT WINAPI appearance_statics_FromParts( IBluetoothLEAppearanceStatics *iface, UINT16 category, UINT16 subcategory,
++                                                    IBluetoothLEAppearance **appearance )
++{
++    TRACE( "iface %p, category %#x, subcategory %#x, appearance %p.\n", iface, category, subcategory, appearance );
++    return appearance_create( (category << 6) | (subcategory & 0x3f), appearance );
++}
++
++static const IBluetoothLEAppearanceStaticsVtbl appearance_statics_vtbl =
++{
++    appearance_statics_QueryInterface, appearance_statics_AddRef, appearance_statics_Release,
++    appearance_statics_GetIids, appearance_statics_GetRuntimeClassName, appearance_statics_GetTrustLevel,
++    appearance_statics_FromRawValue, appearance_statics_FromParts,
++};
++
++static struct appearance_statics appearance_statics =
++{
++    {&appearance_factory_vtbl},
++    {&appearance_statics_vtbl},
++};
++
++IActivationFactory *bluetoothleappearance_factory = &appearance_statics.IActivationFactory_iface;
++
++/* ---- BluetoothLEDevice statics ---- */
++
++/* Device selectors, as Windows writes them: Bluetooth LE association endpoints, plus a clause that
++ * asks for an inquiry (a scan) when the condition is one a scan can satisfy. */
++#define SELECTOR_PREFIX L"System.Devices.DevObjectType:=5 AND System.Devices.Aep.ProtocolId:=\"{BB7BB05E-5972-42B5-94FC-76EAA7084D49}\""
++#define INQUIRY L"System.Devices.Aep.Bluetooth.IssueInquiry:=System.StructuredQueryType.Boolean#"
++
++static HRESULT make_selector( const WCHAR *condition, BOOL inquiry, HSTRING *selector )
++{
++    WCHAR *buffer;
++    size_t len;
++    HRESULT hr;
++
++    if (!selector) return E_POINTER;
++    len = wcslen( SELECTOR_PREFIX ) + wcslen( condition ) + wcslen( INQUIRY ) + 32;
++    if (!(buffer = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    swprintf( buffer, len, L"%s AND (%s OR %s%s)", SELECTOR_PREFIX, condition, INQUIRY, inquiry ? L"True" : L"False" );
++    hr = WindowsCreateString( buffer, wcslen( buffer ), selector );
++    free( buffer );
++    return hr;
++}
++
++struct device_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IBluetoothLEDeviceStatics IBluetoothLEDeviceStatics_iface;
++    IBluetoothLEDeviceStatics2 IBluetoothLEDeviceStatics2_iface;
++};
++
++static inline struct device_statics *device_statics_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct device_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI device_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct device_statics *impl = device_statics_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        IActivationFactory_AddRef( (*out = &impl->IActivationFactory_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IBluetoothLEDeviceStatics ))
++    {
++        IBluetoothLEDeviceStatics_AddRef( (*out = &impl->IBluetoothLEDeviceStatics_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IBluetoothLEDeviceStatics2 ))
++    {
++        IBluetoothLEDeviceStatics2_AddRef( (*out = &impl->IBluetoothLEDeviceStatics2_iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI device_factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI device_factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI device_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p, count %p, iids %p stub!\n", iface, count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI device_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    FIXME( "iface %p, name %p stub!\n", iface, name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI device_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    FIXME( "iface %p, level %p stub!\n", iface, level );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI device_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl device_factory_vtbl =
++{
++    device_factory_QueryInterface, device_factory_AddRef, device_factory_Release,
++    device_factory_GetIids, device_factory_GetRuntimeClassName, device_factory_GetTrustLevel,
++    device_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( device_statics, IBluetoothLEDeviceStatics, struct device_statics, IActivationFactory_iface )
++
++/* No Bluetooth LE device is enumerated yet, so every lookup completes with no device, as Windows
++ * answers for an address or id it does not know. */
++static HRESULT WINAPI device_statics_FromIdAsync( IBluetoothLEDeviceStatics *iface, HSTRING id,
++                                                  IAsyncOperation_BluetoothLEDevice **operation )
++{
++    FIXME( "iface %p, id %s, operation %p: no LE devices enumerated.\n", iface, debugstr_hstring( id ), operation );
++
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (!WindowsGetStringLen( id )) return E_INVALIDARG;
++    return async_BluetoothLEDevice_create_completed( NULL, operation );
++}
++
++static HRESULT WINAPI device_statics_FromBluetoothAddressAsync( IBluetoothLEDeviceStatics *iface, UINT64 address,
++                                                                IAsyncOperation_BluetoothLEDevice **operation )
++{
++    FIXME( "iface %p, address %#I64x, operation %p: no LE devices enumerated.\n", iface, address, operation );
++
++    if (!operation) return E_POINTER;
++    return async_BluetoothLEDevice_create_completed( NULL, operation );
++}
++
++static HRESULT WINAPI device_statics_GetDeviceSelector( IBluetoothLEDeviceStatics *iface, HSTRING *selector )
++{
++    TRACE( "iface %p, selector %p.\n", iface, selector );
++    return make_selector( L"System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True", FALSE, selector );
++}
++
++static const IBluetoothLEDeviceStaticsVtbl device_statics_vtbl =
++{
++    device_statics_QueryInterface, device_statics_AddRef, device_statics_Release,
++    device_statics_GetIids, device_statics_GetRuntimeClassName, device_statics_GetTrustLevel,
++    device_statics_FromIdAsync, device_statics_FromBluetoothAddressAsync, device_statics_GetDeviceSelector,
++};
++
++DEFINE_IINSPECTABLE( device_statics2, IBluetoothLEDeviceStatics2, struct device_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI device_statics2_GetDeviceSelectorFromPairingState( IBluetoothLEDeviceStatics2 *iface, boolean paired,
++                                                                         HSTRING *selector )
++{
++    TRACE( "iface %p, paired %d, selector %p.\n", iface, paired, selector );
++    if (paired) return make_selector( L"System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True", FALSE, selector );
++    return make_selector( L"System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#False", TRUE, selector );
++}
++
++/* any value but Connected counts as Disconnected, as on Windows */
++static HRESULT WINAPI device_statics2_GetDeviceSelectorFromConnectionStatus( IBluetoothLEDeviceStatics2 *iface,
++                                                                             BluetoothConnectionStatus status, HSTRING *selector )
++{
++    TRACE( "iface %p, status %d, selector %p.\n", iface, status, selector );
++    if (status == BluetoothConnectionStatus_Connected)
++        return make_selector( L"System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True", FALSE, selector );
++    return make_selector( L"System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#False", TRUE, selector );
++}
++
++/* the name goes in as it is, without escaping, as on Windows */
++static HRESULT WINAPI device_statics2_GetDeviceSelectorFromDeviceName( IBluetoothLEDeviceStatics2 *iface, HSTRING name,
++                                                                       HSTRING *selector )
++{
++    const WCHAR *raw = WindowsGetStringRawBuffer( name, NULL );
++    WCHAR *condition;
++    size_t len;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, selector %p.\n", iface, debugstr_hstring( name ), selector );
++
++    len = wcslen( raw ) + 32;
++    if (!(condition = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    swprintf( condition, len, L"System.ItemNameDisplay:=\"%s\"", raw );
++    hr = make_selector( condition, TRUE, selector );
++    free( condition );
++    return hr;
++}
++
++static HRESULT address_selector( UINT64 address, const WCHAR *type, HSTRING *selector )
++{
++    WCHAR condition[256];
++
++    if (address >> 48) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++    if (type)
++        swprintf( condition, ARRAY_SIZE(condition), L"(System.DeviceInterface.Bluetooth.DeviceAddress:=\"%012I64x\" AND "
++                  L"System.Devices.Aep.Bluetooth.Le.AddressType:=System.Devices.Aep.Bluetooth.Le.AddressType#%s)", address, type );
++    else
++        swprintf( condition, ARRAY_SIZE(condition), L"System.DeviceInterface.Bluetooth.DeviceAddress:=\"%012I64x\"", address );
++    return make_selector( condition, TRUE, selector );
++}
++
++static HRESULT WINAPI device_statics2_GetDeviceSelectorFromBluetoothAddress( IBluetoothLEDeviceStatics2 *iface, UINT64 address,
++                                                                             HSTRING *selector )
++{
++    TRACE( "iface %p, address %#I64x, selector %p.\n", iface, address, selector );
++    return address_selector( address, NULL, selector );
++}
++
++/* the address is checked first, then the type; Unspecified adds no type */
++static HRESULT WINAPI device_statics2_GetDeviceSelectorFromBluetoothAddressWithBluetoothAddressType( IBluetoothLEDeviceStatics2 *iface,
++        UINT64 address, BluetoothAddressType type, HSTRING *selector )
++{
++    TRACE( "iface %p, address %#I64x, type %d, selector %p.\n", iface, address, type, selector );
++
++    if (address >> 48) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++    switch (type)
++    {
++    case BluetoothAddressType_Public: return address_selector( address, L"Public", selector );
++    case BluetoothAddressType_Random: return address_selector( address, L"Random", selector );
++    case BluetoothAddressType_Unspecified: return address_selector( address, NULL, selector );
++    default: return E_INVALIDARG;
++    }
++}
++
++/* a zero appearance matches every LE device; a subcategory needs a category */
++static HRESULT WINAPI device_statics2_GetDeviceSelectorFromAppearance( IBluetoothLEDeviceStatics2 *iface, IBluetoothLEAppearance *appearance,
++                                                                       HSTRING *selector )
++{
++    WCHAR condition[256], *buffer;
++    UINT16 category, subcategory;
++    size_t len;
++    HRESULT hr;
++
++    TRACE( "iface %p, appearance %p, selector %p.\n", iface, appearance, selector );
++
++    if (!appearance) return E_INVALIDARG;
++    if (FAILED(hr = IBluetoothLEAppearance_get_Category( appearance, &category ))) return hr;
++    if (FAILED(hr = IBluetoothLEAppearance_get_SubCategory( appearance, &subcategory ))) return hr;
++    if (!category && subcategory) return E_INVALIDARG;
++    if (!category)
++    {
++        if (!selector) return E_POINTER;
++        len = wcslen( SELECTOR_PREFIX ) + wcslen( INQUIRY ) + 16;
++        if (!(buffer = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        swprintf( buffer, len, L"%s OR %sTrue", SELECTOR_PREFIX, INQUIRY );
++        hr = WindowsCreateString( buffer, wcslen( buffer ), selector );
++        free( buffer );
++        return hr;
++    }
++    if (!subcategory)
++        swprintf( condition, ARRAY_SIZE(condition), L"System.Devices.Aep.Bluetooth.Le.Appearance.Category:=%u", category );
++    else
++        swprintf( condition, ARRAY_SIZE(condition), L"(System.Devices.Aep.Bluetooth.Le.Appearance.Category:=%u AND "
++                  L"System.Devices.Aep.Bluetooth.Le.Appearance.Subcategory:=%u)", category, subcategory );
++    return make_selector( condition, TRUE, selector );
++}
++
++static HRESULT WINAPI device_statics2_FromBluetoothAddressWithBluetoothAddressTypeAsync( IBluetoothLEDeviceStatics2 *iface,
++        UINT64 address, BluetoothAddressType type, IAsyncOperation_BluetoothLEDevice **operation )
++{
++    FIXME( "iface %p, address %#I64x, type %d, operation %p: no LE devices enumerated.\n", iface, address, type, operation );
++
++    if (!operation) return E_POINTER;
++    return async_BluetoothLEDevice_create_completed( NULL, operation );
++}
++
++static const IBluetoothLEDeviceStatics2Vtbl device_statics2_vtbl =
++{
++    device_statics2_QueryInterface, device_statics2_AddRef, device_statics2_Release,
++    device_statics2_GetIids, device_statics2_GetRuntimeClassName, device_statics2_GetTrustLevel,
++    device_statics2_GetDeviceSelectorFromPairingState,
++    device_statics2_GetDeviceSelectorFromConnectionStatus,
++    device_statics2_GetDeviceSelectorFromDeviceName,
++    device_statics2_GetDeviceSelectorFromBluetoothAddress,
++    device_statics2_GetDeviceSelectorFromBluetoothAddressWithBluetoothAddressType,
++    device_statics2_GetDeviceSelectorFromAppearance,
++    device_statics2_FromBluetoothAddressWithBluetoothAddressTypeAsync,
++};
++
++static struct device_statics device_statics =
++{
++    {&device_factory_vtbl},
++    {&device_statics_vtbl},
++    {&device_statics2_vtbl},
++};
++
++IActivationFactory *bluetoothledevice_factory = &device_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.devices.bluetooth/main.c b/dlls/windows.devices.bluetooth/main.c
+index 68e3a5a..fa16a96 100644
+--- a/dlls/windows.devices.bluetooth/main.c
++++ b/dlls/windows.devices.bluetooth/main.c
+@@ -45,6 +45,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothAdapter ))
+         IActivationFactory_QueryInterface( bluetoothadapter_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    else if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothLEDevice ))
++        IActivationFactory_QueryInterface( bluetoothledevice_factory, &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothLEAppearance ))
++        IActivationFactory_QueryInterface( bluetoothleappearance_factory, &IID_IActivationFactory, (void **)factory );
++
+     else if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Radios_Radio ))
+         IActivationFactory_QueryInterface( radio_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.devices.bluetooth/private.h b/dlls/windows.devices.bluetooth/private.h
+index 07ee703..b06f8c7 100644
+--- a/dlls/windows.devices.bluetooth/private.h
++++ b/dlls/windows.devices.bluetooth/private.h
+@@ -35,10 +35,28 @@
+ #define WIDL_using_Windows_Devices_Radios
+ #define WIDL_using_Windows_Devices_Bluetooth
+ #include "windows.devices.bluetooth.h"
++#include "weakreference.h"
+ 
+ extern IActivationFactory *bluetoothadapter_factory;
+ extern IActivationFactory *radio_factory;
+ extern HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation );
++extern IActivationFactory *bluetoothledevice_factory;
++extern IActivationFactory *bluetoothleappearance_factory;
++
++/* weakref.c: IWeakReferenceSource for an object */
++struct weak_ref
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IInspectable *outer;
++    void (*free_object)( struct weak_ref *weak );
++};
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) );
++ULONG weak_ref_strong_addref( struct weak_ref *weak );
++ULONG weak_ref_strong_release( struct weak_ref *weak );
++void weak_ref_drop( struct weak_ref *weak );
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.devices.bluetooth/tests/bluetooth.c b/dlls/windows.devices.bluetooth/tests/bluetooth.c
+index 350d1c1..96600f8 100644
+--- a/dlls/windows.devices.bluetooth/tests/bluetooth.c
++++ b/dlls/windows.devices.bluetooth/tests/bluetooth.c
+@@ -32,6 +32,7 @@
+ #define WIDL_using_Windows_Devices_Radios
+ #define WIDL_using_Windows_Devices_Bluetooth
+ #include "windows.devices.bluetooth.h"
++#include "weakreference.h"
+ 
+ #include "wine/test.h"
+ 
+@@ -47,6 +48,18 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
+     IUnknown_Release( unk );
+ }
+ 
++/* Windows completes these operations asynchronously */
++static void wait_async( void *op )
++{
++    AsyncStatus status = Started;
++    IAsyncInfo *info;
++    int i;
++
++    if (FAILED(IUnknown_QueryInterface( (IUnknown *)op, &IID_IAsyncInfo, (void **)&info ))) return;
++    for (i = 0; i < 200 && SUCCEEDED(IAsyncInfo_get_Status( info, &status )) && status == Started; i++) Sleep( 25 );
++    IAsyncInfo_Release( info );
++}
++
+ static void test_BluetoothAdapterStatics(void)
+ {
+     static const WCHAR *default_res = L"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" "
+@@ -151,6 +164,7 @@ static void test_Radio(void)
+     ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+     hr = IRadioStatics_RequestAccessAsync( statics, &access_op );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
++    wait_async( access_op );
+     hr = IAsyncOperation_RadioAccessStatus_QueryInterface( access_op, &IID_IAsyncInfo, (void **)&info );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     hr = IAsyncInfo_get_Status( info, &status );
+@@ -168,6 +182,7 @@ static void test_Radio(void)
+ 
+     hr = IRadioStatics_GetRadiosAsync( statics, &views_op );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
++    wait_async( views_op );
+     hr = IAsyncOperation_IVectorView_Radio_GetResults( views_op, &radios );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     IAsyncOperation_IVectorView_Radio_Release( views_op );
+@@ -216,6 +231,7 @@ static void test_Radio(void)
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     hr = IRadioStatics_FromIdAsync( statics, bogus, &radio_op );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
++    wait_async( radio_op );
+     radio = (IRadio *)0xdeadbeef;
+     hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
+     ok( hr == S_OK && !radio, "got hr %#lx, radio %p.\n", hr, radio );
+@@ -236,6 +252,7 @@ static void test_Radio(void)
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     hr = IBluetoothAdapterStatics_GetDefaultAsync( adapter_statics, &adapter_op );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
++    wait_async( adapter_op );
+     hr = IAsyncOperation_BluetoothAdapter_GetResults( adapter_op, &adapter );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     if (adapter)
+@@ -257,6 +274,7 @@ static void test_Radio(void)
+         IBluetoothAdapter3_Release( adapter3 );
+         hr = IBluetoothAdapter_GetRadioAsync( adapter, &radio_op );
+         ok( hr == S_OK, "got hr %#lx.\n", hr );
++        wait_async( radio_op );
+         hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
+         ok( hr == S_OK && radio, "got hr %#lx, radio %p.\n", hr, radio );
+         if (radio) IRadio_Release( radio );
+@@ -272,6 +290,197 @@ static void test_Radio(void)
+     IActivationFactory_Release( adapter_factory );
+ }
+ 
++#define SELECTOR_PREFIX L"System.Devices.DevObjectType:=5 AND System.Devices.Aep.ProtocolId:=\"{BB7BB05E-5972-42B5-94FC-76EAA7084D49}\""
++#define INQUIRY_TRUE L"System.Devices.Aep.Bluetooth.IssueInquiry:=System.StructuredQueryType.Boolean#True"
++#define INQUIRY_FALSE L"System.Devices.Aep.Bluetooth.IssueInquiry:=System.StructuredQueryType.Boolean#False"
++
++#define check_selector( hr, str, expect ) check_selector_( __LINE__, hr, str, expect )
++static void check_selector_( unsigned int line, HRESULT hr, HSTRING str, const WCHAR *expect )
++{
++    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr != S_OK) return;
++    ok_(__FILE__, line)( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), expect ), "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++}
++
++static void *get_factory( const WCHAR *name, const IID *iid )
++{
++    IActivationFactory *factory;
++    void *statics = NULL;
++    HSTRING str;
++    HRESULT hr;
++
++    WindowsCreateString( name, wcslen( name ), &str );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
++    if (hr != S_OK)
++    {
++        win_skip( "%s runtimeclass not registered.\n", wine_dbgstr_w( name ) );
++        return NULL;
++    }
++    check_interface( factory, &IID_IAgileObject );
++    hr = IActivationFactory_QueryInterface( factory, iid, &statics );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IActivationFactory_Release( factory );
++    return statics;
++}
++
++static void test_BluetoothLEAppearance(void)
++{
++    static const struct { UINT16 raw, category, subcategory; } tests[] =
++    {
++        { 0, 0, 0 }, { 0x40, 1, 0 }, { 0x941, 0x25, 1 }, { 0x3c1, 0xf, 1 }, { 0xffff, 0x3ff, 0x3f },
++    };
++    IBluetoothLEAppearanceStatics *statics;
++    IBluetoothLEAppearance *appearance;
++    UINT16 raw, category, subcategory;
++    ULONG count;
++    HSTRING str;
++    HRESULT hr;
++    IID *iids;
++    int i;
++
++    if (!(statics = get_factory( L"Windows.Devices.Bluetooth.BluetoothLEAppearance", &IID_IBluetoothLEAppearanceStatics ))) return;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        hr = IBluetoothLEAppearanceStatics_FromRawValue( statics, tests[i].raw, &appearance );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        IBluetoothLEAppearance_get_RawValue( appearance, &raw );
++        IBluetoothLEAppearance_get_Category( appearance, &category );
++        IBluetoothLEAppearance_get_SubCategory( appearance, &subcategory );
++        ok( raw == tests[i].raw && category == tests[i].category && subcategory == tests[i].subcategory,
++            "%#x: got %#x %#x %#x.\n", tests[i].raw, raw, category, subcategory );
++        IBluetoothLEAppearance_Release( appearance );
++    }
++
++    hr = IBluetoothLEAppearanceStatics_FromParts( statics, 0x25, 1, &appearance );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IBluetoothLEAppearance_get_RawValue( appearance, &raw );
++    ok( raw == 0x941, "got %#x.\n", raw );
++    check_interface( appearance, &IID_IAgileObject );
++    check_interface( appearance, &IID_IWeakReferenceSource );
++    hr = IBluetoothLEAppearance_GetIids( appearance, &count, &iids );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( count == 2, "got %lu.\n", count );
++    if (count == 2)
++    {
++        ok( IsEqualGUID( &iids[0], &IID_IBluetoothLEAppearance ), "got %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IWeakReferenceSource ), "got %s.\n", debugstr_guid( &iids[1] ) );
++    }
++    CoTaskMemFree( iids );
++    hr = IBluetoothLEAppearance_GetRuntimeClassName( appearance, &str );
++    check_selector( hr, str, L"Windows.Devices.Bluetooth.BluetoothLEAppearance" );
++    IBluetoothLEAppearance_Release( appearance );
++
++    /* parts are masked */
++    hr = IBluetoothLEAppearanceStatics_FromParts( statics, 0x400, 0, &appearance );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IBluetoothLEAppearance_get_RawValue( appearance, &raw );
++    ok( raw == 0, "got %#x.\n", raw );
++    IBluetoothLEAppearance_Release( appearance );
++    hr = IBluetoothLEAppearanceStatics_FromParts( statics, 1, 0x40, &appearance );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IBluetoothLEAppearance_get_RawValue( appearance, &raw );
++    ok( raw == 0x40, "got %#x.\n", raw );
++    IBluetoothLEAppearance_Release( appearance );
++
++    IBluetoothLEAppearanceStatics_Release( statics );
++}
++
++static void test_BluetoothLEDeviceStatics(void)
++{
++    IBluetoothLEAppearanceStatics *appearance_statics;
++    IAsyncOperation_BluetoothLEDevice *op;
++    IBluetoothLEDeviceStatics2 *statics2;
++    IBluetoothLEDeviceStatics *statics;
++    IBluetoothLEAppearance *appearance;
++    IBluetoothLEDevice *device;
++    AsyncStatus status;
++    IAsyncInfo *info;
++    HSTRING str, name;
++    HRESULT hr;
++
++    if (!(statics = get_factory( L"Windows.Devices.Bluetooth.BluetoothLEDevice", &IID_IBluetoothLEDeviceStatics ))) return;
++    hr = IBluetoothLEDeviceStatics_QueryInterface( statics, &IID_IBluetoothLEDeviceStatics2, (void **)&statics2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = IBluetoothLEDeviceStatics_GetDeviceSelector( statics, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#True OR " INQUIRY_FALSE L")" );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromPairingState( statics2, FALSE, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#False OR " INQUIRY_TRUE L")" );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromConnectionStatus( statics2, BluetoothConnectionStatus_Connected, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True OR " INQUIRY_FALSE L")" );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromConnectionStatus( statics2, 5, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#False OR " INQUIRY_TRUE L")" );
++
++    WindowsCreateString( L"Quote\"Name", 10, &name );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromDeviceName( statics2, name, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.ItemNameDisplay:=\"Quote\"Name\" OR " INQUIRY_TRUE L")" );
++    WindowsDeleteString( name );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromDeviceName( statics2, NULL, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.ItemNameDisplay:=\"\" OR " INQUIRY_TRUE L")" );
++
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromBluetoothAddress( statics2, 0x0011223344aa, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.DeviceInterface.Bluetooth.DeviceAddress:=\"0011223344aa\" OR " INQUIRY_TRUE L")" );
++    str = (HSTRING)0xdeadbeef;
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromBluetoothAddress( statics2, 0x1000000000000, &str );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_DATA ), "got hr %#lx.\n", hr );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromBluetoothAddressWithBluetoothAddressType( statics2, 0x0011223344aa, BluetoothAddressType_Random, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND ((System.DeviceInterface.Bluetooth.DeviceAddress:=\"0011223344aa\" AND "
++                    L"System.Devices.Aep.Bluetooth.Le.AddressType:=System.Devices.Aep.Bluetooth.Le.AddressType#Random) OR " INQUIRY_TRUE L")" );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromBluetoothAddressWithBluetoothAddressType( statics2, 0x0011223344aa, BluetoothAddressType_Unspecified, &str );
++    check_selector( hr, str, SELECTOR_PREFIX L" AND (System.DeviceInterface.Bluetooth.DeviceAddress:=\"0011223344aa\" OR " INQUIRY_TRUE L")" );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromBluetoothAddressWithBluetoothAddressType( statics2, 0xabcdef, 3, &str );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromBluetoothAddressWithBluetoothAddressType( statics2, 0x1000000000000, BluetoothAddressType_Random, &str );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_DATA ), "got hr %#lx.\n", hr );
++
++    if ((appearance_statics = get_factory( L"Windows.Devices.Bluetooth.BluetoothLEAppearance", &IID_IBluetoothLEAppearanceStatics )))
++    {
++        IBluetoothLEAppearanceStatics_FromRawValue( appearance_statics, 0x941, &appearance );
++        hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromAppearance( statics2, appearance, &str );
++        check_selector( hr, str, SELECTOR_PREFIX L" AND ((System.Devices.Aep.Bluetooth.Le.Appearance.Category:=37 AND "
++                        L"System.Devices.Aep.Bluetooth.Le.Appearance.Subcategory:=1) OR " INQUIRY_TRUE L")" );
++        IBluetoothLEAppearance_Release( appearance );
++        IBluetoothLEAppearanceStatics_FromRawValue( appearance_statics, 0x40, &appearance );
++        hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromAppearance( statics2, appearance, &str );
++        check_selector( hr, str, SELECTOR_PREFIX L" AND (System.Devices.Aep.Bluetooth.Le.Appearance.Category:=1 OR " INQUIRY_TRUE L")" );
++        IBluetoothLEAppearance_Release( appearance );
++        IBluetoothLEAppearanceStatics_FromRawValue( appearance_statics, 0, &appearance );
++        hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromAppearance( statics2, appearance, &str );
++        check_selector( hr, str, SELECTOR_PREFIX L" OR " INQUIRY_TRUE );
++        IBluetoothLEAppearance_Release( appearance );
++        IBluetoothLEAppearanceStatics_FromRawValue( appearance_statics, 0x1, &appearance );
++        hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromAppearance( statics2, appearance, &str );
++        ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++        IBluetoothLEAppearance_Release( appearance );
++        IBluetoothLEAppearanceStatics_Release( appearance_statics );
++    }
++    hr = IBluetoothLEDeviceStatics2_GetDeviceSelectorFromAppearance( statics2, NULL, &str );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++
++    hr = IBluetoothLEDeviceStatics_FromIdAsync( statics, NULL, &op );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    /* an unknown address completes with no device */
++    hr = IBluetoothLEDeviceStatics_FromBluetoothAddressAsync( statics, 0x0011223344aa, &op );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IAsyncOperation_BluetoothLEDevice_QueryInterface( op, &IID_IAsyncInfo, (void **)&info );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    wait_async( op );
++    hr = IAsyncInfo_get_Status( info, &status );
++    ok( hr == S_OK && status == Completed, "got hr %#lx, status %d.\n", hr, status );
++    IAsyncInfo_Release( info );
++    device = (IBluetoothLEDevice *)0xdeadbeef;
++    hr = IAsyncOperation_BluetoothLEDevice_GetResults( op, &device );
++    ok( hr == S_OK && !device, "got hr %#lx, device %p.\n", hr, device );
++    IAsyncOperation_BluetoothLEDevice_Release( op );
++
++    IBluetoothLEDeviceStatics2_Release( statics2 );
++    IBluetoothLEDeviceStatics_Release( statics );
++}
++
+ START_TEST(bluetooth)
+ {
+     HRESULT hr;
+@@ -280,6 +489,8 @@ START_TEST(bluetooth)
+     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
+ 
+     test_BluetoothAdapterStatics();
++    test_BluetoothLEAppearance();
++    test_BluetoothLEDeviceStatics();
+     test_Radio();
+ 
+     RoUninitialize();
+diff --git a/dlls/windows.devices.bluetooth/weakref.c b/dlls/windows.devices.bluetooth/weakref.c
+new file mode 100644
+index 0000000..b5d03cc
+--- /dev/null
++++ b/dlls/windows.devices.bluetooth/weakref.c
+@@ -0,0 +1,159 @@
++/*
++ * Weak references for the runtime objects
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bluetooth);
++
++/* An object keeps a struct weak_ref: its strong count, and a weak count that
++ * the strong references hold one of. The memory goes when both reach zero. */
++
++static inline struct weak_ref *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_reference_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (*out = &impl->IWeakReference_iface) );
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_reference_AddRef( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    return InterlockedIncrement( &impl->weak );
++}
++
++static ULONG WINAPI weak_reference_Release( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) impl->free_object( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_reference_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    LONG ref;
++    HRESULT hr;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = IInspectable_QueryInterface( impl->outer, iid, (void **)out );
++    IInspectable_Release( impl->outer );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_reference_vtbl =
++{
++    weak_reference_QueryInterface,
++    weak_reference_AddRef,
++    weak_reference_Release,
++    /* IWeakReference methods */
++    weak_reference_Resolve,
++};
++
++static inline struct weak_ref *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_reference_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI weak_reference_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_AddRef( impl->outer );
++}
++
++static ULONG WINAPI weak_reference_source_Release( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_Release( impl->outer );
++}
++
++static HRESULT WINAPI weak_reference_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_reference_source_vtbl =
++{
++    weak_reference_source_QueryInterface,
++    weak_reference_source_AddRef,
++    weak_reference_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_reference_source_GetWeakReference,
++};
++
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) )
++{
++    weak->IWeakReferenceSource_iface.lpVtbl = &weak_reference_source_vtbl;
++    weak->IWeakReference_iface.lpVtbl = &weak_reference_vtbl;
++    weak->strong = 1;
++    weak->weak = 1;
++    weak->outer = outer;
++    weak->free_object = free_object;
++}
++
++ULONG weak_ref_strong_addref( struct weak_ref *weak )
++{
++    return InterlockedIncrement( &weak->strong );
++}
++
++/* returns the strong count; at zero the caller frees what the object holds, then calls weak_ref_drop */
++ULONG weak_ref_strong_release( struct weak_ref *weak )
++{
++    return InterlockedDecrement( &weak->strong );
++}
++
++void weak_ref_drop( struct weak_ref *weak )
++{
++    IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/include/windows.devices.bluetooth.idl b/include/windows.devices.bluetooth.idl
+index 60464c7..1b78be3 100644
+--- a/include/windows.devices.bluetooth.idl
++++ b/include/windows.devices.bluetooth.idl
+@@ -33,18 +33,47 @@ import "windows.devices.radios.idl";
+ import "windows.storage.streams.idl";
+ 
+ namespace Windows.Devices.Bluetooth {
++    typedef enum BluetoothAddressType BluetoothAddressType;
++    typedef enum BluetoothConnectionStatus BluetoothConnectionStatus;
++
+     interface IBluetoothAdapter;
+     interface IBluetoothAdapter2;
+     interface IBluetoothAdapter3;
+     interface IBluetoothAdapterStatics;
+ 
++    interface IBluetoothLEAppearance;
++    interface IBluetoothLEAppearanceStatics;
++    interface IBluetoothLEDevice;
++    interface IBluetoothLEDeviceStatics;
++    interface IBluetoothLEDeviceStatics2;
++
+     runtimeclass BluetoothAdapter;
++    runtimeclass BluetoothLEAppearance;
++    runtimeclass BluetoothLEDevice;
+ 
+     declare {
+         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Bluetooth.BluetoothAdapter *>;
+         interface Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothAdapter *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothLEDevice *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *>;
+     }
+ 
++    [contract(Windows.Foundation.UniversalApiContract, 5.0)]
++    enum BluetoothAddressType
++    {
++        Public      = 0,
++        Random      = 1,
++        Unspecified = 2,
++    };
++
++    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    enum BluetoothConnectionStatus
++    {
++        Disconnected = 0,
++        Connected    = 1,
++    };
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 4.0),
+         exclusiveto(Windows.Devices.Bluetooth.BluetoothAdapter),
+@@ -108,4 +137,102 @@ namespace Windows.Devices.Bluetooth {
+         [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.Devices.Bluetooth.IBluetoothAdapter2;
+         [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.Devices.Bluetooth.IBluetoothAdapter3;
+     }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEAppearance),
++        uuid(5d2079f2-66a8-4258-985e-02b4d9509f18)
++    ]
++    interface IBluetoothLEAppearance : IInspectable
++    {
++        [propget] HRESULT RawValue([out, retval] UINT16 *value);
++        [propget] HRESULT Category([out, retval] UINT16 *value);
++        [propget] HRESULT SubCategory([out, retval] UINT16 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEAppearance),
++        uuid(a193c0c7-4504-4f4a-9ba5-cd1054e5e065)
++    ]
++    interface IBluetoothLEAppearanceStatics : IInspectable
++    {
++        HRESULT FromRawValue([in] UINT16 raw_value, [out, retval] Windows.Devices.Bluetooth.BluetoothLEAppearance **appearance);
++        HRESULT FromParts([in] UINT16 category, [in] UINT16 subcategory, [out, retval] Windows.Devices.Bluetooth.BluetoothLEAppearance **appearance);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEDevice),
++        uuid(b5ee2f7b-4ad8-4642-ac48-80a0b500e887)
++    ]
++    interface IBluetoothLEDevice : IInspectable
++    {
++        [propget] HRESULT DeviceId([out, retval] HSTRING *value);
++        [propget] HRESULT Name([out, retval] HSTRING *value);
++        /* IVectorView<GenericAttributeProfile.GattDeviceService *>, not declared yet */
++        [propget] HRESULT GattServices([out, retval] IInspectable **value);
++        [propget] HRESULT ConnectionStatus([out, retval] Windows.Devices.Bluetooth.BluetoothConnectionStatus *value);
++        [propget] HRESULT BluetoothAddress([out, retval] UINT64 *value);
++        /* GenericAttributeProfile.GattDeviceService, not declared yet */
++        HRESULT GetGattService([in] GUID service_uuid, [out, retval] IInspectable **service);
++        [eventadd] HRESULT NameChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT NameChanged([in] EventRegistrationToken token);
++        [eventadd] HRESULT GattServicesChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT GattServicesChanged([in] EventRegistrationToken token);
++        [eventadd] HRESULT ConnectionStatusChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT ConnectionStatusChanged([in] EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEDevice),
++        uuid(c8cf1a19-f0b6-4bf0-8689-41303de2d9f4)
++    ]
++    interface IBluetoothLEDeviceStatics : IInspectable
++    {
++        [overload("FromIdAsync")] HRESULT FromIdAsync([in] HSTRING device_id, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothLEDevice *> **operation);
++        [overload("FromBluetoothAddressAsync")] HRESULT FromBluetoothAddressAsync([in] UINT64 address, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothLEDevice *> **operation);
++        HRESULT GetDeviceSelector([out, retval] HSTRING *selector);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEDevice),
++        uuid(5f12c06b-3bac-43e8-ad16-563271bd41c2)
++    ]
++    interface IBluetoothLEDeviceStatics2 : IInspectable
++    {
++        HRESULT GetDeviceSelectorFromPairingState([in] boolean paired, [out, retval] HSTRING *selector);
++        HRESULT GetDeviceSelectorFromConnectionStatus([in] Windows.Devices.Bluetooth.BluetoothConnectionStatus status, [out, retval] HSTRING *selector);
++        HRESULT GetDeviceSelectorFromDeviceName([in] HSTRING name, [out, retval] HSTRING *selector);
++        [overload("GetDeviceSelectorFromBluetoothAddress")] HRESULT GetDeviceSelectorFromBluetoothAddress([in] UINT64 address, [out, retval] HSTRING *selector);
++        [overload("GetDeviceSelectorFromBluetoothAddress")] HRESULT GetDeviceSelectorFromBluetoothAddressWithBluetoothAddressType([in] UINT64 address, [in] Windows.Devices.Bluetooth.BluetoothAddressType type, [out, retval] HSTRING *selector);
++        HRESULT GetDeviceSelectorFromAppearance([in] Windows.Devices.Bluetooth.BluetoothLEAppearance *appearance, [out, retval] HSTRING *selector);
++        [overload("FromBluetoothAddressAsync")] HRESULT FromBluetoothAddressWithBluetoothAddressTypeAsync([in] UINT64 address, [in] Windows.Devices.Bluetooth.BluetoothAddressType type, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothLEDevice *> **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        marshaling_behavior(agile),
++        static(Windows.Devices.Bluetooth.IBluetoothLEAppearanceStatics, Windows.Foundation.UniversalApiContract, 5.0),
++        threading(both)
++    ]
++    runtimeclass BluetoothLEAppearance
++    {
++        [default] interface Windows.Devices.Bluetooth.IBluetoothLEAppearance;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Devices.Bluetooth.IBluetoothLEDeviceStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Devices.Bluetooth.IBluetoothLEDeviceStatics2, Windows.Foundation.UniversalApiContract, 5.0),
++        threading(both)
++    ]
++    runtimeclass BluetoothLEDevice
++    {
++        [default] interface Windows.Devices.Bluetooth.IBluetoothLEDevice;
++        interface Windows.Foundation.IClosable;
++    }
+ }
