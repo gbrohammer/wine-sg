@@ -1,0 +1,109 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winemenubuilder: Write the prefix's own loader into desktop entries.
+
+Menu entries and file and protocol associations ran a plain "wine",
+whatever Wine is first in PATH. For a Wine that isn't installed
+system-wide (a build tree, a bundled runner, another version) the entry
+ran with the wrong Wine, which may even update the prefix. Entries now
+run WINELOADER, quoted for the Exec key, and each association records
+its loader, so entries written by another Wine are rewritten at the
+next winemenubuilder -a.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/programs/winemenubuilder/winemenubuilder.c b/programs/winemenubuilder/winemenubuilder.c
+index 55d81dd..46241ef 100644
+--- a/programs/winemenubuilder/winemenubuilder.c
++++ b/programs/winemenubuilder/winemenubuilder.c
+@@ -1256,6 +1256,33 @@ static LPSTR escape(LPCWSTR arg)
+     return utf8_string;
+ }
+ 
++/* Stained Glass OS: the loader this prefix runs with, for Exec keys. A plain
++ * "wine" is whatever Wine is first in PATH, which for a Wine that isn't
++ * installed system-wide (a build tree, a bundled runner, another version)
++ * runs the entry with the wrong Wine, which may even update the prefix. The
++ * path is quoted with ", `, $ and \ escaped, then the string escapes. */
++static const char *wine_loader(void)
++{
++    static char *ret;
++    const WCHAR *loader;
++    char *utf8, *p, *q;
++
++    if (ret) return ret;
++    loader = _wgetenv( L"WINELOADER" );
++    if (!loader || loader[0] != '/' || !(utf8 = wchars_to_utf8_chars( loader ))) return ret = (char *)"wine";
++    ret = q = xmalloc( 3 * strlen( utf8 ) + 3 );
++    *q++ = '"';
++    for (p = utf8; *p; p++)
++    {
++        if (strchr( "\"`$\\", *p )) { *q++ = '\\'; *q++ = '\\'; }
++        *q++ = *p;
++    }
++    *q++ = '"';
++    *q = 0;
++    free( utf8 );
++    return ret;
++}
++
+ static BOOL write_desktop_entry(const WCHAR *link, const WCHAR *location, const WCHAR *linkname,
+                                 const WCHAR *path, const WCHAR *args, const WCHAR *descr,
+                                 const WCHAR *workdir, const WCHAR *icon, const WCHAR *wmclass)
+@@ -1291,7 +1318,7 @@ static BOOL write_desktop_entry(const WCHAR *link, const WCHAR *location, const
+         fprintf(file, "env WINEPREFIX=\"%s\" ", path);
+         heap_free( path );
+     }
+-    fprintf(file, "wine %s", escape(path));
++    fprintf(file, "%s %s", wine_loader(), escape(path));
+     if (args) fprintf(file, " %s", escape(args) );
+     fputc( '\n', file );
+     fprintf(file, "Type=Application\n");
+@@ -1817,6 +1844,7 @@ static HKEY open_associations_reg_key(void)
+ static BOOL has_association_changed(LPCWSTR extensionW, const WCHAR *mimeType, const WCHAR *progId,
+                                     const WCHAR *appName, const WCHAR *openWithIcon)
+ {
++    const WCHAR *loader;
+     HKEY assocKey;
+     BOOL ret;
+ 
+@@ -1844,6 +1872,15 @@ static BOOL has_association_changed(LPCWSTR extensionW, const WCHAR *mimeType, c
+             ret = TRUE;
+         free(value);
+ 
++        /* Stained Glass OS: an entry written by another Wine is rewritten */
++        if ((loader = _wgetenv(L"WINELOADER")))
++        {
++            value = reg_get_valW(assocKey, extensionW, L"Loader");
++            if (!value || wcscmp(value, loader))
++                ret = TRUE;
++            free(value);
++        }
++
+         value = reg_get_valW(assocKey, extensionW, L"OpenWithIcon");
+         if ((openWithIcon && !value) ||
+             (!openWithIcon && value) ||
+@@ -1884,6 +1921,10 @@ static void update_association(LPCWSTR extension, const WCHAR *mimeType, const W
+     if (progId) RegSetValueExW(subkey, L"ProgID", 0, REG_SZ, (const BYTE*) progId, (lstrlenW(progId) + 1) * sizeof(WCHAR));
+     RegSetValueExW(subkey, L"AppName", 0, REG_SZ, (const BYTE*) appName, (lstrlenW(appName) + 1) * sizeof(WCHAR));
+     RegSetValueExW(subkey, L"DesktopFile", 0, REG_SZ, (const BYTE*) desktopFile, (lstrlenW(desktopFile) + 1) * sizeof(WCHAR));
++    {
++        const WCHAR *loader = _wgetenv(L"WINELOADER");
++        if (loader) RegSetValueExW(subkey, L"Loader", 0, REG_SZ, (const BYTE*) loader, (lstrlenW(loader) + 1) * sizeof(WCHAR));
++    }
+     if (openWithIcon)
+         RegSetValueExW(subkey, L"OpenWithIcon", 0, REG_SZ, (const BYTE*) openWithIcon, (lstrlenW(openWithIcon) + 1) * sizeof(WCHAR));
+     else
+@@ -2050,11 +2091,11 @@ static BOOL write_freedesktop_association_entry(const WCHAR *desktopPath, const
+         if (prefix)
+         {
+             char *path = wine_get_unix_file_name( prefix );
+-            fprintf(desktop, "Exec=env WINEPREFIX=\"%s\" wine start ", path);
++            fprintf(desktop, "Exec=env WINEPREFIX=\"%s\" %s start ", path, wine_loader());
+             heap_free( path );
+         }
+         else
+-            fprintf(desktop, "Exec=wine start ");
++            fprintf(desktop, "Exec=%s start ", wine_loader());
+         if (progId) /* file association */
+             fprintf(desktop, "/ProgIDOpen %s %%f\n", escape(progId));
+         else /* protocol association */
