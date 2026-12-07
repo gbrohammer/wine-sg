@@ -1,0 +1,114 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] wintrust: Read version 2 catalogs' members.
+
+WebView2 enumerates a catalog's members after its device setup, and every
+member was "Corrupted catalog entry?" (CRYPT_E_ATTRIBUTES_MISSING): version
+2 catalogs (SHA-256, what New-FileCatalog -CatalogVersion 2 and current
+signing tools write) have CAT_MEMBERINFO2 instead of CAT_MEMBERINFO, and
+their SHA-1 entries have no indirect data at all.
+
+As Windows 11 answers (a probe on catalogs made there with New-FileCatalog,
+versions 1 and 2):
+- CAT_MEMBERINFO2 is an empty [n] naming the subject: [0] PE image,
+  [2] flat file (and [1] cabinet); the encoded member info is that value;
+  the cert version is 0x200, as in version 1 catalogs.
+- An entry without indirect data gets one made from its subject identifier:
+  SHA-1 or SHA-256 by its length, the identifier as the digest; its tag is
+  the hash in hex.
+- CAT_NAMEVALUE attributes are left to CryptCATEnumerateAttr, without a
+  FIXME.
+- The end of the list leaves the last error as it is (it was
+  ERROR_INVALID_PARAMETER).
+
+The probe's output on Wine is now identical to Windows' for both catalogs.
+Adds CAT_MEMBERINFO2_OBJID to wintrust.h.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/wintrust/crypt.c b/dlls/wintrust/crypt.c
+index 8725e2b..bdefab0 100644
+--- a/dlls/wintrust/crypt.c
++++ b/dlls/wintrust/crypt.c
+@@ -1141,11 +1141,9 @@ CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER
+     }
+     else member->dwReserved++;
+ 
++    /* the end: Windows leaves the last error as it is */
+     if (member->dwReserved >= cc->inner->cCTLEntry)
+-    {
+-        SetLastError(ERROR_INVALID_PARAMETER);
+         goto error;
+-    }
+ 
+     /* list them backwards, like native */
+     entry = &cc->inner->rgCTLEntry[cc->inner->cCTLEntry - member->dwReserved - 1];
+@@ -1211,12 +1209,55 @@ CRYPTCATMEMBER * WINAPI CryptCATEnumerateMember(HANDLE hCatalog, CRYPTCATMEMBER
+             }
+             CryptDecodeObject(cc->encoding, SPC_INDIRECT_DATA_OBJID, attr->rgValue->pbData, attr->rgValue->cbData, 0, member->pIndirectData, &size);
+         }
++        else if (!strcmp(attr->pszObjId, CAT_MEMBERINFO2_OBJID))
++        {
++            /* version 2 catalogs: an empty [n] that names the subject's kind (Windows 11:
++             * [0] a PE image, [2] a flat file) */
++            static const GUID pe_image = {0xc689aab8,0x8e78,0x11d0,{0x8c,0x47,0x00,0xc0,0x4f,0xc2,0x95,0xee}};
++            static const GUID cabinet = {0xc689aaba,0x8e78,0x11d0,{0x8c,0x47,0x00,0xc0,0x4f,0xc2,0x95,0xee}};
++            static const GUID flat_file = {0xde351a42,0x8e59,0x11d0,{0x8c,0x47,0x00,0xc0,0x4f,0xc2,0x95,0xee}};
++
++            member->sEncodedMemberInfo.cbData = attr->rgValue->cbData;
++            member->sEncodedMemberInfo.pbData = attr->rgValue->pbData;
++            member->dwCertVersion = 0x200;
++            if (attr->rgValue->cbData >= 1 && (attr->rgValue->pbData[0] & 0xc0) == 0x80)
++            {
++                switch (attr->rgValue->pbData[0] & 0x1f)
++                {
++                case 0: member->gSubjectType = pe_image; break;
++                case 1: member->gSubjectType = cabinet; break;
++                case 2: member->gSubjectType = flat_file; break;
++                default: FIXME("member info 2 tag %u\n", attr->rgValue->pbData[0] & 0x1f); break;
++                }
++            }
++        }
++        else if (!strcmp(attr->pszObjId, CAT_NAMEVALUE_OBJID))
++            ; /* the member's attributes: CryptCATEnumerateAttr */
+         else
+-            /* this object id should probably be handled in CryptCATEnumerateAttr */
+             FIXME("unhandled object id \"%s\"\n", attr->pszObjId);
+     }
+ 
+-    if (!member->sEncodedMemberInfo.cbData || !member->sEncodedIndirectData.cbData)
++    /* a version 2 catalog also lists its files by SHA-1 hash, without indirect data: the hash, as
++     * Windows gives it, is the subject identifier */
++    if (member->sEncodedMemberInfo.cbData && !member->sEncodedIndirectData.cbData &&
++        (entry->SubjectIdentifier.cbData == 20 || entry->SubjectIdentifier.cbData == 32))
++    {
++        static char sha1[] = szOID_OIWSEC_sha1, sha256[] = szOID_NIST_sha256;
++        SIP_INDIRECT_DATA *data;
++
++        if (!(data = calloc(1, sizeof(*data) + entry->SubjectIdentifier.cbData)))
++        {
++            SetLastError(ERROR_OUTOFMEMORY);
++            goto error;
++        }
++        data->DigestAlgorithm.pszObjId = entry->SubjectIdentifier.cbData == 20 ? sha1 : sha256;
++        data->Digest.cbData = entry->SubjectIdentifier.cbData;
++        data->Digest.pbData = (BYTE *)(data + 1);
++        memcpy(data->Digest.pbData, entry->SubjectIdentifier.pbData, entry->SubjectIdentifier.cbData);
++        member->pIndirectData = data;
++    }
++
++    if (!member->sEncodedMemberInfo.cbData || !member->pIndirectData)
+     {
+         ERR("Corrupted catalog entry?\n");
+         SetLastError(CRYPT_E_ATTRIBUTES_MISSING);
+diff --git a/include/wintrust.h b/include/wintrust.h
+index 6ec5807..2a9ff7c 100644
+--- a/include/wintrust.h
++++ b/include/wintrust.h
+@@ -500,6 +500,7 @@ BOOL WINAPI WTHelperOpenKnownStores(CRYPT_PROVIDER_DATA *pProvData);
+ #define SPC_LINK_OBJID               "1.3.6.1.4.1.311.2.1.28"
+ #define SPC_SIGINFO_OBJID            "1.3.6.1.4.1.311.2.1.30"
+ #define CAT_NAMEVALUE_OBJID          "1.3.6.1.4.1.311.12.2.1"
++#define CAT_MEMBERINFO2_OBJID        "1.3.6.1.4.1.311.12.2.3"
+ #define CAT_MEMBERINFO_OBJID         "1.3.6.1.4.1.311.12.2.2"
+ 
+ #define SPC_SP_AGENCY_INFO_STRUCT        ((LPCSTR) 2000)
