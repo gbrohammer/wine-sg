@@ -1,0 +1,2591 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] twinapi.appcore: Add Windows.UI.StartScreen.JumpList and JumpListItem.
+
+Teams saves its taskbar jump list ("Quit Teams", the next meeting,
+"Schedule Meeting", "New Message") through these classes. Behaviour as on
+Windows 11, probed inside and outside Teams' package:
+
+- JumpListItem: CreateWithArguments keeps both strings (empty ones too);
+  separators refuse a group name (E_INVALIDARG) and keep no names when saved;
+  the logo is kept as given.
+- JumpList: LoadCurrentAsync gives the saved items in their saved order, and
+  SystemGroupKind Recent while nothing has been saved; put_SystemGroupKind is
+  not checked; SaveAsync replaces the list.
+- Items and lists list IWeakReferenceSource after their interface in GetIids.
+
+The list is shell32's ICustomDestinationList list, as on Windows: ungrouped
+items and separators are tasks, each group a category, the system group a
+known category. Each link keeps the item's place, group and logo in Wine's
+own properties; an ms-appx: logo of a packaged program becomes the link's
+icon. shell32 gets SGJumpListLoadItems to read a committed list back.
+Packaged programs use their AppUserModelID.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/shell32/jumplist.c b/dlls/shell32/jumplist.c
+index dac80c0..9a41342 100644
+--- a/dlls/shell32/jumplist.c
++++ b/dlls/shell32/jumplist.c
+@@ -1444,6 +1444,63 @@ HRESULT WINAPI SGJumpListLoad( const WCHAR *appid, const WCHAR *exe, struct jump
+     return S_OK;
+ }
+ 
++/* The committed list as it was given, for Windows.UI.StartScreen.JumpList
++ * (twinapi.appcore): the links and items of the custom categories and tasks
++ * in their order, and the known category (KDC_FREQUENT, KDC_RECENT, or 0 for
++ * none). S_FALSE when the program has committed no list. */
++HRESULT WINAPI SGJumpListLoadItems( const WCHAR *appid, IObjectArray **out, DWORD *known_category )
++{
++    WCHAR path[MAX_PATH], id[MAX_PATH], *name, *saved_id = NULL;
++    IObjectCollection *items;
++    IUnknown *object;
++    IStream *stream;
++    DWORD magic, version, ncat, kind, known, count, i, j;
++    HRESULT hr = S_FALSE;
++
++    TRACE( "(%s, %p, %p)\n", debugstr_w( appid ), out, known_category );
++
++    *out = NULL;
++    *known_category = 0;
++    if (!appid || !appid[0])
++    {
++        current_app_id( id, ARRAY_SIZE(id) );
++        appid = id;
++    }
++    if (FAILED(create_collection( &items ))) return E_OUTOFMEMORY;
++    if (custom_path( appid, path ) &&
++        SUCCEEDED(SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream )))
++    {
++        if (SUCCEEDED(read_dword( stream, &magic )) && magic == JUMPLIST_MAGIC &&
++            SUCCEEDED(read_dword( stream, &version )) && version == FORMAT_VERSION &&
++            SUCCEEDED(read_string( stream, &saved_id )) && SUCCEEDED(read_dword( stream, &ncat )))
++        {
++            hr = S_OK;
++            for (i = 0; i < ncat; i++)
++            {
++                name = NULL;
++                if (FAILED(read_dword( stream, &kind )) || FAILED(read_dword( stream, &known )) ||
++                    FAILED(read_string( stream, &name )) || FAILED(read_dword( stream, &count )))
++                {
++                    free( name );
++                    break;
++                }
++                free( name );
++                if (kind == CAT_KNOWN) *known_category = known;
++                for (j = 0; j < count && SUCCEEDED(read_item( stream, &object )); j++)
++                {
++                    IObjectCollection_AddObject( items, object );
++                    IUnknown_Release( object );
++                }
++                if (j < count) break;
++            }
++        }
++        free( saved_id );
++        IStream_Release( stream );
++    }
++    *out = (IObjectArray *)items;
++    return hr;
++}
++
+ UINT WINAPI SGJumpListCount( struct jump_view *view )
+ {
+     return view ? view->count : 0;
+diff --git a/dlls/shell32/shell32.spec b/dlls/shell32/shell32.spec
+index 36e660d..15fbb11 100644
+--- a/dlls/shell32/shell32.spec
++++ b/dlls/shell32/shell32.spec
+@@ -514,6 +514,7 @@
+ @ stdcall -private SGJumpListEntry(ptr long ptr ptr long)
+ @ stdcall -private SGJumpListInvoke(ptr long long)
+ @ stdcall -private SGJumpListFree(ptr)
++@ stdcall -private SGJumpListLoadItems(wstr ptr ptr)
+ @ stdcall -private SGShellExecuteFromShell(ptr long)
+ 
+ # Stained Glass OS 7705: Windows' ordinals that Wine left to winebuild's numbering of its named
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+index fee9450..69516ae 100644
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -5,9 +5,13 @@ IMPORTS   = combase advapi32 user32 version
+ SOURCES = \
+ 	advertising_manager.c \
+ 	analytics_info.c \
++	async.c \
+ 	classes.idl \
+ 	client_device_information.c \
++	jump_list.c \
+ 	main.c \
+ 	privacy_settings.c \
+ 	system_identification.c \
+-	system_properties.c
++	system_properties.c \
++	vector.c \
++	weakref.c
+diff --git a/dlls/twinapi.appcore/async.c b/dlls/twinapi.appcore/async.c
+new file mode 100644
+index 0000000..1684f61
+--- /dev/null
++++ b/dlls/twinapi.appcore/async.c
+@@ -0,0 +1,286 @@
++/*
++ * Completed WinRT async operations: IAsyncOperation<T *> and IAsyncAction
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winrt);
++
++/* IAsyncOperation<T *> and IAsyncAction share their layout up to the result:
++ * put_Completed, get_Completed, GetResults, with the handler's Invoke taking
++ * (operation, status). The handler types differ only in their IIDs. */
++struct async_handler
++{
++    IUnknown IUnknown_iface;   /* Invoke( handler, async, status ) at slot 3 */
++};
++typedef HRESULT (WINAPI *async_invoke)( void *handler, void *async, AsyncStatus status );
++
++struct async_completed
++{
++    IInspectable IInspectable_iface;   /* the IAsyncOperation<T *> or IAsyncAction */
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    GUID iid;
++    const WCHAR *class_name;
++    IUnknown *result;
++    HRESULT error;
++    IUnknown *handler;
++    BOOL closed;
++};
++
++static inline struct async_completed *impl_from_IInspectable( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct async_completed, IInspectable_iface );
++}
++
++static HRESULT WINAPI async_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &impl->iid ))
++    {
++        IInspectable_AddRef( (*out = &impl->IInspectable_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAsyncInfo_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI async_AddRef( IInspectable *iface )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI async_Release( IInspectable *iface )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->result) IUnknown_Release( impl->result );
++        if (impl->handler) IUnknown_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI async_GetIids( IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    IID *list;
++
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++
++    if (!(list = CoTaskMemAlloc( 2 * sizeof(*list) ))) return E_OUTOFMEMORY;
++    list[0] = impl->iid;
++    list[1] = IID_IAsyncInfo;
++    *iid_count = 2;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_GetRuntimeClassName( IInspectable *iface, HSTRING *class_name )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    return WindowsCreateString( impl->class_name, wcslen( impl->class_name ), class_name );
++}
++
++static HRESULT WINAPI async_GetTrustLevel( IInspectable *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static AsyncStatus async_status( struct async_completed *impl )
++{
++    return FAILED( impl->error ) ? Error : Completed;
++}
++
++static HRESULT WINAPI async_put_Completed( IInspectable *iface, IUnknown *handler )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (!handler) return E_POINTER;
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if (InterlockedCompareExchangePointer( (void **)&impl->handler, handler, NULL )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    IUnknown_AddRef( handler );
++    /* already complete: the handler runs now */
++    ((async_invoke)(*(void ***)handler)[3])( handler, iface, async_status( impl ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_get_Completed( IInspectable *iface, IUnknown **handler )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if ((*handler = impl->handler)) IUnknown_AddRef( *handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_GetResults( IInspectable *iface, IUnknown **result )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if (FAILED( impl->error )) return impl->error;
++    if (result && (*result = impl->result)) IUnknown_AddRef( *result );
++    return S_OK;
++}
++
++/* the IAsyncAction variant: GetResults has no result */
++static HRESULT WINAPI action_GetResults( IInspectable *iface )
++{
++    return async_GetResults( iface, NULL );
++}
++
++static const struct
++{
++    IInspectableVtbl inspectable;
++    HRESULT (WINAPI *put_Completed)( IInspectable *, IUnknown * );
++    HRESULT (WINAPI *get_Completed)( IInspectable *, IUnknown ** );
++    HRESULT (WINAPI *GetResults)( IInspectable *, IUnknown ** );
++}
++async_operation_vtbl =
++{
++    {
++        async_QueryInterface,
++        async_AddRef,
++        async_Release,
++        async_GetIids,
++        async_GetRuntimeClassName,
++        async_GetTrustLevel,
++    },
++    async_put_Completed,
++    async_get_Completed,
++    async_GetResults,
++};
++
++static const struct
++{
++    IInspectableVtbl inspectable;
++    HRESULT (WINAPI *put_Completed)( IInspectable *, IUnknown * );
++    HRESULT (WINAPI *get_Completed)( IInspectable *, IUnknown ** );
++    HRESULT (WINAPI *GetResults)( IInspectable * );
++}
++async_action_vtbl =
++{
++    {
++        async_QueryInterface,
++        async_AddRef,
++        async_Release,
++        async_GetIids,
++        async_GetRuntimeClassName,
++        async_GetTrustLevel,
++    },
++    async_put_Completed,
++    async_get_Completed,
++    action_GetResults,
++};
++
++DEFINE_IINSPECTABLE( async_info, IAsyncInfo, struct async_completed, IInspectable_iface )
++
++static HRESULT WINAPI async_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    *status = async_status( impl );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    *error = impl->error;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    /* too late to cancel */
++    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++}
++
++static HRESULT WINAPI async_info_Close( IAsyncInfo *iface )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    impl->closed = TRUE;
++    return S_OK;
++}
++
++static const struct IAsyncInfoVtbl async_info_vtbl =
++{
++    async_info_QueryInterface,
++    async_info_AddRef,
++    async_info_Release,
++    async_info_GetIids,
++    async_info_GetRuntimeClassName,
++    async_info_GetTrustLevel,
++    async_info_get_Id,
++    async_info_get_Status,
++    async_info_get_ErrorCode,
++    async_info_Cancel,
++    async_info_Close,
++};
++
++HRESULT async_completed_create( const GUID *iid, const WCHAR *class_name, IUnknown *result, HRESULT error, void **out )
++{
++    struct async_completed *impl;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInspectable_iface.lpVtbl = IsEqualGUID( iid, &IID_IAsyncAction ) ? (IInspectableVtbl *)&async_action_vtbl
++                                                                           : (IInspectableVtbl *)&async_operation_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &async_info_vtbl;
++    impl->ref = 1;
++    impl->iid = *iid;
++    impl->class_name = class_name;
++    impl->error = error;
++    if ((impl->result = result)) IUnknown_AddRef( result );
++    *out = &impl->IInspectable_iface;
++    return S_OK;
++}
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+index 13fab16..2be4915 100644
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -37,3 +37,4 @@ import "windows.system.idl";
+ #include "windows.system.profile.idl"
+ #include "windows.system.remotedesktop.idl"
+ #include "windows.system.userprofile.idl"
++#include "windows.ui.startscreen.idl"
+diff --git a/dlls/twinapi.appcore/jump_list.c b/dlls/twinapi.appcore/jump_list.c
+new file mode 100644
+index 0000000..db049be
+--- /dev/null
++++ b/dlls/twinapi.appcore/jump_list.c
+@@ -0,0 +1,987 @@
++/*
++ * Windows.UI.StartScreen.JumpList and JumpListItem
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A program's jump list is the one shell32 keeps for it (ICustomDestinationList),
++ * as on Windows: SaveAsync commits the items as links -- ungrouped ones and
++ * separators as tasks, grouped ones in a category per group, and the system
++ * group as a known category -- and LoadCurrentAsync reads them back in the order
++ * they were saved. Each link carries what only WinRT knows of its item (its
++ * place, group and logo) in properties of its own. Packaged programs use their
++ * AppUserModelID, others shell32's default (the explicit ID, else the file). */
++
++#include "private.h"
++#include "roapi.h"
++#include "appmodel.h"
++/* main.c defines the GUIDs of private.h's headers; these are the shell's */
++#include "initguid.h"
++#include "shobjidl.h"
++#include "shlobj.h"
++#include "objectarray.h"
++#include "propkey.h"
++#include "propvarutil.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++/* the WinRT item's place in the list, group and logo; Wine's own property set */
++static const PROPERTYKEY PKEY_WineJumpList_Index = { {0x3f6c2a81, 0x5d4e, 0x4b7a, {0x9c, 0x31, 0x8e, 0x52, 0x6d, 0x0b, 0x47, 0xa9}}, 2 };
++static const PROPERTYKEY PKEY_WineJumpList_Group = { {0x3f6c2a81, 0x5d4e, 0x4b7a, {0x9c, 0x31, 0x8e, 0x52, 0x6d, 0x0b, 0x47, 0xa9}}, 3 };
++static const PROPERTYKEY PKEY_WineJumpList_Logo  = { {0x3f6c2a81, 0x5d4e, 0x4b7a, {0x9c, 0x31, 0x8e, 0x52, 0x6d, 0x0b, 0x47, 0xa9}}, 4 };
++
++static const struct vector_iids item_vector_iids =
++{
++    .element = L"Windows.UI.StartScreen.JumpListItem",
++    .iterable = &IID_IIterable_JumpListItem,
++    .iterator = &IID_IIterator_JumpListItem,
++    .vector = &IID_IVector_JumpListItem,
++    .view = &IID_IVectorView_JumpListItem,
++};
++
++/* JumpListItem */
++
++struct item
++{
++    IJumpListItem IJumpListItem_iface;
++    struct weak_ref weak;
++    JumpListItemKind kind;
++    HSTRING arguments;
++    HSTRING description;
++    HSTRING display_name;
++    HSTRING group_name;
++    IUriRuntimeClass *logo;
++    boolean removed;
++};
++
++static inline struct item *impl_from_IJumpListItem( IJumpListItem *iface )
++{
++    return CONTAINING_RECORD( iface, struct item, IJumpListItem_iface );
++}
++
++static HRESULT WINAPI item_QueryInterface( IJumpListItem *iface, REFIID iid, void **out )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IJumpListItem ))
++    {
++        IInspectable_AddRef( (*out = &impl->IJumpListItem_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI item_AddRef( IJumpListItem *iface )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    return weak_ref_strong_addref( &impl->weak );
++}
++
++static ULONG WINAPI item_Release( IJumpListItem *iface )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->arguments );
++        WindowsDeleteString( impl->description );
++        WindowsDeleteString( impl->display_name );
++        WindowsDeleteString( impl->group_name );
++        if (impl->logo) IUriRuntimeClass_Release( impl->logo );
++        impl->arguments = impl->description = impl->display_name = impl->group_name = NULL;
++        impl->logo = NULL;
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI item_GetIids( IJumpListItem *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IJumpListItem, &IID_IWeakReferenceSource );
++}
++
++static HRESULT WINAPI item_GetRuntimeClassName( IJumpListItem *iface, HSTRING *class_name )
++{
++    return inspectable_name( RuntimeClass_Windows_UI_StartScreen_JumpListItem, class_name );
++}
++
++static HRESULT WINAPI item_GetTrustLevel( IJumpListItem *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI item_get_Kind( IJumpListItem *iface, JumpListItemKind *value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->kind;
++    return S_OK;
++}
++
++static HRESULT WINAPI item_get_Arguments( IJumpListItem *iface, HSTRING *value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->arguments, value );
++}
++
++static HRESULT WINAPI item_get_RemovedByUser( IJumpListItem *iface, boolean *value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->removed;
++    return S_OK;
++}
++
++static HRESULT set_string( HSTRING *field, HSTRING value )
++{
++    HSTRING copy;
++    HRESULT hr;
++
++    if (FAILED( hr = WindowsDuplicateString( value, &copy ) )) return hr;
++    WindowsDeleteString( *field );
++    *field = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI item_get_Description( IJumpListItem *iface, HSTRING *value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->description, value );
++}
++
++static HRESULT WINAPI item_put_Description( IJumpListItem *iface, HSTRING value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    return set_string( &impl->description, value );
++}
++
++static HRESULT WINAPI item_get_DisplayName( IJumpListItem *iface, HSTRING *value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->display_name, value );
++}
++
++static HRESULT WINAPI item_put_DisplayName( IJumpListItem *iface, HSTRING value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    return set_string( &impl->display_name, value );
++}
++
++static HRESULT WINAPI item_get_GroupName( IJumpListItem *iface, HSTRING *value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->group_name, value );
++}
++
++static HRESULT WINAPI item_put_GroupName( IJumpListItem *iface, HSTRING value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    /* separators are tasks, in no group */
++    if (impl->kind == JumpListItemKind_Separator) return E_INVALIDARG;
++    return set_string( &impl->group_name, value );
++}
++
++static HRESULT WINAPI item_get_Logo( IJumpListItem *iface, IUriRuntimeClass **value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if ((*value = impl->logo)) IUriRuntimeClass_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI item_put_Logo( IJumpListItem *iface, IUriRuntimeClass *value )
++{
++    struct item *impl = impl_from_IJumpListItem( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) IUriRuntimeClass_AddRef( value );
++    if (impl->logo) IUriRuntimeClass_Release( impl->logo );
++    impl->logo = value;
++    return S_OK;
++}
++
++static const struct IJumpListItemVtbl item_vtbl =
++{
++    item_QueryInterface,
++    item_AddRef,
++    item_Release,
++    /* IInspectable methods */
++    item_GetIids,
++    item_GetRuntimeClassName,
++    item_GetTrustLevel,
++    /* IJumpListItem methods */
++    item_get_Kind,
++    item_get_Arguments,
++    item_get_RemovedByUser,
++    item_get_Description,
++    item_put_Description,
++    item_get_DisplayName,
++    item_put_DisplayName,
++    item_get_GroupName,
++    item_put_GroupName,
++    item_get_Logo,
++    item_put_Logo,
++};
++
++static void item_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct item, weak ) );
++}
++
++static HRESULT item_create( JumpListItemKind kind, HSTRING arguments, HSTRING display_name, struct item **out )
++{
++    struct item *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IJumpListItem_iface.lpVtbl = &item_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IJumpListItem_iface, item_free );
++    impl->kind = kind;
++    if (FAILED( hr = WindowsDuplicateString( arguments, &impl->arguments ) ) ||
++        FAILED( hr = WindowsDuplicateString( display_name, &impl->display_name ) ))
++    {
++        IJumpListItem_Release( &impl->IJumpListItem_iface );
++        return hr;
++    }
++    *out = impl;
++    return S_OK;
++}
++
++/* the program's list */
++
++static BOOL get_app_id( WCHAR *id, UINT32 size )
++{
++    return !GetCurrentApplicationUserModelId( &size, id );
++}
++
++static HRESULT create_destination_list( ICustomDestinationList **list )
++{
++    WCHAR id[APPLICATION_USER_MODEL_ID_MAX_LENGTH];
++    HRESULT hr;
++
++    if (FAILED( hr = CoCreateInstance( &CLSID_DestinationList, NULL, CLSCTX_INPROC_SERVER,
++                                       &IID_ICustomDestinationList, (void **)list ) ))
++        return hr;
++    if (get_app_id( id, ARRAY_SIZE(id) )) ICustomDestinationList_SetAppID( *list, id );
++    return S_OK;
++}
++
++static HRESULT set_string_property( IPropertyStore *store, const PROPERTYKEY *key, const WCHAR *str )
++{
++    PROPVARIANT value;
++
++    PropVariantInit( &value );
++    value.vt = VT_LPWSTR;
++    value.pwszVal = (WCHAR *)str;
++    return IPropertyStore_SetValue( store, key, &value );
++}
++
++static WCHAR *get_string_property( IPropertyStore *store, const PROPERTYKEY *key )
++{
++    PROPVARIANT value;
++    WCHAR *ret = NULL;
++
++    PropVariantInit( &value );
++    if (SUCCEEDED( IPropertyStore_GetValue( store, key, &value ) ) && value.vt == VT_LPWSTR && value.pwszVal)
++        ret = wcsdup( value.pwszVal );
++    PropVariantClear( &value );
++    return ret;
++}
++
++/* an ms-appx: logo of a packaged program as a file of its package, for the link's icon */
++static BOOL logo_path( IUriRuntimeClass *logo, WCHAR *path, UINT32 size )
++{
++    HSTRING scheme = NULL, uri_path = NULL;
++    const WCHAR *p;
++    UINT32 len = size;
++    BOOL ret = FALSE;
++    WCHAR *q;
++
++    if (FAILED( IUriRuntimeClass_get_SchemeName( logo, &scheme ) )) return FALSE;
++    if (!wcsicmp( WindowsGetStringRawBuffer( scheme, NULL ), L"ms-appx" ) &&
++        SUCCEEDED( IUriRuntimeClass_get_Path( logo, &uri_path ) ) && !GetCurrentPackagePath( &len, path ))
++    {
++        p = WindowsGetStringRawBuffer( uri_path, NULL );
++        len = wcslen( path );
++        if (len + wcslen( p ) + 1 < size)
++        {
++            if (*p != '/') path[len++] = '\\';
++            wcscpy( path + len, p );
++            for (q = path + len; *q; q++) if (*q == '/') *q = '\\';
++            ret = GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES;
++        }
++    }
++    WindowsDeleteString( uri_path );
++    WindowsDeleteString( scheme );
++    return ret;
++}
++
++static HRESULT create_link( struct item *item, UINT index, IShellLinkW **out )
++{
++    WCHAR exe[MAX_PATH], icon[MAX_PATH];
++    IPropertyStore *store;
++    PROPVARIANT value;
++    IShellLinkW *link;
++    HSTRING uri;
++    HRESULT hr;
++
++    if (FAILED( hr = CoCreateInstance( &CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link ) ))
++        return hr;
++    GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
++    IShellLinkW_SetPath( link, exe );
++    if (FAILED( hr = IShellLinkW_QueryInterface( link, &IID_IPropertyStore, (void **)&store ) ))
++    {
++        IShellLinkW_Release( link );
++        return hr;
++    }
++
++    PropVariantInit( &value );
++    value.vt = VT_UI4;
++    value.ulVal = index;
++    IPropertyStore_SetValue( store, &PKEY_WineJumpList_Index, &value );
++    if (item->kind == JumpListItemKind_Separator)
++    {
++        /* a separator keeps no names, as on Windows */
++        value.vt = VT_BOOL;
++        value.boolVal = VARIANT_TRUE;
++        IPropertyStore_SetValue( store, &PKEY_AppUserModel_IsDestListSeparator, &value );
++    }
++    else
++    {
++        IShellLinkW_SetArguments( link, WindowsGetStringRawBuffer( item->arguments, NULL ) );
++        IShellLinkW_SetDescription( link, WindowsGetStringRawBuffer( item->description, NULL ) );
++        set_string_property( store, &PKEY_Title, WindowsGetStringRawBuffer( item->display_name, NULL ) );
++        if (WindowsGetStringLen( item->group_name ))
++            set_string_property( store, &PKEY_WineJumpList_Group, WindowsGetStringRawBuffer( item->group_name, NULL ) );
++        if (item->logo && SUCCEEDED( IUriRuntimeClass_get_AbsoluteUri( item->logo, &uri ) ))
++        {
++            set_string_property( store, &PKEY_WineJumpList_Logo, WindowsGetStringRawBuffer( uri, NULL ) );
++            WindowsDeleteString( uri );
++            if (logo_path( item->logo, icon, ARRAY_SIZE(icon) )) IShellLinkW_SetIconLocation( link, icon, 0 );
++        }
++    }
++    hr = IPropertyStore_Commit( store );
++    IPropertyStore_Release( store );
++    if (FAILED( hr ))
++    {
++        IShellLinkW_Release( link );
++        return hr;
++    }
++    *out = link;
++    return S_OK;
++}
++
++/* links compare by their arguments; removed ones keep theirs */
++static BOOL is_removed( IObjectArray *removed, HSTRING arguments )
++{
++    WCHAR args[2048];
++    IShellLinkW *link;
++    UINT count = 0, i;
++    BOOL ret = FALSE;
++
++    if (!removed || !WindowsGetStringLen( arguments )) return FALSE;
++    IObjectArray_GetCount( removed, &count );
++    for (i = 0; i < count && !ret; i++)
++    {
++        if (FAILED( IObjectArray_GetAt( removed, i, &IID_IShellLinkW, (void **)&link ) )) continue;
++        if (SUCCEEDED( IShellLinkW_GetArguments( link, args, ARRAY_SIZE(args) ) ))
++            ret = !wcscmp( args, WindowsGetStringRawBuffer( arguments, NULL ) );
++        IShellLinkW_Release( link );
++    }
++    return ret;
++}
++
++static HRESULT add_to_collection( IObjectCollection **collection, IUnknown *object )
++{
++    HRESULT hr;
++
++    if (!*collection && FAILED( hr = CoCreateInstance( &CLSID_EnumerableObjectCollection, NULL, CLSCTX_INPROC_SERVER,
++                                                       &IID_IObjectCollection, (void **)collection ) ))
++        return hr;
++    return IObjectCollection_AddObject( *collection, object );
++}
++
++struct group
++{
++    const WCHAR *name;
++    IObjectCollection *items;
++};
++
++static HRESULT save_list( IVector_JumpListItem *items, JumpListSystemGroupKind system_group )
++{
++    IObjectCollection *tasks = NULL;
++    ICustomDestinationList *list;
++    struct group *groups = NULL;
++    IObjectArray *removed = NULL;
++    UINT32 count = 0, group_count = 0, i, j;
++    IJumpListItem *iface;
++    IShellLinkW *link;
++    struct item *item;
++    const WCHAR *name;
++    UINT slots;
++    HRESULT hr;
++
++    if (FAILED( hr = create_destination_list( &list ) )) return hr;
++    if (FAILED( hr = ICustomDestinationList_BeginList( list, &slots, &IID_IObjectArray, (void **)&removed ) ))
++    {
++        ICustomDestinationList_Release( list );
++        return hr;
++    }
++
++    IVector_JumpListItem_get_Size( items, &count );
++    if (count && !(groups = calloc( count, sizeof(*groups) ))) hr = E_OUTOFMEMORY;
++    for (i = 0; SUCCEEDED( hr ) && i < count; i++)
++    {
++        if (FAILED( hr = IVector_JumpListItem_GetAt( items, i, &iface ) )) break;
++        item = impl_from_IJumpListItem( iface );
++        name = WindowsGetStringRawBuffer( item->group_name, NULL );
++        /* the user took it off the list: it stays off */
++        if (name[0] && is_removed( removed, item->arguments ))
++        {
++            IJumpListItem_Release( iface );
++            continue;
++        }
++        if (SUCCEEDED( hr = create_link( item, i, &link ) ))
++        {
++            if (!name[0]) hr = add_to_collection( &tasks, (IUnknown *)link );
++            else
++            {
++                for (j = 0; j < group_count; j++) if (!wcscmp( groups[j].name, name )) break;
++                if (j == group_count) groups[group_count++].name = name;
++                hr = add_to_collection( &groups[j].items, (IUnknown *)link );
++            }
++            IShellLinkW_Release( link );
++        }
++        IJumpListItem_Release( iface );
++    }
++
++    if (SUCCEEDED( hr ) && system_group == JumpListSystemGroupKind_Frequent)
++        hr = ICustomDestinationList_AppendKnownCategory( list, KDC_FREQUENT );
++    else if (SUCCEEDED( hr ) && system_group == JumpListSystemGroupKind_Recent)
++        hr = ICustomDestinationList_AppendKnownCategory( list, KDC_RECENT );
++    for (j = 0; SUCCEEDED( hr ) && j < group_count; j++)
++        hr = ICustomDestinationList_AppendCategory( list, groups[j].name, (IObjectArray *)groups[j].items );
++    if (SUCCEEDED( hr ) && tasks) hr = ICustomDestinationList_AddUserTasks( list, (IObjectArray *)tasks );
++    if (SUCCEEDED( hr )) hr = ICustomDestinationList_CommitList( list );
++    else ICustomDestinationList_AbortList( list );
++
++    /* the group names belong to the items, which the vector keeps */
++    for (j = 0; j < group_count; j++) IObjectCollection_Release( groups[j].items );
++    free( groups );
++    if (tasks) IObjectCollection_Release( tasks );
++    if (removed) IObjectArray_Release( removed );
++    ICustomDestinationList_Release( list );
++    return hr;
++}
++
++static HRESULT create_uri( const WCHAR *str, IUriRuntimeClass **uri )
++{
++    IUriRuntimeClassFactory *factory;
++    HSTRING name, value;
++    HRESULT hr;
++
++    WindowsCreateString( RuntimeClass_Windows_Foundation_Uri, wcslen( RuntimeClass_Windows_Foundation_Uri ), &name );
++    hr = RoGetActivationFactory( name, &IID_IUriRuntimeClassFactory, (void **)&factory );
++    WindowsDeleteString( name );
++    if (FAILED( hr )) return hr;
++    WindowsCreateString( str, wcslen( str ), &value );
++    hr = IUriRuntimeClassFactory_CreateUri( factory, value, uri );
++    WindowsDeleteString( value );
++    IUriRuntimeClassFactory_Release( factory );
++    return hr;
++}
++
++struct loaded_item
++{
++    UINT index;
++    struct item *item;
++};
++
++static int __cdecl compare_loaded( const void *a, const void *b )
++{
++    const struct loaded_item *x = a, *y = b;
++    return x->index < y->index ? -1 : x->index > y->index;
++}
++
++/* an item from a link Windows.UI.StartScreen saved; links others committed are not its items */
++static HRESULT item_from_link( IShellLinkW *link, IObjectArray *removed, struct loaded_item *out )
++{
++    WCHAR args[2048], description[INFOTIPSIZE], *title, *group, *logo;
++    IPropertyStore *store;
++    PROPVARIANT value;
++    struct item *item;
++    BOOL separator;
++    HRESULT hr;
++
++    if (FAILED( hr = IShellLinkW_QueryInterface( link, &IID_IPropertyStore, (void **)&store ) )) return hr;
++    PropVariantInit( &value );
++    if (FAILED( IPropertyStore_GetValue( store, &PKEY_WineJumpList_Index, &value ) ) || value.vt != VT_UI4)
++    {
++        PropVariantClear( &value );
++        IPropertyStore_Release( store );
++        return S_FALSE;
++    }
++    out->index = value.ulVal;
++    PropVariantClear( &value );
++    separator = SUCCEEDED( IPropertyStore_GetValue( store, &PKEY_AppUserModel_IsDestListSeparator, &value ) ) &&
++                value.vt == VT_BOOL && value.boolVal;
++    PropVariantClear( &value );
++
++    if (separator) hr = item_create( JumpListItemKind_Separator, NULL, NULL, &item );
++    else
++    {
++        HSTRING arguments = NULL, display_name = NULL;
++
++        args[0] = description[0] = 0;
++        IShellLinkW_GetArguments( link, args, ARRAY_SIZE(args) );
++        IShellLinkW_GetDescription( link, description, ARRAY_SIZE(description) );
++        title = get_string_property( store, &PKEY_Title );
++        WindowsCreateString( args, wcslen( args ), &arguments );
++        if (title) WindowsCreateString( title, wcslen( title ), &display_name );
++        hr = item_create( JumpListItemKind_Arguments, arguments, display_name, &item );
++        WindowsDeleteString( arguments );
++        WindowsDeleteString( display_name );
++        free( title );
++        if (SUCCEEDED( hr ))
++        {
++            WindowsCreateString( description, wcslen( description ), &item->description );
++            if ((group = get_string_property( store, &PKEY_WineJumpList_Group )))
++            {
++                WindowsCreateString( group, wcslen( group ), &item->group_name );
++                free( group );
++            }
++            if ((logo = get_string_property( store, &PKEY_WineJumpList_Logo )))
++            {
++                create_uri( logo, &item->logo );
++                free( logo );
++            }
++            item->removed = is_removed( removed, item->arguments );
++        }
++    }
++    IPropertyStore_Release( store );
++    if (FAILED( hr )) return hr;
++    out->item = item;
++    return S_OK;
++}
++
++static HRESULT load_list( IVector_JumpListItem *items, JumpListSystemGroupKind *system_group )
++{
++    static HRESULT (WINAPI *load_items)( const WCHAR *, IObjectArray **, DWORD * );
++    WCHAR id[APPLICATION_USER_MODEL_ID_MAX_LENGTH];
++    ICustomDestinationList *list;
++    IObjectArray *links = NULL, *removed = NULL;
++    struct loaded_item *loaded = NULL;
++    UINT count = 0, n = 0, i;
++    IShellLinkW *link;
++    DWORD known = 0;
++    HRESULT hr;
++
++    /* nothing saved yet: the system shows the recent documents */
++    *system_group = JumpListSystemGroupKind_Recent;
++    if (!load_items) load_items = (void *)GetProcAddress( LoadLibraryW( L"shell32.dll" ), "SGJumpListLoadItems" );
++    if (!load_items) return S_OK;
++    if (FAILED( hr = load_items( get_app_id( id, ARRAY_SIZE(id) ) ? id : NULL, &links, &known ) )) return hr;
++    if (hr == S_FALSE)
++    {
++        IObjectArray_Release( links );
++        return S_OK;
++    }
++    *system_group = known == KDC_FREQUENT ? JumpListSystemGroupKind_Frequent
++                  : known == KDC_RECENT ? JumpListSystemGroupKind_Recent : JumpListSystemGroupKind_None;
++
++    if (SUCCEEDED( create_destination_list( &list ) ))
++    {
++        ICustomDestinationList_GetRemovedDestinations( list, &IID_IObjectArray, (void **)&removed );
++        ICustomDestinationList_Release( list );
++    }
++    IObjectArray_GetCount( links, &count );
++    if (count && !(loaded = calloc( count, sizeof(*loaded) ))) hr = E_OUTOFMEMORY;
++    for (i = 0; SUCCEEDED( hr ) && i < count; i++)
++    {
++        if (FAILED( IObjectArray_GetAt( links, i, &IID_IShellLinkW, (void **)&link ) )) continue;
++        if (item_from_link( link, removed, &loaded[n] ) == S_OK) n++;
++        IShellLinkW_Release( link );
++    }
++    if (n) qsort( loaded, n, sizeof(*loaded), compare_loaded );
++    for (i = 0; i < n; i++)
++    {
++        if (SUCCEEDED( hr )) hr = IVector_JumpListItem_Append( items, &loaded[i].item->IJumpListItem_iface );
++        IJumpListItem_Release( &loaded[i].item->IJumpListItem_iface );
++    }
++    free( loaded );
++    if (removed) IObjectArray_Release( removed );
++    IObjectArray_Release( links );
++    return hr;
++}
++
++/* JumpList */
++
++struct jump_list
++{
++    IJumpList IJumpList_iface;
++    struct weak_ref weak;
++    IVector_JumpListItem *items;
++    JumpListSystemGroupKind system_group;
++};
++
++static inline struct jump_list *impl_from_IJumpList( IJumpList *iface )
++{
++    return CONTAINING_RECORD( iface, struct jump_list, IJumpList_iface );
++}
++
++static HRESULT WINAPI jump_list_QueryInterface( IJumpList *iface, REFIID iid, void **out )
++{
++    struct jump_list *impl = impl_from_IJumpList( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IJumpList ))
++    {
++        IInspectable_AddRef( (*out = &impl->IJumpList_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI jump_list_AddRef( IJumpList *iface )
++{
++    struct jump_list *impl = impl_from_IJumpList( iface );
++    return weak_ref_strong_addref( &impl->weak );
++}
++
++static ULONG WINAPI jump_list_Release( IJumpList *iface )
++{
++    struct jump_list *impl = impl_from_IJumpList( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        IVector_JumpListItem_Release( impl->items );
++        impl->items = NULL;
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI jump_list_GetIids( IJumpList *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IJumpList, &IID_IWeakReferenceSource );
++}
++
++static HRESULT WINAPI jump_list_GetRuntimeClassName( IJumpList *iface, HSTRING *class_name )
++{
++    return inspectable_name( RuntimeClass_Windows_UI_StartScreen_JumpList, class_name );
++}
++
++static HRESULT WINAPI jump_list_GetTrustLevel( IJumpList *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI jump_list_get_Items( IJumpList *iface, IVector_JumpListItem **value )
++{
++    struct jump_list *impl = impl_from_IJumpList( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    IVector_JumpListItem_AddRef( (*value = impl->items) );
++    return S_OK;
++}
++
++static HRESULT WINAPI jump_list_get_SystemGroupKind( IJumpList *iface, JumpListSystemGroupKind *value )
++{
++    struct jump_list *impl = impl_from_IJumpList( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->system_group;
++    return S_OK;
++}
++
++static HRESULT WINAPI jump_list_put_SystemGroupKind( IJumpList *iface, JumpListSystemGroupKind value )
++{
++    struct jump_list *impl = impl_from_IJumpList( iface );
++    TRACE( "iface %p, value %d.\n", iface, value );
++    /* not checked, as on Windows; other values save no system group */
++    impl->system_group = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI jump_list_SaveAsync( IJumpList *iface, IAsyncAction **operation )
++{
++    struct jump_list *impl = impl_from_IJumpList( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    hr = save_list( impl->items, impl->system_group );
++    if (FAILED( hr )) WARN( "saving the jump list failed, hr %#lx\n", hr );
++    return async_completed_create( &IID_IAsyncAction, L"Windows.Foundation.IAsyncAction", NULL, hr, (void **)operation );
++}
++
++static const struct IJumpListVtbl jump_list_vtbl =
++{
++    jump_list_QueryInterface,
++    jump_list_AddRef,
++    jump_list_Release,
++    /* IInspectable methods */
++    jump_list_GetIids,
++    jump_list_GetRuntimeClassName,
++    jump_list_GetTrustLevel,
++    /* IJumpList methods */
++    jump_list_get_Items,
++    jump_list_get_SystemGroupKind,
++    jump_list_put_SystemGroupKind,
++    jump_list_SaveAsync,
++};
++
++static void jump_list_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct jump_list, weak ) );
++}
++
++static HRESULT jump_list_load( IJumpList **out )
++{
++    struct jump_list *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IJumpList_iface.lpVtbl = &jump_list_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IJumpList_iface, jump_list_free );
++    if (FAILED( hr = vector_inspectable_create( &item_vector_iids, (IVector_IInspectable **)&impl->items ) ))
++    {
++        free( impl );
++        return hr;
++    }
++    if (FAILED( hr = load_list( impl->items, &impl->system_group ) ))
++    {
++        IJumpList_Release( &impl->IJumpList_iface );
++        return hr;
++    }
++    *out = &impl->IJumpList_iface;
++    return S_OK;
++}
++
++/* factories */
++
++struct factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IJumpListStatics IJumpListStatics_iface;
++    IJumpListItemStatics IJumpListItemStatics_iface;
++    const WCHAR *class_name;
++};
++
++static inline struct factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        return S_OK;
++    }
++    if (impl->IJumpListStatics_iface.lpVtbl && IsEqualGUID( iid, &IID_IJumpListStatics ))
++    {
++        *out = &impl->IJumpListStatics_iface;
++        return S_OK;
++    }
++    if (impl->IJumpListItemStatics_iface.lpVtbl && IsEqualGUID( iid, &IID_IJumpListItemStatics ))
++    {
++        *out = &impl->IJumpListItemStatics_iface;
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    return inspectable_name( impl->class_name, class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* only static members */
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( jump_list_statics, IJumpListStatics, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI jump_list_statics_LoadCurrentAsync( IJumpListStatics *iface, IAsyncOperation_JumpList **operation )
++{
++    static const WCHAR *class_name = L"Windows.Foundation.IAsyncOperation`1<Windows.UI.StartScreen.JumpList>";
++    IJumpList *list;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (FAILED( hr = jump_list_load( &list ) ))
++        return async_completed_create( &IID_IAsyncOperation_JumpList, class_name, NULL, hr, (void **)operation );
++    hr = async_completed_create( &IID_IAsyncOperation_JumpList, class_name, (IUnknown *)list, S_OK, (void **)operation );
++    IJumpList_Release( list );
++    return hr;
++}
++
++static HRESULT WINAPI jump_list_statics_IsSupported( IJumpListStatics *iface, boolean *result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++    *result = TRUE;
++    return S_OK;
++}
++
++static const struct IJumpListStaticsVtbl jump_list_statics_vtbl =
++{
++    jump_list_statics_QueryInterface,
++    jump_list_statics_AddRef,
++    jump_list_statics_Release,
++    /* IInspectable methods */
++    jump_list_statics_GetIids,
++    jump_list_statics_GetRuntimeClassName,
++    jump_list_statics_GetTrustLevel,
++    /* IJumpListStatics methods */
++    jump_list_statics_LoadCurrentAsync,
++    jump_list_statics_IsSupported,
++};
++
++DEFINE_IINSPECTABLE( item_statics, IJumpListItemStatics, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI item_statics_CreateWithArguments( IJumpListItemStatics *iface, HSTRING arguments,
++                                                        HSTRING display_name, IJumpListItem **result )
++{
++    struct item *item;
++    HRESULT hr;
++
++    TRACE( "iface %p, arguments %s, display_name %s, result %p.\n", iface, debugstr_hstring( arguments ),
++           debugstr_hstring( display_name ), result );
++
++    if (FAILED( hr = item_create( JumpListItemKind_Arguments, arguments, display_name, &item ) )) return hr;
++    *result = &item->IJumpListItem_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI item_statics_CreateSeparator( IJumpListItemStatics *iface, IJumpListItem **result )
++{
++    struct item *item;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (FAILED( hr = item_create( JumpListItemKind_Separator, NULL, NULL, &item ) )) return hr;
++    *result = &item->IJumpListItem_iface;
++    return S_OK;
++}
++
++static const struct IJumpListItemStaticsVtbl item_statics_vtbl =
++{
++    item_statics_QueryInterface,
++    item_statics_AddRef,
++    item_statics_Release,
++    /* IInspectable methods */
++    item_statics_GetIids,
++    item_statics_GetRuntimeClassName,
++    item_statics_GetTrustLevel,
++    /* IJumpListItemStatics methods */
++    item_statics_CreateWithArguments,
++    item_statics_CreateSeparator,
++};
++
++static struct factory jump_list_statics =
++{
++    {&factory_vtbl},
++    {&jump_list_statics_vtbl},
++    {NULL},
++    RuntimeClass_Windows_UI_StartScreen_JumpList,
++};
++
++static struct factory jump_list_item_statics =
++{
++    {&factory_vtbl},
++    {NULL},
++    {&item_statics_vtbl},
++    RuntimeClass_Windows_UI_StartScreen_JumpListItem,
++};
++
++IActivationFactory *jump_list_factory = &jump_list_statics.IActivationFactory_iface;
++IActivationFactory *jump_list_item_factory = &jump_list_item_statics.IActivationFactory_iface;
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+index a012723..0c58f2f 100644
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -145,6 +145,10 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     else if (!wcscmp( buffer, RuntimeClass_Windows_System_RemoteDesktop_InteractiveSession ))
+         IActivationFactory_QueryInterface( interactive_session_factory, &IID_IActivationFactory, (void **)factory );
+ #endif
++    else if (!wcscmp( buffer, RuntimeClass_Windows_UI_StartScreen_JumpList ))
++        IActivationFactory_QueryInterface( jump_list_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, RuntimeClass_Windows_UI_StartScreen_JumpListItem ))
++        IActivationFactory_QueryInterface( jump_list_item_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+index 361e1fd..0ba2e27 100644
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -39,6 +39,9 @@
+ #include "windows.system.userprofile.h"
+ #define WIDL_using_Windows_System_RemoteDesktop
+ #include "windows.system.remotedesktop.h"
++#define WIDL_using_Windows_UI_StartScreen
++#include "windows.ui.startscreen.h"
++#include "weakreference.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -61,6 +64,37 @@ extern IActivationFactory *assigned_access_settings_factory;
+ extern IActivationFactory *diagnostics_settings_factory;
+ extern IActivationFactory *integrity_policy_factory;
+ extern IActivationFactory *interactive_session_factory;
++extern IActivationFactory *jump_list_factory;
++extern IActivationFactory *jump_list_item_factory;
++
++/* vector.c: IVector<T *> for an interface element type T, given its IIDs */
++struct vector_iids
++{
++    const WCHAR *element;   /* WinRT name of the element type, for GetRuntimeClassName */
++    const GUID *iterable;
++    const GUID *iterator;
++    const GUID *vector;
++    const GUID *view;
++};
++HRESULT vector_inspectable_create( const struct vector_iids *iids, IVector_IInspectable **out );
++
++/* async.c: an IAsyncOperation<T *> (iid) or IAsyncAction that has completed */
++HRESULT async_completed_create( const GUID *iid, const WCHAR *class_name, IUnknown *result, HRESULT error, void **out );
++
++/* weakref.c: IWeakReferenceSource for an object */
++struct weak_ref
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IInspectable *outer;
++    void (*free_object)( struct weak_ref *weak );
++};
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) );
++ULONG weak_ref_strong_addref( struct weak_ref *weak );
++ULONG weak_ref_strong_release( struct weak_ref *weak );
++void weak_ref_drop( struct weak_ref *weak );
+ 
+ /* AnalyticsInfo.GetSystemPropertiesAsync (system_properties.c) */
+ HRESULT system_properties_async( IIterable_HSTRING *attributes, IAsyncOperation_IMapView_HSTRING_HSTRING **operation );
+diff --git a/dlls/twinapi.appcore/vector.c b/dlls/twinapi.appcore/vector.c
+new file mode 100644
+index 0000000..a46e781
+--- /dev/null
++++ b/dlls/twinapi.appcore/vector.c
+@@ -0,0 +1,761 @@
++/*
++ * IVector<IInspectable *> and its view and iterators, for any interface element type
++ *
++ * Copyright 2026 Ge-org Brohammer (from windows.media.speech)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winrt);
++
++static inline HRESULT sg_get_iids( ULONG *count, IID **iids, const GUID *const *list, ULONG n )
++{
++    IID *out;
++    ULONG i;
++
++    *count = 0;
++    *iids = NULL;
++    if (!(out = CoTaskMemAlloc( n * sizeof(*out) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < n; i++) out[i] = *list[i];
++    *count = n;
++    *iids = out;
++    return S_OK;
++}
++static inline HRESULT sg_get_trust_level( TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++#define SG_GET_IIDS( count, iids, ... ) \
++    sg_get_iids( count, iids, (const GUID *const[]){ __VA_ARGS__ }, ARRAY_SIZE( ((const GUID *const[]){ __VA_ARGS__ }) ) )
++
++/*
++ *
++ * IIterator<Inspectable*>
++ *
++ */
++
++struct iterator_inspectable
++{
++    IIterator_IInspectable IIterator_IInspectable_iface;
++    const GUID *iid;
++    const WCHAR *element;
++    LONG ref;
++
++    IVectorView_IInspectable *view;
++    UINT32 index;
++    UINT32 size;
++};
++
++static inline struct iterator_inspectable *impl_from_IIterator_IInspectable( IIterator_IInspectable *iface )
++{
++    return CONTAINING_RECORD(iface, struct iterator_inspectable, IIterator_IInspectable_iface);
++}
++
++static HRESULT WINAPI iterator_inspectable_QueryInterface( IIterator_IInspectable *iface, REFIID iid, void **out )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, impl->iid))
++    {
++        IInspectable_AddRef((*out = &impl->IIterator_IInspectable_iface));
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_inspectable_AddRef( IIterator_IInspectable *iface )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p increasing refcount to %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI iterator_inspectable_Release( IIterator_IInspectable *iface )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++
++    TRACE("iface %p decreasing refcount to %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        IVectorView_IInspectable_Release(impl->view);
++        free(impl);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI iterator_inspectable_GetIids( IIterator_IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++    return SG_GET_IIDS(iid_count, iids, impl->iid);
++}
++
++static HRESULT WINAPI iterator_inspectable_GetRuntimeClassName( IIterator_IInspectable *iface, HSTRING *class_name )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    WCHAR buf[200];
++    int len;
++
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++
++    len = swprintf(buf, ARRAY_SIZE(buf), L"Windows.Foundation.Collections.IIterator`1<%ls>", impl->element);
++    return WindowsCreateString(buf, len, class_name);
++}
++
++static HRESULT WINAPI iterator_inspectable_GetTrustLevel( IIterator_IInspectable *iface, TrustLevel *trust_level )
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    return sg_get_trust_level(trust_level);
++}
++
++static HRESULT WINAPI iterator_inspectable_get_Current( IIterator_IInspectable *iface, IInspectable **value )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    TRACE("iface %p, value %p.\n", iface, value);
++    return IVectorView_IInspectable_GetAt(impl->view, impl->index, value);
++}
++
++static HRESULT WINAPI iterator_inspectable_get_HasCurrent( IIterator_IInspectable *iface, boolean *value )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    *value = impl->index < impl->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_inspectable_MoveNext( IIterator_IInspectable *iface, boolean *value )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (impl->index < impl->size) impl->index++;
++    return IIterator_IInspectable_get_HasCurrent(iface, value);
++}
++
++static HRESULT WINAPI iterator_inspectable_GetMany( IIterator_IInspectable *iface, UINT32 items_size,
++                                                    IInspectable **items, UINT *count )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    TRACE("iface %p, items_size %u, items %p, count %p.\n", iface, items_size, items, count);
++    return IVectorView_IInspectable_GetMany(impl->view, impl->index, items_size, items, count);
++}
++
++static const IIterator_IInspectableVtbl iterator_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    iterator_inspectable_QueryInterface,
++    iterator_inspectable_AddRef,
++    iterator_inspectable_Release,
++    /* IInspectable methods */
++    iterator_inspectable_GetIids,
++    iterator_inspectable_GetRuntimeClassName,
++    iterator_inspectable_GetTrustLevel,
++    /* IIterator<IInspectable*> methods */
++    iterator_inspectable_get_Current,
++    iterator_inspectable_get_HasCurrent,
++    iterator_inspectable_MoveNext,
++    iterator_inspectable_GetMany
++};
++
++/*
++ *
++ * IVectorView<Inspectable*>
++ *
++ */
++
++struct vector_view_inspectable
++{
++    IVectorView_IInspectable IVectorView_IInspectable_iface;
++    IIterable_IInspectable IIterable_IInspectable_iface;
++    struct vector_iids iids;
++    LONG ref;
++
++    UINT32 size;
++    IInspectable *elements[];
++};
++
++C_ASSERT(sizeof(struct vector_view_inspectable) == offsetof(struct vector_view_inspectable, elements[0]));
++
++static inline struct vector_view_inspectable *impl_from_IVectorView_IInspectable( IVectorView_IInspectable *iface )
++{
++    return CONTAINING_RECORD(iface, struct vector_view_inspectable, IVectorView_IInspectable_iface);
++}
++
++static HRESULT WINAPI vector_view_inspectable_QueryInterface( IVectorView_IInspectable *iface, REFIID iid, void **out )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, impl->iids.view))
++    {
++        IInspectable_AddRef((*out = &impl->IVectorView_IInspectable_iface));
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, impl->iids.iterable))
++    {
++        IInspectable_AddRef((*out = &impl->IIterable_IInspectable_iface));
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI vector_view_inspectable_AddRef( IVectorView_IInspectable *iface )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p increasing refcount to %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI vector_view_inspectable_Release( IVectorView_IInspectable *iface )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    ULONG i, ref = InterlockedDecrement(&impl->ref);
++
++    TRACE("iface %p decreasing refcount to %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->size; ++i) IInspectable_Release(impl->elements[i]);
++        free(impl);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetIids( IVectorView_IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++    return SG_GET_IIDS(iid_count, iids, impl->iids.view, impl->iids.iterable);
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetRuntimeClassName( IVectorView_IInspectable *iface, HSTRING *class_name )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    WCHAR buf[200];
++    int len;
++
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++
++    len = swprintf(buf, ARRAY_SIZE(buf), L"Windows.Foundation.Collections.IVectorView`1<%ls>", impl->iids.element);
++    return WindowsCreateString(buf, len, class_name);
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetTrustLevel( IVectorView_IInspectable *iface, TrustLevel *trust_level )
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    return sg_get_trust_level(trust_level);
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetAt( IVectorView_IInspectable *iface, UINT32 index, IInspectable **value )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    *value = NULL;
++    if (index >= impl->size) return E_BOUNDS;
++
++    IInspectable_AddRef((*value = impl->elements[index]));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_view_inspectable_get_Size( IVectorView_IInspectable *iface, UINT32 *value )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    *value = impl->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_view_inspectable_IndexOf( IVectorView_IInspectable *iface, IInspectable *element,
++                                                       UINT32 *index, BOOLEAN *found )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    ULONG i;
++
++    TRACE("iface %p, element %p, index %p, found %p.\n", iface, element, index, found);
++
++    for (i = 0; i < impl->size; ++i) if (impl->elements[i] == element) break;
++    if ((*found = (i < impl->size))) *index = i;
++    else *index = 0;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetMany( IVectorView_IInspectable *iface, UINT32 start_index,
++                                                       UINT32 items_size, IInspectable **items, UINT *count )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    UINT32 i;
++
++    TRACE("iface %p, start_index %u, items_size %u, items %p, count %p.\n",
++           iface, start_index, items_size, items, count);
++
++    if (start_index >= impl->size) return E_BOUNDS;
++
++    for (i = start_index; i < impl->size; ++i)
++    {
++        if (i - start_index >= items_size) break;
++        IInspectable_AddRef((items[i - start_index] = impl->elements[i]));
++    }
++    *count = i - start_index;
++
++    return S_OK;
++}
++
++static const struct IVectorView_IInspectableVtbl vector_view_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    vector_view_inspectable_QueryInterface,
++    vector_view_inspectable_AddRef,
++    vector_view_inspectable_Release,
++    /* IInspectable methods */
++    vector_view_inspectable_GetIids,
++    vector_view_inspectable_GetRuntimeClassName,
++    vector_view_inspectable_GetTrustLevel,
++    /* IVectorView<IInspectable*> methods */
++    vector_view_inspectable_GetAt,
++    vector_view_inspectable_get_Size,
++    vector_view_inspectable_IndexOf,
++    vector_view_inspectable_GetMany
++};
++
++/*
++ *
++ * IIterable<Inspectable*>
++ *
++ */
++
++DEFINE_IINSPECTABLE_(iterable_view_inspectable, IIterable_IInspectable, struct vector_view_inspectable,
++                     view_impl_from_IIterable_IInspectable, IIterable_IInspectable_iface, &impl->IVectorView_IInspectable_iface)
++
++static HRESULT WINAPI iterable_view_inspectable_First( IIterable_IInspectable *iface, IIterator_IInspectable **value )
++{
++    struct vector_view_inspectable *impl = view_impl_from_IIterable_IInspectable(iface);
++    struct iterator_inspectable *iter;
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (!(iter = calloc(1, sizeof(struct iterator_inspectable)))) return E_OUTOFMEMORY;
++    iter->IIterator_IInspectable_iface.lpVtbl = &iterator_inspectable_vtbl;
++    iter->iid = impl->iids.iterator;
++    iter->element = impl->iids.element;
++    iter->ref = 1;
++
++    IVectorView_IInspectable_AddRef((iter->view = &impl->IVectorView_IInspectable_iface));
++    iter->size = impl->size;
++
++    *value = &iter->IIterator_IInspectable_iface;
++    return S_OK;
++}
++
++static const struct IIterable_IInspectableVtbl iterable_view_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    iterable_view_inspectable_QueryInterface,
++    iterable_view_inspectable_AddRef,
++    iterable_view_inspectable_Release,
++    /* IInspectable methods */
++    iterable_view_inspectable_GetIids,
++    iterable_view_inspectable_GetRuntimeClassName,
++    iterable_view_inspectable_GetTrustLevel,
++    /* IIterable<IInspectable*> methods */
++    iterable_view_inspectable_First
++};
++
++/*
++ *
++ * IVector<Inspectable*>
++ *
++ */
++
++struct vector_inspectable
++{
++    IVector_IInspectable IVector_IInspectable_iface;
++    IIterable_IInspectable IIterable_IInspectable_iface;
++    struct vector_iids iids;
++    LONG ref;
++
++    UINT32 size;
++    UINT32 capacity;
++    IInspectable **elements;
++};
++
++static inline struct vector_inspectable *impl_from_IVector_IInspectable( IVector_IInspectable *iface )
++{
++    return CONTAINING_RECORD(iface, struct vector_inspectable, IVector_IInspectable_iface);
++}
++
++static HRESULT WINAPI vector_inspectable_QueryInterface( IVector_IInspectable *iface, REFIID iid, void **out )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, impl->iids.vector))
++    {
++        IInspectable_AddRef((*out = &impl->IVector_IInspectable_iface));
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, impl->iids.iterable))
++    {
++        IInspectable_AddRef((*out = &impl->IIterable_IInspectable_iface));
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI vector_inspectable_AddRef( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p increasing refcount to %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI vector_inspectable_Release( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++
++    TRACE("iface %p decreasing refcount to %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        IVector_IInspectable_Clear(iface);
++        free(impl);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI vector_inspectable_GetIids( IVector_IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++    return SG_GET_IIDS(iid_count, iids, impl->iids.vector, impl->iids.iterable);
++}
++
++static HRESULT WINAPI vector_inspectable_GetRuntimeClassName( IVector_IInspectable *iface, HSTRING *class_name )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    WCHAR buf[200];
++    int len;
++
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++
++    len = swprintf(buf, ARRAY_SIZE(buf), L"Windows.Foundation.Collections.IVector`1<%ls>", impl->iids.element);
++    return WindowsCreateString(buf, len, class_name);
++}
++
++static HRESULT WINAPI vector_inspectable_GetTrustLevel( IVector_IInspectable *iface, TrustLevel *trust_level )
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    return sg_get_trust_level(trust_level);
++}
++
++static HRESULT WINAPI vector_inspectable_GetAt( IVector_IInspectable *iface, UINT32 index, IInspectable **value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    *value = NULL;
++    if (index >= impl->size) return E_BOUNDS;
++
++    IInspectable_AddRef((*value = impl->elements[index]));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_get_Size( IVector_IInspectable *iface, UINT32 *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    TRACE("iface %p, value %p.\n", iface, value);
++    *value = impl->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_GetView( IVector_IInspectable *iface, IVectorView_IInspectable **value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    struct vector_view_inspectable *view;
++    ULONG i;
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (!(view = calloc(1, offsetof(struct vector_view_inspectable, elements[impl->size])))) return E_OUTOFMEMORY;
++    view->IVectorView_IInspectable_iface.lpVtbl = &vector_view_inspectable_vtbl;
++    view->IIterable_IInspectable_iface.lpVtbl = &iterable_view_inspectable_vtbl;
++    view->iids = impl->iids;
++    view->ref = 1;
++
++    for (i = 0; i < impl->size; ++i) IInspectable_AddRef((view->elements[view->size++] = impl->elements[i]));
++
++    *value = &view->IVectorView_IInspectable_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_IndexOf( IVector_IInspectable *iface,
++                                                  IInspectable *element, UINT32 *index, BOOLEAN *found )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    ULONG i;
++
++    TRACE("iface %p, element %p, index %p, found %p.\n", iface, element, index, found);
++
++    for (i = 0; i < impl->size; ++i) if (impl->elements[i] == element) break;
++    if ((*found = (i < impl->size))) *index = i;
++    else *index = 0;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_SetAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    if (index >= impl->size) return E_BOUNDS;
++    IInspectable_Release(impl->elements[index]);
++    IInspectable_AddRef((impl->elements[index] = value));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_InsertAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    IInspectable **tmp = impl->elements;
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    if (impl->size == impl->capacity)
++    {
++        impl->capacity = max(32, impl->capacity * 3 / 2);
++        if (!(impl->elements = realloc(impl->elements, impl->capacity * sizeof(*impl->elements))))
++        {
++            impl->elements = tmp;
++            return E_OUTOFMEMORY;
++        }
++    }
++
++    memmove(impl->elements + index + 1, impl->elements + index, (impl->size++ - index) * sizeof(*impl->elements));
++    IInspectable_AddRef((impl->elements[index] = value));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_RemoveAt( IVector_IInspectable *iface, UINT32 index )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, index %u.\n", iface, index);
++
++    if (index >= impl->size) return E_BOUNDS;
++    IInspectable_Release(impl->elements[index]);
++    memmove(impl->elements + index, impl->elements + index + 1, (--impl->size - index) * sizeof(*impl->elements));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_Append( IVector_IInspectable *iface, IInspectable *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    return IVector_IInspectable_InsertAt(iface, impl->size, value);
++}
++
++static HRESULT WINAPI vector_inspectable_RemoveAtEnd( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    if (impl->size) IInspectable_Release(impl->elements[--impl->size]);
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_Clear( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    while (impl->size) IVector_IInspectable_RemoveAtEnd(iface);
++    free(impl->elements);
++    impl->capacity = 0;
++    impl->elements = NULL;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_GetMany( IVector_IInspectable *iface, UINT32 start_index,
++                                                  UINT32 items_size, IInspectable **items, UINT *count )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    UINT32 i;
++
++    TRACE("iface %p, start_index %u, items_size %u, items %p, count %p.\n",
++           iface, start_index, items_size, items, count);
++
++    if (start_index >= impl->size) return E_BOUNDS;
++
++    for (i = start_index; i < impl->size; ++i)
++    {
++        if (i - start_index >= items_size) break;
++        IInspectable_AddRef((items[i - start_index] = impl->elements[i]));
++    }
++    *count = i - start_index;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_ReplaceAll( IVector_IInspectable *iface, UINT32 count, IInspectable **items )
++{
++    HRESULT hr;
++    ULONG i;
++
++    TRACE("iface %p, count %u, items %p.\n", iface, count, items);
++
++    hr = IVector_IInspectable_Clear(iface);
++    for (i = 0; i < count && SUCCEEDED(hr); ++i) hr = IVector_IInspectable_Append(iface, items[i]);
++    return hr;
++}
++
++static const struct IVector_IInspectableVtbl vector_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    vector_inspectable_QueryInterface,
++    vector_inspectable_AddRef,
++    vector_inspectable_Release,
++    /* IInspectable methods */
++    vector_inspectable_GetIids,
++    vector_inspectable_GetRuntimeClassName,
++    vector_inspectable_GetTrustLevel,
++    /* IVector<IInspectable*> methods */
++    vector_inspectable_GetAt,
++    vector_inspectable_get_Size,
++    vector_inspectable_GetView,
++    vector_inspectable_IndexOf,
++    vector_inspectable_SetAt,
++    vector_inspectable_InsertAt,
++    vector_inspectable_RemoveAt,
++    vector_inspectable_Append,
++    vector_inspectable_RemoveAtEnd,
++    vector_inspectable_Clear,
++    vector_inspectable_GetMany,
++    vector_inspectable_ReplaceAll
++};
++
++/*
++ *
++ * IIterable<Inspectable*>
++ *
++ */
++
++DEFINE_IINSPECTABLE(iterable_inspectable, IIterable_IInspectable, struct vector_inspectable, IVector_IInspectable_iface)
++
++static HRESULT WINAPI iterable_inspectable_First( IIterable_IInspectable *iface, IIterator_IInspectable **value )
++{
++    struct vector_inspectable *impl = impl_from_IIterable_IInspectable(iface);
++    IIterable_IInspectable *iterable;
++    IVectorView_IInspectable *view;
++    HRESULT hr;
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (FAILED(hr = IVector_IInspectable_GetView(&impl->IVector_IInspectable_iface, &view))) return hr;
++
++    hr = IVectorView_IInspectable_QueryInterface(view, impl->iids.iterable, (void **)&iterable);
++    IVectorView_IInspectable_Release(view);
++    if (FAILED(hr)) return hr;
++
++    hr = IIterable_IInspectable_First(iterable, value);
++    IIterable_IInspectable_Release(iterable);
++    return hr;
++}
++
++static const struct IIterable_IInspectableVtbl iterable_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    iterable_inspectable_QueryInterface,
++    iterable_inspectable_AddRef,
++    iterable_inspectable_Release,
++    /* IInspectable methods */
++    iterable_inspectable_GetIids,
++    iterable_inspectable_GetRuntimeClassName,
++    iterable_inspectable_GetTrustLevel,
++    /* IIterable<IInspectable*> methods */
++    iterable_inspectable_First
++};
++
++HRESULT vector_inspectable_create( const struct vector_iids *iids, IVector_IInspectable **out )
++{
++    struct vector_inspectable *impl;
++
++    TRACE("iid %s, out %p.\n", debugstr_guid(iids->vector), out);
++
++    if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
++    impl->IVector_IInspectable_iface.lpVtbl = &vector_inspectable_vtbl;
++    impl->IIterable_IInspectable_iface.lpVtbl = &iterable_inspectable_vtbl;
++    impl->iids = *iids;
++    impl->ref = 1;
++
++    *out = &impl->IVector_IInspectable_iface;
++    TRACE("created %p\n", *out);
++    return S_OK;
++}
+diff --git a/dlls/twinapi.appcore/weakref.c b/dlls/twinapi.appcore/weakref.c
+new file mode 100644
+index 0000000..2539440
+--- /dev/null
++++ b/dlls/twinapi.appcore/weakref.c
+@@ -0,0 +1,159 @@
++/*
++ * Weak references for the runtime objects
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++/* An object keeps a struct weak_ref: its strong count, and a weak count that
++ * the strong references hold one of. The memory goes when both reach zero. */
++
++static inline struct weak_ref *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_reference_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (*out = &impl->IWeakReference_iface) );
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_reference_AddRef( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    return InterlockedIncrement( &impl->weak );
++}
++
++static ULONG WINAPI weak_reference_Release( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) impl->free_object( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_reference_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    LONG ref;
++    HRESULT hr;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = IInspectable_QueryInterface( impl->outer, iid, (void **)out );
++    IInspectable_Release( impl->outer );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_reference_vtbl =
++{
++    weak_reference_QueryInterface,
++    weak_reference_AddRef,
++    weak_reference_Release,
++    /* IWeakReference methods */
++    weak_reference_Resolve,
++};
++
++static inline struct weak_ref *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_reference_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI weak_reference_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_AddRef( impl->outer );
++}
++
++static ULONG WINAPI weak_reference_source_Release( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_Release( impl->outer );
++}
++
++static HRESULT WINAPI weak_reference_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_reference_source_vtbl =
++{
++    weak_reference_source_QueryInterface,
++    weak_reference_source_AddRef,
++    weak_reference_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_reference_source_GetWeakReference,
++};
++
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) )
++{
++    weak->IWeakReferenceSource_iface.lpVtbl = &weak_reference_source_vtbl;
++    weak->IWeakReference_iface.lpVtbl = &weak_reference_vtbl;
++    weak->strong = 1;
++    weak->weak = 1;
++    weak->outer = outer;
++    weak->free_object = free_object;
++}
++
++ULONG weak_ref_strong_addref( struct weak_ref *weak )
++{
++    return InterlockedIncrement( &weak->strong );
++}
++
++/* returns the strong count; at zero the caller frees what the object holds, then calls weak_ref_drop */
++ULONG weak_ref_strong_release( struct weak_ref *weak )
++{
++    return InterlockedDecrement( &weak->strong );
++}
++
++void weak_ref_drop( struct weak_ref *weak )
++{
++    IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 4a0efb0..cfaaba8 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -933,6 +933,7 @@ SOURCES = \
+ 	windows.ui.composition.interop.idl \
+ 	windows.ui.core.idl \
+ 	windows.ui.idl \
++	windows.ui.startscreen.idl \
+ 	windows.ui.input.idl \
+ 	windows.ui.notifications.idl \
+ 	windows.ui.viewmanagement.idl \
+diff --git a/include/appmodel.h b/include/appmodel.h
+index e2f639b..1be8cb0 100644
+--- a/include/appmodel.h
++++ b/include/appmodel.h
+@@ -133,6 +133,7 @@ typedef struct _PACKAGE_INFO_REFERENCE { void *reserved; } *PACKAGE_INFO_REFEREN
+ 
+ #define PACKAGE_NAME_MAX_LENGTH             50
+ #define PACKAGE_PUBLISHERID_MAX_LENGTH      13
++#define APPLICATION_USER_MODEL_ID_MAX_LENGTH 130
+ #define PACKAGE_FAMILY_NAME_MAX_LENGTH      (PACKAGE_NAME_MAX_LENGTH + 1 + PACKAGE_PUBLISHERID_MAX_LENGTH)
+ 
+ LONG WINAPI AppPolicyGetMediaFoundationCodecLoading(HANDLE token, AppPolicyMediaFoundationCodecLoading *policy);
+diff --git a/include/windows.ui.startscreen.idl b/include/windows.ui.startscreen.idl
+new file mode 100644
+index 0000000..3c9d201
+--- /dev/null
++++ b/include/windows.ui.startscreen.idl
+@@ -0,0 +1,145 @@
++/*
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Interface identity from Windows' metadata (Windows.UI.winmd). */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++#ifndef DO_NO_IMPORTS
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++#endif
++
++namespace Windows.UI.StartScreen {
++    typedef enum JumpListItemKind JumpListItemKind;
++    typedef enum JumpListSystemGroupKind JumpListSystemGroupKind;
++
++    interface IJumpList;
++    interface IJumpListStatics;
++    interface IJumpListItem;
++    interface IJumpListItemStatics;
++
++    runtimeclass JumpList;
++    runtimeclass JumpListItem;
++
++    declare {
++        interface Windows.Foundation.Collections.IIterable<Windows.UI.StartScreen.JumpListItem *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.UI.StartScreen.JumpListItem *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.UI.StartScreen.JumpListItem *>;
++        interface Windows.Foundation.Collections.IVector<Windows.UI.StartScreen.JumpListItem *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.UI.StartScreen.JumpList *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.UI.StartScreen.JumpList *>;
++    }
++
++    [contract(Windows.Foundation.UniversalApiContract, 2.0)]
++    enum JumpListItemKind
++    {
++        Arguments = 0,
++        Separator = 1,
++    };
++
++    [contract(Windows.Foundation.UniversalApiContract, 2.0)]
++    enum JumpListSystemGroupKind
++    {
++        None     = 0,
++        Frequent = 1,
++        Recent   = 2,
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.UI.StartScreen.JumpList),
++        uuid(b0234c3e-cd6f-4cb6-a611-61fd505f3ed1)
++    ]
++    interface IJumpList : IInspectable
++    {
++        [propget] HRESULT Items([out, retval] Windows.Foundation.Collections.IVector<Windows.UI.StartScreen.JumpListItem *> **value);
++        [propget] HRESULT SystemGroupKind([out, retval] Windows.UI.StartScreen.JumpListSystemGroupKind *value);
++        [propput] HRESULT SystemGroupKind([in] Windows.UI.StartScreen.JumpListSystemGroupKind value);
++        HRESULT SaveAsync([out, retval] Windows.Foundation.IAsyncAction **result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.UI.StartScreen.JumpList),
++        uuid(a7e0c681-e67e-4b74-8250-3f322c4d92c3)
++    ]
++    interface IJumpListStatics : IInspectable
++    {
++        HRESULT LoadCurrentAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.UI.StartScreen.JumpList *> **result);
++        HRESULT IsSupported([out, retval] boolean *result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.UI.StartScreen.JumpListItem),
++        uuid(7adb6717-8b5d-4820-995b-9b418dbe48b0)
++    ]
++    interface IJumpListItem : IInspectable
++    {
++        [propget] HRESULT Kind([out, retval] Windows.UI.StartScreen.JumpListItemKind *value);
++        [propget] HRESULT Arguments([out, retval] HSTRING *value);
++        [propget] HRESULT RemovedByUser([out, retval] boolean *value);
++        [propget] HRESULT Description([out, retval] HSTRING *value);
++        [propput] HRESULT Description([in] HSTRING value);
++        [propget] HRESULT DisplayName([out, retval] HSTRING *value);
++        [propput] HRESULT DisplayName([in] HSTRING value);
++        [propget] HRESULT GroupName([out, retval] HSTRING *value);
++        [propput] HRESULT GroupName([in] HSTRING value);
++        [propget] HRESULT Logo([out, retval] Windows.Foundation.Uri **value);
++        [propput] HRESULT Logo([in] Windows.Foundation.Uri *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.UI.StartScreen.JumpListItem),
++        uuid(f1bfc4e8-c7aa-49cb-8dde-ecfccd7ad7e4)
++    ]
++    interface IJumpListItemStatics : IInspectable
++    {
++        HRESULT CreateWithArguments([in] HSTRING arguments, [in] HSTRING display_name, [out, retval] Windows.UI.StartScreen.JumpListItem **result);
++        HRESULT CreateSeparator([out, retval] Windows.UI.StartScreen.JumpListItem **result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.StartScreen.IJumpListStatics, Windows.Foundation.UniversalApiContract, 2.0),
++        threading(both)
++    ]
++    runtimeclass JumpList
++    {
++        [default] interface Windows.UI.StartScreen.IJumpList;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.StartScreen.IJumpListItemStatics, Windows.Foundation.UniversalApiContract, 2.0),
++        threading(both)
++    ]
++    runtimeclass JumpListItem
++    {
++        [default] interface Windows.UI.StartScreen.IJumpListItem;
++    }
++}
