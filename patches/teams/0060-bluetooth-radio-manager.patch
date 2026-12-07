@@ -1,0 +1,934 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] Bluetooth radios as Windows has them: radio manager devices, addresses, ids.
+
+Compared with a Windows 11 guest that had the same MediaTek radio:
+- winebth makes for each radio the radio manager's software device
+  SWD\RADIO\BLUETOOTH_<address> ("Generic software device") with an
+  interface of Windows' radio class {a8804298-2d5f-42e3-9531-9c8c39eb29ce};
+  its requests are the radio's. Radio enumerates those, so its ids,
+  GetDeviceSelector (exact text, no space before AND) and FromIdAsync
+  match Windows; FromIdAsync of an id that names nothing fails with
+  ERROR_FILE_NOT_FOUND, of another class's interface (the adapter's) with
+  E_INVALIDARG, leaving the result alone. BluetoothAdapter.GetRadioAsync
+  finds its radio by address.
+- winebth reported the address shifted by 16 bits, which the adapter and
+  BluetoothGetRadioInfo then byte-reversed; BTH_ADDR is now the 48-bit
+  number (0x907abe9c5ef0 for 90:7A:BE:9C:5E:F0), and both take it as is.
+- ntoskrnl keeps the bus driver's IRP_MN_QUERY_DEVICE_TEXT description as
+  DeviceDesc when no INF gives one; the adapter is "Generic Bluetooth
+  Adapter".
+- The radio, its list and the operations answer IWeakReferenceSource and
+  list the IIDs Windows lists; the factory lists IActivationFactory and
+  IRadioStatics; a radio is named "Bluetooth".
+- The tests follow Windows (and give GetMany a buffer of four, which
+  crashed on Windows); they pass on Windows (no adapter) and on Wine
+  (with one).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/bluetoothapis/main.c b/dlls/bluetoothapis/main.c
+index 660d442..0ee4e99 100644
+--- a/dlls/bluetoothapis/main.c
++++ b/dlls/bluetoothapis/main.c
+@@ -620,8 +620,8 @@ DWORD WINAPI BluetoothGetRadioInfo(HANDLE radio, PBLUETOOTH_RADIO_INFO info)
+ 
+     memset(info, 0, sizeof(*info));
+     info->dwSize = sizeof(*info);
+-    /* the driver reports the address in BTH_ADDR order, the reverse of BLUETOOTH_ADDRESS */
+-    info->address.ullLong = __builtin_bswap64(local.localInfo.address);
++    /* on Windows BLUETOOTH_ADDRESS.ullLong is the BTH_ADDR itself (rgBytes[0] its lowest byte) */
++    info->address.ullLong = local.localInfo.address;
+     MultiByteToWideChar(CP_UTF8, 0, local.localInfo.name, -1, info->szName, ARRAY_SIZE(info->szName));
+     info->szName[ARRAY_SIZE(info->szName) - 1] = 0;
+     info->ulClassofDevice = local.localInfo.classOfDevice;
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index 4cbb9b2..6d83fdf 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -96,6 +96,37 @@ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WC
+     return irp_status.Status;
+ }
+ 
++/* Stained Glass OS: the bus driver's description of a device
++ * (IRP_MN_QUERY_DEVICE_TEXT), which Windows keeps as its DeviceDesc when no
++ * INF gives one -- a raw device's, such as the radio manager's
++ * "Generic software device" */
++static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, WCHAR **text )
++{
++    IO_STACK_LOCATION *irpsp;
++    IO_STATUS_BLOCK irp_status;
++    KEVENT event;
++    IRP *irp;
++
++    *text = NULL;
++    device = IoGetAttachedDevice( device );
++
++    KeInitializeEvent( &event, NotificationEvent, FALSE );
++    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
++        return STATUS_NO_MEMORY;
++
++    irpsp = IoGetNextIrpStackLocation( irp );
++    irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_TEXT;
++    irpsp->Parameters.QueryDeviceText.DeviceTextType = type;
++    irpsp->Parameters.QueryDeviceText.LocaleId = GetUserDefaultLCID();
++
++    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
++    if (IoCallDriver( device, irp ) == STATUS_PENDING)
++        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++
++    if (!irp_status.Status) *text = (WCHAR *)irp_status.Information;
++    return irp_status.Status;
++}
++
+ static NTSTATUS send_pnp_irp( DEVICE_OBJECT *device, UCHAR minor )
+ {
+     IO_STACK_LOCATION *irpsp;
+@@ -402,6 +433,15 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set, DEVICE_OB
+         return;
+     }
+ 
++    /* no INF named it: the bus driver's description, as Windows takes it */
++    if (!SetupDiGetDeviceRegistryPropertyW( set, &sp_device, SPDRP_DEVICEDESC, NULL, NULL, 0, NULL ) &&
++        GetLastError() != ERROR_INSUFFICIENT_BUFFER && !get_device_text( device, DeviceTextDescription, &id ) && id)
++    {
++        SetupDiSetDeviceRegistryPropertyW( set, &sp_device, SPDRP_DEVICEDESC, (BYTE *)id,
++                                           (lstrlenW( id ) + 1) * sizeof(WCHAR) );
++        ExFreePool( id );
++    }
++
+     start_device( device, set, &sp_device );
+ }
+ 
+diff --git a/dlls/windows.devices.bluetooth/bluetoothadapter.c b/dlls/windows.devices.bluetooth/bluetoothadapter.c
+index 99e3da3..dee0746 100644
+--- a/dlls/windows.devices.bluetooth/bluetoothadapter.c
++++ b/dlls/windows.devices.bluetooth/bluetoothadapter.c
+@@ -397,8 +397,8 @@ static HRESULT WINAPI adapter_GetRadioAsync( IBluetoothAdapter *iface, IAsyncOpe
+     TRACE( "iface %p, operation %p.\n", iface, operation );
+ 
+     if (!operation) return E_POINTER;
+-    /* the adapter id is the radio's device interface path, which is also the radio's id */
+-    return bluetooth_radio_async( impl->id, operation );
++    /* the radio is the radio manager's device with the adapter's address */
++    return bluetooth_adapter_radio_async( impl->id, operation );
+ }
+ 
+ static const IBluetoothAdapterVtbl adapter_vtbl =
+@@ -498,8 +498,8 @@ static HRESULT find_adapter( const WCHAR *id, struct adapter **out )
+         adapter->IBluetoothAdapter2_iface.lpVtbl = &adapter2_vtbl;
+         adapter->IBluetoothAdapter3_iface.lpVtbl = &adapter3_vtbl;
+         adapter->ref = 1;
+-        /* the driver reports the address in the byte order of the BTH_ADDR type */
+-        adapter->address = __builtin_bswap64( info.localInfo.address );
++        /* the BTH_ADDR is the address as Windows gives it, 0x907abe9c5ef0 for 90:7A:BE:9C:5E:F0 */
++        adapter->address = info.localInfo.address;
+         *out = adapter;
+         break;
+     }
+diff --git a/dlls/windows.devices.bluetooth/private.h b/dlls/windows.devices.bluetooth/private.h
+index b06f8c7..707c28b 100644
+--- a/dlls/windows.devices.bluetooth/private.h
++++ b/dlls/windows.devices.bluetooth/private.h
+@@ -40,6 +40,7 @@
+ extern IActivationFactory *bluetoothadapter_factory;
+ extern IActivationFactory *radio_factory;
+ extern HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation );
++extern HRESULT bluetooth_adapter_radio_async( const WCHAR *adapter_path, IAsyncOperation_Radio **operation );
+ extern IActivationFactory *bluetoothledevice_factory;
+ extern IActivationFactory *bluetoothleappearance_factory;
+ 
+diff --git a/dlls/windows.devices.bluetooth/radio.c b/dlls/windows.devices.bluetooth/radio.c
+index 61c55ee..43ff3cb 100644
+--- a/dlls/windows.devices.bluetooth/radio.c
++++ b/dlls/windows.devices.bluetooth/radio.c
+@@ -42,7 +42,8 @@ struct done_op
+ {
+     IAsyncOperation_Radio IAsyncOperation_iface;
+     IAsyncInfo IAsyncInfo_iface;
+-    LONG ref;
++    struct weak_ref weak;
++    HRESULT error;              /* failed with this, as Windows fails an unknown id */
+     const IID *op_iid;
+     const IID *result_iid;      /* NULL: the result is an enum value */
+     const WCHAR *class_name;
+@@ -75,23 +76,45 @@ static HRESULT done_op_query_interface( struct done_op *op, REFIID iid, void **o
+         IAsyncInfo_AddRef( (*out = &op->IAsyncInfo_iface) );
+         return S_OK;
+     }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &op->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
+     *out = NULL;
+     return E_NOINTERFACE;
+ }
+ 
++static void done_op_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct done_op, weak ) );
++}
++
+ static ULONG done_op_release( struct done_op *op )
+ {
+-    ULONG ref = InterlockedDecrement( &op->ref );
++    ULONG ref = weak_ref_strong_release( &op->weak );
+ 
+     if (!ref)
+     {
+         if (op->handler) IAsyncOperationCompletedHandler_Radio_Release( op->handler );
+         if (op->result) IUnknown_Release( op->result );
+-        free( op );
++        weak_ref_drop( &op->weak );
+     }
+     return ref;
+ }
+ 
++/* what Windows lists for its operations: the operation, IWeakReferenceSource, IAsyncInfo */
++static HRESULT done_op_get_iids( struct done_op *op, ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( 3 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = *op->op_iid;
++    (*iids)[1] = IID_IWeakReferenceSource;
++    (*iids)[2] = IID_IAsyncInfo;
++    *count = 3;
++    return S_OK;
++}
++
+ static HRESULT WINAPI op_QueryInterface( IAsyncOperation_Radio *iface, REFIID iid, void **out )
+ {
+     return done_op_query_interface( impl_from_op( iface ), iid, out );
+@@ -99,7 +122,7 @@ static HRESULT WINAPI op_QueryInterface( IAsyncOperation_Radio *iface, REFIID ii
+ 
+ static ULONG WINAPI op_AddRef( IAsyncOperation_Radio *iface )
+ {
+-    return InterlockedIncrement( &impl_from_op( iface )->ref );
++    return weak_ref_strong_addref( &impl_from_op( iface )->weak );
+ }
+ 
+ static ULONG WINAPI op_Release( IAsyncOperation_Radio *iface )
+@@ -109,11 +132,7 @@ static ULONG WINAPI op_Release( IAsyncOperation_Radio *iface )
+ 
+ static HRESULT WINAPI op_GetIids( IAsyncOperation_Radio *iface, ULONG *count, IID **iids )
+ {
+-    if (!count || !iids) return E_POINTER;
+-    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
+-    **iids = *impl_from_op( iface )->op_iid;
+-    *count = 1;
+-    return S_OK;
++    return done_op_get_iids( impl_from_op( iface ), count, iids );
+ }
+ 
+ static HRESULT WINAPI op_GetRuntimeClassName( IAsyncOperation_Radio *iface, HSTRING *name )
+@@ -142,7 +161,7 @@ static HRESULT WINAPI op_put_Completed( IAsyncOperation_Radio *iface, IAsyncOper
+ 
+     IAsyncOperationCompletedHandler_Radio_AddRef( (op->handler = handler) );
+     /* already completed: the handler runs at once */
+-    IAsyncOperationCompletedHandler_Radio_Invoke( handler, iface, Completed );
++    IAsyncOperationCompletedHandler_Radio_Invoke( handler, iface, op->error ? Error : Completed );
+     return S_OK;
+ }
+ 
+@@ -162,6 +181,8 @@ static HRESULT WINAPI op_GetResults( IAsyncOperation_Radio *iface, void **result
+ 
+     if (!results) return E_POINTER;
+     if (op->closed) return E_ILLEGAL_METHOD_CALL;
++    /* a failed operation leaves the result alone */
++    if (op->error) return op->error;
+     if (!op->result_iid)
+     {
+         *(RadioAccessStatus *)results = op->value;
+@@ -185,7 +206,7 @@ static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void *
+ 
+ static ULONG WINAPI info_AddRef( IAsyncInfo *iface )
+ {
+-    return InterlockedIncrement( &impl_from_info( iface )->ref );
++    return weak_ref_strong_addref( &impl_from_info( iface )->weak );
+ }
+ 
+ static ULONG WINAPI info_Release( IAsyncInfo *iface )
+@@ -195,11 +216,7 @@ static ULONG WINAPI info_Release( IAsyncInfo *iface )
+ 
+ static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids )
+ {
+-    if (!count || !iids) return E_POINTER;
+-    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
+-    **iids = IID_IAsyncInfo;
+-    *count = 1;
+-    return S_OK;
++    return done_op_get_iids( impl_from_info( iface ), count, iids );
+ }
+ 
+ static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name )
+@@ -224,15 +241,16 @@ static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
+ static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
+ {
+     struct done_op *op = impl_from_info( iface );
+-    *status = op->closed ? 4 : Completed;
++    *status = op->closed ? 4 : op->error ? Error : Completed;
+     return op->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
+ }
+ 
+ static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *code )
+ {
+     struct done_op *op = impl_from_info( iface );
+-    *code = op->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
+-    return *code;
++    if (op->closed) return *code = E_ILLEGAL_METHOD_CALL;
++    *code = op->error;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
+@@ -261,7 +279,7 @@ static HRESULT done_op_create( const IID *op_iid, const IID *result_iid, const W
+     if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
+     op->IAsyncOperation_iface.lpVtbl = &op_vtbl;
+     op->IAsyncInfo_iface.lpVtbl = &info_vtbl;
+-    op->ref = 1;
++    weak_ref_init( &op->weak, (IInspectable *)&op->IAsyncOperation_iface, done_op_free );
+     op->op_iid = op_iid;
+     op->result_iid = result_iid;
+     op->class_name = class_name;
+@@ -315,6 +333,10 @@ static BOOL query_radio( const WCHAR *path, BTH_LOCAL_RADIO_INFO *info )
+ }
+ 
+ /* All present radios (device interface paths; "only" restricts to one path). */
++/* Windows' radio class: the interface of the radio manager's device for each
++ * radio (SWD\RADIO\BLUETOOTH_<address>, made by winebth), which is a Radio's id */
++static const GUID GUID_RADIO_MANAGER_INTERFACE = { 0xa8804298, 0x2d5f, 0x42e3, { 0x95, 0x31, 0x9c, 0x8c, 0x39, 0xeb, 0x29, 0xce } };
++
+ static HRESULT enum_radios( const WCHAR *only, WCHAR ***paths, UINT32 *count )
+ {
+     char buffer[sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) + MAX_PATH * sizeof(WCHAR)];
+@@ -327,11 +349,11 @@ static HRESULT enum_radios( const WCHAR *only, WCHAR ***paths, UINT32 *count )
+ 
+     *paths = NULL;
+     *count = 0;
+-    devinfo = SetupDiGetClassDevsW( &GUID_BLUETOOTH_RADIO_INTERFACE, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE );
++    devinfo = SetupDiGetClassDevsW( &GUID_RADIO_MANAGER_INTERFACE, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE );
+     if (devinfo == INVALID_HANDLE_VALUE) return S_OK;
+ 
+     detail->cbSize = sizeof(*detail);
+-    for (i = 0; SetupDiEnumDeviceInterfaces( devinfo, NULL, &GUID_BLUETOOTH_RADIO_INTERFACE, i, &data ); i++)
++    for (i = 0; SetupDiEnumDeviceInterfaces( devinfo, NULL, &GUID_RADIO_MANAGER_INTERFACE, i, &data ); i++)
+     {
+         BTH_LOCAL_RADIO_INFO info;
+         WCHAR **new_list;
+@@ -374,7 +396,7 @@ struct handler_entry
+ struct radio
+ {
+     IRadio IRadio_iface;
+-    LONG ref;
++    struct weak_ref weak;
+     WCHAR *path;
+ 
+     CRITICAL_SECTION cs;
+@@ -400,6 +422,11 @@ static HRESULT WINAPI radio_QueryInterface( IRadio *iface, REFIID iid, void **ou
+         IRadio_AddRef( (*out = &impl->IRadio_iface) );
+         return S_OK;
+     }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -407,13 +434,18 @@ static HRESULT WINAPI radio_QueryInterface( IRadio *iface, REFIID iid, void **ou
+ 
+ static ULONG WINAPI radio_AddRef( IRadio *iface )
+ {
+-    return InterlockedIncrement( &impl_from_IRadio( iface )->ref );
++    return weak_ref_strong_addref( &impl_from_IRadio( iface )->weak );
++}
++
++static void radio_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct radio, weak ) );
+ }
+ 
+ static ULONG WINAPI radio_Release( IRadio *iface )
+ {
+     struct radio *impl = impl_from_IRadio( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
+     UINT32 i;
+ 
+     if (!ref)
+@@ -424,17 +456,19 @@ static ULONG WINAPI radio_Release( IRadio *iface )
+         impl->cs.DebugInfo->Spare[0] = 0;
+         DeleteCriticalSection( &impl->cs );
+         free( impl->path );
+-        free( impl );
++        weak_ref_drop( &impl->weak );
+     }
+     return ref;
+ }
+ 
++/* as Windows lists them */
+ static HRESULT WINAPI radio_GetIids( IRadio *iface, ULONG *count, IID **iids )
+ {
+     if (!count || !iids) return E_POINTER;
+-    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
+-    **iids = IID_IRadio;
+-    *count = 1;
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IRadio;
++    (*iids)[1] = IID_IWeakReferenceSource;
++    *count = 2;
+     return S_OK;
+ }
+ 
+@@ -569,18 +603,15 @@ static HRESULT WINAPI radio_get_State( IRadio *iface, RadioState *value )
+     return S_OK;
+ }
+ 
++/* Windows names a radio after its kind, not after the device: "Bluetooth" */
+ static HRESULT WINAPI radio_get_Name( IRadio *iface, HSTRING *value )
+ {
+-    struct radio *impl = impl_from_IRadio( iface );
+-    BTH_LOCAL_RADIO_INFO info;
+-    WCHAR name[BTH_MAX_NAME_SIZE] = {0};
++    static const WCHAR name[] = L"Bluetooth";
+ 
+     TRACE( "iface %p, value %p.\n", iface, value );
+ 
+     if (!value) return E_POINTER;
+-    if (query_radio( impl->path, &info ) && (info.localInfo.flags & BDIF_NAME))
+-        MultiByteToWideChar( CP_UTF8, 0, info.localInfo.name, -1, name, ARRAY_SIZE(name) - 1 );
+-    return WindowsCreateString( name, wcslen( name ), value );
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, value );
+ }
+ 
+ static HRESULT WINAPI radio_get_Kind( IRadio *iface, RadioKind *value )
+@@ -611,13 +642,65 @@ static HRESULT radio_create( const WCHAR *path, struct radio **out )
+         return E_OUTOFMEMORY;
+     }
+     radio->IRadio_iface.lpVtbl = &radio_vtbl;
+-    radio->ref = 1;
++    weak_ref_init( &radio->weak, (IInspectable *)&radio->IRadio_iface, radio_free );
+     InitializeCriticalSectionEx( &radio->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+     radio->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": radio.cs");
+     *out = radio;
+     return S_OK;
+ }
+ 
++/* Radio.FromIdAsync: an id that names no radio (or none at all) fails the
++ * operation with ERROR_FILE_NOT_FOUND, as on Windows */
++HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation );
++
++static HRESULT radio_from_id_async( const WCHAR *path, IAsyncOperation_Radio **operation )
++{
++    HRESULT hr;
++
++    if (FAILED(hr = bluetooth_radio_async( path, operation ))) return hr;
++    if (!path || !path[0] || !impl_from_op( *operation )->result)
++    {
++        HDEVINFO set = SetupDiCreateDeviceInfoList( NULL, NULL );
++        SP_DEVICE_INTERFACE_DATA data = { sizeof(data) };
++
++        /* a device interface of another class (an adapter's) is the wrong kind of id;
++         * anything else names nothing */
++        if (path && path[0] && set != INVALID_HANDLE_VALUE && SetupDiOpenDeviceInterfaceW( set, path, 0, &data ))
++            impl_from_op( *operation )->error = E_INVALIDARG;
++        else
++            impl_from_op( *operation )->error = HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++        if (set != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList( set );
++    }
++    return S_OK;
++}
++
++/* BluetoothAdapter.GetRadioAsync: the radio with the adapter's address */
++HRESULT bluetooth_adapter_radio_async( const WCHAR *adapter_path, IAsyncOperation_Radio **operation )
++{
++    BTH_LOCAL_RADIO_INFO adapter, info;
++    struct radio *radio = NULL;
++    WCHAR **paths;
++    UINT32 count, i;
++    HRESULT hr;
++
++    if (FAILED(hr = enum_radios( NULL, &paths, &count ))) return hr;
++    if (query_radio( adapter_path, &adapter ))
++    {
++        for (i = 0; i < count; i++)
++        {
++            if (!query_radio( paths[i], &info ) || info.localInfo.address != adapter.localInfo.address) continue;
++            if (FAILED(hr = radio_create( paths[i], &radio ))) goto done;
++            break;
++        }
++    }
++    hr = radio_op_create( radio ? (IUnknown *)&radio->IRadio_iface : NULL, operation );
++    if (radio) IRadio_Release( &radio->IRadio_iface );
++done:
++    while (count) free( paths[--count] );
++    free( paths );
++    return hr;
++}
++
+ /* The radio with the device id "path" as a completed operation: a null radio when there is none. */
+ HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation )
+ {
+@@ -643,7 +726,7 @@ struct radio_view
+ {
+     IVectorView_Radio IVectorView_Radio_iface;
+     IIterable_Radio IIterable_Radio_iface;
+-    LONG ref;
++    struct weak_ref weak;
+     IRadio **radios;
+     UINT32 count;
+ };
+@@ -787,37 +870,49 @@ static HRESULT WINAPI view_QueryInterface( IVectorView_Radio *iface, REFIID iid,
+         IIterable_Radio_AddRef( (*out = &impl->IIterable_Radio_iface) );
+         return S_OK;
+     }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
+     *out = NULL;
+     return E_NOINTERFACE;
+ }
+ 
+ static ULONG WINAPI view_AddRef( IVectorView_Radio *iface )
+ {
+-    return InterlockedIncrement( &impl_from_IVectorView_Radio( iface )->ref );
++    return weak_ref_strong_addref( &impl_from_IVectorView_Radio( iface )->weak );
++}
++
++static void view_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct radio_view, weak ) );
+ }
+ 
+ static ULONG WINAPI view_Release( IVectorView_Radio *iface )
+ {
+     struct radio_view *impl = impl_from_IVectorView_Radio( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
+     UINT32 i;
+ 
+     if (!ref)
+     {
+         for (i = 0; i < impl->count; i++) IRadio_Release( impl->radios[i] );
+         free( impl->radios );
+-        free( impl );
++        weak_ref_drop( &impl->weak );
+     }
+     return ref;
+ }
+ 
++/* as Windows lists them */
+ static HRESULT WINAPI view_GetIids( IVectorView_Radio *iface, ULONG *count, IID **iids )
+ {
+     if (!count || !iids) return E_POINTER;
+-    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    if (!(*iids = CoTaskMemAlloc( 3 * sizeof(IID) ))) return E_OUTOFMEMORY;
+     (*iids)[0] = IID_IVectorView_Radio;
+     (*iids)[1] = IID_IIterable_Radio;
+-    *count = 2;
++    (*iids)[2] = IID_IWeakReferenceSource;
++    *count = 3;
+     return S_OK;
+ }
+ 
+@@ -1002,9 +1097,10 @@ static ULONG WINAPI factory_Release( IActivationFactory *iface )
+ static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
+ {
+     if (!count || !iids) return E_POINTER;
+-    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
+-    **iids = IID_IRadioStatics;
+-    *count = 1;
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IActivationFactory;
++    (*iids)[1] = IID_IRadioStatics;
++    *count = 2;
+     return S_OK;
+ }
+ 
+@@ -1058,7 +1154,7 @@ static HRESULT WINAPI radio_statics_GetRadiosAsync( IRadioStatics *iface, IAsync
+     }
+     view->IVectorView_Radio_iface.lpVtbl = &view_vtbl;
+     view->IIterable_Radio_iface.lpVtbl = &iterable_vtbl;
+-    view->ref = 1;
++    weak_ref_init( &view->weak, (IInspectable *)&view->IVectorView_Radio_iface, view_free );
+     for (i = 0; i < count; i++)
+     {
+         struct radio *radio;
+@@ -1074,10 +1170,11 @@ done:
+     return hr;
+ }
+ 
+-/* The selector of the radio device interfaces (the same class the adapters use). */
++/* The selector of the radios: the radio manager's devices' class. */
+ static HRESULT WINAPI radio_statics_GetDeviceSelector( IRadioStatics *iface, HSTRING *selector )
+ {
+-    static const WCHAR text[] = L"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" "
++    /* as Windows gives it, with no space before AND */
++    static const WCHAR text[] = L"System.Devices.InterfaceClassGuid:=\"{A8804298-2D5F-42E3-9531-9C8C39EB29CE}\""
+                                 L"AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
+ 
+     TRACE( "iface %p, selector %p.\n", iface, selector );
+@@ -1094,8 +1191,7 @@ static HRESULT WINAPI radio_statics_FromIdAsync( IRadioStatics *iface, HSTRING i
+     TRACE( "iface %p, id %s, operation %p.\n", iface, debugstr_hstring( id ), operation );
+ 
+     if (!operation) return E_POINTER;
+-    if (!id) return E_INVALIDARG;
+-    return bluetooth_radio_async( WindowsGetStringRawBuffer( id, NULL ), operation );
++    return radio_from_id_async( WindowsGetStringRawBuffer( id, NULL ), operation );
+ }
+ 
+ static HRESULT WINAPI radio_statics_RequestAccessAsync( IRadioStatics *iface, IAsyncOperation_RadioAccessStatus **operation )
+diff --git a/dlls/windows.devices.bluetooth/tests/bluetooth.c b/dlls/windows.devices.bluetooth/tests/bluetooth.c
+index 96600f8..39492fc 100644
+--- a/dlls/windows.devices.bluetooth/tests/bluetooth.c
++++ b/dlls/windows.devices.bluetooth/tests/bluetooth.c
+@@ -132,8 +132,9 @@ static void test_Radio(void)
+     IID *iids;
+     ULONG count;
+     UINT32 size, index, copied;
++    IRadio *many[4];
+     boolean found, has;
+-    HRESULT hr;
++    HRESULT hr, hr2;
+ 
+     hr = WindowsCreateString( radio_name, wcslen( radio_name ), &str );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+@@ -193,13 +194,21 @@ static void test_Radio(void)
+     ok( !radio, "got radio %p.\n", radio );
+     hr = IVectorView_Radio_IndexOf( radios, (IRadio *)0xdeadbeef, &index, &found );
+     ok( hr == S_OK && !found && !index, "got hr %#lx, found %d, index %u.\n", hr, found, index );
+-    hr = IVectorView_Radio_GetMany( radios, 0, 4, (IRadio **)&inspectable, &copied );
++    memset( many, 0, sizeof(many) );
++    hr = IVectorView_Radio_GetMany( radios, 0, ARRAY_SIZE(many), many, &copied );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+-    ok( copied == min( size, 4 ), "got copied %u for size %u.\n", copied, size );
+-    if (copied) IRadio_Release( (IRadio *)inspectable );
++    ok( copied == min( size, ARRAY_SIZE(many) ), "got copied %u for size %u.\n", copied, size );
++    for (index = 0; index < copied; index++) IRadio_Release( many[index] );
+     hr = IVectorView_Radio_GetIids( radios, &count, &iids );
+-    ok( hr == S_OK && count == 2, "got hr %#lx, count %lu.\n", hr, count );
+-    if (SUCCEEDED(hr)) CoTaskMemFree( iids );
++    ok( hr == S_OK && count == 3, "got hr %#lx, count %lu.\n", hr, count );
++    if (SUCCEEDED(hr))
++    {
++        ok( IsEqualGUID( &iids[0], &IID_IVectorView_Radio ), "got %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IIterable_Radio ), "got %s.\n", debugstr_guid( &iids[1] ) );
++        ok( IsEqualGUID( &iids[2], &IID_IWeakReferenceSource ), "got %s.\n", debugstr_guid( &iids[2] ) );
++        CoTaskMemFree( iids );
++    }
++    check_interface( radios, &IID_IWeakReferenceSource );
+     hr = IVectorView_Radio_QueryInterface( radios, &IID_IIterable_Radio, (void **)&iterable );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     hr = IIterable_Radio_First( iterable, &iterator );
+@@ -217,6 +226,11 @@ static void test_Radio(void)
+         ok( hr == S_OK && kind == RadioKind_Bluetooth, "got hr %#lx, kind %d.\n", hr, kind );
+         hr = IRadio_get_State( radio, &state );
+         ok( hr == S_OK && state != RadioState_Disabled, "got hr %#lx, state %d.\n", hr, state );
++        hr = IRadio_get_Name( radio, &str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Bluetooth" ), "got name %s.\n", debugstr_hstring( str ) );
++        WindowsDeleteString( str );
++        check_interface( radio, &IID_IWeakReferenceSource );
+         IRadio_Release( radio );
+         hr = IIterator_Radio_MoveNext( iterator, &has );
+         ok( hr == S_OK, "got hr %#lx.\n", hr );
+@@ -229,16 +243,30 @@ static void test_Radio(void)
+ 
+     hr = WindowsCreateString( L"\\\\?\\bogus-radio", 15, &bogus );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* an id that names nothing fails the operation; the result is left alone */
+     hr = IRadioStatics_FromIdAsync( statics, bogus, &radio_op );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     wait_async( radio_op );
++    hr = IAsyncOperation_Radio_QueryInterface( radio_op, &IID_IAsyncInfo, (void **)&info );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IAsyncInfo_get_Status( info, &status );
++    ok( hr == S_OK && status == Error, "got hr %#lx, status %d.\n", hr, status );
++    hr = IAsyncInfo_get_ErrorCode( info, &hr2 );
++    ok( hr == S_OK && hr2 == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx, error %#lx.\n", hr, hr2 );
++    IAsyncInfo_Release( info );
+     radio = (IRadio *)0xdeadbeef;
+     hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
+-    ok( hr == S_OK && !radio, "got hr %#lx, radio %p.\n", hr, radio );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx.\n", hr );
++    ok( radio == (IRadio *)0xdeadbeef, "got radio %p.\n", radio );
+     IAsyncOperation_Radio_Release( radio_op );
+     WindowsDeleteString( bogus );
+     hr = IRadioStatics_FromIdAsync( statics, NULL, &radio_op );
+-    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    wait_async( radio_op );
++    radio = (IRadio *)0xdeadbeef;
++    hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx.\n", hr );
++    IAsyncOperation_Radio_Release( radio_op );
+     IRadioStatics_Release( statics );
+     IActivationFactory_Release( factory );
+ 
+diff --git a/dlls/winebth.sys/winebth.c b/dlls/winebth.sys/winebth.c
+index 0405fe3..6c037b4 100644
+--- a/dlls/winebth.sys/winebth.c
++++ b/dlls/winebth.sys/winebth.c
+@@ -78,8 +78,47 @@ struct bluetooth_radio
+     WCHAR *hw_name;
+     UNICODE_STRING bthport_symlink_name;
+     UNICODE_STRING bthradio_symlink_name;
++    DEVICE_OBJECT *swd_obj;      /* its radio manager device */
+ };
+ 
++/* Stained Glass OS: Windows' radio manager gives each radio a software device
++ * SWD\RADIO\BLUETOOTH_<address> with an interface of the radio class
++ * {a8804298-2d5f-42e3-9531-9c8c39eb29ce}, which Windows.Devices.Radios.Radio
++ * selects and takes its ids from. Here winebth makes that device beside each
++ * radio (FILE_DEVICE_UNKNOWN, to tell it apart); the requests sent to it are
++ * the radio's. */
++DEFINE_GUID( GUID_RADIO_MANAGER_INTERFACE, 0xa8804298, 0x2d5f, 0x42e3, 0x95, 0x31, 0x9c, 0x8c, 0x39, 0xeb, 0x29, 0xce );
++
++/* BLUETOOTH_ADDRESS as winebth keeps it holds the address's bytes most
++ * significant first (as BlueZ writes it); a BTH_ADDR is the 48-bit number,
++ * 0x0000907abe9c5ef0 for 90:7A:BE:9C:5E:F0, as Windows reports it */
++static BTH_ADDR radio_bth_addr( const BLUETOOTH_ADDRESS *address )
++{
++    return RtlUlonglongByteSwap( address->ullLong ) >> 16;
++}
++
++struct radio_swd
++{
++    struct bluetooth_radio *radio;   /* look it up in device_list before use */
++    UNICODE_STRING symlink_name;
++    BTH_ADDR address;
++};
++
++static BOOL is_radio_swd( DEVICE_OBJECT *device )
++{
++    return device->DeviceType == FILE_DEVICE_UNKNOWN;
++}
++
++/* the radio of a radio manager device, while it is there; caller holds device_list_cs */
++static struct bluetooth_radio *swd_radio( struct radio_swd *swd )
++{
++    struct bluetooth_radio *radio;
++
++    LIST_FOR_EACH_ENTRY( radio, &device_list, struct bluetooth_radio, entry )
++        if (radio == swd->radio && !radio->removed) return radio;
++    return NULL;
++}
++
+ static NTSTATUS WINAPI dispatch_bluetooth( DEVICE_OBJECT *device, IRP *irp )
+ {
+     struct bluetooth_radio *ext = (struct bluetooth_radio *)device->DeviceExtension;
+@@ -90,6 +129,20 @@ static NTSTATUS WINAPI dispatch_bluetooth( DEVICE_OBJECT *device, IRP *irp )
+ 
+     TRACE( "device %p irp %p code %#lx\n", device, irp, code );
+ 
++    /* a radio manager device's requests are its radio's */
++    if (is_radio_swd( device ))
++    {
++        EnterCriticalSection( &device_list_cs );
++        ext = swd_radio( device->DeviceExtension );
++        LeaveCriticalSection( &device_list_cs );
++        if (!ext)
++        {
++            irp->IoStatus.Status = STATUS_NO_SUCH_DEVICE;
++            IoCompleteRequest( irp, IO_NO_INCREMENT );
++            return STATUS_NO_SUCH_DEVICE;
++        }
++    }
++
+     switch (code)
+     {
+     case IOCTL_BTH_GET_LOCAL_INFO:
+@@ -108,7 +161,7 @@ static NTSTATUS WINAPI dispatch_bluetooth( DEVICE_OBJECT *device, IRP *irp )
+         if (ext->props_mask & WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS)
+         {
+             info->localInfo.flags |= BDIF_ADDRESS;
+-            info->localInfo.address = RtlUlonglongByteSwap( ext->props.address.ullLong );
++            info->localInfo.address = radio_bth_addr( &ext->props.address );
+         }
+         if (ext->props_mask & WINEBLUETOOTH_RADIO_PROPERTY_NAME)
+         {
+@@ -303,6 +356,20 @@ static void add_bluetooth_radio( struct winebluetooth_watcher_event_radio_added
+ 
+     InitializeCriticalSection( &device->props_cs );
+ 
++    swprintf( name, ARRAY_SIZE( name ), L"\\Device\\WINEBTH-RADIO-SWD-%d", radio_index - 1 );
++    RtlInitUnicodeString( &string, name );
++    if (!IoCreateDevice( driver_obj, sizeof( struct radio_swd ), &string, FILE_DEVICE_UNKNOWN, 0, FALSE,
++                         &device->swd_obj ))
++    {
++        struct radio_swd *swd = device->swd_obj->DeviceExtension;
++
++        swd->radio = device;
++        if (event.props_mask & WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS)
++            swd->address = radio_bth_addr( &event.props.address );
++        device->swd_obj->Flags &= ~DO_DEVICE_INITIALIZING;
++    }
++    else device->swd_obj = NULL;
++
+     EnterCriticalSection( &device_list_cs );
+     list_add_tail( &device_list, &device->entry );
+     LeaveCriticalSection( &device_list_cs );
+@@ -426,7 +493,7 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+ 
+             EnterCriticalSection( &device_list_cs );
+             devices = ExAllocatePool(
+-                PagedPool, offsetof( DEVICE_RELATIONS, Objects[list_count( &device_list )] ) );
++                PagedPool, offsetof( DEVICE_RELATIONS, Objects[2 * list_count( &device_list )] ) );
+             if (devices == NULL)
+             {
+                 LeaveCriticalSection( &device_list_cs );
+@@ -438,6 +505,11 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+             {
+                 devices->Objects[i++] = radio->device_obj;
+                 call_fastcall_func1( ObfReferenceObject, radio->device_obj );
++                if (radio->swd_obj)
++                {
++                    devices->Objects[i++] = radio->swd_obj;
++                    call_fastcall_func1( ObfReferenceObject, radio->swd_obj );
++                }
+             }
+             LeaveCriticalSection( &device_list_cs );
+ 
+@@ -467,6 +539,7 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+                 assert( !device->removed );
+                 winebluetooth_radio_free( device->radio );
+                 list_remove( &device->entry );
++                if (device->swd_obj) IoDeleteDevice( device->swd_obj );
+                 IoDeleteDevice( device->device_obj );
+             }
+             LeaveCriticalSection( &device_list_cs );
+@@ -519,7 +592,7 @@ static void bluetooth_radio_set_properties( DEVICE_OBJECT *obj,
+ {
+     if (mask & WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS)
+     {
+-        BTH_ADDR addr = RtlUlonglongByteSwap( props->address.ullLong );
++        BTH_ADDR addr = radio_bth_addr( &props->address );
+         IoSetDevicePropertyData( obj, &DEVPKEY_BluetoothRadio_Address, LOCALE_NEUTRAL, 0,
+                                  DEVPROP_TYPE_UINT64, sizeof( addr ), &addr );
+     }
+@@ -554,6 +627,22 @@ static NTSTATUS WINAPI pdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+         case IRP_MN_QUERY_ID:
+             ret = query_id( device, irp, stack->Parameters.QueryId.IdType );
+             break;
++        case IRP_MN_QUERY_DEVICE_TEXT:
++            /* as Windows' inbox driver describes an adapter */
++            if (stack->Parameters.QueryDeviceText.DeviceTextType == DeviceTextDescription)
++            {
++                static const WCHAR desc[] = L"Generic Bluetooth Adapter";
++                WCHAR *text = ExAllocatePool( PagedPool, sizeof(desc) );
++
++                if (!text) ret = STATUS_NO_MEMORY;
++                else
++                {
++                    memcpy( text, desc, sizeof(desc) );
++                    irp->IoStatus.Information = (ULONG_PTR)text;
++                    ret = STATUS_SUCCESS;
++                }
++            }
++            break;
+         case IRP_MN_QUERY_CAPABILITIES:
+         {
+             DEVICE_CAPABILITIES *caps = stack->Parameters.DeviceCapabilities.Capabilities;
+@@ -614,10 +703,99 @@ static NTSTATUS WINAPI pdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+     return ret;
+ }
+ 
++/* the radio manager device: SWD\RADIO\BLUETOOTH_<address>, raw, with the radio class interface */
++static NTSTATUS WINAPI swd_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    struct radio_swd *swd = device_obj->DeviceExtension;
++    NTSTATUS ret = irp->IoStatus.Status;
++    struct string_buffer buf = {0};
++
++    TRACE( "device_obj %p, irp %p, minor function %s\n", device_obj, irp, debugstr_minor_function_code( stack->MinorFunction ) );
++    switch (stack->MinorFunction)
++    {
++        case IRP_MN_QUERY_ID:
++            switch (stack->Parameters.QueryId.IdType)
++            {
++            case BusQueryDeviceID:
++                append_id( &buf, L"SWD\\RADIO" );
++                break;
++            case BusQueryInstanceID:
++                append_id( &buf, L"BLUETOOTH_%04X%08X", (UINT)(swd->address >> 32), (UINT)swd->address );
++                break;
++            case BusQueryHardwareIDs:
++            case BusQueryCompatibleIDs:
++                append_id( &buf, L"" );
++                break;
++            default:
++                goto done;
++            }
++            if (!buf.string) ret = STATUS_NO_MEMORY;
++            else
++            {
++                irp->IoStatus.Information = (ULONG_PTR)buf.string;
++                ret = STATUS_SUCCESS;
++            }
++            break;
++        case IRP_MN_QUERY_DEVICE_TEXT:
++            /* as Windows describes the radio manager's devices */
++            if (stack->Parameters.QueryDeviceText.DeviceTextType == DeviceTextDescription)
++            {
++                static const WCHAR desc[] = L"Generic software device";
++                WCHAR *text = ExAllocatePool( PagedPool, sizeof(desc) );
++
++                if (!text) ret = STATUS_NO_MEMORY;
++                else
++                {
++                    memcpy( text, desc, sizeof(desc) );
++                    irp->IoStatus.Information = (ULONG_PTR)text;
++                    ret = STATUS_SUCCESS;
++                }
++            }
++            break;
++        case IRP_MN_QUERY_CAPABILITIES:
++        {
++            DEVICE_CAPABILITIES *caps = stack->Parameters.DeviceCapabilities.Capabilities;
++            caps->Removable = TRUE;
++            caps->SurpriseRemovalOK = TRUE;
++            caps->RawDeviceOK = TRUE;
++            ret = STATUS_SUCCESS;
++            break;
++        }
++        case IRP_MN_START_DEVICE:
++            if (IoRegisterDeviceInterface( device_obj, &GUID_RADIO_MANAGER_INTERFACE, NULL,
++                                           &swd->symlink_name ) == STATUS_SUCCESS)
++                IoSetDeviceInterfaceState( &swd->symlink_name, TRUE );
++            ret = STATUS_SUCCESS;
++            break;
++        case IRP_MN_SURPRISE_REMOVAL:
++            ret = STATUS_SUCCESS;
++            break;
++        case IRP_MN_REMOVE_DEVICE:
++            if (swd->symlink_name.Buffer)
++            {
++                IoSetDeviceInterfaceState( &swd->symlink_name, FALSE );
++                RtlFreeUnicodeString( &swd->symlink_name );
++            }
++            IoDeleteDevice( device_obj );
++            ret = STATUS_SUCCESS;
++            break;
++        default:
++            FIXME( "Unhandled minor function %s.\n", debugstr_minor_function_code( stack->MinorFunction ) );
++            break;
++    }
++done:
++    irp->IoStatus.Status = ret;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return ret;
++}
++
+ static NTSTATUS WINAPI bluetooth_pnp( DEVICE_OBJECT *device, IRP *irp )
+ {
+     if (device == bus_fdo)
+         return fdo_pnp( device, irp );
++    if (is_radio_swd( device ))
++        return swd_pnp( device, irp );
+     return pdo_pnp( device, irp );
+ }
+ 
