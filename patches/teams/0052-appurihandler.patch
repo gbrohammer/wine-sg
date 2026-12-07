@@ -1,0 +1,2819 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.system.launcher: Add AppUriHandlerHost and AppUriHandlerRegistrationManager.
+
+Teams' ms-teams.exe asks for its "TeamsHosts" registration at start.
+Behaviour as on Windows 11 (probed inside and outside Teams' package):
+
+- GetDefault's manager has no user or family name; TryGetRegistration
+  finds the package manifest's uap3:AppUriHandler by name, ignoring case,
+  and keeps the name as given; outside a package, or for an unknown name,
+  it returns S_OK with no registration.
+- GetForPackage only serves the caller's own package (the family name
+  ignores case and is kept as given): E_UNEXPECTED for another family,
+  APPMODEL_ERROR_NO_PACKAGE outside a package, E_INVALIDARG when empty.
+- GetAllHosts lists the manifest's hosts, then the hosts the app added;
+  app-added hosts read back enabled. New hosts start disabled.
+- Hosts, registrations and managers offer IWeakReferenceSource and list it
+  second in GetIids.
+
+App-added hosts are kept in HKCU\Software\Wine\AppUriHandlers\<family>\<name>,
+UpdateHosts' state for manifest hosts in its Manifest subkey.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index fc8b63b..f362346 100755
+--- a/configure
++++ b/configure
+@@ -1850,6 +1850,7 @@ enable_wrc
+ enable_year2038
+ enable_windows_system_diagnostics_telemetry_platformtelemetryclient
+ enable_windows_management_workplace
++enable_windows_system_launcher
+ '
+       ac_precious_vars='build_alias
+ host_alias
+@@ -23106,6 +23107,7 @@ wine_fn_config_makefile dlls/windows.storage/tests enable_tests
+ wine_fn_config_makefile dlls/windows.storage.applicationdata enable_windows_storage_applicationdata
+ wine_fn_config_makefile dlls/windows.storage.applicationdata/tests enable_tests
+ wine_fn_config_makefile dlls/windows.system.diagnostics.telemetry.platformtelemetryclient enable_windows_system_diagnostics_telemetry_platformtelemetryclient
++wine_fn_config_makefile dlls/windows.system.launcher enable_windows_system_launcher
+ wine_fn_config_makefile dlls/windows.system.profile.systemmanufacturers enable_windows_system_profile_systemmanufacturers
+ wine_fn_config_makefile dlls/windows.system.profile.systemmanufacturers/tests enable_tests
+ wine_fn_config_makefile dlls/windows.ui enable_windows_ui
+diff --git a/configure.ac b/configure.ac
+index 273bbbc..2ca8f1e 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3297,6 +3297,7 @@ WINE_CONFIG_MAKEFILE(dlls/windows.storage/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.storage.applicationdata)
+ WINE_CONFIG_MAKEFILE(dlls/windows.storage.applicationdata/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.system.diagnostics.telemetry.platformtelemetryclient)
++WINE_CONFIG_MAKEFILE(dlls/windows.system.launcher)
+ WINE_CONFIG_MAKEFILE(dlls/windows.system.profile.systemmanufacturers)
+ WINE_CONFIG_MAKEFILE(dlls/windows.system.profile.systemmanufacturers/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.ui)
+diff --git a/dlls/windows.system.launcher/Makefile.in b/dlls/windows.system.launcher/Makefile.in
+new file mode 100644
+index 0000000..36ed3eb
+--- /dev/null
++++ b/dlls/windows.system.launcher/Makefile.in
+@@ -0,0 +1,10 @@
++MODULE  = windows.system.launcher.dll
++IMPORTS = combase advapi32 xmllite shlwapi
++
++SOURCES = \
++	app_uri_handler.c \
++	async.c \
++	classes.idl \
++	main.c \
++	vector.c \
++	weakref.c
+diff --git a/dlls/windows.system.launcher/app_uri_handler.c b/dlls/windows.system.launcher/app_uri_handler.c
+new file mode 100644
+index 0000000..c9da444
+--- /dev/null
++++ b/dlls/windows.system.launcher/app_uri_handler.c
+@@ -0,0 +1,1091 @@
++/*
++ * AppUriHandlerRegistrationManager: the web hosts a package handles
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "winreg.h"
++#include "appmodel.h"
++#include "shlwapi.h"
++#include "initguid.h"
++#include "xmllite.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(launcher);
++
++/* hosts a package added at run time, per package family and registration:
++ * value name = host, DWORD data = enabled */
++#define APP_ADDED_HOSTS_KEY L"Software\\Wine\\AppUriHandlers"
++
++static const struct vector_iids host_vector_iids =
++{
++    .element = L"Windows.System.AppUriHandlerHost",
++    .iterable = &IID_IIterable_AppUriHandlerHost,
++    .iterator = &IID_IIterator_AppUriHandlerHost,
++    .vector = &IID_IVector_AppUriHandlerHost,
++    .view = &IID_IVectorView_AppUriHandlerHost,
++};
++
++/* AppUriHandlerHost */
++
++struct host
++{
++    IAppUriHandlerHost IAppUriHandlerHost_iface;
++    IAppUriHandlerHost2 IAppUriHandlerHost2_iface;
++    struct weak_ref weak;
++    HSTRING name;
++    boolean enabled;
++};
++
++static inline struct host *impl_from_IAppUriHandlerHost( IAppUriHandlerHost *iface )
++{
++    return CONTAINING_RECORD( iface, struct host, IAppUriHandlerHost_iface );
++}
++
++static HRESULT WINAPI host_QueryInterface( IAppUriHandlerHost *iface, REFIID iid, void **out )
++{
++    struct host *impl = impl_from_IAppUriHandlerHost( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAppUriHandlerHost ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerHost_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAppUriHandlerHost2 ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerHost2_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI host_AddRef( IAppUriHandlerHost *iface )
++{
++    struct host *impl = impl_from_IAppUriHandlerHost( iface );
++    return weak_ref_strong_addref( &impl->weak );
++}
++
++static ULONG WINAPI host_Release( IAppUriHandlerHost *iface )
++{
++    struct host *impl = impl_from_IAppUriHandlerHost( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->name );
++        impl->name = NULL;
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI host_GetIids( IAppUriHandlerHost *iface, ULONG *iid_count, IID **iids )
++{
++    IID *list;
++
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++
++    if (!(list = CoTaskMemAlloc( 3 * sizeof(*list) ))) return E_OUTOFMEMORY;
++    list[0] = IID_IAppUriHandlerHost;
++    list[1] = IID_IWeakReferenceSource;
++    list[2] = IID_IAppUriHandlerHost2;
++    *iid_count = 3;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI host_GetRuntimeClassName( IAppUriHandlerHost *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_System_AppUriHandlerHost;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI host_GetTrustLevel( IAppUriHandlerHost *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI host_get_Name( IAppUriHandlerHost *iface, HSTRING *value )
++{
++    struct host *impl = impl_from_IAppUriHandlerHost( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->name, value );
++}
++
++static HRESULT WINAPI host_put_Name( IAppUriHandlerHost *iface, HSTRING value )
++{
++    struct host *impl = impl_from_IAppUriHandlerHost( iface );
++    HSTRING copy;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++
++    if (FAILED( hr = WindowsDuplicateString( value, &copy ) )) return hr;
++    WindowsDeleteString( impl->name );
++    impl->name = copy;
++    return S_OK;
++}
++
++static const struct IAppUriHandlerHostVtbl host_vtbl =
++{
++    host_QueryInterface,
++    host_AddRef,
++    host_Release,
++    /* IInspectable methods */
++    host_GetIids,
++    host_GetRuntimeClassName,
++    host_GetTrustLevel,
++    /* IAppUriHandlerHost methods */
++    host_get_Name,
++    host_put_Name,
++};
++
++DEFINE_IINSPECTABLE( host2, IAppUriHandlerHost2, struct host, IAppUriHandlerHost_iface )
++
++static HRESULT WINAPI host2_get_IsEnabled( IAppUriHandlerHost2 *iface, boolean *value )
++{
++    struct host *impl = impl_from_IAppUriHandlerHost2( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI host2_put_IsEnabled( IAppUriHandlerHost2 *iface, boolean value )
++{
++    struct host *impl = impl_from_IAppUriHandlerHost2( iface );
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl->enabled = value;
++    return S_OK;
++}
++
++static const struct IAppUriHandlerHost2Vtbl host2_vtbl =
++{
++    host2_QueryInterface,
++    host2_AddRef,
++    host2_Release,
++    /* IInspectable methods */
++    host2_GetIids,
++    host2_GetRuntimeClassName,
++    host2_GetTrustLevel,
++    /* IAppUriHandlerHost2 methods */
++    host2_get_IsEnabled,
++    host2_put_IsEnabled,
++};
++
++static void host_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct host, weak ) );
++}
++
++static HRESULT host_create( const WCHAR *name, boolean enabled, IAppUriHandlerHost **out )
++{
++    struct host *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAppUriHandlerHost_iface.lpVtbl = &host_vtbl;
++    impl->IAppUriHandlerHost2_iface.lpVtbl = &host2_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IAppUriHandlerHost_iface, host_free );
++    impl->enabled = enabled;
++    if (name && FAILED( hr = WindowsCreateString( name, wcslen( name ), &impl->name ) ))
++    {
++        free( impl );
++        return hr;
++    }
++    *out = &impl->IAppUriHandlerHost_iface;
++    return S_OK;
++}
++
++static HRESULT append_host( IVector_AppUriHandlerHost *vector, const WCHAR *name, boolean enabled )
++{
++    IAppUriHandlerHost *host;
++    HRESULT hr;
++
++    if (FAILED( hr = host_create( name, enabled, &host ) )) return hr;
++    hr = IVector_AppUriHandlerHost_Append( vector, (IAppUriHandlerHost *)host );
++    IAppUriHandlerHost_Release( host );
++    return hr;
++}
++
++/* the package's manifest */
++
++struct manifest_handler
++{
++    WCHAR *name;
++    WCHAR **hosts;
++    UINT32 host_count;
++};
++
++static void free_handler( struct manifest_handler *handler )
++{
++    UINT32 i;
++    for (i = 0; i < handler->host_count; i++) free( handler->hosts[i] );
++    free( handler->hosts );
++    free( handler->name );
++    memset( handler, 0, sizeof(*handler) );
++}
++
++static WCHAR *get_attribute( IXmlReader *reader, const WCHAR *local_name )
++{
++    const WCHAR *name, *value;
++    WCHAR *ret = NULL;
++
++    if (IXmlReader_MoveToFirstAttribute( reader ) != S_OK) return NULL;
++    do
++    {
++        if (FAILED( IXmlReader_GetLocalName( reader, &name, NULL ) )) break;
++        if (!wcscmp( name, local_name ) && SUCCEEDED( IXmlReader_GetValue( reader, &value, NULL ) ))
++        {
++            ret = wcsdup( value );
++            break;
++        }
++    } while (IXmlReader_MoveToNextAttribute( reader ) == S_OK);
++    IXmlReader_MoveToElement( reader );
++    return ret;
++}
++
++/* finds the windows.appUriHandler extension called name (uap7:Name), ignoring case */
++static BOOL find_manifest_handler( const WCHAR *package_path, const WCHAR *name, struct manifest_handler *handler )
++{
++    WCHAR path[MAX_PATH];
++    IXmlReader *reader;
++    IStream *stream;
++    XmlNodeType type;
++    BOOL inside = FALSE, found = FALSE;
++    const WCHAR *local;
++
++    memset( handler, 0, sizeof(*handler) );
++    swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", package_path );
++    if (FAILED( SHCreateStreamOnFileEx( path, STGM_READ, 0, FALSE, NULL, &stream ) )) return FALSE;
++    if (FAILED( CreateXmlReader( &IID_IXmlReader, (void **)&reader, NULL ) ))
++    {
++        IStream_Release( stream );
++        return FALSE;
++    }
++    IXmlReader_SetInput( reader, (IUnknown *)stream );
++
++    while (!found && IXmlReader_Read( reader, &type ) == S_OK)
++    {
++        if (type == XmlNodeType_Element)
++        {
++            if (FAILED( IXmlReader_GetLocalName( reader, &local, NULL ) )) break;
++            if (!wcscmp( local, L"AppUriHandler" ))
++            {
++                WCHAR *handler_name = get_attribute( reader, L"Name" );
++                if (!wcsicmp( handler_name ? handler_name : L"", name ))
++                {
++                    handler->name = handler_name;
++                    inside = TRUE;
++                    if (IXmlReader_IsEmptyElement( reader )) found = TRUE;
++                }
++                else free( handler_name );
++            }
++            else if (inside && !wcscmp( local, L"Host" ))
++            {
++                WCHAR *host = get_attribute( reader, L"Name" ), **hosts;
++                if (host && (hosts = realloc( handler->hosts, (handler->host_count + 1) * sizeof(*hosts) )))
++                {
++                    handler->hosts = hosts;
++                    hosts[handler->host_count++] = host;
++                }
++                else free( host );
++            }
++        }
++        else if (type == XmlNodeType_EndElement && inside)
++        {
++            if (SUCCEEDED( IXmlReader_GetLocalName( reader, &local, NULL ) ) && !wcscmp( local, L"AppUriHandler" ))
++                found = TRUE;
++        }
++    }
++
++    IXmlReader_Release( reader );
++    IStream_Release( stream );
++    if (!found) free_handler( handler );
++    return found;
++}
++
++/* the caller's package: its install path and family name */
++static BOOL get_current_package( WCHAR *path, UINT32 path_len, WCHAR *family, UINT32 family_len )
++{
++    if (GetCurrentPackagePath( &path_len, path )) return FALSE;
++    return !GetCurrentPackageFamilyName( &family_len, family );
++}
++
++static HKEY open_app_added_hosts( const WCHAR *family, const WCHAR *name, BOOL create )
++{
++    WCHAR path[512], *p;
++    HKEY key;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s\\%s", APP_ADDED_HOSTS_KEY, family, name );
++    /* the registration name ignores case */
++    for (p = path + wcslen( APP_ADDED_HOSTS_KEY ) + wcslen( family ) + 2; *p; p++) *p = towlower( *p );
++    if (create)
++    {
++        if (RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )) return NULL;
++    }
++    else if (RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_READ, &key )) return NULL;
++    return key;
++}
++
++/* AppUriHandlerRegistration */
++
++struct registration
++{
++    IAppUriHandlerRegistration IAppUriHandlerRegistration_iface;
++    IAppUriHandlerRegistration2 IAppUriHandlerRegistration2_iface;
++    struct weak_ref weak;
++    HSTRING name;
++    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];  /* the package's, for the stored hosts */
++    HSTRING family_name;                               /* as GetForPackage was given it */
++    struct manifest_handler manifest;
++};
++
++static inline struct registration *impl_from_IAppUriHandlerRegistration( IAppUriHandlerRegistration *iface )
++{
++    return CONTAINING_RECORD( iface, struct registration, IAppUriHandlerRegistration_iface );
++}
++
++static HRESULT WINAPI registration_QueryInterface( IAppUriHandlerRegistration *iface, REFIID iid, void **out )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAppUriHandlerRegistration ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerRegistration_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAppUriHandlerRegistration2 ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerRegistration2_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI registration_AddRef( IAppUriHandlerRegistration *iface )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration( iface );
++    return weak_ref_strong_addref( &impl->weak );
++}
++
++static ULONG WINAPI registration_Release( IAppUriHandlerRegistration *iface )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->name );
++        WindowsDeleteString( impl->family_name );
++        free_handler( &impl->manifest );
++        impl->name = impl->family_name = NULL;
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI registration_GetIids( IAppUriHandlerRegistration *iface, ULONG *iid_count, IID **iids )
++{
++    IID *list;
++
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++
++    if (!(list = CoTaskMemAlloc( 3 * sizeof(*list) ))) return E_OUTOFMEMORY;
++    list[0] = IID_IAppUriHandlerRegistration;
++    list[1] = IID_IWeakReferenceSource;
++    list[2] = IID_IAppUriHandlerRegistration2;
++    *iid_count = 3;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI registration_GetRuntimeClassName( IAppUriHandlerRegistration *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_System_AppUriHandlerRegistration;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI registration_GetTrustLevel( IAppUriHandlerRegistration *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI registration_get_Name( IAppUriHandlerRegistration *iface, HSTRING *value )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->name, value );
++}
++
++static HRESULT WINAPI registration_get_User( IAppUriHandlerRegistration *iface, __x_ABI_CWindows_CSystem_CIUser **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT get_app_added_hosts( struct registration *impl, IVector_AppUriHandlerHost *vector )
++{
++    WCHAR host[256];
++    DWORD i, len, type, enabled, size;
++    HRESULT hr = S_OK;
++    HKEY key;
++
++    if (!(key = open_app_added_hosts( impl->family, WindowsGetStringRawBuffer( impl->name, NULL ), FALSE ))) return S_OK;
++    for (i = 0; SUCCEEDED( hr ); i++)
++    {
++        len = ARRAY_SIZE(host);
++        size = sizeof(enabled);
++        enabled = 1;
++        if (RegEnumValueW( key, i, host, &len, NULL, &type, (BYTE *)&enabled, &size )) break;
++        hr = append_host( vector, host, !!enabled );
++    }
++    RegCloseKey( key );
++    return hr;
++}
++
++static HRESULT WINAPI registration_GetAppAddedHostsAsync( IAppUriHandlerRegistration *iface,
++                                                          IAsyncOperation_IVector_AppUriHandlerHost **operation )
++{
++    static const WCHAR *class_name = L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVector`1<Windows.System.AppUriHandlerHost>>";
++    struct registration *impl = impl_from_IAppUriHandlerRegistration( iface );
++    IVector_AppUriHandlerHost *vector;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (FAILED( hr = vector_inspectable_create( &host_vector_iids, (IVector_IInspectable **)&vector ) )) return hr;
++    hr = get_app_added_hosts( impl, vector );
++    if (SUCCEEDED( hr ))
++        hr = async_completed_create( &IID_IAsyncOperation_IVector_AppUriHandlerHost, class_name, (IUnknown *)vector, S_OK, (void **)operation );
++    IVector_AppUriHandlerHost_Release( vector );
++    return hr;
++}
++
++static BOOL is_manifest_host( struct registration *impl, const WCHAR *host )
++{
++    UINT32 i;
++    for (i = 0; i < impl->manifest.host_count; i++) if (!wcsicmp( impl->manifest.hosts[i], host )) return TRUE;
++    return FALSE;
++}
++
++/* SetAppAddedHostsAsync (replace) stores the app's hosts, enabled as on Windows.
++ * UpdateHosts changes the enabled state of hosts already known: the app's, kept
++ * as values of the registration's key, and the manifest's, kept in its
++ * "Manifest" subkey. */
++static HRESULT store_hosts( struct registration *impl, IIterable_AppUriHandlerHost *hosts, BOOL replace )
++{
++    IIterator_AppUriHandlerHost *iterator;
++    IAppUriHandlerHost *host;
++    IAppUriHandlerHost2 *host2;
++    boolean has, enabled;
++    const WCHAR *str;
++    HSTRING name;
++    DWORD value;
++    HRESULT hr;
++    HKEY key, manifest_key;
++    WCHAR value_name[256];
++    DWORD len;
++
++    if (!hosts) return E_POINTER;
++    if (!(key = open_app_added_hosts( impl->family, WindowsGetStringRawBuffer( impl->name, NULL ), TRUE ))) return E_ACCESSDENIED;
++    if (replace)
++    {
++        len = ARRAY_SIZE(value_name);
++        while (!RegEnumValueW( key, 0, value_name, &len, NULL, NULL, NULL, NULL ))
++        {
++            RegDeleteValueW( key, value_name );
++            len = ARRAY_SIZE(value_name);
++        }
++    }
++
++    if (SUCCEEDED( hr = IIterable_AppUriHandlerHost_First( hosts, &iterator ) ))
++    {
++        for (hr = IIterator_AppUriHandlerHost_get_HasCurrent( iterator, &has ); SUCCEEDED( hr ) && has;
++             hr = IIterator_AppUriHandlerHost_MoveNext( iterator, &has ))
++        {
++            if (FAILED( hr = IIterator_AppUriHandlerHost_get_Current( iterator, &host ) )) break;
++            enabled = FALSE;
++            if (SUCCEEDED( IAppUriHandlerHost_QueryInterface( host, &IID_IAppUriHandlerHost2, (void **)&host2 ) ))
++            {
++                IAppUriHandlerHost2_get_IsEnabled( host2, &enabled );
++                IAppUriHandlerHost2_Release( host2 );
++            }
++            if (SUCCEEDED( hr = IAppUriHandlerHost_get_Name( host, &name ) ) && (str = WindowsGetStringRawBuffer( name, NULL ))[0])
++            {
++                value = !!enabled;
++                if (replace)
++                {
++                    value = 1;
++                    RegSetValueExW( key, str, 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++                }
++                else if (!RegQueryValueExW( key, str, NULL, NULL, NULL, NULL ))
++                    RegSetValueExW( key, str, 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++                else if (is_manifest_host( impl, str ) &&
++                         !RegCreateKeyExW( key, L"Manifest", 0, NULL, 0, KEY_SET_VALUE, NULL, &manifest_key, NULL ))
++                {
++                    RegSetValueExW( manifest_key, str, 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
++                    RegCloseKey( manifest_key );
++                }
++            }
++            WindowsDeleteString( name );
++            IAppUriHandlerHost_Release( host );
++        }
++        IIterator_AppUriHandlerHost_Release( iterator );
++    }
++    RegCloseKey( key );
++    return hr;
++}
++
++static HRESULT WINAPI registration_SetAppAddedHostsAsync( IAppUriHandlerRegistration *iface, IIterable_AppUriHandlerHost *hosts,
++                                                          IAsyncAction **operation )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, hosts %p, operation %p.\n", iface, hosts, operation );
++
++    hr = store_hosts( impl, hosts, TRUE );
++    return async_completed_create( &IID_IAsyncAction, L"Windows.Foundation.IAsyncAction", NULL, hr, (void **)operation );
++}
++
++static const struct IAppUriHandlerRegistrationVtbl registration_vtbl =
++{
++    registration_QueryInterface,
++    registration_AddRef,
++    registration_Release,
++    /* IInspectable methods */
++    registration_GetIids,
++    registration_GetRuntimeClassName,
++    registration_GetTrustLevel,
++    /* IAppUriHandlerRegistration methods */
++    registration_get_Name,
++    registration_get_User,
++    registration_GetAppAddedHostsAsync,
++    registration_SetAppAddedHostsAsync,
++};
++
++DEFINE_IINSPECTABLE( registration2, IAppUriHandlerRegistration2, struct registration, IAppUriHandlerRegistration_iface )
++
++static HRESULT WINAPI registration2_GetAllHosts( IAppUriHandlerRegistration2 *iface, IVector_AppUriHandlerHost **result )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration2( iface );
++    DWORD enabled, size, i;
++    HRESULT hr;
++    HKEY key;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (FAILED( hr = vector_inspectable_create( &host_vector_iids, (IVector_IInspectable **)result ) )) return hr;
++    if ((key = open_app_added_hosts( impl->family, WindowsGetStringRawBuffer( impl->name, NULL ), FALSE )))
++    {
++        HKEY manifest_key = NULL;
++        RegOpenKeyExW( key, L"Manifest", 0, KEY_READ, &manifest_key );
++        RegCloseKey( key );
++        key = manifest_key;
++    }
++    for (i = 0; SUCCEEDED( hr ) && i < impl->manifest.host_count; i++)
++    {
++        size = sizeof(enabled);
++        enabled = 1;
++        /* UpdateHosts can turn a manifest host off */
++        if (key) RegQueryValueExW( key, impl->manifest.hosts[i], NULL, NULL, (BYTE *)&enabled, &size );
++        hr = append_host( *result, impl->manifest.hosts[i], !!enabled );
++    }
++    if (key) RegCloseKey( key );
++    if (SUCCEEDED( hr )) hr = get_app_added_hosts( impl, *result );
++    if (FAILED( hr ))
++    {
++        IVector_AppUriHandlerHost_Release( *result );
++        *result = NULL;
++    }
++    return hr;
++}
++
++static HRESULT WINAPI registration2_UpdateHosts( IAppUriHandlerRegistration2 *iface, IIterable_AppUriHandlerHost *hosts )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration2( iface );
++    TRACE( "iface %p, hosts %p.\n", iface, hosts );
++    return store_hosts( impl, hosts, FALSE );
++}
++
++static HRESULT WINAPI registration2_get_PackageFamilyName( IAppUriHandlerRegistration2 *iface, HSTRING *value )
++{
++    struct registration *impl = impl_from_IAppUriHandlerRegistration2( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (impl->family_name) return WindowsDuplicateString( impl->family_name, value );
++    return WindowsCreateString( impl->family, wcslen( impl->family ), value );
++}
++
++static const struct IAppUriHandlerRegistration2Vtbl registration2_vtbl =
++{
++    registration2_QueryInterface,
++    registration2_AddRef,
++    registration2_Release,
++    /* IInspectable methods */
++    registration2_GetIids,
++    registration2_GetRuntimeClassName,
++    registration2_GetTrustLevel,
++    /* IAppUriHandlerRegistration2 methods */
++    registration2_GetAllHosts,
++    registration2_UpdateHosts,
++    registration2_get_PackageFamilyName,
++};
++
++static void registration_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct registration, weak ) );
++}
++
++/* AppUriHandlerRegistrationManager */
++
++struct manager
++{
++    IAppUriHandlerRegistrationManager IAppUriHandlerRegistrationManager_iface;
++    IAppUriHandlerRegistrationManager2 IAppUriHandlerRegistrationManager2_iface;
++    struct weak_ref weak;
++    HSTRING family;   /* NULL: GetDefault's manager */
++};
++
++static inline struct manager *impl_from_IAppUriHandlerRegistrationManager( IAppUriHandlerRegistrationManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, IAppUriHandlerRegistrationManager_iface );
++}
++
++static HRESULT WINAPI manager_QueryInterface( IAppUriHandlerRegistrationManager *iface, REFIID iid, void **out )
++{
++    struct manager *impl = impl_from_IAppUriHandlerRegistrationManager( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    /* no IAgileObject, as on Windows */
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAppUriHandlerRegistrationManager ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerRegistrationManager_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAppUriHandlerRegistrationManager2 ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerRegistrationManager2_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI manager_AddRef( IAppUriHandlerRegistrationManager *iface )
++{
++    struct manager *impl = impl_from_IAppUriHandlerRegistrationManager( iface );
++    return weak_ref_strong_addref( &impl->weak );
++}
++
++static ULONG WINAPI manager_Release( IAppUriHandlerRegistrationManager *iface )
++{
++    struct manager *impl = impl_from_IAppUriHandlerRegistrationManager( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->family );
++        impl->family = NULL;
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI manager_GetIids( IAppUriHandlerRegistrationManager *iface, ULONG *iid_count, IID **iids )
++{
++    IID *list;
++
++    if (!(list = CoTaskMemAlloc( 3 * sizeof(*list) ))) return E_OUTOFMEMORY;
++    list[0] = IID_IAppUriHandlerRegistrationManager;
++    list[1] = IID_IWeakReferenceSource;
++    list[2] = IID_IAppUriHandlerRegistrationManager2;
++    *iid_count = 3;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_GetRuntimeClassName( IAppUriHandlerRegistrationManager *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_System_AppUriHandlerRegistrationManager;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI manager_GetTrustLevel( IAppUriHandlerRegistrationManager *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_get_User( IAppUriHandlerRegistrationManager *iface, __x_ABI_CWindows_CSystem_CIUser **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_TryGetRegistration( IAppUriHandlerRegistrationManager *iface, HSTRING name,
++                                                  IAppUriHandlerRegistration **result )
++{
++    struct manager *impl = impl_from_IAppUriHandlerRegistrationManager( iface );
++    WCHAR path[MAX_PATH];
++    struct registration *registration;
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, result %p.\n", iface, debugstr_hstring( name ), result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!(registration = calloc( 1, sizeof(*registration) ))) return E_OUTOFMEMORY;
++
++    /* not packaged, or no such extension: no registration, and no error */
++    if (!get_current_package( path, ARRAY_SIZE(path), registration->family, ARRAY_SIZE(registration->family) )
++            || !find_manifest_handler( path, WindowsGetStringRawBuffer( name, NULL ), &registration->manifest ))
++    {
++        free( registration );
++        return S_OK;
++    }
++    if (FAILED( hr = WindowsDuplicateString( name, &registration->name ) ) ||
++        FAILED( hr = WindowsDuplicateString( impl->family, &registration->family_name ) ))
++    {
++        WindowsDeleteString( registration->name );
++        free_handler( &registration->manifest );
++        free( registration );
++        return hr;
++    }
++    registration->IAppUriHandlerRegistration_iface.lpVtbl = &registration_vtbl;
++    registration->IAppUriHandlerRegistration2_iface.lpVtbl = &registration2_vtbl;
++    weak_ref_init( &registration->weak, (IInspectable *)&registration->IAppUriHandlerRegistration_iface, registration_free );
++    *result = &registration->IAppUriHandlerRegistration_iface;
++    return S_OK;
++}
++
++static const struct IAppUriHandlerRegistrationManagerVtbl manager_vtbl =
++{
++    manager_QueryInterface,
++    manager_AddRef,
++    manager_Release,
++    /* IInspectable methods */
++    manager_GetIids,
++    manager_GetRuntimeClassName,
++    manager_GetTrustLevel,
++    /* IAppUriHandlerRegistrationManager methods */
++    manager_get_User,
++    manager_TryGetRegistration,
++};
++
++DEFINE_IINSPECTABLE( manager2, IAppUriHandlerRegistrationManager2, struct manager, IAppUriHandlerRegistrationManager_iface )
++
++static HRESULT WINAPI manager2_get_PackageFamilyName( IAppUriHandlerRegistrationManager2 *iface, HSTRING *value )
++{
++    struct manager *impl = impl_from_IAppUriHandlerRegistrationManager2( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    /* GetDefault's manager has none, as on Windows */
++    return WindowsDuplicateString( impl->family, value );
++}
++
++static const struct IAppUriHandlerRegistrationManager2Vtbl manager2_vtbl =
++{
++    manager2_QueryInterface,
++    manager2_AddRef,
++    manager2_Release,
++    /* IInspectable methods */
++    manager2_GetIids,
++    manager2_GetRuntimeClassName,
++    manager2_GetTrustLevel,
++    /* IAppUriHandlerRegistrationManager2 methods */
++    manager2_get_PackageFamilyName,
++};
++
++static void manager_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct manager, weak ) );
++}
++
++static HRESULT manager_create( HSTRING family, IAppUriHandlerRegistrationManager **out )
++{
++    struct manager *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAppUriHandlerRegistrationManager_iface.lpVtbl = &manager_vtbl;
++    impl->IAppUriHandlerRegistrationManager2_iface.lpVtbl = &manager2_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IAppUriHandlerRegistrationManager_iface, manager_free );
++    if (FAILED( WindowsDuplicateString( family, &impl->family ) ))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    *out = &impl->IAppUriHandlerRegistrationManager_iface;
++    return S_OK;
++}
++
++/* factories */
++
++struct factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IAppUriHandlerHostFactory IAppUriHandlerHostFactory_iface;
++    IAppUriHandlerRegistrationManagerStatics IAppUriHandlerRegistrationManagerStatics_iface;
++    IAppUriHandlerRegistrationManagerStatics2 IAppUriHandlerRegistrationManagerStatics2_iface;
++    const WCHAR *class_name;
++    LONG ref;
++};
++
++static inline struct factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        IInspectable_AddRef( (*out = &impl->IActivationFactory_iface) );
++        return S_OK;
++    }
++    if (impl->IAppUriHandlerHostFactory_iface.lpVtbl && IsEqualGUID( iid, &IID_IAppUriHandlerHostFactory ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerHostFactory_iface) );
++        return S_OK;
++    }
++    if (impl->IAppUriHandlerRegistrationManagerStatics_iface.lpVtbl && IsEqualGUID( iid, &IID_IAppUriHandlerRegistrationManagerStatics ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerRegistrationManagerStatics_iface) );
++        return S_OK;
++    }
++    if (impl->IAppUriHandlerRegistrationManagerStatics2_iface.lpVtbl && IsEqualGUID( iid, &IID_IAppUriHandlerRegistrationManagerStatics2 ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAppUriHandlerRegistrationManagerStatics2_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    return WindowsCreateString( impl->class_name, wcslen( impl->class_name ), class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI host_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return host_create( NULL, FALSE, (IAppUriHandlerHost **)instance );
++}
++
++static HRESULT WINAPI manager_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* AppUriHandlerRegistrationManager only has static members */
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl host_factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    host_factory_ActivateInstance,
++};
++
++static const struct IActivationFactoryVtbl manager_factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    manager_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( host_factory, IAppUriHandlerHostFactory, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI host_factory_CreateInstance( IAppUriHandlerHostFactory *iface, HSTRING name, IAppUriHandlerHost **value )
++{
++    TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring( name ), value );
++    return host_create( WindowsGetStringRawBuffer( name, NULL ), FALSE, value );
++}
++
++static const struct IAppUriHandlerHostFactoryVtbl host_factory_statics_vtbl =
++{
++    host_factory_QueryInterface,
++    host_factory_AddRef,
++    host_factory_Release,
++    host_factory_GetIids,
++    host_factory_GetRuntimeClassName,
++    host_factory_GetTrustLevel,
++    host_factory_CreateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IAppUriHandlerRegistrationManagerStatics, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_GetDefault( IAppUriHandlerRegistrationManagerStatics *iface, IAppUriHandlerRegistrationManager **result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++    return manager_create( NULL, result );
++}
++
++static HRESULT WINAPI statics_GetForUser( IAppUriHandlerRegistrationManagerStatics *iface, __x_ABI_CWindows_CSystem_CIUser *user,
++                                          IAppUriHandlerRegistrationManager **result )
++{
++    TRACE( "iface %p, user %p, result %p.\n", iface, user, result );
++    return manager_create( NULL, result );
++}
++
++static const struct IAppUriHandlerRegistrationManagerStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    statics_GetDefault,
++    statics_GetForUser,
++};
++
++DEFINE_IINSPECTABLE( statics2, IAppUriHandlerRegistrationManagerStatics2, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI statics2_GetForPackage( IAppUriHandlerRegistrationManagerStatics2 *iface, HSTRING family,
++                                              IAppUriHandlerRegistrationManager **result )
++{
++    WCHAR current[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
++    UINT32 len = ARRAY_SIZE(current);
++    LONG ret;
++
++    TRACE( "iface %p, family %s, result %p.\n", iface, debugstr_hstring( family ), result );
++
++    if (!WindowsGetStringLen( family )) return E_INVALIDARG;
++    /* a package only sees its own registrations; the name ignores case and is kept as given */
++    if ((ret = GetCurrentPackageFamilyName( &len, current ))) return HRESULT_FROM_WIN32( ret );
++    if (wcsicmp( current, WindowsGetStringRawBuffer( family, NULL ) )) return E_UNEXPECTED;
++    return manager_create( family, result );
++}
++
++static HRESULT WINAPI statics2_GetForPackageForUser( IAppUriHandlerRegistrationManagerStatics2 *iface, HSTRING family,
++                                                     __x_ABI_CWindows_CSystem_CIUser *user, IAppUriHandlerRegistrationManager **result )
++{
++    TRACE( "iface %p, family %s, user %p, result %p.\n", iface, debugstr_hstring( family ), user, result );
++    return statics2_GetForPackage( iface, family, result );
++}
++
++static const struct IAppUriHandlerRegistrationManagerStatics2Vtbl statics2_vtbl =
++{
++    statics2_QueryInterface,
++    statics2_AddRef,
++    statics2_Release,
++    statics2_GetIids,
++    statics2_GetRuntimeClassName,
++    statics2_GetTrustLevel,
++    statics2_GetForPackage,
++    statics2_GetForPackageForUser,
++};
++
++static struct factory host_factory =
++{
++    {&host_factory_vtbl},
++    {&host_factory_statics_vtbl},
++    {NULL},
++    {NULL},
++    RuntimeClass_Windows_System_AppUriHandlerHost,
++    1,
++};
++
++static struct factory manager_factory =
++{
++    {&manager_factory_vtbl},
++    {NULL},
++    {&statics_vtbl},
++    {&statics2_vtbl},
++    RuntimeClass_Windows_System_AppUriHandlerRegistrationManager,
++    1,
++};
++
++IActivationFactory *app_uri_handler_host_factory = &host_factory.IActivationFactory_iface;
++IActivationFactory *app_uri_handler_registration_manager_factory = &manager_factory.IActivationFactory_iface;
+diff --git a/dlls/windows.system.launcher/async.c b/dlls/windows.system.launcher/async.c
+new file mode 100644
+index 0000000..1684f61
+--- /dev/null
++++ b/dlls/windows.system.launcher/async.c
+@@ -0,0 +1,286 @@
++/*
++ * Completed WinRT async operations: IAsyncOperation<T *> and IAsyncAction
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winrt);
++
++/* IAsyncOperation<T *> and IAsyncAction share their layout up to the result:
++ * put_Completed, get_Completed, GetResults, with the handler's Invoke taking
++ * (operation, status). The handler types differ only in their IIDs. */
++struct async_handler
++{
++    IUnknown IUnknown_iface;   /* Invoke( handler, async, status ) at slot 3 */
++};
++typedef HRESULT (WINAPI *async_invoke)( void *handler, void *async, AsyncStatus status );
++
++struct async_completed
++{
++    IInspectable IInspectable_iface;   /* the IAsyncOperation<T *> or IAsyncAction */
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    GUID iid;
++    const WCHAR *class_name;
++    IUnknown *result;
++    HRESULT error;
++    IUnknown *handler;
++    BOOL closed;
++};
++
++static inline struct async_completed *impl_from_IInspectable( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct async_completed, IInspectable_iface );
++}
++
++static HRESULT WINAPI async_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &impl->iid ))
++    {
++        IInspectable_AddRef( (*out = &impl->IInspectable_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++    {
++        IInspectable_AddRef( (*out = &impl->IAsyncInfo_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI async_AddRef( IInspectable *iface )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI async_Release( IInspectable *iface )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->result) IUnknown_Release( impl->result );
++        if (impl->handler) IUnknown_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI async_GetIids( IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    IID *list;
++
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++
++    if (!(list = CoTaskMemAlloc( 2 * sizeof(*list) ))) return E_OUTOFMEMORY;
++    list[0] = impl->iid;
++    list[1] = IID_IAsyncInfo;
++    *iid_count = 2;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_GetRuntimeClassName( IInspectable *iface, HSTRING *class_name )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++    return WindowsCreateString( impl->class_name, wcslen( impl->class_name ), class_name );
++}
++
++static HRESULT WINAPI async_GetTrustLevel( IInspectable *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static AsyncStatus async_status( struct async_completed *impl )
++{
++    return FAILED( impl->error ) ? Error : Completed;
++}
++
++static HRESULT WINAPI async_put_Completed( IInspectable *iface, IUnknown *handler )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (!handler) return E_POINTER;
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if (InterlockedCompareExchangePointer( (void **)&impl->handler, handler, NULL )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    IUnknown_AddRef( handler );
++    /* already complete: the handler runs now */
++    ((async_invoke)(*(void ***)handler)[3])( handler, iface, async_status( impl ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_get_Completed( IInspectable *iface, IUnknown **handler )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if ((*handler = impl->handler)) IUnknown_AddRef( *handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_GetResults( IInspectable *iface, IUnknown **result )
++{
++    struct async_completed *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    if (FAILED( impl->error )) return impl->error;
++    if (result && (*result = impl->result)) IUnknown_AddRef( *result );
++    return S_OK;
++}
++
++/* the IAsyncAction variant: GetResults has no result */
++static HRESULT WINAPI action_GetResults( IInspectable *iface )
++{
++    return async_GetResults( iface, NULL );
++}
++
++static const struct
++{
++    IInspectableVtbl inspectable;
++    HRESULT (WINAPI *put_Completed)( IInspectable *, IUnknown * );
++    HRESULT (WINAPI *get_Completed)( IInspectable *, IUnknown ** );
++    HRESULT (WINAPI *GetResults)( IInspectable *, IUnknown ** );
++}
++async_operation_vtbl =
++{
++    {
++        async_QueryInterface,
++        async_AddRef,
++        async_Release,
++        async_GetIids,
++        async_GetRuntimeClassName,
++        async_GetTrustLevel,
++    },
++    async_put_Completed,
++    async_get_Completed,
++    async_GetResults,
++};
++
++static const struct
++{
++    IInspectableVtbl inspectable;
++    HRESULT (WINAPI *put_Completed)( IInspectable *, IUnknown * );
++    HRESULT (WINAPI *get_Completed)( IInspectable *, IUnknown ** );
++    HRESULT (WINAPI *GetResults)( IInspectable * );
++}
++async_action_vtbl =
++{
++    {
++        async_QueryInterface,
++        async_AddRef,
++        async_Release,
++        async_GetIids,
++        async_GetRuntimeClassName,
++        async_GetTrustLevel,
++    },
++    async_put_Completed,
++    async_get_Completed,
++    action_GetResults,
++};
++
++DEFINE_IINSPECTABLE( async_info, IAsyncInfo, struct async_completed, IInspectable_iface )
++
++static HRESULT WINAPI async_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    *status = async_status( impl );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    if (impl->closed) return E_ILLEGAL_METHOD_CALL;
++    *error = impl->error;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    /* too late to cancel */
++    return impl->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++}
++
++static HRESULT WINAPI async_info_Close( IAsyncInfo *iface )
++{
++    struct async_completed *impl = impl_from_IAsyncInfo( iface );
++    impl->closed = TRUE;
++    return S_OK;
++}
++
++static const struct IAsyncInfoVtbl async_info_vtbl =
++{
++    async_info_QueryInterface,
++    async_info_AddRef,
++    async_info_Release,
++    async_info_GetIids,
++    async_info_GetRuntimeClassName,
++    async_info_GetTrustLevel,
++    async_info_get_Id,
++    async_info_get_Status,
++    async_info_get_ErrorCode,
++    async_info_Cancel,
++    async_info_Close,
++};
++
++HRESULT async_completed_create( const GUID *iid, const WCHAR *class_name, IUnknown *result, HRESULT error, void **out )
++{
++    struct async_completed *impl;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInspectable_iface.lpVtbl = IsEqualGUID( iid, &IID_IAsyncAction ) ? (IInspectableVtbl *)&async_action_vtbl
++                                                                           : (IInspectableVtbl *)&async_operation_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &async_info_vtbl;
++    impl->ref = 1;
++    impl->iid = *iid;
++    impl->class_name = class_name;
++    impl->error = error;
++    if ((impl->result = result)) IUnknown_AddRef( result );
++    *out = &impl->IInspectable_iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.system.launcher/classes.idl b/dlls/windows.system.launcher/classes.idl
+new file mode 100644
+index 0000000..b80954f
+--- /dev/null
++++ b/dlls/windows.system.launcher/classes.idl
+@@ -0,0 +1,33 @@
++/*
++ * Runtime classes for windows.system.launcher.dll
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "windows.system.idl";
++
++namespace Windows.System
++{
++    runtimeclass AppUriHandlerHost;
++    runtimeclass AppUriHandlerRegistrationManager;
++}
+diff --git a/dlls/windows.system.launcher/main.c b/dlls/windows.system.launcher/main.c
+new file mode 100644
+index 0000000..973d8f5
+--- /dev/null
++++ b/dlls/windows.system.launcher/main.c
+@@ -0,0 +1,49 @@
++/*
++ * Windows.System.Launcher runtime classes
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "initguid.h"
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(launcher);
++
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
++{
++    WARN( "clsid %s, riid %s, out %p: no class objects.\n", debugstr_guid(clsid), debugstr_guid(riid), out );
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( classid, NULL );
++
++    TRACE( "classid %s, factory %p.\n", debugstr_hstring(classid), factory );
++
++    *factory = NULL;
++
++    if (!wcscmp( name, RuntimeClass_Windows_System_AppUriHandlerHost ))
++        IActivationFactory_QueryInterface( app_uri_handler_host_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( name, RuntimeClass_Windows_System_AppUriHandlerRegistrationManager ))
++        IActivationFactory_QueryInterface( app_uri_handler_registration_manager_factory, &IID_IActivationFactory, (void **)factory );
++
++    if (*factory) return S_OK;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/windows.system.launcher/private.h b/dlls/windows.system.launcher/private.h
+new file mode 100644
+index 0000000..4fb1464
+--- /dev/null
++++ b/dlls/windows.system.launcher/private.h
+@@ -0,0 +1,105 @@
++/*
++ * Windows.System.Launcher private header
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#include <stdarg.h>
++#include <stddef.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "activation.h"
++#include "weakreference.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_System
++#include "windows.system.h"
++
++
++#define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
++    static inline impl_type *impl_from( iface_type *iface )                                        \
++    {                                                                                              \
++        return CONTAINING_RECORD( iface, impl_type, iface_mem );                                   \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_QueryInterface( (IInspectable *)(expr), iid, out );                    \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                          \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_AddRef( (IInspectable *)(expr) );                                      \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_Release( iface_type *iface )                                         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_Release( (IInspectable *)(expr) );                                     \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *iid_count, IID **iids )         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetIids( (IInspectable *)(expr), iid_count, iids );                    \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *class_name )      \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetRuntimeClassName( (IInspectable *)(expr), class_name );             \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *trust_level )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetTrustLevel( (IInspectable *)(expr), trust_level );                  \
++    }
++#define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
++
++/* vector.c: IVector<T *> for an interface element type T, given its IIDs */
++struct vector_iids
++{
++    const WCHAR *element;   /* WinRT name of the element type, for GetRuntimeClassName */
++    const GUID *iterable;
++    const GUID *iterator;
++    const GUID *vector;
++    const GUID *view;
++};
++HRESULT vector_inspectable_create( const struct vector_iids *iids, IVector_IInspectable **out );
++
++/* async.c: an IAsyncOperation<T *> (iid) or IAsyncAction that has completed */
++HRESULT async_completed_create( const GUID *iid, const WCHAR *class_name, IUnknown *result, HRESULT error, void **out );
++
++/* weakref.c: IWeakReferenceSource for an object */
++struct weak_ref
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IInspectable *outer;
++    void (*free_object)( struct weak_ref *weak );
++};
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) );
++ULONG weak_ref_strong_addref( struct weak_ref *weak );
++ULONG weak_ref_strong_release( struct weak_ref *weak );
++void weak_ref_drop( struct weak_ref *weak );
++
++extern IActivationFactory *app_uri_handler_host_factory;
++extern IActivationFactory *app_uri_handler_registration_manager_factory;
+diff --git a/dlls/windows.system.launcher/vector.c b/dlls/windows.system.launcher/vector.c
+new file mode 100644
+index 0000000..a46e781
+--- /dev/null
++++ b/dlls/windows.system.launcher/vector.c
+@@ -0,0 +1,761 @@
++/*
++ * IVector<IInspectable *> and its view and iterators, for any interface element type
++ *
++ * Copyright 2026 Ge-org Brohammer (from windows.media.speech)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winrt);
++
++static inline HRESULT sg_get_iids( ULONG *count, IID **iids, const GUID *const *list, ULONG n )
++{
++    IID *out;
++    ULONG i;
++
++    *count = 0;
++    *iids = NULL;
++    if (!(out = CoTaskMemAlloc( n * sizeof(*out) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < n; i++) out[i] = *list[i];
++    *count = n;
++    *iids = out;
++    return S_OK;
++}
++static inline HRESULT sg_get_trust_level( TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++#define SG_GET_IIDS( count, iids, ... ) \
++    sg_get_iids( count, iids, (const GUID *const[]){ __VA_ARGS__ }, ARRAY_SIZE( ((const GUID *const[]){ __VA_ARGS__ }) ) )
++
++/*
++ *
++ * IIterator<Inspectable*>
++ *
++ */
++
++struct iterator_inspectable
++{
++    IIterator_IInspectable IIterator_IInspectable_iface;
++    const GUID *iid;
++    const WCHAR *element;
++    LONG ref;
++
++    IVectorView_IInspectable *view;
++    UINT32 index;
++    UINT32 size;
++};
++
++static inline struct iterator_inspectable *impl_from_IIterator_IInspectable( IIterator_IInspectable *iface )
++{
++    return CONTAINING_RECORD(iface, struct iterator_inspectable, IIterator_IInspectable_iface);
++}
++
++static HRESULT WINAPI iterator_inspectable_QueryInterface( IIterator_IInspectable *iface, REFIID iid, void **out )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, impl->iid))
++    {
++        IInspectable_AddRef((*out = &impl->IIterator_IInspectable_iface));
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_inspectable_AddRef( IIterator_IInspectable *iface )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p increasing refcount to %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI iterator_inspectable_Release( IIterator_IInspectable *iface )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++
++    TRACE("iface %p decreasing refcount to %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        IVectorView_IInspectable_Release(impl->view);
++        free(impl);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI iterator_inspectable_GetIids( IIterator_IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++    return SG_GET_IIDS(iid_count, iids, impl->iid);
++}
++
++static HRESULT WINAPI iterator_inspectable_GetRuntimeClassName( IIterator_IInspectable *iface, HSTRING *class_name )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    WCHAR buf[200];
++    int len;
++
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++
++    len = swprintf(buf, ARRAY_SIZE(buf), L"Windows.Foundation.Collections.IIterator`1<%ls>", impl->element);
++    return WindowsCreateString(buf, len, class_name);
++}
++
++static HRESULT WINAPI iterator_inspectable_GetTrustLevel( IIterator_IInspectable *iface, TrustLevel *trust_level )
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    return sg_get_trust_level(trust_level);
++}
++
++static HRESULT WINAPI iterator_inspectable_get_Current( IIterator_IInspectable *iface, IInspectable **value )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    TRACE("iface %p, value %p.\n", iface, value);
++    return IVectorView_IInspectable_GetAt(impl->view, impl->index, value);
++}
++
++static HRESULT WINAPI iterator_inspectable_get_HasCurrent( IIterator_IInspectable *iface, boolean *value )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    *value = impl->index < impl->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_inspectable_MoveNext( IIterator_IInspectable *iface, boolean *value )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (impl->index < impl->size) impl->index++;
++    return IIterator_IInspectable_get_HasCurrent(iface, value);
++}
++
++static HRESULT WINAPI iterator_inspectable_GetMany( IIterator_IInspectable *iface, UINT32 items_size,
++                                                    IInspectable **items, UINT *count )
++{
++    struct iterator_inspectable *impl = impl_from_IIterator_IInspectable(iface);
++    TRACE("iface %p, items_size %u, items %p, count %p.\n", iface, items_size, items, count);
++    return IVectorView_IInspectable_GetMany(impl->view, impl->index, items_size, items, count);
++}
++
++static const IIterator_IInspectableVtbl iterator_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    iterator_inspectable_QueryInterface,
++    iterator_inspectable_AddRef,
++    iterator_inspectable_Release,
++    /* IInspectable methods */
++    iterator_inspectable_GetIids,
++    iterator_inspectable_GetRuntimeClassName,
++    iterator_inspectable_GetTrustLevel,
++    /* IIterator<IInspectable*> methods */
++    iterator_inspectable_get_Current,
++    iterator_inspectable_get_HasCurrent,
++    iterator_inspectable_MoveNext,
++    iterator_inspectable_GetMany
++};
++
++/*
++ *
++ * IVectorView<Inspectable*>
++ *
++ */
++
++struct vector_view_inspectable
++{
++    IVectorView_IInspectable IVectorView_IInspectable_iface;
++    IIterable_IInspectable IIterable_IInspectable_iface;
++    struct vector_iids iids;
++    LONG ref;
++
++    UINT32 size;
++    IInspectable *elements[];
++};
++
++C_ASSERT(sizeof(struct vector_view_inspectable) == offsetof(struct vector_view_inspectable, elements[0]));
++
++static inline struct vector_view_inspectable *impl_from_IVectorView_IInspectable( IVectorView_IInspectable *iface )
++{
++    return CONTAINING_RECORD(iface, struct vector_view_inspectable, IVectorView_IInspectable_iface);
++}
++
++static HRESULT WINAPI vector_view_inspectable_QueryInterface( IVectorView_IInspectable *iface, REFIID iid, void **out )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, impl->iids.view))
++    {
++        IInspectable_AddRef((*out = &impl->IVectorView_IInspectable_iface));
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, impl->iids.iterable))
++    {
++        IInspectable_AddRef((*out = &impl->IIterable_IInspectable_iface));
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI vector_view_inspectable_AddRef( IVectorView_IInspectable *iface )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p increasing refcount to %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI vector_view_inspectable_Release( IVectorView_IInspectable *iface )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    ULONG i, ref = InterlockedDecrement(&impl->ref);
++
++    TRACE("iface %p decreasing refcount to %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->size; ++i) IInspectable_Release(impl->elements[i]);
++        free(impl);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetIids( IVectorView_IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++    return SG_GET_IIDS(iid_count, iids, impl->iids.view, impl->iids.iterable);
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetRuntimeClassName( IVectorView_IInspectable *iface, HSTRING *class_name )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    WCHAR buf[200];
++    int len;
++
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++
++    len = swprintf(buf, ARRAY_SIZE(buf), L"Windows.Foundation.Collections.IVectorView`1<%ls>", impl->iids.element);
++    return WindowsCreateString(buf, len, class_name);
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetTrustLevel( IVectorView_IInspectable *iface, TrustLevel *trust_level )
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    return sg_get_trust_level(trust_level);
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetAt( IVectorView_IInspectable *iface, UINT32 index, IInspectable **value )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    *value = NULL;
++    if (index >= impl->size) return E_BOUNDS;
++
++    IInspectable_AddRef((*value = impl->elements[index]));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_view_inspectable_get_Size( IVectorView_IInspectable *iface, UINT32 *value )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    *value = impl->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_view_inspectable_IndexOf( IVectorView_IInspectable *iface, IInspectable *element,
++                                                       UINT32 *index, BOOLEAN *found )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    ULONG i;
++
++    TRACE("iface %p, element %p, index %p, found %p.\n", iface, element, index, found);
++
++    for (i = 0; i < impl->size; ++i) if (impl->elements[i] == element) break;
++    if ((*found = (i < impl->size))) *index = i;
++    else *index = 0;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_view_inspectable_GetMany( IVectorView_IInspectable *iface, UINT32 start_index,
++                                                       UINT32 items_size, IInspectable **items, UINT *count )
++{
++    struct vector_view_inspectable *impl = impl_from_IVectorView_IInspectable(iface);
++    UINT32 i;
++
++    TRACE("iface %p, start_index %u, items_size %u, items %p, count %p.\n",
++           iface, start_index, items_size, items, count);
++
++    if (start_index >= impl->size) return E_BOUNDS;
++
++    for (i = start_index; i < impl->size; ++i)
++    {
++        if (i - start_index >= items_size) break;
++        IInspectable_AddRef((items[i - start_index] = impl->elements[i]));
++    }
++    *count = i - start_index;
++
++    return S_OK;
++}
++
++static const struct IVectorView_IInspectableVtbl vector_view_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    vector_view_inspectable_QueryInterface,
++    vector_view_inspectable_AddRef,
++    vector_view_inspectable_Release,
++    /* IInspectable methods */
++    vector_view_inspectable_GetIids,
++    vector_view_inspectable_GetRuntimeClassName,
++    vector_view_inspectable_GetTrustLevel,
++    /* IVectorView<IInspectable*> methods */
++    vector_view_inspectable_GetAt,
++    vector_view_inspectable_get_Size,
++    vector_view_inspectable_IndexOf,
++    vector_view_inspectable_GetMany
++};
++
++/*
++ *
++ * IIterable<Inspectable*>
++ *
++ */
++
++DEFINE_IINSPECTABLE_(iterable_view_inspectable, IIterable_IInspectable, struct vector_view_inspectable,
++                     view_impl_from_IIterable_IInspectable, IIterable_IInspectable_iface, &impl->IVectorView_IInspectable_iface)
++
++static HRESULT WINAPI iterable_view_inspectable_First( IIterable_IInspectable *iface, IIterator_IInspectable **value )
++{
++    struct vector_view_inspectable *impl = view_impl_from_IIterable_IInspectable(iface);
++    struct iterator_inspectable *iter;
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (!(iter = calloc(1, sizeof(struct iterator_inspectable)))) return E_OUTOFMEMORY;
++    iter->IIterator_IInspectable_iface.lpVtbl = &iterator_inspectable_vtbl;
++    iter->iid = impl->iids.iterator;
++    iter->element = impl->iids.element;
++    iter->ref = 1;
++
++    IVectorView_IInspectable_AddRef((iter->view = &impl->IVectorView_IInspectable_iface));
++    iter->size = impl->size;
++
++    *value = &iter->IIterator_IInspectable_iface;
++    return S_OK;
++}
++
++static const struct IIterable_IInspectableVtbl iterable_view_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    iterable_view_inspectable_QueryInterface,
++    iterable_view_inspectable_AddRef,
++    iterable_view_inspectable_Release,
++    /* IInspectable methods */
++    iterable_view_inspectable_GetIids,
++    iterable_view_inspectable_GetRuntimeClassName,
++    iterable_view_inspectable_GetTrustLevel,
++    /* IIterable<IInspectable*> methods */
++    iterable_view_inspectable_First
++};
++
++/*
++ *
++ * IVector<Inspectable*>
++ *
++ */
++
++struct vector_inspectable
++{
++    IVector_IInspectable IVector_IInspectable_iface;
++    IIterable_IInspectable IIterable_IInspectable_iface;
++    struct vector_iids iids;
++    LONG ref;
++
++    UINT32 size;
++    UINT32 capacity;
++    IInspectable **elements;
++};
++
++static inline struct vector_inspectable *impl_from_IVector_IInspectable( IVector_IInspectable *iface )
++{
++    return CONTAINING_RECORD(iface, struct vector_inspectable, IVector_IInspectable_iface);
++}
++
++static HRESULT WINAPI vector_inspectable_QueryInterface( IVector_IInspectable *iface, REFIID iid, void **out )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, impl->iids.vector))
++    {
++        IInspectable_AddRef((*out = &impl->IVector_IInspectable_iface));
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, impl->iids.iterable))
++    {
++        IInspectable_AddRef((*out = &impl->IIterable_IInspectable_iface));
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI vector_inspectable_AddRef( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p increasing refcount to %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI vector_inspectable_Release( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++
++    TRACE("iface %p decreasing refcount to %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        IVector_IInspectable_Clear(iface);
++        free(impl);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI vector_inspectable_GetIids( IVector_IInspectable *iface, ULONG *iid_count, IID **iids )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++    return SG_GET_IIDS(iid_count, iids, impl->iids.vector, impl->iids.iterable);
++}
++
++static HRESULT WINAPI vector_inspectable_GetRuntimeClassName( IVector_IInspectable *iface, HSTRING *class_name )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    WCHAR buf[200];
++    int len;
++
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++
++    len = swprintf(buf, ARRAY_SIZE(buf), L"Windows.Foundation.Collections.IVector`1<%ls>", impl->iids.element);
++    return WindowsCreateString(buf, len, class_name);
++}
++
++static HRESULT WINAPI vector_inspectable_GetTrustLevel( IVector_IInspectable *iface, TrustLevel *trust_level )
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    return sg_get_trust_level(trust_level);
++}
++
++static HRESULT WINAPI vector_inspectable_GetAt( IVector_IInspectable *iface, UINT32 index, IInspectable **value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    *value = NULL;
++    if (index >= impl->size) return E_BOUNDS;
++
++    IInspectable_AddRef((*value = impl->elements[index]));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_get_Size( IVector_IInspectable *iface, UINT32 *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    TRACE("iface %p, value %p.\n", iface, value);
++    *value = impl->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_GetView( IVector_IInspectable *iface, IVectorView_IInspectable **value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    struct vector_view_inspectable *view;
++    ULONG i;
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (!(view = calloc(1, offsetof(struct vector_view_inspectable, elements[impl->size])))) return E_OUTOFMEMORY;
++    view->IVectorView_IInspectable_iface.lpVtbl = &vector_view_inspectable_vtbl;
++    view->IIterable_IInspectable_iface.lpVtbl = &iterable_view_inspectable_vtbl;
++    view->iids = impl->iids;
++    view->ref = 1;
++
++    for (i = 0; i < impl->size; ++i) IInspectable_AddRef((view->elements[view->size++] = impl->elements[i]));
++
++    *value = &view->IVectorView_IInspectable_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_IndexOf( IVector_IInspectable *iface,
++                                                  IInspectable *element, UINT32 *index, BOOLEAN *found )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    ULONG i;
++
++    TRACE("iface %p, element %p, index %p, found %p.\n", iface, element, index, found);
++
++    for (i = 0; i < impl->size; ++i) if (impl->elements[i] == element) break;
++    if ((*found = (i < impl->size))) *index = i;
++    else *index = 0;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_SetAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    if (index >= impl->size) return E_BOUNDS;
++    IInspectable_Release(impl->elements[index]);
++    IInspectable_AddRef((impl->elements[index] = value));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_InsertAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    IInspectable **tmp = impl->elements;
++
++    TRACE("iface %p, index %u, value %p.\n", iface, index, value);
++
++    if (impl->size == impl->capacity)
++    {
++        impl->capacity = max(32, impl->capacity * 3 / 2);
++        if (!(impl->elements = realloc(impl->elements, impl->capacity * sizeof(*impl->elements))))
++        {
++            impl->elements = tmp;
++            return E_OUTOFMEMORY;
++        }
++    }
++
++    memmove(impl->elements + index + 1, impl->elements + index, (impl->size++ - index) * sizeof(*impl->elements));
++    IInspectable_AddRef((impl->elements[index] = value));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_RemoveAt( IVector_IInspectable *iface, UINT32 index )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, index %u.\n", iface, index);
++
++    if (index >= impl->size) return E_BOUNDS;
++    IInspectable_Release(impl->elements[index]);
++    memmove(impl->elements + index, impl->elements + index + 1, (--impl->size - index) * sizeof(*impl->elements));
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_Append( IVector_IInspectable *iface, IInspectable *value )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    return IVector_IInspectable_InsertAt(iface, impl->size, value);
++}
++
++static HRESULT WINAPI vector_inspectable_RemoveAtEnd( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    if (impl->size) IInspectable_Release(impl->elements[--impl->size]);
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_Clear( IVector_IInspectable *iface )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    while (impl->size) IVector_IInspectable_RemoveAtEnd(iface);
++    free(impl->elements);
++    impl->capacity = 0;
++    impl->elements = NULL;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_GetMany( IVector_IInspectable *iface, UINT32 start_index,
++                                                  UINT32 items_size, IInspectable **items, UINT *count )
++{
++    struct vector_inspectable *impl = impl_from_IVector_IInspectable(iface);
++    UINT32 i;
++
++    TRACE("iface %p, start_index %u, items_size %u, items %p, count %p.\n",
++           iface, start_index, items_size, items, count);
++
++    if (start_index >= impl->size) return E_BOUNDS;
++
++    for (i = start_index; i < impl->size; ++i)
++    {
++        if (i - start_index >= items_size) break;
++        IInspectable_AddRef((items[i - start_index] = impl->elements[i]));
++    }
++    *count = i - start_index;
++
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_inspectable_ReplaceAll( IVector_IInspectable *iface, UINT32 count, IInspectable **items )
++{
++    HRESULT hr;
++    ULONG i;
++
++    TRACE("iface %p, count %u, items %p.\n", iface, count, items);
++
++    hr = IVector_IInspectable_Clear(iface);
++    for (i = 0; i < count && SUCCEEDED(hr); ++i) hr = IVector_IInspectable_Append(iface, items[i]);
++    return hr;
++}
++
++static const struct IVector_IInspectableVtbl vector_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    vector_inspectable_QueryInterface,
++    vector_inspectable_AddRef,
++    vector_inspectable_Release,
++    /* IInspectable methods */
++    vector_inspectable_GetIids,
++    vector_inspectable_GetRuntimeClassName,
++    vector_inspectable_GetTrustLevel,
++    /* IVector<IInspectable*> methods */
++    vector_inspectable_GetAt,
++    vector_inspectable_get_Size,
++    vector_inspectable_GetView,
++    vector_inspectable_IndexOf,
++    vector_inspectable_SetAt,
++    vector_inspectable_InsertAt,
++    vector_inspectable_RemoveAt,
++    vector_inspectable_Append,
++    vector_inspectable_RemoveAtEnd,
++    vector_inspectable_Clear,
++    vector_inspectable_GetMany,
++    vector_inspectable_ReplaceAll
++};
++
++/*
++ *
++ * IIterable<Inspectable*>
++ *
++ */
++
++DEFINE_IINSPECTABLE(iterable_inspectable, IIterable_IInspectable, struct vector_inspectable, IVector_IInspectable_iface)
++
++static HRESULT WINAPI iterable_inspectable_First( IIterable_IInspectable *iface, IIterator_IInspectable **value )
++{
++    struct vector_inspectable *impl = impl_from_IIterable_IInspectable(iface);
++    IIterable_IInspectable *iterable;
++    IVectorView_IInspectable *view;
++    HRESULT hr;
++
++    TRACE("iface %p, value %p.\n", iface, value);
++
++    if (FAILED(hr = IVector_IInspectable_GetView(&impl->IVector_IInspectable_iface, &view))) return hr;
++
++    hr = IVectorView_IInspectable_QueryInterface(view, impl->iids.iterable, (void **)&iterable);
++    IVectorView_IInspectable_Release(view);
++    if (FAILED(hr)) return hr;
++
++    hr = IIterable_IInspectable_First(iterable, value);
++    IIterable_IInspectable_Release(iterable);
++    return hr;
++}
++
++static const struct IIterable_IInspectableVtbl iterable_inspectable_vtbl =
++{
++    /* IUnknown methods */
++    iterable_inspectable_QueryInterface,
++    iterable_inspectable_AddRef,
++    iterable_inspectable_Release,
++    /* IInspectable methods */
++    iterable_inspectable_GetIids,
++    iterable_inspectable_GetRuntimeClassName,
++    iterable_inspectable_GetTrustLevel,
++    /* IIterable<IInspectable*> methods */
++    iterable_inspectable_First
++};
++
++HRESULT vector_inspectable_create( const struct vector_iids *iids, IVector_IInspectable **out )
++{
++    struct vector_inspectable *impl;
++
++    TRACE("iid %s, out %p.\n", debugstr_guid(iids->vector), out);
++
++    if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
++    impl->IVector_IInspectable_iface.lpVtbl = &vector_inspectable_vtbl;
++    impl->IIterable_IInspectable_iface.lpVtbl = &iterable_inspectable_vtbl;
++    impl->iids = *iids;
++    impl->ref = 1;
++
++    *out = &impl->IVector_IInspectable_iface;
++    TRACE("created %p\n", *out);
++    return S_OK;
++}
+diff --git a/dlls/windows.system.launcher/weakref.c b/dlls/windows.system.launcher/weakref.c
+new file mode 100644
+index 0000000..d3f9a0d
+--- /dev/null
++++ b/dlls/windows.system.launcher/weakref.c
+@@ -0,0 +1,159 @@
++/*
++ * Weak references for the runtime objects
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(launcher);
++
++/* An object keeps a struct weak_ref: its strong count, and a weak count that
++ * the strong references hold one of. The memory goes when both reach zero. */
++
++static inline struct weak_ref *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_reference_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (*out = &impl->IWeakReference_iface) );
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_reference_AddRef( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    return InterlockedIncrement( &impl->weak );
++}
++
++static ULONG WINAPI weak_reference_Release( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) impl->free_object( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_reference_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    LONG ref;
++    HRESULT hr;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = IInspectable_QueryInterface( impl->outer, iid, (void **)out );
++    IInspectable_Release( impl->outer );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_reference_vtbl =
++{
++    weak_reference_QueryInterface,
++    weak_reference_AddRef,
++    weak_reference_Release,
++    /* IWeakReference methods */
++    weak_reference_Resolve,
++};
++
++static inline struct weak_ref *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_reference_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI weak_reference_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_AddRef( impl->outer );
++}
++
++static ULONG WINAPI weak_reference_source_Release( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_Release( impl->outer );
++}
++
++static HRESULT WINAPI weak_reference_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_reference_source_vtbl =
++{
++    weak_reference_source_QueryInterface,
++    weak_reference_source_AddRef,
++    weak_reference_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_reference_source_GetWeakReference,
++};
++
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) )
++{
++    weak->IWeakReferenceSource_iface.lpVtbl = &weak_reference_source_vtbl;
++    weak->IWeakReference_iface.lpVtbl = &weak_reference_vtbl;
++    weak->strong = 1;
++    weak->weak = 1;
++    weak->outer = outer;
++    weak->free_object = free_object;
++}
++
++ULONG weak_ref_strong_addref( struct weak_ref *weak )
++{
++    return InterlockedIncrement( &weak->strong );
++}
++
++/* returns the strong count; at zero the caller frees what the object holds, then calls weak_ref_drop */
++ULONG weak_ref_strong_release( struct weak_ref *weak )
++{
++    return InterlockedDecrement( &weak->strong );
++}
++
++void weak_ref_drop( struct weak_ref *weak )
++{
++    IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/dlls/windows.system.launcher/windows.system.launcher.spec b/dlls/windows.system.launcher/windows.system.launcher.spec
+new file mode 100644
+index 0000000..31a5eaf
+--- /dev/null
++++ b/dlls/windows.system.launcher/windows.system.launcher.spec
+@@ -0,0 +1,3 @@
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+diff --git a/include/appmodel.h b/include/appmodel.h
+index 404223d..e2f639b 100644
+--- a/include/appmodel.h
++++ b/include/appmodel.h
+@@ -131,6 +131,10 @@ typedef struct _PACKAGE_INFO_REFERENCE { void *reserved; } *PACKAGE_INFO_REFEREN
+ #define PACKAGE_PROPERTY_DYNAMIC            0x00100000
+ #define PACKAGE_FILTER_DYNAMIC              PACKAGE_PROPERTY_DYNAMIC
+ 
++#define PACKAGE_NAME_MAX_LENGTH             50
++#define PACKAGE_PUBLISHERID_MAX_LENGTH      13
++#define PACKAGE_FAMILY_NAME_MAX_LENGTH      (PACKAGE_NAME_MAX_LENGTH + 1 + PACKAGE_PUBLISHERID_MAX_LENGTH)
++
+ LONG WINAPI AppPolicyGetMediaFoundationCodecLoading(HANDLE token, AppPolicyMediaFoundationCodecLoading *policy);
+ LONG WINAPI AppPolicyGetProcessTerminationMethod(HANDLE token, AppPolicyProcessTerminationMethod *policy);
+ LONG WINAPI AppPolicyGetShowDeveloperDiagnostic(HANDLE token, AppPolicyShowDeveloperDiagnostic *policy);
+@@ -141,8 +145,11 @@ LONG WINAPI FindPackagesByPackageFamily(const WCHAR *family_name, UINT32 filters
+ LONG WINAPI GetApplicationUserModelId(HANDLE process, UINT32 *length, WCHAR *id);
+ LONG WINAPI GetCurrentApplicationUserModelId(UINT32 *length, WCHAR *id);
+ LONG WINAPI GetCurrentPackageFamilyName(UINT32 *length, WCHAR *name);
++LONG WINAPI GetCurrentPackagePath(UINT32 *length, WCHAR *path);
+ LONG WINAPI GetPackageFamilyName(HANDLE process, UINT32 *length, WCHAR *name);
+ LONG WINAPI GetPackageFullName(HANDLE process, UINT32 *length, WCHAR *name);
++LONG WINAPI GetPackagePathByFullName(const WCHAR *full_name, UINT32 *length, WCHAR *path);
++LONG WINAPI GetPackagesByPackageFamily(const WCHAR *family_name, UINT32 *count, WCHAR **full_names, UINT32 *buffer_length, WCHAR *buffer);
+ LONG WINAPI ClosePackageInfo(PACKAGE_INFO_REFERENCE ref);
+ LONG WINAPI GetCurrentPackageInfo(const UINT32 flags, UINT32 *buffer_length, BYTE *buffer, UINT32 *count);
+ LONG WINAPI GetCurrentPackageInfo2(const UINT32 flags, PackagePathType path_type, UINT32 *buffer_length, BYTE *buffer, UINT32 *count);
+diff --git a/include/windows.system.idl b/include/windows.system.idl
+index 3a349ed..9d247f1 100644
+--- a/include/windows.system.idl
++++ b/include/windows.system.idl
+@@ -33,6 +33,15 @@ namespace Windows.System
+     typedef enum VirtualKey VirtualKey;
+     typedef enum VirtualKeyModifiers VirtualKeyModifiers;
+ 
++    interface IAppUriHandlerHost;
++    interface IAppUriHandlerHost2;
++    interface IAppUriHandlerHostFactory;
++    interface IAppUriHandlerRegistration;
++    interface IAppUriHandlerRegistration2;
++    interface IAppUriHandlerRegistrationManager;
++    interface IAppUriHandlerRegistrationManager2;
++    interface IAppUriHandlerRegistrationManagerStatics;
++    interface IAppUriHandlerRegistrationManagerStatics2;
+     interface IDispatcherQueue;
+     interface IDispatcherQueue2;
+     interface IDispatcherQueueController;
+@@ -45,6 +54,9 @@ namespace Windows.System
+     interface IUserChangedEventArgs;
+     interface IUserChangedEventArgs2;
+ 
++    runtimeclass AppUriHandlerHost;
++    runtimeclass AppUriHandlerRegistration;
++    runtimeclass AppUriHandlerRegistrationManager;
+     runtimeclass DispatcherQueue;
+     runtimeclass DispatcherQueueController;
+     runtimeclass DispatcherQueueShutdownStartingEventArgs;
+@@ -54,6 +66,12 @@ namespace Windows.System
+ 
+     declare
+     {
++        interface Windows.Foundation.Collections.IIterable<Windows.System.AppUriHandlerHost *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.System.AppUriHandlerHost *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.System.AppUriHandlerHost *>;
++        interface Windows.Foundation.Collections.IVector<Windows.System.AppUriHandlerHost *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVector<Windows.System.AppUriHandlerHost *> *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<Windows.System.AppUriHandlerHost *> *>;
+         interface Windows.Foundation.TypedEventHandler<Windows.System.DispatcherQueue *, IInspectable *>;
+         interface Windows.Foundation.TypedEventHandler<Windows.System.DispatcherQueue *, Windows.System.DispatcherQueueShutdownStartingEventArgs *>;
+         interface Windows.Foundation.TypedEventHandler<Windows.System.DispatcherQueueTimer *, IInspectable *>;
+@@ -482,4 +500,142 @@ namespace Windows.System
+         [default] interface Windows.System.IUserChangedEventArgs;
+         [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.System.IUserChangedEventArgs2;
+     }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.System.AppUriHandlerHost),
++        uuid(5d50cac5-92d2-5409-b56f-7f73e10ea4c3)
++    ]
++    interface IAppUriHandlerHost : IInspectable
++    {
++        [propget] HRESULT Name([out, retval] HSTRING *value);
++        [propput] HRESULT Name([in] HSTRING value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        exclusiveto(Windows.System.AppUriHandlerHost),
++        uuid(3a0bee95-29e4-51bf-8095-a3c068e3c72a)
++    ]
++    interface IAppUriHandlerHost2 : IInspectable
++    {
++        [propget] HRESULT IsEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsEnabled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.System.AppUriHandlerHost),
++        uuid(257c3c96-ce04-5f98-96bb-3ebd3e9275bb)
++    ]
++    interface IAppUriHandlerHostFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] HSTRING name, [out, retval] Windows.System.AppUriHandlerHost **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.System.AppUriHandlerRegistration),
++        uuid(6f73aeb1-4569-5c3f-9ba0-99123eea32c3)
++    ]
++    interface IAppUriHandlerRegistration : IInspectable
++    {
++        [propget] HRESULT Name([out, retval] HSTRING *value);
++        [propget] HRESULT User([out, retval] Windows.System.User **value);
++        HRESULT GetAppAddedHostsAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<Windows.System.AppUriHandlerHost *> *> **operation);
++        HRESULT SetAppAddedHostsAsync([in] Windows.Foundation.Collections.IIterable<Windows.System.AppUriHandlerHost *> *hosts,
++                [out, retval] Windows.Foundation.IAsyncAction **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        exclusiveto(Windows.System.AppUriHandlerRegistration),
++        uuid(d54dac97-cb39-5f1f-883e-01853730bd6d)
++    ]
++    interface IAppUriHandlerRegistration2 : IInspectable
++    {
++        HRESULT GetAllHosts([out, retval] Windows.Foundation.Collections.IVector<Windows.System.AppUriHandlerHost *> **result);
++        HRESULT UpdateHosts([in] Windows.Foundation.Collections.IIterable<Windows.System.AppUriHandlerHost *> *hosts);
++        [propget] HRESULT PackageFamilyName([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.System.AppUriHandlerRegistrationManager),
++        uuid(e62c9a52-ac94-5750-ac1b-6cfb6f250263)
++    ]
++    interface IAppUriHandlerRegistrationManager : IInspectable
++    {
++        [propget] HRESULT User([out, retval] Windows.System.User **value);
++        HRESULT TryGetRegistration([in] HSTRING name, [out, retval] Windows.System.AppUriHandlerRegistration **result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        exclusiveto(Windows.System.AppUriHandlerRegistrationManager),
++        uuid(bddfcaf1-b51a-5e69-aefd-7088d9f2b123)
++    ]
++    interface IAppUriHandlerRegistrationManager2 : IInspectable
++    {
++        [propget] HRESULT PackageFamilyName([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.System.AppUriHandlerRegistrationManager),
++        uuid(d5cedd9f-5729-5b76-a1d4-0285f295c124)
++    ]
++    interface IAppUriHandlerRegistrationManagerStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.System.AppUriHandlerRegistrationManager **result);
++        HRESULT GetForUser([in] Windows.System.User *user, [out, retval] Windows.System.AppUriHandlerRegistrationManager **result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 13.0),
++        exclusiveto(Windows.System.AppUriHandlerRegistrationManager),
++        uuid(14f78379-6890-5080-90a7-98824a7f079e)
++    ]
++    interface IAppUriHandlerRegistrationManagerStatics2 : IInspectable
++    {
++        HRESULT GetForPackage([in] HSTRING family_name, [out, retval] Windows.System.AppUriHandlerRegistrationManager **result);
++        HRESULT GetForPackageForUser([in] HSTRING family_name, [in] Windows.System.User *user,
++                [out, retval] Windows.System.AppUriHandlerRegistrationManager **result);
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 7.0),
++        activatable(Windows.System.IAppUriHandlerHostFactory, Windows.Foundation.UniversalApiContract, 7.0),
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AppUriHandlerHost
++    {
++        [default] interface Windows.System.IAppUriHandlerHost;
++        [contract(Windows.Foundation.UniversalApiContract, 14.0)] interface Windows.System.IAppUriHandlerHost2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass AppUriHandlerRegistration
++    {
++        [default] interface Windows.System.IAppUriHandlerRegistration;
++        [contract(Windows.Foundation.UniversalApiContract, 14.0)] interface Windows.System.IAppUriHandlerRegistration2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        marshaling_behavior(agile),
++        static(Windows.System.IAppUriHandlerRegistrationManagerStatics, Windows.Foundation.UniversalApiContract, 7.0),
++        static(Windows.System.IAppUriHandlerRegistrationManagerStatics2, Windows.Foundation.UniversalApiContract, 13.0),
++        threading(both)
++    ]
++    runtimeclass AppUriHandlerRegistrationManager
++    {
++        [default] interface Windows.System.IAppUriHandlerRegistrationManager;
++        [contract(Windows.Foundation.UniversalApiContract, 14.0)] interface Windows.System.IAppUriHandlerRegistrationManager2;
++    }
+ }
