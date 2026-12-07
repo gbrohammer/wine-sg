@@ -1,0 +1,1600 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] biwinrt: Run background tasks when their time triggers fire.
+
+Windows' Background Infrastructure service starts a task's COM server and
+calls IBackgroundTask::Run with an instance. Teams' updater relies on it:
+its config refresh (TeamsTfwEcsTask) runs about hourly on Windows 11 and
+its update check every 4740 minutes.
+
+- biwinrt: a broker, run by explorer's desktop on a thread of its own
+  (SGBackgroundTaskBroker). A time trigger fires FreshnessTime minutes
+  after the last run (the registration the first time) once its
+  conditions hold (internet from the network list manager, user presence
+  from the last input); a one-shot trigger fires once. The task gets an
+  IBackgroundTaskInstance (with a weak reference, which Teams takes, and
+  IBackgroundTaskInstance2), deferrals, and Canceled: when it is
+  unregistered (Abort) or after ten minutes (ExecutionTimeExceeded).
+- onecoreuapcommonproxystub: new, with Windows' CLSID; proxies and stubs
+  for Windows.ApplicationModel.Background (IBackgroundTaskInstance4 left
+  out: Windows.System.IUser is only declared).
+- ole32: proxies for IInspectable, IWeakReference and IWeakReferenceSource
+  under PSFactoryBuffer, as Windows has them in combase.
+- widl, for WinRT proxies: a runtime class parameter is marshaled as its
+  default interface; parameterized interfaces use their C names; delegates
+  get proxies and registrations; a PSFactoryBuffer coclass is allowed in
+  WinRT mode and registers the interfaces; dlldata uses the same tokens
+  as the proxy files.
+
+Teams' real updater, started by the broker in the test prefix, logs
+"Registering msteamsupdate.exe as bgtask com server for task:
+TeamsTfwEcsTask", "Starting ecs background task" and "Completed ecs
+background task", as on Windows 11; Run returns S_OK. The biwinrt test
+still passes (119, and 74 in its own package).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index 78de977..e562e69 100755
+--- a/configure
++++ b/configure
+@@ -1375,6 +1375,7 @@ enable_oledlg
+ enable_olepro32
+ enable_olesvr32
+ enable_olethk32
++enable_onecoreuapcommonproxystub
+ enable_opcservices
+ enable_opencl
+ enable_opengl32
+@@ -22832,6 +22833,7 @@ wine_fn_config_makefile dlls/olepro32 enable_olepro32
+ wine_fn_config_makefile dlls/olesvr.dll16 enable_win16
+ wine_fn_config_makefile dlls/olesvr32 enable_olesvr32
+ wine_fn_config_makefile dlls/olethk32 enable_olethk32
++wine_fn_config_makefile dlls/onecoreuapcommonproxystub enable_onecoreuapcommonproxystub
+ wine_fn_config_makefile dlls/opcservices enable_opcservices
+ wine_fn_config_makefile dlls/opcservices/tests enable_tests
+ wine_fn_config_makefile dlls/opencl enable_opencl
+diff --git a/configure.ac b/configure.ac
+index 6439729..198364e 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3019,6 +3019,7 @@ WINE_CONFIG_MAKEFILE(dlls/olepro32)
+ WINE_CONFIG_MAKEFILE(dlls/olesvr.dll16,enable_win16)
+ WINE_CONFIG_MAKEFILE(dlls/olesvr32)
+ WINE_CONFIG_MAKEFILE(dlls/olethk32)
++WINE_CONFIG_MAKEFILE(dlls/onecoreuapcommonproxystub)
+ WINE_CONFIG_MAKEFILE(dlls/opcservices)
+ WINE_CONFIG_MAKEFILE(dlls/opcservices/tests)
+ WINE_CONFIG_MAKEFILE(dlls/opencl)
+diff --git a/dlls/biwinrt/Makefile.in b/dlls/biwinrt/Makefile.in
+index 1d808e6..93f7811 100644
+--- a/dlls/biwinrt/Makefile.in
++++ b/dlls/biwinrt/Makefile.in
+@@ -1,7 +1,8 @@
+ MODULE  = biwinrt.dll
+-IMPORTS = combase advapi32 kernelbase
++IMPORTS = combase advapi32 kernelbase user32
+ 
+ SOURCES = \
++	broker.c \
+ 	builder.c \
+ 	classes.idl \
+ 	events.c \
+diff --git a/dlls/biwinrt/biwinrt.spec b/dlls/biwinrt/biwinrt.spec
+index aaee26a..aa22437 100644
+--- a/dlls/biwinrt/biwinrt.spec
++++ b/dlls/biwinrt/biwinrt.spec
+@@ -1,2 +1,3 @@
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall SGBackgroundTaskBroker()
+diff --git a/dlls/biwinrt/broker.c b/dlls/biwinrt/broker.c
+new file mode 100644
+index 0000000..7390366
+--- /dev/null
++++ b/dlls/biwinrt/broker.c
+@@ -0,0 +1,601 @@
++/*
++ * The background task broker: runs registered tasks when their triggers fire
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "initguid.h"
++#include "netlistmgr.h"
++#include "winuser.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
++
++/*
++ * Windows' Background Infrastructure service starts a task's COM server (SetTaskEntryPointClsid)
++ * and calls IBackgroundTask::Run with an instance; the task may take deferrals and is done when
++ * Run has returned and every deferral is complete. Here the desktop process (explorer) runs the
++ * broker while the prefix runs: time triggers fire FreshnessTime minutes after the last run, or
++ * after the registration the first time, once their conditions hold. The instance is passed to
++ * the server through the proxies of onecoreuapcommonproxystub.dll.
++ */
++
++#define RUN_LIMIT_MS    (10 * 60 * 1000)   /* then the task is cancelled */
++#define CANCEL_GRACE_MS 5000
++#define POLL_MS         60000
++
++/* ---- BackgroundTaskDeferral ---- */
++
++struct task_instance;
++
++struct deferral
++{
++    IBackgroundTaskDeferral IBackgroundTaskDeferral_iface;
++    LONG ref;
++    LONG completed;
++    struct task_instance *instance;
++};
++
++/* ---- the instance ---- */
++
++struct task_instance
++{
++    IBackgroundTaskInstance IBackgroundTaskInstance_iface;
++    IBackgroundTaskInstance2 IBackgroundTaskInstance2_iface;
++    struct weak_ref weak;   /* Teams' task takes a weak reference to its instance */
++    GUID id;
++    WCHAR *family;
++    struct task_info info;
++    UINT32 progress;
++    struct event_list canceled;
++    LONG pending;          /* deferrals not completed, plus one until Run returns */
++    HANDLE done;
++};
++
++static void instance_settle( struct task_instance *impl )
++{
++    if (!InterlockedDecrement( &impl->pending )) SetEvent( impl->done );
++}
++
++static inline struct deferral *impl_from_IBackgroundTaskDeferral( IBackgroundTaskDeferral *iface )
++{
++    return CONTAINING_RECORD( iface, struct deferral, IBackgroundTaskDeferral_iface );
++}
++
++static HRESULT WINAPI deferral_QueryInterface( IBackgroundTaskDeferral *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBackgroundTaskDeferral ))
++    {
++        IBackgroundTaskDeferral_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI deferral_AddRef( IBackgroundTaskDeferral *iface )
++{
++    return InterlockedIncrement( &impl_from_IBackgroundTaskDeferral( iface )->ref );
++}
++
++static ULONG WINAPI deferral_Release( IBackgroundTaskDeferral *iface )
++{
++    struct deferral *impl = impl_from_IBackgroundTaskDeferral( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        /* a deferral let go of without Complete completes */
++        if (!InterlockedExchange( &impl->completed, 1 )) instance_settle( impl->instance );
++        IBackgroundTaskInstance_Release( &impl->instance->IBackgroundTaskInstance_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI deferral_GetIids( IBackgroundTaskDeferral *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IBackgroundTaskDeferral );
++}
++
++static HRESULT WINAPI deferral_GetRuntimeClassName( IBackgroundTaskDeferral *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskDeferral, name );
++}
++
++static HRESULT WINAPI deferral_GetTrustLevel( IBackgroundTaskDeferral *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI deferral_Complete( IBackgroundTaskDeferral *iface )
++{
++    struct deferral *impl = impl_from_IBackgroundTaskDeferral( iface );
++
++    TRACE( "iface %p.\n", iface );
++
++    if (!InterlockedExchange( &impl->completed, 1 )) instance_settle( impl->instance );
++    return S_OK;
++}
++
++static const struct IBackgroundTaskDeferralVtbl deferral_vtbl =
++{
++    deferral_QueryInterface,
++    deferral_AddRef,
++    deferral_Release,
++    /* IInspectable methods */
++    deferral_GetIids,
++    deferral_GetRuntimeClassName,
++    deferral_GetTrustLevel,
++    /* IBackgroundTaskDeferral methods */
++    deferral_Complete,
++};
++
++static inline struct task_instance *impl_from_IBackgroundTaskInstance( IBackgroundTaskInstance *iface )
++{
++    return CONTAINING_RECORD( iface, struct task_instance, IBackgroundTaskInstance_iface );
++}
++
++static HRESULT WINAPI instance_QueryInterface( IBackgroundTaskInstance *iface, REFIID iid, void **out )
++{
++    struct task_instance *impl = impl_from_IBackgroundTaskInstance( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IBackgroundTaskInstance ))
++        *out = &impl->IBackgroundTaskInstance_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskInstance2 ))
++        *out = &impl->IBackgroundTaskInstance2_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI instance_AddRef( IBackgroundTaskInstance *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IBackgroundTaskInstance( iface )->weak );
++}
++
++static void instance_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct task_instance, weak ) );
++}
++
++static ULONG WINAPI instance_Release( IBackgroundTaskInstance *iface )
++{
++    struct task_instance *impl = impl_from_IBackgroundTaskInstance( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        event_list_clear( &impl->canceled );
++        task_info_free( &impl->info );
++        free( impl->family );
++        CloseHandle( impl->done );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI instance_GetIids( IBackgroundTaskInstance *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IBackgroundTaskInstance, &IID_IWeakReferenceSource, &IID_IBackgroundTaskInstance2 );
++}
++
++static HRESULT WINAPI instance_GetRuntimeClassName( IBackgroundTaskInstance *iface, HSTRING *name )
++{
++    return sg_class_name( L"Windows.ApplicationModel.Background.IBackgroundTaskInstance", name );
++}
++
++static HRESULT WINAPI instance_GetTrustLevel( IBackgroundTaskInstance *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI instance_get_InstanceId( IBackgroundTaskInstance *iface, GUID *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IBackgroundTaskInstance( iface )->id;
++    return S_OK;
++}
++
++static HRESULT WINAPI instance_get_Task( IBackgroundTaskInstance *iface, IBackgroundTaskRegistration **task )
++{
++    struct task_instance *impl = impl_from_IBackgroundTaskInstance( iface );
++
++    TRACE( "iface %p, task %p.\n", iface, task );
++
++    if (!task) return E_POINTER;
++    return registration_create( impl->family, &impl->info, task );
++}
++
++static HRESULT WINAPI instance_get_Progress( IBackgroundTaskInstance *iface, UINT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IBackgroundTaskInstance( iface )->progress;
++    return S_OK;
++}
++
++static HRESULT WINAPI instance_put_Progress( IBackgroundTaskInstance *iface, UINT32 value )
++{
++    TRACE( "iface %p, value %u.\n", iface, value );
++    impl_from_IBackgroundTaskInstance( iface )->progress = value;
++    return S_OK;
++}
++
++/* a time trigger has none */
++static HRESULT WINAPI instance_get_TriggerDetails( IBackgroundTaskInstance *iface, IInspectable **details )
++{
++    TRACE( "iface %p, details %p.\n", iface, details );
++    if (!details) return E_POINTER;
++    *details = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI instance_add_Canceled( IBackgroundTaskInstance *iface, IBackgroundTaskCanceledEventHandler *handler,
++                                             EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IBackgroundTaskInstance( iface )->canceled, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI instance_remove_Canceled( IBackgroundTaskInstance *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IBackgroundTaskInstance( iface )->canceled, token );
++}
++
++static HRESULT WINAPI instance_get_SuspendedCount( IBackgroundTaskInstance *iface, UINT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI instance_GetDeferral( IBackgroundTaskInstance *iface, IBackgroundTaskDeferral **out )
++{
++    struct task_instance *impl = impl_from_IBackgroundTaskInstance( iface );
++    struct deferral *deferral;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    if (!(deferral = calloc( 1, sizeof(*deferral) ))) return E_OUTOFMEMORY;
++    deferral->IBackgroundTaskDeferral_iface.lpVtbl = &deferral_vtbl;
++    deferral->ref = 1;
++    deferral->instance = impl;
++    IBackgroundTaskInstance_AddRef( iface );
++    InterlockedIncrement( &impl->pending );
++    *out = &deferral->IBackgroundTaskDeferral_iface;
++    return S_OK;
++}
++
++static const struct IBackgroundTaskInstanceVtbl instance_vtbl =
++{
++    instance_QueryInterface,
++    instance_AddRef,
++    instance_Release,
++    /* IInspectable methods */
++    instance_GetIids,
++    instance_GetRuntimeClassName,
++    instance_GetTrustLevel,
++    /* IBackgroundTaskInstance methods */
++    instance_get_InstanceId,
++    instance_get_Task,
++    instance_get_Progress,
++    instance_put_Progress,
++    instance_get_TriggerDetails,
++    instance_add_Canceled,
++    instance_remove_Canceled,
++    instance_get_SuspendedCount,
++    instance_GetDeferral,
++};
++
++DEFINE_IINSPECTABLE( instance2, IBackgroundTaskInstance2, struct task_instance, IBackgroundTaskInstance_iface )
++
++static HRESULT WINAPI instance2_GetThrottleCount( IBackgroundTaskInstance2 *iface, BackgroundTaskThrottleCounter counter, UINT32 *value )
++{
++    TRACE( "iface %p, counter %d, value %p.\n", iface, counter, value );
++    if (!value) return E_POINTER;
++    *value = 0;
++    return S_OK;
++}
++
++static const struct IBackgroundTaskInstance2Vtbl instance2_vtbl =
++{
++    instance2_QueryInterface,
++    instance2_AddRef,
++    instance2_Release,
++    /* IInspectable methods */
++    instance2_GetIids,
++    instance2_GetRuntimeClassName,
++    instance2_GetTrustLevel,
++    /* IBackgroundTaskInstance2 methods */
++    instance2_GetThrottleCount,
++};
++
++HRESULT task_instance_create( const WCHAR *family, const struct task_info *info, IBackgroundTaskInstance **out )
++{
++    struct task_instance *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(impl->family = wcsdup( family )) || FAILED(task_info_copy( info, &impl->info )) ||
++        !(impl->done = CreateEventW( NULL, TRUE, FALSE, NULL )))
++    {
++        task_info_free( &impl->info );
++        free( impl->family );
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->IBackgroundTaskInstance_iface.lpVtbl = &instance_vtbl;
++    impl->IBackgroundTaskInstance2_iface.lpVtbl = &instance2_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IBackgroundTaskInstance_iface, instance_free );
++    impl->pending = 1;
++    CoCreateGuid( &impl->id );
++    *out = &impl->IBackgroundTaskInstance_iface;
++    return S_OK;
++}
++
++static void instance_cancel( struct task_instance *impl, BackgroundTaskCancellationReason reason )
++{
++    IUnknown **handlers;
++    UINT32 count, i;
++
++    TRACE( "task %s, reason %d.\n", debugstr_w( impl->info.name ), reason );
++
++    count = event_list_snapshot( &impl->canceled, &handlers );
++    for (i = 0; i < count; i++)
++    {
++        IBackgroundTaskCanceledEventHandler_Invoke( (IBackgroundTaskCanceledEventHandler *)handlers[i],
++                                                    &impl->IBackgroundTaskInstance_iface, reason );
++        IUnknown_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
++/* ---- conditions ---- */
++
++static BOOL internet_available(void)
++{
++    INetworkListManager *manager;
++    NLM_CONNECTIVITY connectivity = NLM_CONNECTIVITY_IPV4_INTERNET;
++
++    if (SUCCEEDED(CoCreateInstance( &CLSID_NetworkListManager, NULL, CLSCTX_INPROC_SERVER,
++                                    &IID_INetworkListManager, (void **)&manager )))
++    {
++        INetworkListManager_GetConnectivity( manager, &connectivity );
++        INetworkListManager_Release( manager );
++    }
++    return !!(connectivity & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET));
++}
++
++/* present: input in the last five minutes */
++static BOOL user_present(void)
++{
++    LASTINPUTINFO input = { sizeof(input) };
++    return !GetLastInputInfo( &input ) || GetTickCount() - input.dwTime < 5 * 60 * 1000;
++}
++
++static BOOL conditions_hold( const struct task_info *info )
++{
++    UINT32 i;
++
++    for (i = 0; i < info->condition_count; i++)
++    {
++        BOOL holds;
++
++        switch (info->conditions[i])
++        {
++        case SystemConditionType_InternetAvailable:
++        case SystemConditionType_FreeNetworkAvailable: holds = internet_available(); break;
++        case SystemConditionType_InternetNotAvailable: holds = !internet_available(); break;
++        case SystemConditionType_UserPresent: holds = user_present(); break;
++        case SystemConditionType_UserNotPresent: holds = !user_present(); break;
++        case SystemConditionType_SessionDisconnected: holds = FALSE; break;
++        default: holds = TRUE; break;
++        }
++        if (!holds)
++        {
++            TRACE( "task %s waits for condition %d.\n", debugstr_w( info->name ), info->conditions[i] );
++            return FALSE;
++        }
++    }
++    return TRUE;
++}
++
++/* ---- running a task ---- */
++
++struct task_run
++{
++    WCHAR *family;
++    struct task_info info;
++    LONG *running;
++};
++
++static DWORD WINAPI task_run_thread( void *arg )
++{
++    struct task_run *run = arg;
++    IBackgroundTaskInstance *iface;
++    struct task_instance *instance;
++    IBackgroundTask *task;
++    DWORD waited = 0;
++    HRESULT hr;
++
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    TRACE( "running %s %s, class %s.\n", debugstr_guid( &run->info.id ), debugstr_w( run->info.name ),
++           debugstr_guid( &run->info.clsid ) );
++
++    if (FAILED(hr = CoCreateInstance( &run->info.clsid, NULL, CLSCTX_LOCAL_SERVER, &IID_IBackgroundTask, (void **)&task )))
++        WARN( "task %s: class %s not started, hr %#lx.\n", debugstr_w( run->info.name ), debugstr_guid( &run->info.clsid ), hr );
++    else if (SUCCEEDED(hr = task_instance_create( run->family, &run->info, &iface )))
++    {
++        instance = impl_from_IBackgroundTaskInstance( iface );
++        hr = IBackgroundTask_Run( task, iface );
++        TRACE( "task %s: Run returned %#lx.\n", debugstr_w( run->info.name ), hr );
++        instance_settle( instance );
++        /* until every deferral is complete; unregistering cancels, as does running too long */
++        while (WaitForSingleObject( instance->done, 1000 ))
++        {
++            waited += 1000;
++            if (!task_store_exists( run->family, &run->info.id ))
++            {
++                instance_cancel( instance, BackgroundTaskCancellationReason_Abort );
++                WaitForSingleObject( instance->done, CANCEL_GRACE_MS );
++                break;
++            }
++            if (waited >= RUN_LIMIT_MS)
++            {
++                instance_cancel( instance, BackgroundTaskCancellationReason_ExecutionTimeExceeded );
++                WaitForSingleObject( instance->done, CANCEL_GRACE_MS );
++                break;
++            }
++        }
++        TRACE( "task %s done.\n", debugstr_w( run->info.name ) );
++        IBackgroundTaskInstance_Release( iface );
++    }
++    if (SUCCEEDED(hr) || task) IBackgroundTask_Release( task );
++
++    InterlockedDecrement( run->running );
++    task_info_free( &run->info );
++    free( run->family );
++    free( run );
++    CoUninitialize();
++    return 0;
++}
++
++/* ---- the broker ---- */
++
++struct running_task
++{
++    GUID id;
++    LONG running;
++};
++
++static struct running_task *running_tasks;
++static UINT32 running_count;
++
++static LONG *running_flag( const GUID *id )
++{
++    struct running_task *grown;
++    UINT32 i;
++
++    for (i = 0; i < running_count; i++) if (IsEqualGUID( &running_tasks[i].id, id )) return &running_tasks[i].running;
++    if (!(grown = realloc( running_tasks, (running_count + 1) * sizeof(*grown) ))) return NULL;
++    running_tasks = grown;
++    running_tasks[running_count].id = *id;
++    running_tasks[running_count].running = 0;
++    return &running_tasks[running_count++].running;
++}
++
++static ULONGLONG filetime_value( const FILETIME *time )
++{
++    return ((ULONGLONG)time->dwHighDateTime << 32) | time->dwLowDateTime;
++}
++
++/* start the tasks that are due; returns the time until the next one is, in ms */
++static DWORD broker_check(void)
++{
++    ULONGLONG now, due, wait = POLL_MS;
++    struct task_info *infos;
++    WCHAR *families, *family;
++    UINT32 count, i;
++    FILETIME time;
++
++    GetSystemTimeAsFileTime( &time );
++    now = filetime_value( &time );
++    if (!(families = task_store_families())) return POLL_MS;
++    for (family = families; *family; family += wcslen( family ) + 1)
++    {
++        if (FAILED(task_store_list( family, NULL, &infos, &count ))) continue;
++        for (i = 0; i < count; i++)
++        {
++            struct task_info *info = &infos[i];
++            struct task_run *run;
++            LONG *running;
++            HANDLE thread;
++
++            if (!info->has_time_trigger || !info->has_clsid || info->fired || !info->freshness) continue;
++            due = filetime_value( info->last_run.dwLowDateTime || info->last_run.dwHighDateTime ? &info->last_run : &info->registered )
++                  + (ULONGLONG)info->freshness * 60 * 10000000;
++            if (due > now)
++            {
++                if ((due - now) / 10000 < wait) wait = (due - now) / 10000;
++                continue;
++            }
++            if (!(running = running_flag( &info->id )) || *running) continue;
++            if (!conditions_hold( info )) continue;
++            if (!(run = calloc( 1, sizeof(*run) ))) continue;
++            if (!(run->family = wcsdup( family )) || FAILED(task_info_copy( info, &run->info )))
++            {
++                free( run->family );
++                free( run );
++                continue;
++            }
++            run->running = running;
++            InterlockedIncrement( running );
++            task_store_set_run( family, &info->id, &time, info->one_shot );
++            if ((thread = CreateThread( NULL, 0, task_run_thread, run, 0, NULL ))) CloseHandle( thread );
++            else
++            {
++                InterlockedDecrement( running );
++                task_info_free( &run->info );
++                free( run->family );
++                free( run );
++            }
++        }
++        task_store_list_free( infos, count );
++    }
++    free( families );
++    return wait ? wait : 1000;
++}
++
++/***********************************************************************
++ *      SGBackgroundTaskBroker   (biwinrt.@)
++ *
++ * The broker's loop; explorer's desktop runs it on a thread of its own.
++ */
++void WINAPI SGBackgroundTaskBroker(void)
++{
++    HANDLE event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    HKEY key = NULL;
++
++    TRACE( "started.\n" );
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\BackgroundTasks", 0, NULL, 0, KEY_NOTIFY, NULL, &key, NULL );
++    for (;;)
++    {
++        DWORD wait = broker_check();
++
++        if (key) RegNotifyChangeKeyValue( key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, event, TRUE );
++        WaitForSingleObject( event, wait );
++    }
++}
+diff --git a/dlls/biwinrt/private.h b/dlls/biwinrt/private.h
+index 10be233..a7fb92e 100644
+--- a/dlls/biwinrt/private.h
++++ b/dlls/biwinrt/private.h
+@@ -154,12 +154,17 @@ struct task_info
+     BOOL cancel_on_condition_loss;
+     BOOL network_requested;
+     FILETIME registered;
++    FILETIME last_run;      /* the broker's last start, zero before the first */
++    BOOL fired;             /* a one-shot trigger that has fired */
+ };
+ void task_info_free( struct task_info *info );
+ HRESULT task_info_copy( const struct task_info *from, struct task_info *to );
+ HRESULT task_store_save( const WCHAR *family, const struct task_info *info );
+ HRESULT task_store_delete( const WCHAR *family, const GUID *id );
+ BOOL task_store_exists( const WCHAR *family, const GUID *id );
++HRESULT task_store_set_run( const WCHAR *family, const GUID *id, const FILETIME *time, BOOL fired );
++/* the package families with registrations, a double-null-terminated list freed with free() */
++WCHAR *task_store_families(void);
+ /* the tasks one app registered (app_id), or all of a family's (app_id NULL) */
+ HRESULT task_store_list( const WCHAR *family, const WCHAR *app_id, struct task_info **infos, UINT32 *count );
+ void task_store_list_free( struct task_info *infos, UINT32 count );
+@@ -174,6 +179,9 @@ BOOL system_condition_get( IBackgroundCondition *condition, SystemConditionType
+ /* registration.c */
+ HRESULT registration_create( const WCHAR *family, const struct task_info *info, IBackgroundTaskRegistration **out );
+ 
++/* broker.c: runs the tasks whose triggers fire, in the desktop process (explorer) */
++HRESULT task_instance_create( const WCHAR *family, const struct task_info *info, IBackgroundTaskInstance **out );
++
+ extern IActivationFactory *time_trigger_factory;
+ extern IActivationFactory *system_condition_factory;
+ extern IActivationFactory *builder_factory;
+diff --git a/dlls/biwinrt/store.c b/dlls/biwinrt/store.c
+index 9ff638d..3df8d42 100644
+--- a/dlls/biwinrt/store.c
++++ b/dlls/biwinrt/store.c
+@@ -116,6 +116,41 @@ HRESULT task_store_save( const WCHAR *family, const struct task_info *info )
+     return S_OK;
+ }
+ 
++HRESULT task_store_set_run( const WCHAR *family, const GUID *id, const FILETIME *time, BOOL fired )
++{
++    WCHAR path[MAX_PATH];
++    LSTATUS status;
++    HKEY key;
++
++    task_key_path( family, id, path, ARRAY_SIZE(path) );
++    if ((status = RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_SET_VALUE, &key ))) return HRESULT_FROM_WIN32( status );
++    RegSetValueExW( key, L"LastRun", 0, REG_QWORD, (const BYTE *)time, sizeof(*time) );
++    if (fired) set_dword( key, L"Fired", 1 );
++    RegCloseKey( key );
++    return S_OK;
++}
++
++WCHAR *task_store_families(void)
++{
++    WCHAR name[256], *list = NULL, *grown;
++    DWORD index = 0, len, size = 0;
++    HKEY key;
++
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, store_root, 0, KEY_READ, &key )) return NULL;
++    for (;;)
++    {
++        len = ARRAY_SIZE(name);
++        if (RegEnumKeyExW( key, index++, name, &len, NULL, NULL, NULL, NULL )) break;
++        if (!(grown = realloc( list, (size + len + 2) * sizeof(WCHAR) ))) break;
++        list = grown;
++        memcpy( list + size, name, (len + 1) * sizeof(WCHAR) );
++        size += len + 1;
++        list[size] = 0;
++    }
++    RegCloseKey( key );
++    return list;
++}
++
+ HRESULT task_store_delete( const WCHAR *family, const GUID *id )
+ {
+     WCHAR path[MAX_PATH];
+@@ -188,6 +223,9 @@ static BOOL task_load( HKEY parent, const WCHAR *guid, struct task_info *info )
+     info->network_requested = !!get_dword( key, L"IsNetworkRequested" );
+     size = sizeof(info->registered);
+     RegQueryValueExW( key, L"Registered", NULL, NULL, (BYTE *)&info->registered, &size );
++    size = sizeof(info->last_run);
++    RegQueryValueExW( key, L"LastRun", NULL, NULL, (BYTE *)&info->last_run, &size );
++    info->fired = !!get_dword( key, L"Fired" );
+     RegCloseKey( key );
+     if (!info->name)
+     {
+diff --git a/dlls/ole32/Makefile.in b/dlls/ole32/Makefile.in
+index ee0fcc4..69dbccb 100644
+--- a/dlls/ole32/Makefile.in
++++ b/dlls/ole32/Makefile.in
+@@ -31,9 +31,11 @@ SOURCES = \
+ 	ole2.c \
+ 	ole2stubs.c \
+ 	ole32_main.c \
++	ole32_inspectable.idl \
+ 	ole32_objidl.idl \
+ 	ole32_oleidl.idl \
+ 	ole32_unknwn.idl \
++	ole32_weakreference.idl \
+ 	ole32res.rc \
+ 	oleobj.c \
+ 	oleproxy.c \
+diff --git a/dlls/ole32/ole32_inspectable.idl b/dlls/ole32/ole32_inspectable.idl
+new file mode 100644
+index 0000000..d185d38
+--- /dev/null
++++ b/dlls/ole32/ole32_inspectable.idl
+@@ -0,0 +1,37 @@
++/*
++ * Proxy and stub for IInspectable, as Windows has them under PSFactoryBuffer
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The header is not wanted: inspectable.h is included elsewhere. */
++
++#pragma makedep proxy
++#pragma makedep register
++
++cpp_quote("#if 0    /* ole32_inspectable.idl hack */")
++#include "inspectable.idl"
++cpp_quote("#endif   /* ole32_inspectable.idl hack */")
++cpp_quote("#include \"inspectable.h\"")
++/* only the proxy includes this header: IID_IInspectable is defined here, it is not in uuid */
++cpp_quote("const GUID IID_IInspectable = {0xaf86e2e0, 0xb12d, 0x4c6a, {0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90}};")
++
++[
++    threading(both),
++    uuid(00000320-0000-0000-c000-000000000046)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }
+diff --git a/dlls/ole32/ole32_weakreference.idl b/dlls/ole32/ole32_weakreference.idl
+new file mode 100644
+index 0000000..4a98c57
+--- /dev/null
++++ b/dlls/ole32/ole32_weakreference.idl
+@@ -0,0 +1,39 @@
++/*
++ * Proxies and stubs for IWeakReference and IWeakReferenceSource, as Windows has them under
++ * PSFactoryBuffer
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The header is not wanted: inspectable.h is included elsewhere. */
++
++#pragma makedep proxy
++#pragma makedep register
++
++cpp_quote("#if 0    /* ole32_weakreference.idl hack */")
++#include "weakreference.idl"
++cpp_quote("#endif   /* ole32_weakreference.idl hack */")
++cpp_quote("#include \"weakreference.h\"")
++/* only the proxy includes this header: the IIDs are defined here, they are not in uuid */
++cpp_quote("const GUID IID_IWeakReference = {0x00000037, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};")
++cpp_quote("const GUID IID_IWeakReferenceSource = {0x00000038, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};")
++
++[
++    threading(both),
++    uuid(00000320-0000-0000-c000-000000000046)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }
+diff --git a/dlls/onecoreuapcommonproxystub/Makefile.in b/dlls/onecoreuapcommonproxystub/Makefile.in
+new file mode 100644
+index 0000000..b72afc1
+--- /dev/null
++++ b/dlls/onecoreuapcommonproxystub/Makefile.in
+@@ -0,0 +1,11 @@
++MODULE    = onecoreuapcommonproxystub.dll
++IMPORTS   = rpcrt4 combase
++EXTRADEFS = -DCOBJMACROS -DWINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION=0x130000 -DBI_PROXY_DLL \
++	-DWIDL_using_Windows_Foundation -DWIDL_using_Windows_Foundation_Collections \
++	-DWIDL_using_Windows_ApplicationModel_Background -DWIDL_using_Windows_ApplicationModel_Activation
++
++SOURCES = \
++	iids.c \
++	windows.applicationmodel.background.idl
++
++dlldata_EXTRADEFS = -DWINE_REGISTER_DLL -DPROXY_DELEGATION -DPROXY_CLSID=CLSID_PSFactoryBuffer
+diff --git a/dlls/onecoreuapcommonproxystub/iids.c b/dlls/onecoreuapcommonproxystub/iids.c
+new file mode 100644
+index 0000000..f57165d
+--- /dev/null
++++ b/dlls/onecoreuapcommonproxystub/iids.c
+@@ -0,0 +1,26 @@
++/*
++ * The interface IDs the proxies refer to
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "initguid.h"
++#include "windows.applicationmodel.background.h"
+diff --git a/dlls/onecoreuapcommonproxystub/onecoreuapcommonproxystub.spec b/dlls/onecoreuapcommonproxystub/onecoreuapcommonproxystub.spec
+new file mode 100644
+index 0000000..7c7a65b
+--- /dev/null
++++ b/dlls/onecoreuapcommonproxystub/onecoreuapcommonproxystub.spec
+@@ -0,0 +1,5 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
++@ stdcall -private GetProxyDllInfo(ptr ptr)
+diff --git a/dlls/onecoreuapcommonproxystub/windows.applicationmodel.background.idl b/dlls/onecoreuapcommonproxystub/windows.applicationmodel.background.idl
+new file mode 100644
+index 0000000..e024ed7
+--- /dev/null
++++ b/dlls/onecoreuapcommonproxystub/windows.applicationmodel.background.idl
+@@ -0,0 +1,42 @@
++/*
++ * Proxies and stubs for Windows.ApplicationModel.Background, as Windows has them in
++ * OneCoreUAPCommonProxyStub.dll
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep proxy
++#pragma makedep register
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++/* The broker calls IBackgroundTask::Run in an app's COM server. This file has the name of the
++ * header it includes, so that windows.applicationmodel.activation.idl, which imports that header
++ * back, imports nothing: widl skips an import of its main file. */
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
++#define BI_PROXY_DLL
++#include "../../include/windows.applicationmodel.background.idl"
++
++
++/* the factory, with Windows' CLSID; widl registers the interfaces with it */
++[
++    threading(both),
++    uuid(95e15d0a-66e6-93d9-c53c-76e6219d3341)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }
+diff --git a/include/windows.applicationmodel.background.idl b/include/windows.applicationmodel.background.idl
+index 3427146..812dd95 100644
+--- a/include/windows.applicationmodel.background.idl
++++ b/include/windows.applicationmodel.background.idl
+@@ -22,10 +22,11 @@
+ 
+ /*
+  * biwinrt.dll registers the background task classes, as on Windows. windows.applicationmodel's
+- * classes.idl includes this file too; there the classes lose their activation attributes, so it
+- * does not register them. A macro expands to the attribute and its comma.
++ * classes.idl and the proxy DLL (onecoreuapcommonproxystub) include this file too; there the
++ * classes lose their activation attributes, so they do not register them. A macro expands to
++ * the attribute and its comma.
+  */
+-#ifdef _WINDOWS_APPLICATIONMODEL
++#if defined(_WINDOWS_APPLICATIONMODEL) || defined(BI_PROXY_DLL)
+ # define BI_ACTIVATABLE(a, b)
+ # define BI_ACTIVATABLE_FACTORY(a, b, c)
+ # define BI_STATIC(a, b, c)
+@@ -34,6 +35,12 @@
+ # define BI_ACTIVATABLE_FACTORY(a, b, c) activatable(a, b, c),
+ # define BI_STATIC(a, b, c) static(a, b, c),
+ #endif
++/* windows.applicationmodel keeps registering the task group class, which nothing implements yet */
++#ifdef BI_PROXY_DLL
++# define BI_GROUP_ACTIVATABLE(a, b, c)
++#else
++# define BI_GROUP_ACTIVATABLE(a, b, c) activatable(a, b, c),
++#endif
+ 
+ #ifndef DO_NO_IMPORTS
+ import "inspectable.idl";
+@@ -429,6 +436,8 @@ namespace Windows.ApplicationModel.Background {
+         HRESULT GetThrottleCount([in] Windows.ApplicationModel.Background.BackgroundTaskThrottleCounter counter, [out, retval] UINT32 *value);
+     }
+ 
++/* Windows.System.IUser is only declared, so the proxy DLL leaves this one out */
++#ifndef BI_PROXY_DLL
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         uuid(7f29f23c-aa04-4b08-97b0-06d874cdabf5)
+@@ -438,6 +447,7 @@ namespace Windows.ApplicationModel.Background {
+     {
+         [propget] HRESULT User([out, retval] Windows.System.User **value);
+     }
++#endif
+ 
+     [
+         contract(Windows.Foundation.UniversalApiContract, 15.0),
+@@ -579,7 +589,7 @@ namespace Windows.ApplicationModel.Background {
+     }
+ 
+     [
+-        activatable(Windows.ApplicationModel.Background.IBackgroundTaskRegistrationGroupFactory, Windows.Foundation.UniversalApiContract, 4.0),
++        BI_GROUP_ACTIVATABLE(Windows.ApplicationModel.Background.IBackgroundTaskRegistrationGroupFactory, Windows.Foundation.UniversalApiContract, 4.0)
+         contract(Windows.Foundation.UniversalApiContract, 4.0),
+         marshaling_behavior(agile),
+         threading(both)
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index a0da8b3..7567593 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -4533,6 +4533,19 @@ static DWORD WINAPI unelevated_open_thread( void *arg )
+     }
+ }
+ 
++/* Stained Glass OS: the background task broker of biwinrt.dll, which runs registered
++ * background tasks (BackgroundTaskBuilder) when their triggers fire, as Windows'
++ * Background Infrastructure service does. */
++static DWORD WINAPI background_task_thread( void *arg )
++{
++    void (WINAPI *broker)(void);
++    HMODULE module;
++
++    if (!(module = LoadLibraryW( L"biwinrt.dll" ))) return 0;
++    if ((broker = (void *)GetProcAddress( module, "SGBackgroundTaskBroker" ))) broker();
++    return 0;
++}
++
+ /* Stained Glass OS: the logon's programs as the Linux desktop's autostart
+  * entries (winemenubuilder.c). When a Run key, StartupApproved, the Startup
+  * folder or $XDG_CONFIG_HOME/autostart changes -- a program's own autostart
+@@ -4909,6 +4922,7 @@ void manage_desktop( WCHAR *arg )
+         if (enable_shell && (thread = CreateThread( NULL, 0, unelevated_open_thread, NULL, 0, NULL )))
+             CloseHandle( thread );
+         if ((thread = CreateThread( NULL, 0, startup_watch_thread, NULL, 0, NULL ))) CloseHandle( thread );
++        if ((thread = CreateThread( NULL, 0, background_task_thread, NULL, 0, NULL ))) CloseHandle( thread );
+         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
+         ClipCursor( NULL );
+         initialize_display_settings( width, height );
+diff --git a/tools/widl/parser.y b/tools/widl/parser.y
+index 8bb92b6..b7a2bac 100644
+--- a/tools/widl/parser.y
++++ b/tools/widl/parser.y
+@@ -2819,7 +2819,8 @@ static void check_statements(const statement_list_t *stmts, int is_inside_librar
+                 check_functions(stmt->u.type, is_inside_library);
+                 break;
+             case TYPE_COCLASS:
+-                if(winrt_mode)
++                /* except a proxy DLL's factory, which names the CLSID its interfaces use */
++                if(winrt_mode && strcmp(stmt->u.type->name, "PSFactoryBuffer"))
+                     error_loc("coclass is not allowed in Windows Runtime mode\n");
+                 break;
+             default:
+diff --git a/tools/widl/proxy.c b/tools/widl/proxy.c
+index 2deb7fe..f0a0a47 100644
+--- a/tools/widl/proxy.c
++++ b/tools/widl/proxy.c
+@@ -34,6 +34,13 @@
+ #include "expr.h"
+ 
+ static FILE* proxy;
++
++/* a parameterized interface's name is not a C identifier: its C name is */
++static const char *iface_name( const type_t *iface )
++{
++    return strchr( iface->name, '<' ) ? iface->c_name : iface->name;
++}
++
+ static int indent = 0;
+ 
+ static void print_proxy( const char *format, ... ) __attribute__((format (printf, 1, 2)));
+@@ -195,14 +202,14 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
+   {
+       if (!is_callas( func->attrs )) return;
+       write_type_decl_left(proxy, &retval->declspec);
+-      print_proxy( " %s %s_%s_Proxy(\n", callconv, iface->name, get_name(func));
+-      write_args(proxy, args, iface->name, 1, TRUE, NAME_DEFAULT);
++      print_proxy( " %s %s_%s_Proxy(\n", callconv, iface_name(iface), get_name(func));
++      write_args(proxy, args, iface_name(iface), 1, TRUE, NAME_DEFAULT);
+       print_proxy( ")\n");
+       write_client_call_routine( proxy, iface, func, "Object", proc_offset );
+       return;
+   }
+   print_proxy( "static void __finally_%s_%s_Proxy( struct __proxy_frame *__frame )\n",
+-               iface->name, get_name(func) );
++               iface_name(iface), get_name(func) );
+   print_proxy( "{\n");
+   indent++;
+   if (has_full_pointer) write_full_pointer_free(proxy, indent, func);
+@@ -212,8 +219,8 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
+   print_proxy( "\n");
+ 
+   write_type_decl_left(proxy, &retval->declspec);
+-  print_proxy( " %s %s_%s_Proxy(\n", callconv, iface->name, get_name(func));
+-  write_args(proxy, args, iface->name, 1, TRUE, NAME_DEFAULT);
++  print_proxy( " %s %s_%s_Proxy(\n", callconv, iface_name(iface), get_name(func));
++  write_args(proxy, args, iface_name(iface), 1, TRUE, NAME_DEFAULT);
+   print_proxy( ")\n");
+   print_proxy( "{\n");
+   indent ++;
+@@ -231,7 +238,7 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
+   }
+   print_proxy( "\n");
+ 
+-  print_proxy( "RpcExceptionInit( __proxy_filter, __finally_%s_%s_Proxy );\n", iface->name, get_name(func) );
++  print_proxy( "RpcExceptionInit( __proxy_filter, __finally_%s_%s_Proxy );\n", iface_name(iface), get_name(func) );
+   print_proxy( "__frame->This = This;\n" );
+ 
+   if (has_full_pointer)
+@@ -283,7 +290,7 @@ static void gen_proxy(type_t *iface, const var_t *func, int idx,
+   print_proxy( "RpcFinally\n" );
+   print_proxy( "{\n" );
+   indent++;
+-  print_proxy( "__finally_%s_%s_Proxy( __frame );\n", iface->name, get_name(func) );
++  print_proxy( "__finally_%s_%s_Proxy( __frame );\n", iface_name(iface), get_name(func) );
+   indent--;
+   print_proxy( "}\n");
+   print_proxy( "RpcEndFinally\n" );
+@@ -319,17 +326,17 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
+   if (is_interpreted_func( iface, func )) return;
+ 
+   indent = 0;
+-  print_proxy( "struct __frame_%s_%s_Stub\n{\n", iface->name, get_name(func));
++  print_proxy( "struct __frame_%s_%s_Stub\n{\n", iface_name(iface), get_name(func));
+   indent++;
+   print_proxy( "__DECL_EXCEPTION_FRAME\n" );
+   print_proxy( "MIDL_STUB_MESSAGE _StubMsg;\n");
+-  print_proxy( "%s * _This;\n", iface->name );
++  print_proxy( "%s * _This;\n", iface_name(iface) );
+   declare_stub_args( proxy, indent, func );
+   indent--;
+   print_proxy( "};\n\n" );
+ 
+-  print_proxy( "static void __finally_%s_%s_Stub(", iface->name, get_name(func) );
+-  print_proxy( " struct __frame_%s_%s_Stub *__frame )\n{\n", iface->name, get_name(func) );
++  print_proxy( "static void __finally_%s_%s_Stub(", iface_name(iface), get_name(func) );
++  print_proxy( " struct __frame_%s_%s_Stub *__frame )\n{\n", iface_name(iface), get_name(func) );
+   indent++;
+   write_remoting_arguments(proxy, indent, func, "__frame->", PASS_OUT, PHASE_FREE);
+   if (has_full_pointer)
+@@ -337,7 +344,7 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
+   indent--;
+   print_proxy( "}\n\n" );
+ 
+-  print_proxy( "void __RPC_STUB %s_%s_Stub(\n", iface->name, get_name(func));
++  print_proxy( "void __RPC_STUB %s_%s_Stub(\n", iface_name(iface), get_name(func));
+   indent++;
+   print_proxy( "IRpcStubBuffer* This,\n");
+   print_proxy( "IRpcChannelBuffer *_pRpcChannelBuffer,\n");
+@@ -347,15 +354,15 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
+   print_proxy( "{\n");
+   indent++;
+   print_proxy( "struct __frame_%s_%s_Stub __f, * const __frame = &__f;\n\n",
+-               iface->name, get_name(func) );
++               iface_name(iface), get_name(func) );
+ 
+-  print_proxy("__frame->_This = (%s*)((CStdStubBuffer*)This)->pvServerObject;\n\n", iface->name);
++  print_proxy("__frame->_This = (%s*)((CStdStubBuffer*)This)->pvServerObject;\n\n", iface_name(iface));
+ 
+   /* FIXME: trace */
+ 
+   print_proxy("NdrStubInitialize(_pRpcMessage, &__frame->_StubMsg, &Object_StubDesc, _pRpcChannelBuffer);\n");
+   fprintf(proxy, "\n");
+-  print_proxy( "RpcExceptionInit( 0, __finally_%s_%s_Stub );\n", iface->name, get_name(func) );
++  print_proxy( "RpcExceptionInit( 0, __finally_%s_%s_Stub );\n", iface_name(iface), get_name(func) );
+ 
+   write_parameters_init(proxy, indent, func, "__frame->");
+ 
+@@ -378,7 +385,7 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
+   print_proxy("*_pdwStubPhase = STUB_CALL_SERVER;\n");
+   fprintf(proxy, "\n");
+   print_proxy( "%s", has_ret ? "__frame->_RetVal = " : "" );
+-  if (cas) fprintf(proxy, "%s_%s_Stub", iface->name, cas);
++  if (cas) fprintf(proxy, "%s_%s_Stub", iface_name(iface), cas);
+   else fprintf(proxy, "__frame->_This->lpVtbl->%s", get_name(func));
+   fprintf(proxy, "(__frame->_This");
+ 
+@@ -411,7 +418,7 @@ static void gen_stub(type_t *iface, const var_t *func, const char *cas,
+   print_proxy("RpcFinally\n");
+   print_proxy("{\n");
+   indent++;
+-  print_proxy( "__finally_%s_%s_Stub( __frame );\n", iface->name, get_name(func) );
++  print_proxy( "__finally_%s_%s_Stub( __frame );\n", iface_name(iface), get_name(func) );
+   indent--;
+   print_proxy("}\n");
+   print_proxy("RpcEndFinally\n");
+@@ -431,13 +438,13 @@ static void gen_stub_thunk( type_t *iface, const var_t *func, unsigned int proc_
+ 
+     indent = 0;
+     print_proxy( "void __RPC_API %s_%s_Thunk( PMIDL_STUB_MESSAGE pStubMsg )\n",
+-                 iface->name, get_name(func) );
++                 iface_name(iface), get_name(func) );
+     print_proxy( "{\n");
+     indent++;
+     write_func_param_struct( proxy, iface, func->declspec.type,
+                              "*pParamStruct = (struct _PARAM_STRUCT *)pStubMsg->StackTop", has_ret, NULL );
+     print_proxy( "%s%s_%s_Stub( pParamStruct->This",
+-                 has_ret ? "pParamStruct->_RetVal = " : "", iface->name, callas->name );
++                 has_ret ? "pParamStruct->_RetVal = " : "", iface_name(iface), callas->name );
+     indent++;
+     if (args) LIST_FOR_EACH_ENTRY( arg, args, const var_t, entry )
+     {
+@@ -499,9 +506,9 @@ static void write_proxy_procformatstring_offsets( const type_t *iface, int skip
+                 func = callas_source->u.var;
+         }
+         if (skip || missing)
+-            print_proxy( "(unsigned short)-1,  /* %s::%s */\n", iface->name, get_name(func));
++            print_proxy( "(unsigned short)-1,  /* %s::%s */\n", iface_name(iface), get_name(func));
+         else
+-            print_proxy( "%u,  /* %s::%s */\n", func->procstring_offset, iface->name, get_name(func));
++            print_proxy( "%u,  /* %s::%s */\n", func->procstring_offset, iface_name(iface), get_name(func));
+     }
+ }
+ 
+@@ -517,13 +524,13 @@ static int write_proxy_methods(type_t *iface, int skip)
+     const var_t *func = stmt->u.var;
+     if (!is_callas(func->attrs)) {
+       if (skip || (is_local(func->attrs) && !get_callas_source(iface, func)))
+-          print_proxy( "0,  /* %s::%s */\n", iface->name, get_name(func));
++          print_proxy( "0,  /* %s::%s */\n", iface_name(iface), get_name(func));
+       else if (is_interpreted_func( iface, func ) &&
+                !is_local( func->attrs ) &&
+                type_iface_get_inherit(iface))
+-          print_proxy( "(void *)-1,  /* %s::%s */\n", iface->name, get_name(func));
++          print_proxy( "(void *)-1,  /* %s::%s */\n", iface_name(iface), get_name(func));
+       else
+-          print_proxy( "%s_%s_Proxy,\n", iface->name, get_name(func));
++          print_proxy( "%s_%s_Proxy,\n", iface_name(iface), get_name(func));
+       i++;
+     }
+   }
+@@ -556,7 +563,7 @@ static int write_stub_methods(type_t *iface, int skip)
+       if (skip || missing) print_proxy("STUB_FORWARDING_FUNCTION");
+       else if (is_interpreted_func( iface, func ))
+           print_proxy( "(PRPC_STUB_FUNCTION)%s", interpreted_mode ? "NdrStubCall2" : "NdrStubCall" );
+-      else print_proxy( "%s_%s_Stub", iface->name, fname);
++      else print_proxy( "%s_%s_Stub", iface_name(iface), fname);
+       i++;
+     }
+   }
+@@ -581,9 +588,9 @@ static void write_thunk_methods( type_t *iface, int skip )
+         if (is_local(func->attrs)) callas_source = get_callas_source(iface, func);
+ 
+         if (!skip && callas_source && is_interpreted_func( iface, func ))
+-            print_proxy( "%s_%s_Thunk,\n", iface->name, get_name(callas_source->u.var) );
++            print_proxy( "%s_%s_Thunk,\n", iface_name(iface), get_name(callas_source->u.var) );
+         else
+-            print_proxy( "0, /* %s::%s */\n", iface->name, get_name(func) );
++            print_proxy( "0, /* %s::%s */\n", iface_name(iface), get_name(func) );
+     }
+ }
+ 
+@@ -599,7 +606,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+     var_t *func = stmt->u.var;
+     if (first_func) {
+       fprintf(proxy, "/*****************************************************************************\n");
+-      fprintf(proxy, " * %s interface\n", iface->name);
++      fprintf(proxy, " * %s interface\n", iface_name(iface));
+       fprintf(proxy, " */\n");
+       first_func = 0;
+     }
+@@ -632,7 +639,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+ 
+   count = count_methods(iface);
+ 
+-  print_proxy( "static const unsigned short %s_FormatStringOffsetTable[] =\n", iface->name );
++  print_proxy( "static const unsigned short %s_FormatStringOffsetTable[] =\n", iface_name(iface) );
+   print_proxy( "{\n" );
+   indent++;
+   write_proxy_procformatstring_offsets( iface, 0 );
+@@ -642,12 +649,12 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+   /* proxy info */
+   if (interpreted_mode)
+   {
+-      print_proxy( "static const MIDL_STUBLESS_PROXY_INFO %s_ProxyInfo =\n", iface->name );
++      print_proxy( "static const MIDL_STUBLESS_PROXY_INFO %s_ProxyInfo =\n", iface_name(iface) );
+       print_proxy( "{\n" );
+       indent++;
+       print_proxy( "&Object_StubDesc,\n" );
+       print_proxy( "__MIDL_ProcFormatString.Format,\n" );
+-      print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface->name );
++      print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface_name(iface) );
+       print_proxy( "0,\n" );
+       print_proxy( "0,\n" );
+       print_proxy( "0\n" );
+@@ -658,13 +665,13 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+   /* proxy vtable */
+   print_proxy( "static %sCINTERFACE_PROXY_VTABLE(%d) _%sProxyVtbl =\n",
+                (interpreted_mode || need_delegation_indirect(iface)) ? "" : "const ",
+-               count, iface->name);
++               count, iface_name(iface));
+   print_proxy( "{\n");
+   indent++;
+   print_proxy( "{\n");
+   indent++;
+-  if (interpreted_mode) print_proxy( "&%s_ProxyInfo,\n", iface->name );
+-  print_proxy( "&IID_%s,\n", iface->name);
++  if (interpreted_mode) print_proxy( "&%s_ProxyInfo,\n", iface_name(iface) );
++  print_proxy( "&IID_%s,\n", iface_name(iface));
+   indent--;
+   print_proxy( "},\n");
+   print_proxy( "{\n");
+@@ -678,7 +685,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+   /* stub thunk table */
+   if (needs_stub_thunks)
+   {
+-      print_proxy( "static const STUB_THUNK %s_StubThunkTable[] =\n", iface->name);
++      print_proxy( "static const STUB_THUNK %s_StubThunkTable[] =\n", iface_name(iface));
+       print_proxy( "{\n");
+       indent++;
+       write_thunk_methods( iface, 0 );
+@@ -687,15 +694,15 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+   }
+ 
+   /* server info */
+-  print_proxy( "static const MIDL_SERVER_INFO %s_ServerInfo =\n", iface->name );
++  print_proxy( "static const MIDL_SERVER_INFO %s_ServerInfo =\n", iface_name(iface) );
+   print_proxy( "{\n" );
+   indent++;
+   print_proxy( "&Object_StubDesc,\n" );
+   print_proxy( "0,\n" );
+   print_proxy( "__MIDL_ProcFormatString.Format,\n" );
+-  print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface->name );
++  print_proxy( "&%s_FormatStringOffsetTable[-3],\n", iface_name(iface) );
+   if (needs_stub_thunks)
+-      print_proxy( "&%s_StubThunkTable[-3],\n", iface->name );
++      print_proxy( "&%s_StubThunkTable[-3],\n", iface_name(iface) );
+   else
+       print_proxy( "0,\n" );
+   print_proxy( "0,\n" );
+@@ -707,7 +714,7 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+   /* stub vtable */
+   if (needs_inline_stubs)
+   {
+-      print_proxy( "static const PRPC_STUB_FUNCTION %s_table[] =\n", iface->name);
++      print_proxy( "static const PRPC_STUB_FUNCTION %s_table[] =\n", iface_name(iface));
+       print_proxy( "{\n");
+       indent++;
+       write_stub_methods(iface, FALSE);
+@@ -716,15 +723,15 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+       fprintf(proxy, "};\n\n");
+   }
+   print_proxy( "static %sCInterfaceStubVtbl _%sStubVtbl =\n",
+-               need_delegation_indirect(iface) ? "" : "const ", iface->name);
++               need_delegation_indirect(iface) ? "" : "const ", iface_name(iface));
+   print_proxy( "{\n");
+   indent++;
+   print_proxy( "{\n");
+   indent++;
+-  print_proxy( "&IID_%s,\n", iface->name);
+-  print_proxy( "&%s_ServerInfo,\n", iface->name );
++  print_proxy( "&IID_%s,\n", iface_name(iface));
++  print_proxy( "&%s_ServerInfo,\n", iface_name(iface) );
+   print_proxy( "%d,\n", count);
+-  if (needs_inline_stubs) print_proxy( "&%s_table[-3]\n", iface->name );
++  if (needs_inline_stubs) print_proxy( "&%s_table[-3]\n", iface_name(iface) );
+   else print_proxy( "0\n" );
+   indent--;
+   print_proxy( "},\n");
+@@ -740,6 +747,15 @@ static void write_proxy(type_t *iface, unsigned int *proc_offset)
+   print_proxy( "\n");
+ }
+ 
++/* the interface a statement defines: an interface, or a delegate's */
++static type_t *stmt_iface( const statement_t *stmt )
++{
++    if (stmt->type != STMT_TYPE) return NULL;
++    if (type_get_type( stmt->u.type ) == TYPE_INTERFACE) return stmt->u.type;
++    if (type_get_type( stmt->u.type ) == TYPE_DELEGATE) return type_delegate_get_iface( stmt->u.type );
++    return NULL;
++}
++
+ static int does_any_iface(const statement_list_t *stmts, type_pred_t pred)
+ {
+   const statement_t *stmt;
+@@ -747,11 +763,8 @@ static int does_any_iface(const statement_list_t *stmts, type_pred_t pred)
+   if (stmts)
+     LIST_FOR_EACH_ENTRY(stmt, stmts, const statement_t, entry)
+     {
+-      if (stmt->type == STMT_TYPE && type_get_type(stmt->u.type) == TYPE_INTERFACE)
+-      {
+-        if (pred(stmt->u.type))
+-          return TRUE;
+-      }
++      if (stmt_iface( stmt ) && pred( stmt_iface( stmt ) ))
++        return TRUE;
+     }
+ 
+   return FALSE;
+@@ -826,9 +839,9 @@ static void write_proxy_stmts(const statement_list_t *stmts, unsigned int *proc_
+   const statement_t *stmt;
+   if (stmts) LIST_FOR_EACH_ENTRY( stmt, stmts, const statement_t, entry )
+   {
+-    if (stmt->type == STMT_TYPE && type_get_type(stmt->u.type) == TYPE_INTERFACE)
++    if (stmt_iface( stmt ))
+     {
+-      type_t *iface = stmt->u.type;
++      type_t *iface = stmt_iface( stmt );
+       if (need_proxy(iface))
+       {
+         write_proxy(iface, proc_offset);
+@@ -855,9 +868,9 @@ static void build_iface_list( const statement_list_t *stmts, type_t **ifaces[],
+     if (!stmts) return;
+     LIST_FOR_EACH_ENTRY( stmt, stmts, const statement_t, entry )
+     {
+-        if (stmt->type == STMT_TYPE && type_get_type(stmt->u.type) == TYPE_INTERFACE)
++        if (stmt_iface( stmt ))
+         {
+-            type_t *iface = stmt->u.type;
++            type_t *iface = stmt_iface( stmt );
+             if (type_iface_get_inherit(iface) && need_proxy(iface))
+             {
+                 *ifaces = xrealloc( *ifaces, (*count + 1) * sizeof(**ifaces) );
+@@ -945,7 +958,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
+   fprintf(proxy, "static const CInterfaceProxyVtbl* const _%s_ProxyVtblList[] =\n", file_id);
+   fprintf(proxy, "{\n");
+   for (i = 0; i < count; i++)
+-      fprintf(proxy, "    (const CInterfaceProxyVtbl*)&_%sProxyVtbl,\n", interfaces[i]->name);
++      fprintf(proxy, "    (const CInterfaceProxyVtbl*)&_%sProxyVtbl,\n", iface_name(interfaces[i]));
+   fprintf(proxy, "    0\n");
+   fprintf(proxy, "};\n");
+   fprintf(proxy, "\n");
+@@ -953,7 +966,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
+   fprintf(proxy, "static const CInterfaceStubVtbl* const _%s_StubVtblList[] =\n", file_id);
+   fprintf(proxy, "{\n");
+   for (i = 0; i < count; i++)
+-      fprintf(proxy, "    &_%sStubVtbl,\n", interfaces[i]->name);
++      fprintf(proxy, "    &_%sStubVtbl,\n", iface_name(interfaces[i]));
+   fprintf(proxy, "    0\n");
+   fprintf(proxy, "};\n");
+   fprintf(proxy, "\n");
+@@ -961,7 +974,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
+   fprintf(proxy, "static PCInterfaceName const _%s_InterfaceNamesList[] =\n", file_id);
+   fprintf(proxy, "{\n");
+   for (i = 0; i < count; i++)
+-      fprintf(proxy, "    \"%s\",\n", interfaces[i]->name);
++      fprintf(proxy, "    \"%s\",\n", iface_name(interfaces[i]));
+   fprintf(proxy, "    0\n");
+   fprintf(proxy, "};\n");
+   fprintf(proxy, "\n");
+@@ -976,7 +989,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
+       for (i = 0; i < count; i++)
+       {
+           if (get_delegation_indirect(interfaces[i], &delegate_to))
+-              fprintf( proxy, "    &IID_%s,  /* %s */\n", delegate_to->name, interfaces[i]->name );
++              fprintf( proxy, "    &IID_%s,  /* %s */\n", delegate_to->name, iface_name(interfaces[i]) );
+           else
+               fprintf( proxy, "    0,\n" );
+       }
+@@ -1011,7 +1024,7 @@ static void write_proxy_routines(const statement_list_t *stmts)
+           fprintf(proxy, "{\n");
+           table_version = 6;
+       }
+-      fprintf(proxy, "    &IID_%s,\n", interfaces[i]->name);
++      fprintf(proxy, "    &IID_%s,\n", iface_name(interfaces[i]));
+       fprintf(proxy, "    (IID*)(LONG_PTR)-1,\n");
+   }
+   if (table_version == 6)
+diff --git a/tools/widl/register.c b/tools/widl/register.c
+index f7c3f74..bcb6b58 100644
+--- a/tools/widl/register.c
++++ b/tools/widl/register.c
+@@ -105,6 +105,8 @@ static void write_interfaces( const statement_list_t *stmts, const type_t *ps_fa
+     {
+         if (stmt->type == STMT_TYPE && type_get_type( stmt->u.type ) == TYPE_INTERFACE)
+             write_interface( stmt->u.type, ps_factory );
++        else if (stmt->type == STMT_TYPE && type_get_type( stmt->u.type ) == TYPE_DELEGATE)
++            write_interface( type_delegate_get_iface( stmt->u.type ), ps_factory );
+     }
+ }
+ 
+@@ -272,6 +274,22 @@ void write_regscript( const statement_list_t *stmts )
+         put_str( --indent, "}\n" );
+         put_str( --indent, "}\n" );
+         put_str( --indent, "}\n" );
++
++        /* a proxy DLL: its interfaces and its factory, as for COM interfaces */
++        if ((ps_factory = find_ps_factory( stmts )))
++        {
++            put_str( indent, "HKCR\n" );
++            put_str( indent++, "{\n" );
++            put_str( indent, "NoRemove Interface\n" );
++            put_str( indent++, "{\n" );
++            write_interfaces( stmts, ps_factory );
++            put_str( --indent, "}\n" );
++            put_str( indent, "NoRemove CLSID\n" );
++            put_str( indent++, "{\n" );
++            write_coclasses( stmts, NULL );
++            put_str( --indent, "}\n" );
++            put_str( --indent, "}\n" );
++        }
+     }
+     else
+     {
+diff --git a/tools/widl/typegen.c b/tools/widl/typegen.c
+index 0c8fe57..a73dac8 100644
+--- a/tools/widl/typegen.c
++++ b/tools/widl/typegen.c
+@@ -1775,6 +1775,15 @@ static void write_procformatstring_func( FILE *file, int indent, const type_t *i
+     }
+ }
+ 
++/* the interface a statement defines: an interface, or a delegate's */
++static type_t *stmt_iface( const statement_t *stmt )
++{
++    if (stmt->type != STMT_TYPE) return NULL;
++    if (type_get_type( stmt->u.type ) == TYPE_INTERFACE) return stmt->u.type;
++    if (type_get_type( stmt->u.type ) == TYPE_DELEGATE) return type_delegate_get_iface( stmt->u.type );
++    return NULL;
++}
++
+ static void for_each_iface(const statement_list_t *stmts,
+                            void (*proc)(type_t *iface, FILE *file, int indent, unsigned int *offset),
+                            type_pred_t pred, FILE *file, int indent, unsigned int *offset)
+@@ -1784,9 +1793,7 @@ static void for_each_iface(const statement_list_t *stmts,
+ 
+     if (stmts) LIST_FOR_EACH_ENTRY( stmt, stmts, const statement_t, entry )
+     {
+-        if (stmt->type != STMT_TYPE || type_get_type(stmt->u.type) != TYPE_INTERFACE)
+-            continue;
+-        iface = stmt->u.type;
++        if (!(iface = stmt_iface( stmt ))) continue;
+         if (!pred(iface)) continue;
+         proc(iface, file, indent, offset);
+         if (type_iface_get_async_iface(iface))
+@@ -3793,8 +3800,11 @@ static unsigned int write_ip_tfs(FILE *file, const attr_list_t *attrs, type_t *t
+     else
+     {
+         const type_t *base = is_ptr(type) ? type_pointer_get_ref_type(type) : type;
+-        const struct uuid *uuid = get_attrp(base->attrs, ATTR_UUID);
++        const struct uuid *uuid;
+ 
++        /* a runtime class is passed as its default interface */
++        if (type_get_type(base) == TYPE_RUNTIMECLASS) base = type_runtimeclass_get_default_iface(base, TRUE);
++        uuid = get_attrp(base->attrs, ATTR_UUID);
+         if (! uuid)
+             error("%s: interface %s missing UUID\n", __FUNCTION__, base->name);
+ 
+diff --git a/tools/widl/widl.c b/tools/widl/widl.c
+index f318e63..b2c0022 100644
+--- a/tools/widl/widl.c
++++ b/tools/widl/widl.c
+@@ -759,8 +759,9 @@ int main(int argc,char *argv[])
+   if (files.count) {
+     if (do_dlldata && !do_everything) {
+       struct strarray filenames = empty_strarray;
++      /* the same tokens as the proxy files' ProxyFileInfo names */
+       for (i = 0; i < files.count; i++)
+-          strarray_add(&filenames, replace_extension( get_basename( files.str[i] ), ".idl", "" ));
++          strarray_add(&filenames, dup_basename_token( files.str[i], ".idl" ));
+ 
+       write_dlldata_list(filenames, 0 /* FIXME */ );
+       return 0;
