@@ -1,0 +1,1100 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.security.authentication.onlineid: Add the internal AuthenticationManager.
+
+WebView2's msedge.dll activates
+Windows.Internal.Security.WebAuthentication.AuthenticationManager, Windows'
+private Microsoft account authentication in
+Windows.Security.Authentication.OnlineId.dll, to ask for tickets of the
+device's "user host" (ssl.live.com, MBI_SSL).
+
+Its shape follows Windows' public symbols and a probe on Windows 11: a
+factory without a class name that is not agile; an agile instance with
+IAuthenticationManager {eb2c0c45-...} (InvalidateCacheAsync,
+AuthenticateUserHostAsync, AuthenticateUserHostAsyncAdvanced,
+ApplicationId, SignOutUserSync) and a weak reference. Without an
+application ID the calls fail with E_INVALIDARG; the requests are read
+before the operation starts.
+
+Online, Windows gets the device a ticket from login.live.com; with the
+network off it fails a request it has not cached with
+ERROR_NETWORK_UNREACHABLE, as Wine now does: a prefix is not registered
+with Microsoft's account service (the user's choice; nothing is sent).
+
+Also adds OnlineIdServiceTicket to the OnlineId IDL. The test passes on
+Windows 11 and Wine (43 each).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.security.authentication.onlineid/Makefile.in b/dlls/windows.security.authentication.onlineid/Makefile.in
+index 193036c..ab50683 100644
+--- a/dlls/windows.security.authentication.onlineid/Makefile.in
++++ b/dlls/windows.security.authentication.onlineid/Makefile.in
+@@ -3,7 +3,9 @@ IMPORTS = combase
+ 
+ SOURCES = \
+ 	authenticator.c \
++	authmanager.c \
+ 	classes.idl \
+ 	main.c \
+ 	objects.c \
+-	ticket.c
++	ticket.c \
++	webauthentication.idl
+diff --git a/dlls/windows.security.authentication.onlineid/authmanager.c b/dlls/windows.security.authentication.onlineid/authmanager.c
+new file mode 100644
+index 0000000..6767e37
+--- /dev/null
++++ b/dlls/windows.security.authentication.onlineid/authmanager.c
+@@ -0,0 +1,638 @@
++/*
++ * Windows.Internal.Security.WebAuthentication.AuthenticationManager
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "weakreference.h"
++#define WIDL_using_Windows_Internal_Security_WebAuthentication
++#include "webauthentication.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(onlineid);
++
++/*
++ * WebView2's msedge.dll asks Windows for Microsoft account tickets of the device's "user host"
++ * (ssl.live.com, MBI_SSL). Windows has an application ID set first (E_INVALIDARG without one) and,
++ * online, a device ticket from login.live.com; offline it fails a request it has not cached with
++ * ERROR_NETWORK_UNREACHABLE. A Wine prefix is not registered with Microsoft's account service and
++ * has no ticket, so it answers as an offline Windows device does (the user's choice).
++ */
++
++#define TICKET_ERROR HRESULT_FROM_WIN32( ERROR_NETWORK_UNREACHABLE )
++
++/* ---- an operation or action that has completed, or failed ---- */
++
++struct async
++{
++    IAsyncOperation_UserHostIdentity IAsyncOperation_UserHostIdentity_iface;
++    IAsyncAction IAsyncAction_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    BOOL action;
++    AsyncStatus status;
++    HRESULT error;
++    IUnknown *handler;
++};
++
++static inline struct async *impl_from_IAsyncOperation_UserHostIdentity( IAsyncOperation_UserHostIdentity *iface )
++{
++    return CONTAINING_RECORD( iface, struct async, IAsyncOperation_UserHostIdentity_iface );
++}
++
++static HRESULT WINAPI async_QueryInterface( IAsyncOperation_UserHostIdentity *iface, REFIID iid, void **out )
++{
++    struct async *impl = impl_from_IAsyncOperation_UserHostIdentity( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++        *out = impl->action ? (void *)&impl->IAsyncAction_iface : (void *)&impl->IAsyncOperation_UserHostIdentity_iface;
++    else if (!impl->action && IsEqualGUID( iid, &IID_IAsyncOperation_UserHostIdentity ))
++        *out = &impl->IAsyncOperation_UserHostIdentity_iface;
++    else if (impl->action && IsEqualGUID( iid, &IID_IAsyncAction ))
++        *out = &impl->IAsyncAction_iface;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++        *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI async_AddRef( IAsyncOperation_UserHostIdentity *iface )
++{
++    return InterlockedIncrement( &impl_from_IAsyncOperation_UserHostIdentity( iface )->ref );
++}
++
++static ULONG WINAPI async_Release( IAsyncOperation_UserHostIdentity *iface )
++{
++    struct async *impl = impl_from_IAsyncOperation_UserHostIdentity( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->handler) IUnknown_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI async_GetIids( IAsyncOperation_UserHostIdentity *iface, ULONG *count, IID **iids )
++{
++    struct async *impl = impl_from_IAsyncOperation_UserHostIdentity( iface );
++    const IID *list[] = { impl->action ? &IID_IAsyncAction : &IID_IAsyncOperation_UserHostIdentity, &IID_IAsyncInfo };
++    return inspectable_iids( list, ARRAY_SIZE(list), count, iids );
++}
++
++static HRESULT WINAPI async_GetRuntimeClassName( IAsyncOperation_UserHostIdentity *iface, HSTRING *name )
++{
++    struct async *impl = impl_from_IAsyncOperation_UserHostIdentity( iface );
++    const WCHAR *str = impl->action ? L"Windows.Foundation.IAsyncAction"
++                     : L"Windows.Foundation.IAsyncOperation`1<Windows.Internal.Security.WebAuthentication.UserHostIdentity>";
++    if (!name) return E_POINTER;
++    return WindowsCreateString( str, wcslen( str ), name );
++}
++
++static HRESULT WINAPI async_GetTrustLevel( IAsyncOperation_UserHostIdentity *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* the operation is done: a handler is called at once, as WinRT does for completed operations */
++static HRESULT async_put_completed( struct async *impl, IUnknown *handler, void *sender )
++{
++    TRACE( "async %p, handler %p.\n", impl, handler );
++
++    if (!handler) return E_POINTER;
++    if (impl->handler) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    impl->handler = handler;
++    IUnknown_AddRef( handler );
++    ((HRESULT (WINAPI *)( IUnknown *, void *, AsyncStatus ))((void **)handler->lpVtbl)[3])( handler, sender, impl->status );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_put_Completed( IAsyncOperation_UserHostIdentity *iface, IAsyncOperationCompletedHandler_UserHostIdentity *handler )
++{
++    return async_put_completed( impl_from_IAsyncOperation_UserHostIdentity( iface ), (IUnknown *)handler, iface );
++}
++
++static HRESULT WINAPI async_get_Completed( IAsyncOperation_UserHostIdentity *iface, IAsyncOperationCompletedHandler_UserHostIdentity **handler )
++{
++    struct async *impl = impl_from_IAsyncOperation_UserHostIdentity( iface );
++
++    if (!handler) return E_POINTER;
++    if ((*handler = (void *)impl->handler)) IUnknown_AddRef( impl->handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_GetResults( IAsyncOperation_UserHostIdentity *iface, IUserHostIdentity **results )
++{
++    struct async *impl = impl_from_IAsyncOperation_UserHostIdentity( iface );
++
++    TRACE( "iface %p, results %p.\n", iface, results );
++
++    if (!results) return E_POINTER;
++    *results = NULL;
++    return impl->status == Error ? impl->error : E_ILLEGAL_METHOD_CALL;
++}
++
++static const struct IAsyncOperation_UserHostIdentityVtbl async_vtbl =
++{
++    async_QueryInterface,
++    async_AddRef,
++    async_Release,
++    /* IInspectable methods */
++    async_GetIids,
++    async_GetRuntimeClassName,
++    async_GetTrustLevel,
++    /* IAsyncOperation methods */
++    async_put_Completed,
++    async_get_Completed,
++    async_GetResults,
++};
++
++DEFINE_IINSPECTABLE( action, IAsyncAction, struct async, IAsyncOperation_UserHostIdentity_iface )
++
++static HRESULT WINAPI action_put_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler *handler )
++{
++    return async_put_completed( impl_from_IAsyncAction( iface ), (IUnknown *)handler, iface );
++}
++
++static HRESULT WINAPI action_get_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler **handler )
++{
++    struct async *impl = impl_from_IAsyncAction( iface );
++
++    if (!handler) return E_POINTER;
++    if ((*handler = (void *)impl->handler)) IUnknown_AddRef( impl->handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_GetResults( IAsyncAction *iface )
++{
++    struct async *impl = impl_from_IAsyncAction( iface );
++    return impl->status == Error ? impl->error : S_OK;
++}
++
++static const struct IAsyncActionVtbl action_vtbl =
++{
++    action_QueryInterface,
++    action_AddRef,
++    action_Release,
++    /* IInspectable methods */
++    action_GetIids,
++    action_GetRuntimeClassName,
++    action_GetTrustLevel,
++    /* IAsyncAction methods */
++    action_put_Completed,
++    action_get_Completed,
++    action_GetResults,
++};
++
++DEFINE_IINSPECTABLE( info, IAsyncInfo, struct async, IAsyncOperation_UserHostIdentity_iface )
++
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    if (!id) return E_POINTER;
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    if (!status) return E_POINTER;
++    *status = impl_from_IAsyncInfo( iface )->status;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *code )
++{
++    if (!code) return E_POINTER;
++    *code = impl_from_IAsyncInfo( iface )->error;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI info_Close( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++
++static const struct IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface,
++    info_AddRef,
++    info_Release,
++    /* IInspectable methods */
++    info_GetIids,
++    info_GetRuntimeClassName,
++    info_GetTrustLevel,
++    /* IAsyncInfo methods */
++    info_get_Id,
++    info_get_Status,
++    info_get_ErrorCode,
++    info_Cancel,
++    info_Close,
++};
++
++static struct async *async_create( BOOL action, HRESULT error )
++{
++    struct async *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IAsyncOperation_UserHostIdentity_iface.lpVtbl = &async_vtbl;
++    impl->IAsyncAction_iface.lpVtbl = &action_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    impl->ref = 1;
++    impl->action = action;
++    impl->status = FAILED(error) ? Error : Completed;
++    impl->error = error;
++    return impl;
++}
++
++/* ---- AuthenticationManager ---- */
++
++struct manager
++{
++    IAuthenticationManager IAuthenticationManager_iface;
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong, weak;
++    IUnknown *marshal;
++    GUID application;
++};
++
++static inline struct manager *impl_from_IAuthenticationManager( IAuthenticationManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, IAuthenticationManager_iface );
++}
++
++static HRESULT WINAPI manager_QueryInterface( IAuthenticationManager *iface, REFIID iid, void **out )
++{
++    struct manager *impl = impl_from_IAuthenticationManager( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAuthenticationManager ))
++        *out = &impl->IAuthenticationManager_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->IWeakReferenceSource_iface;
++    else if (IsEqualGUID( iid, &IID_IMarshal ))
++    {
++        IUnknown *marshal;
++
++        if (!impl->marshal)
++        {
++            HRESULT hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IAuthenticationManager_iface, &marshal );
++            if (FAILED(hr)) return hr;
++            if (InterlockedCompareExchangePointer( (void **)&impl->marshal, marshal, NULL )) IUnknown_Release( marshal );
++        }
++        return IUnknown_QueryInterface( impl->marshal, iid, out );
++    }
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI manager_AddRef( IAuthenticationManager *iface )
++{
++    return InterlockedIncrement( &impl_from_IAuthenticationManager( iface )->strong );
++}
++
++static ULONG WINAPI manager_Release( IAuthenticationManager *iface )
++{
++    struct manager *impl = impl_from_IAuthenticationManager( iface );
++    ULONG ref = InterlockedDecrement( &impl->strong );
++
++    if (!ref) IWeakReference_Release( &impl->IWeakReference_iface );
++    return ref;
++}
++
++static HRESULT WINAPI manager_GetIids( IAuthenticationManager *iface, ULONG *count, IID **iids )
++{
++    const IID *list[] = { &IID_IAuthenticationManager, &IID_IWeakReferenceSource };
++    return inspectable_iids( list, ARRAY_SIZE(list), count, iids );
++}
++
++static HRESULT WINAPI manager_GetRuntimeClassName( IAuthenticationManager *iface, HSTRING *name )
++{
++    const WCHAR *str = RuntimeClass_Windows_Internal_Security_WebAuthentication_AuthenticationManager;
++    if (!name) return E_POINTER;
++    return WindowsCreateString( str, wcslen( str ), name );
++}
++
++static HRESULT WINAPI manager_GetTrustLevel( IAuthenticationManager *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static BOOL has_application( struct manager *impl )
++{
++    static const GUID none;
++    return memcmp( &impl->application, &none, sizeof(none) ) != 0;
++}
++
++static HRESULT WINAPI manager_InvalidateCacheAsync( IAuthenticationManager *iface, IAsyncAction **action )
++{
++    struct manager *impl = impl_from_IAuthenticationManager( iface );
++    struct async *async;
++
++    TRACE( "iface %p, action %p.\n", iface, action );
++
++    if (!action) return E_POINTER;
++    *action = NULL;
++    if (!has_application( impl )) return E_INVALIDARG;
++    if (!(async = async_create( TRUE, S_OK ))) return E_OUTOFMEMORY;
++    *action = &async->IAsyncAction_iface;
++    return S_OK;
++}
++
++static HRESULT failed_operation( IAsyncOperation_UserHostIdentity **operation )
++{
++    struct async *async;
++
++    if (!(async = async_create( FALSE, TICKET_ERROR ))) return E_OUTOFMEMORY;
++    *operation = &async->IAsyncOperation_UserHostIdentity_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_AuthenticateUserHostAsync( IAuthenticationManager *iface, IOnlineIdServiceTicketRequest *request,
++                                                         IAsyncOperation_UserHostIdentity **operation )
++{
++    struct manager *impl = impl_from_IAuthenticationManager( iface );
++
++    TRACE( "iface %p, request %p, operation %p.\n", iface, request, operation );
++
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (!request || !has_application( impl )) return E_INVALIDARG;
++    return failed_operation( operation );
++}
++
++/* the requests are read before the operation starts, as on Windows */
++static HRESULT WINAPI manager_AuthenticateUserHostAsyncAdvanced( IAuthenticationManager *iface,
++                                                                 IIterable_OnlineIdServiceTicketRequest *requests,
++                                                                 IAsyncOperation_UserHostIdentity **operation )
++{
++    struct manager *impl = impl_from_IAuthenticationManager( iface );
++    IIterator_OnlineIdServiceTicketRequest *iterator;
++    IOnlineIdServiceTicketRequest *request;
++    boolean has = FALSE;
++    HRESULT hr;
++
++    TRACE( "iface %p, requests %p, operation %p.\n", iface, requests, operation );
++
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (!requests || !has_application( impl )) return E_INVALIDARG;
++    if (FAILED(hr = IIterable_OnlineIdServiceTicketRequest_First( requests, &iterator ))) return hr;
++    while (SUCCEEDED(IIterator_OnlineIdServiceTicketRequest_get_HasCurrent( iterator, &has )) && has &&
++           SUCCEEDED(IIterator_OnlineIdServiceTicketRequest_get_Current( iterator, &request )))
++    {
++        HSTRING service = NULL;
++        IOnlineIdServiceTicketRequest_get_Service( request, &service );
++        TRACE( "request for %s.\n", debugstr_hstring( service ) );
++        WindowsDeleteString( service );
++        IOnlineIdServiceTicketRequest_Release( request );
++        IIterator_OnlineIdServiceTicketRequest_MoveNext( iterator, &has );
++    }
++    IIterator_OnlineIdServiceTicketRequest_Release( iterator );
++    return failed_operation( operation );
++}
++
++static HRESULT WINAPI manager_put_ApplicationId( IAuthenticationManager *iface, GUID value )
++{
++    TRACE( "iface %p, value %s.\n", iface, debugstr_guid( &value ) );
++    impl_from_IAuthenticationManager( iface )->application = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_get_ApplicationId( IAuthenticationManager *iface, GUID *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IAuthenticationManager( iface )->application;
++    return S_OK;
++}
++
++/* no Microsoft account is signed in here */
++static HRESULT WINAPI manager_SignOutUserSync( IAuthenticationManager *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static const struct IAuthenticationManagerVtbl manager_vtbl =
++{
++    manager_QueryInterface,
++    manager_AddRef,
++    manager_Release,
++    /* IInspectable methods */
++    manager_GetIids,
++    manager_GetRuntimeClassName,
++    manager_GetTrustLevel,
++    /* IAuthenticationManager methods */
++    manager_InvalidateCacheAsync,
++    manager_AuthenticateUserHostAsync,
++    manager_AuthenticateUserHostAsyncAdvanced,
++    manager_put_ApplicationId,
++    manager_get_ApplicationId,
++    manager_SignOutUserSync,
++};
++
++/* weak references */
++
++static inline struct manager *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    return manager_QueryInterface( &impl_from_IWeakReferenceSource( iface )->IAuthenticationManager_iface, iid, out );
++}
++
++static ULONG WINAPI source_AddRef( IWeakReferenceSource *iface )
++{
++    return manager_AddRef( &impl_from_IWeakReferenceSource( iface )->IAuthenticationManager_iface );
++}
++
++static ULONG WINAPI source_Release( IWeakReferenceSource *iface )
++{
++    return manager_Release( &impl_from_IWeakReferenceSource( iface )->IAuthenticationManager_iface );
++}
++
++static HRESULT WINAPI source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct manager *impl = impl_from_IWeakReferenceSource( iface );
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl source_vtbl =
++{
++    source_QueryInterface, source_AddRef, source_Release, source_GetWeakReference,
++};
++
++static inline struct manager *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (IWeakReference *)(*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IWeakReference( iface )->weak );
++}
++
++static ULONG WINAPI weak_Release( IWeakReference *iface )
++{
++    struct manager *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++
++    if (!ref)
++    {
++        if (impl->marshal) IUnknown_Release( impl->marshal );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct manager *impl = impl_from_IWeakReference( iface );
++    HRESULT hr;
++    LONG ref;
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++    hr = manager_QueryInterface( &impl->IAuthenticationManager_iface, iid, (void **)out );
++    manager_Release( &impl->IAuthenticationManager_iface );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_vtbl =
++{
++    weak_QueryInterface, weak_AddRef, weak_Release, weak_Resolve,
++};
++
++/* ---- the factory: no class name, not agile, as on Windows ---- */
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    const IID *list[] = { &IID_IActivationFactory };
++    return inspectable_iids( list, ARRAY_SIZE(list), count, iids );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct manager *impl;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    if (!instance) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAuthenticationManager_iface.lpVtbl = &manager_vtbl;
++    impl->IWeakReferenceSource_iface.lpVtbl = &source_vtbl;
++    impl->IWeakReference_iface.lpVtbl = &weak_vtbl;
++    impl->strong = impl->weak = 1;
++    *instance = (IInspectable *)&impl->IAuthenticationManager_iface;
++    return S_OK;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++static IActivationFactory manager_factory_obj = { &factory_vtbl };
++IActivationFactory *authentication_manager_factory = &manager_factory_obj;
+diff --git a/dlls/windows.security.authentication.onlineid/classes.idl b/dlls/windows.security.authentication.onlineid/classes.idl
+index 7b644de..f1303d1 100644
+--- a/dlls/windows.security.authentication.onlineid/classes.idl
++++ b/dlls/windows.security.authentication.onlineid/classes.idl
+@@ -21,3 +21,4 @@
+ #pragma makedep register
+ 
+ #include "windows.security.authentication.onlineid.idl"
++
+diff --git a/dlls/windows.security.authentication.onlineid/main.c b/dlls/windows.security.authentication.onlineid/main.c
+index 4e310d8..00c828f 100644
+--- a/dlls/windows.security.authentication.onlineid/main.c
++++ b/dlls/windows.security.authentication.onlineid/main.c
+@@ -19,6 +19,9 @@
+ 
+ #include "initguid.h"
+ #include "private.h"
++#include "weakreference.h"
++#define WIDL_using_Windows_Internal_Security_WebAuthentication
++#include "webauthentication.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -42,6 +45,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( authenticator_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Security_Authentication_OnlineId_OnlineIdServiceTicketRequest ))
+         IActivationFactory_QueryInterface( ticket_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_Internal_Security_WebAuthentication_AuthenticationManager ))
++        IActivationFactory_QueryInterface( authentication_manager_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/windows.security.authentication.onlineid/private.h b/dlls/windows.security.authentication.onlineid/private.h
+index abdaa16..1eeba71 100644
+--- a/dlls/windows.security.authentication.onlineid/private.h
++++ b/dlls/windows.security.authentication.onlineid/private.h
+@@ -60,6 +60,7 @@ HRESULT ticket_failed_operation( OnlineIdSystemTicketStatus status, HRESULT erro
+ 
+ extern IActivationFactory *authenticator_factory;
+ extern IActivationFactory *ticket_factory;
++extern IActivationFactory *authentication_manager_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.security.authentication.onlineid/tests/onlineid.c b/dlls/windows.security.authentication.onlineid/tests/onlineid.c
+index e8f4e06..b239f70 100644
+--- a/dlls/windows.security.authentication.onlineid/tests/onlineid.c
++++ b/dlls/windows.security.authentication.onlineid/tests/onlineid.c
+@@ -31,6 +31,8 @@
+ #define WIDL_using_Windows_Security_Authentication_OnlineId
+ #include "windows.security.authentication.onlineid.h"
+ 
++DEFINE_GUID( IID_IWeakReferenceSource_, 0x00000038, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 );
++
+ #include "wine/test.h"
+ 
+ #define check_interface( obj, iid ) check_interface_( __LINE__, obj, iid )
+@@ -121,6 +123,195 @@ static void test_TicketStatics(void)
+     ok( ref == 1, "got ref %ld.\n", ref );
+ }
+ 
++/* Windows.Internal.Security.WebAuthentication.AuthenticationManager, which WebView2 uses, through
++ * raw vtables: it is private. Online, Windows gets the device a Microsoft account ticket; offline,
++ * or without one, a request it has not cached fails with ERROR_NETWORK_UNREACHABLE, as on Wine. */
++#define RAW(obj, n, type) ((type)((*(void ***)(obj))[n]))
++typedef HRESULT (WINAPI *get_guid_fn)( IUnknown *, GUID * );
++typedef HRESULT (WINAPI *put_guid_fn)( IUnknown *, GUID );
++typedef HRESULT (WINAPI *async_fn)( IUnknown *, IUnknown ** );
++typedef HRESULT (WINAPI *authenticate_fn)( IUnknown *, IIterable_OnlineIdServiceTicketRequest *, IUnknown ** );
++
++DEFINE_GUID( IID_IAuthenticationManager, 0xeb2c0c45, 0x76f9, 0x4a0a, 0xbb, 0x73, 0xfc, 0xf4, 0x7d, 0x73, 0xa4, 0xeb );
++
++struct one_request
++{
++    IIterable_OnlineIdServiceTicketRequest IIterable_iface;
++    IIterator_OnlineIdServiceTicketRequest IIterator_iface;
++    IOnlineIdServiceTicketRequest *request;
++    BOOL done;
++    int firsts;
++};
++
++static HRESULT WINAPI one_QueryInterface( void *iface, REFIID iid, void **out ) { *out = iface; return S_OK; }
++static ULONG WINAPI one_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI one_Release( void *iface ) { return 1; }
++static HRESULT WINAPI one_GetIids( void *iface, ULONG *count, IID **iids ) { *count = 0; *iids = NULL; return S_OK; }
++static HRESULT WINAPI one_GetRuntimeClassName( void *iface, HSTRING *name ) { *name = NULL; return S_OK; }
++static HRESULT WINAPI one_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI one_First( IIterable_OnlineIdServiceTicketRequest *iface, IIterator_OnlineIdServiceTicketRequest **out )
++{
++    struct one_request *impl = CONTAINING_RECORD( iface, struct one_request, IIterable_iface );
++    impl->firsts++;
++    impl->done = FALSE;
++    *out = &impl->IIterator_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI one_get_Current( IIterator_OnlineIdServiceTicketRequest *iface, IOnlineIdServiceTicketRequest **out )
++{
++    struct one_request *impl = CONTAINING_RECORD( iface, struct one_request, IIterator_iface );
++    if (impl->done) return E_BOUNDS;
++    IOnlineIdServiceTicketRequest_AddRef( (*out = impl->request) );
++    return S_OK;
++}
++
++static HRESULT WINAPI one_get_HasCurrent( IIterator_OnlineIdServiceTicketRequest *iface, boolean *value )
++{
++    *value = !CONTAINING_RECORD( iface, struct one_request, IIterator_iface )->done;
++    return S_OK;
++}
++
++static HRESULT WINAPI one_MoveNext( IIterator_OnlineIdServiceTicketRequest *iface, boolean *value )
++{
++    CONTAINING_RECORD( iface, struct one_request, IIterator_iface )->done = TRUE;
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI one_GetMany( IIterator_OnlineIdServiceTicketRequest *iface, UINT32 size, IOnlineIdServiceTicketRequest **items, UINT32 *count )
++{
++    struct one_request *impl = CONTAINING_RECORD( iface, struct one_request, IIterator_iface );
++    *count = 0;
++    if (!impl->done && size) { IOnlineIdServiceTicketRequest_AddRef( (items[0] = impl->request) ); *count = 1; impl->done = TRUE; }
++    return S_OK;
++}
++
++static const IIterable_OnlineIdServiceTicketRequestVtbl one_iterable_vtbl =
++{
++    (void *)one_QueryInterface, (void *)one_AddRef, (void *)one_Release, (void *)one_GetIids,
++    (void *)one_GetRuntimeClassName, (void *)one_GetTrustLevel, one_First,
++};
++
++static const IIterator_OnlineIdServiceTicketRequestVtbl one_iterator_vtbl =
++{
++    (void *)one_QueryInterface, (void *)one_AddRef, (void *)one_Release, (void *)one_GetIids,
++    (void *)one_GetRuntimeClassName, (void *)one_GetTrustLevel, one_get_Current, one_get_HasCurrent, one_MoveNext, one_GetMany,
++};
++
++static void test_AuthenticationManager(void)
++{
++    static const WCHAR *name = L"Windows.Internal.Security.WebAuthentication.AuthenticationManager";
++    struct one_request requests = { { &one_iterable_vtbl }, { &one_iterator_vtbl } };
++    IOnlineIdServiceTicketRequestFactory *ticket_factory;
++    IActivationFactory *factory;
++    IInspectable *inspectable;
++    IUnknown *manager, *op = NULL, *unk;
++    GUID application, none = {0};
++    HSTRING str, service, policy;
++    IAsyncInfo *info;
++    AsyncStatus status;
++    ULONG count = 0;
++    IID *iids;
++    HRESULT hr, error;
++    int i;
++
++    WindowsCreateString( name, wcslen( name ), &str );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
++    if (hr != S_OK) return;
++    hr = IActivationFactory_GetIids( factory, &count, &iids );
++    ok( hr == S_OK && count == 1 && IsEqualGUID( &iids[0], &IID_IActivationFactory ), "got hr %#lx, %lu.\n", hr, count );
++    CoTaskMemFree( iids );
++    hr = IActivationFactory_GetRuntimeClassName( factory, &str );
++    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
++    hr = IActivationFactory_QueryInterface( factory, &IID_IAgileObject, (void **)&unk );
++    ok( hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
++    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IActivationFactory_Release( factory );
++    if (FAILED(hr)) return;
++
++    hr = IInspectable_GetIids( inspectable, &count, &iids );
++    ok( hr == S_OK && count == 2, "got hr %#lx, %lu.\n", hr, count );
++    if (count == 2)
++    {
++        ok( IsEqualGUID( &iids[0], &IID_IAuthenticationManager ), "got %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IWeakReferenceSource_ ), "got %s.\n", debugstr_guid( &iids[1] ) );
++    }
++    CoTaskMemFree( iids );
++    hr = IInspectable_GetRuntimeClassName( inspectable, &str );
++    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), name ), "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IAgileObject, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IAuthenticationManager, (void **)&manager );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IInspectable_Release( inspectable );
++    if (FAILED(hr)) return;
++
++    /* an application ID first */
++    hr = RAW( manager, 10, get_guid_fn )( manager, &application );
++    ok( hr == S_OK && IsEqualGUID( &application, &none ), "got hr %#lx, %s.\n", hr, debugstr_guid( &application ) );
++    op = (void *)0xdeadbeef;
++    hr = RAW( manager, 6, async_fn )( manager, &op );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++
++    { const WCHAR *n = L"Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest"; WindowsCreateString( n, wcslen( n ), &str ); }
++    hr = RoGetActivationFactory( str, &IID_IOnlineIdServiceTicketRequestFactory, (void **)&ticket_factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsCreateString( L"ssl.live.com", 12, &service );
++    WindowsCreateString( L"MBI_SSL", 7, &policy );
++    hr = IOnlineIdServiceTicketRequestFactory_CreateOnlineIdServiceTicketRequest( ticket_factory, service, policy, &requests.request );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IOnlineIdServiceTicketRequestFactory_Release( ticket_factory );
++    WindowsDeleteString( service );
++    WindowsDeleteString( policy );
++
++    hr = RAW( manager, 8, authenticate_fn )( manager, &requests.IIterable_iface, &op );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    ok( !requests.firsts, "requests read.\n" );
++
++    application.Data1 = 0x12345678;
++    hr = RAW( manager, 9, put_guid_fn )( manager, application );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = RAW( manager, 10, get_guid_fn )( manager, &application );
++    ok( hr == S_OK && application.Data1 == 0x12345678, "got hr %#lx, %s.\n", hr, debugstr_guid( &application ) );
++
++    hr = RAW( manager, 6, async_fn )( manager, &op );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr))
++    {
++        IUnknown_QueryInterface( op, &IID_IAsyncInfo, (void **)&info );
++        for (i = 0; i < 100; i++) { IAsyncInfo_get_Status( info, &status ); if (status) break; Sleep( 50 ); }
++        ok( status == Completed, "got status %d.\n", status );
++        IAsyncInfo_Release( info );
++        IUnknown_Release( op );
++    }
++
++    hr = RAW( manager, 8, authenticate_fn )( manager, &requests.IIterable_iface, &op );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( requests.firsts == 1, "requests read %d times.\n", requests.firsts );
++    if (SUCCEEDED(hr))
++    {
++        IUnknown_QueryInterface( op, &IID_IAsyncInfo, (void **)&info );
++        for (i = 0; i < 100; i++) { IAsyncInfo_get_Status( info, &status ); if (status) break; Sleep( 50 ); }
++        IAsyncInfo_get_ErrorCode( info, &error );
++        /* online Windows has a device ticket */
++        ok( (status == Error && error == HRESULT_FROM_WIN32( ERROR_NETWORK_UNREACHABLE )) || broken( status == Completed ),
++            "got status %d, error %#lx.\n", status, error );
++        IAsyncInfo_Release( info );
++        IUnknown_Release( op );
++    }
++
++    IOnlineIdServiceTicketRequest_Release( requests.request );
++    IUnknown_Release( manager );
++}
++
+ START_TEST(onlineid)
+ {
+     HRESULT hr;
+@@ -130,6 +321,7 @@ START_TEST(onlineid)
+ 
+     test_AuthenticatorStatics();
+     test_TicketStatics();
++    test_AuthenticationManager();
+ 
+     RoUninitialize();
+ }
+diff --git a/dlls/windows.security.authentication.onlineid/webauthentication.idl b/dlls/windows.security.authentication.onlineid/webauthentication.idl
+new file mode 100644
+index 0000000..c46f6ec
+--- /dev/null
++++ b/dlls/windows.security.authentication.onlineid/webauthentication.idl
+@@ -0,0 +1,92 @@
++/*
++ * Windows.Internal.Security.WebAuthentication: Windows' private Microsoft account
++ * authentication for browsers, as Windows' symbols and a probe show it
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep header
++#pragma makedep register
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.security.authentication.onlineid.idl";
++
++namespace Windows.Internal.Security.WebAuthentication {
++    interface IAuthenticationManager;
++    interface IUserHostIdentity;
++    runtimeclass AuthenticationManager;
++    runtimeclass UserHostIdentity;
++
++    declare {
++        interface Windows.Foundation.Collections.IVectorView<Windows.Security.Authentication.OnlineId.OnlineIdServiceTicket *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Internal.Security.WebAuthentication.UserHostIdentity *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Internal.Security.WebAuthentication.UserHostIdentity *>;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(79882e54-c2ae-4f76-9577-9fe028b48255)
++    ]
++    interface IUserHostIdentity : IInspectable
++    {
++        [propget] HRESULT Tickets([out, retval] Windows.Foundation.Collections.IVectorView<Windows.Security.Authentication.OnlineId.OnlineIdServiceTicket *> **value);
++        [propget] HRESULT Id([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(eb2c0c45-76f9-4a0a-bb73-fcf47d73a4eb)
++    ]
++    interface IAuthenticationManager : IInspectable
++    {
++        HRESULT InvalidateCacheAsync([out, retval] Windows.Foundation.IAsyncAction **action);
++        HRESULT AuthenticateUserHostAsync([in] Windows.Security.Authentication.OnlineId.IOnlineIdServiceTicketRequest *request,
++                                          [out, retval] Windows.Foundation.IAsyncOperation<Windows.Internal.Security.WebAuthentication.UserHostIdentity *> **operation);
++        HRESULT AuthenticateUserHostAsyncAdvanced([in] Windows.Foundation.Collections.IIterable<Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest *> *requests,
++                                                  [out, retval] Windows.Foundation.IAsyncOperation<Windows.Internal.Security.WebAuthentication.UserHostIdentity *> **operation);
++        [propput] HRESULT ApplicationId([in] GUID value);
++        [propget] HRESULT ApplicationId([out, retval] GUID *value);
++        HRESULT SignOutUserSync();
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AuthenticationManager
++    {
++        [default] interface Windows.Internal.Security.WebAuthentication.IAuthenticationManager;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass UserHostIdentity
++    {
++        [default] interface Windows.Internal.Security.WebAuthentication.IUserHostIdentity;
++    }
++}
+diff --git a/include/windows.security.authentication.onlineid.idl b/include/windows.security.authentication.onlineid.idl
+index a96518f..bce4a78 100644
+--- a/include/windows.security.authentication.onlineid.idl
++++ b/include/windows.security.authentication.onlineid.idl
+@@ -30,6 +30,7 @@ import "windows.system.idl";
+ namespace Windows.Security.Authentication.OnlineId {
+     typedef enum OnlineIdSystemTicketStatus OnlineIdSystemTicketStatus;
+ 
++    interface IOnlineIdServiceTicket;
+     interface IOnlineIdServiceTicketRequest;
+     interface IOnlineIdServiceTicketRequestFactory;
+     interface IOnlineIdSystemAuthenticatorForUser;
+@@ -37,6 +38,7 @@ namespace Windows.Security.Authentication.OnlineId {
+     interface IOnlineIdSystemIdentity;
+     interface IOnlineIdSystemTicketResult;
+ 
++    runtimeclass OnlineIdServiceTicket;
+     runtimeclass OnlineIdServiceTicketRequest;
+     runtimeclass OnlineIdSystemAuthenticator;
+     runtimeclass OnlineIdSystemAuthenticatorForUser;
+@@ -60,6 +62,18 @@ namespace Windows.Security.Authentication.OnlineId {
+         ServiceConnectionError = 2,
+     };
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Authentication.OnlineId.OnlineIdServiceTicket),
++        uuid(c95c547f-d781-4a94-acb8-c59874238c26)
++    ]
++    interface IOnlineIdServiceTicket : IInspectable
++    {
++        [propget] HRESULT Value([out, retval] HSTRING *value);
++        [propget] HRESULT Request([out, retval] Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest **value);
++        [propget] HRESULT ErrorCode([out, retval] INT32 *value);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest),
+@@ -127,6 +141,15 @@ namespace Windows.Security.Authentication.OnlineId {
+         [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass OnlineIdServiceTicket
++    {
++        [default] interface Windows.Security.Authentication.OnlineId.IOnlineIdServiceTicket;
++    }
++
+     [
+         activatable(Windows.Security.Authentication.OnlineId.IOnlineIdServiceTicketRequestFactory, Windows.Foundation.UniversalApiContract, 1.0),
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
