@@ -1,0 +1,387 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] uxtheme, ntdll: Publish Focus Assist from the desktop's Do Not Disturb.
+
+Teams' toast module (ToastsModule::GetFocusAssistState) reads
+WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED (0x0d83063ea3bf1c75) with
+NtQueryWnfStateData, to hold back its notifications while Windows' Do not
+disturb / Focus Assist is on. Wine answered every state as empty, so Teams
+never saw the Linux desktop's Do Not Disturb.
+
+On Windows 11 the state is published as a DWORD (0 off, 1 priority only,
+which Do not disturb sets, 2 alarms only) with a change stamp; a buffer
+too small for it gets STATUS_BUFFER_TOO_SMALL with the size and the stamp
+(probe on Windows 11; values from Microsoft Q&A, Thunderbird and a Windows
+11 report).
+
+- uxtheme: explorer's root desktop follows the freedesktop notification
+  server's Inhibited property (KDE Plasma's Do Not Disturb), now and on
+  each PropertiesChanged, and publishes the state under
+  HKCU\Software\Wine\Wnf\0D83063EA3BF1C75 (Data, ChangeStamp); without one
+  it publishes off, as on a Windows desktop.
+- ntdll: NtQueryWnfStateData reads published states, with Windows' size
+  handling; other states still read as empty.
+
+Checked on Wine with a brief desktop Do Not Disturb (Inhibit): off (stamp
+1), on (01 00 00 00, stamp 2), off again (stamp 3).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/misc.c b/dlls/ntdll/misc.c
+index 9fcf522..901eeeb 100644
+--- a/dlls/ntdll/misc.c
++++ b/dlls/ntdll/misc.c
+@@ -284,17 +284,74 @@ void WINAPI WinSqmSetIfMaxDWORD(DWORD unk1, DWORD unk2, DWORD unk3)
+ /*********************************************************************
+  *                  NtQueryWnfStateData   (NTDLL.@)
+  *
+- * A Windows Notification Facility state: the system publishes none, so
+- * every state reads as published but empty (change stamp 0, no data). Mail
+- * clients and browsers ask for the quiet-hours / Focus Assist state before
+- * showing a notification -- Thunderbird aborted on the missing export after
+- * downloading mail -- and an empty state means "not quiet".
++ * A Windows Notification Facility state. Wine's shell publishes one: Focus Assist
++ * (WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED), which explorer keeps in step with the Linux
++ * desktop's Do Not Disturb under HKCU\Software\Wine\Wnf\<state name>: its data and change stamp.
++ * As on Windows, a buffer too small for the data gets STATUS_BUFFER_TOO_SMALL with the size and
++ * the stamp. Any other state reads as published but empty (change stamp 0, no data): mail
++ * clients and browsers ask for quiet hours before showing a notification -- Thunderbird aborted
++ * on the missing export after downloading mail -- and an empty state means "not quiet".
+  */
++static BOOL read_published_state( ULONGLONG name, ULONG *stamp, BYTE *data, ULONG *size )
++{
++    static const WCHAR wnfW[] = L"Software\\Wine\\Wnf\\";
++    WCHAR path[64];
++    UNICODE_STRING str;
++    OBJECT_ATTRIBUTES attr;
++    char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[64])];
++    KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
++    HANDLE root, key;
++    DWORD len;
++    BOOL ret = FALSE;
++
++    if (RtlOpenCurrentUser( KEY_READ, &root )) return FALSE;
++    swprintf( path, ARRAY_SIZE(path), L"%s%08X%08X", wnfW, (UINT)(name >> 32), (UINT)name );
++    RtlInitUnicodeString( &str, path );
++    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, root, NULL );
++    if (!NtOpenKey( &key, KEY_READ, &attr ))
++    {
++        RtlInitUnicodeString( &str, L"ChangeStamp" );
++        if (!NtQueryValueKey( key, &str, KeyValuePartialInformation, buffer, sizeof(buffer), &len ) &&
++            info->Type == REG_DWORD && info->DataLength == sizeof(DWORD))
++        {
++            *stamp = *(DWORD *)info->Data;
++            RtlInitUnicodeString( &str, L"Data" );
++            if (!NtQueryValueKey( key, &str, KeyValuePartialInformation, buffer, sizeof(buffer), &len ) &&
++                info->DataLength <= 64)
++            {
++                memcpy( data, info->Data, info->DataLength );
++                *size = info->DataLength;
++                ret = TRUE;
++            }
++        }
++        NtClose( key );
++    }
++    NtClose( root );
++    return ret;
++}
++
+ NTSTATUS WINAPI NtQueryWnfStateData( const void *state_name, const void *type_id, const void *scope,
+                                      ULONG *change_stamp, void *buffer, ULONG *size )
+ {
+-    FIXME( "%p %p %p %p %p %p: no states are published\n", state_name, type_id, scope, change_stamp, buffer, size );
++    BYTE data[64];
++    ULONG stamp, data_size;
++
++    TRACE( "%p %p %p %p %p %p\n", state_name, type_id, scope, change_stamp, buffer, size );
++
+     if (!state_name || !change_stamp || !size) return STATUS_INVALID_PARAMETER;
++    if (read_published_state( *(const ULONGLONG *)state_name, &stamp, data, &data_size ))
++    {
++        *change_stamp = stamp;
++        if (*size < data_size || (data_size && !buffer))
++        {
++            *size = data_size;
++            return STATUS_BUFFER_TOO_SMALL;
++        }
++        memcpy( buffer, data, data_size );
++        *size = data_size;
++        return STATUS_SUCCESS;
++    }
++    FIXME( "%#I64x: not published\n", *(const ULONGLONG *)state_name );
+     *change_stamp = 0;
+     *size = 0;
+     return STATUS_SUCCESS;
+diff --git a/dlls/uxtheme/desktopmode.c b/dlls/uxtheme/desktopmode.c
+index 60215eb..e9df5dd 100644
+--- a/dlls/uxtheme/desktopmode.c
++++ b/dlls/uxtheme/desktopmode.c
+@@ -88,3 +88,64 @@ void WINAPI __wine_follow_desktop_color_scheme(void)
+     apply_color_scheme( params.result );
+     if ((thread = CreateThread( NULL, 0, follow_thread, NULL, 0, NULL ))) CloseHandle( thread );
+ }
++
++/* Stained Glass OS: the desktop's Do Not Disturb as Windows' Focus Assist ("quiet hours") state,
++ * WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED: a DWORD profile, 0 off, 1 priority only (what
++ * Windows 11's Do not disturb sets), 2 alarms only, with a change stamp that counts updates.
++ * Programs read it with NtQueryWnfStateData; Teams holds back its notifications while it is on.
++ * ntdll reads what is published here. */
++static const WCHAR quiet_hours_key[] = L"Software\\Wine\\Wnf\\0D83063EA3BF1C75";
++
++static void publish_quiet_hours( DWORD profile )
++{
++    DWORD old = ~0u, stamp = 0, size;
++    HKEY key;
++
++    if (RegCreateKeyExW( HKEY_CURRENT_USER, quiet_hours_key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )) return;
++    size = sizeof(old);
++    RegQueryValueExW( key, L"Data", NULL, NULL, (BYTE *)&old, &size );
++    size = sizeof(stamp);
++    RegQueryValueExW( key, L"ChangeStamp", NULL, NULL, (BYTE *)&stamp, &size );
++    if (old != profile || !stamp)
++    {
++        stamp++;
++        RegSetValueExW( key, L"Data", 0, REG_BINARY, (const BYTE *)&profile, sizeof(profile) );
++        RegSetValueExW( key, L"ChangeStamp", 0, REG_DWORD, (const BYTE *)&stamp, sizeof(stamp) );
++        TRACE( "quiet hours profile %lu, change stamp %lu\n", profile, stamp );
++    }
++    RegCloseKey( key );
++}
++
++static DWORD WINAPI do_not_disturb_thread( void *arg )
++{
++    struct do_not_disturb_params params = { .wait = 1 };
++
++    while (!WINE_UNIX_CALL( unix_do_not_disturb, &params ) && params.result != DESKTOP_DND_UNAVAILABLE)
++        publish_quiet_hours( params.result == DESKTOP_DND_ON ? 1 : 0 );
++    TRACE( "no longer following the desktop's Do Not Disturb\n" );
++    return 0;
++}
++
++/***********************************************************************
++ *      __wine_follow_desktop_do_not_disturb
++ *
++ * On a Linux desktop (explorer's root desktop), Focus Assist follows the desktop's Do Not
++ * Disturb (the freedesktop notification server's Inhibited property): now, and on each
++ * change. Without one, Focus Assist is published as off, as on a Windows desktop.
++ */
++void WINAPI __wine_follow_desktop_do_not_disturb(void)
++{
++    struct do_not_disturb_params params = { 0 };
++    static LONG started;
++    HANDLE thread;
++
++    if (InterlockedExchange( &started, 1 ) || __wine_init_unix_call()) return;
++    if (WINE_UNIX_CALL( unix_do_not_disturb, &params ) || params.result == DESKTOP_DND_UNAVAILABLE)
++    {
++        TRACE( "no desktop Do Not Disturb\n" );
++        publish_quiet_hours( 0 );
++        return;
++    }
++    publish_quiet_hours( params.result == DESKTOP_DND_ON ? 1 : 0 );
++    if ((thread = CreateThread( NULL, 0, do_not_disturb_thread, NULL, 0, NULL ))) CloseHandle( thread );
++}
+diff --git a/dlls/uxtheme/unixlib.c b/dlls/uxtheme/unixlib.c
+index fd1caed..79f7766 100644
+--- a/dlls/uxtheme/unixlib.c
++++ b/dlls/uxtheme/unixlib.c
+@@ -161,8 +161,134 @@ static int wait_scheme( DBusConnection *conn )
+     }
+ }
+ 
++/* Do Not Disturb: the freedesktop notification server's Inhibited property, which KDE Plasma's
++ * notifications set while Do Not Disturb is on. Its own connection: a second follower thread. */
++#define NOTIFY_NAME  "org.freedesktop.Notifications"
++#define NOTIFY_PATH  "/org/freedesktop/Notifications"
++#define PROPS_IFACE  "org.freedesktop.DBus.Properties"
++
++static DBusConnection *dnd_connection;
++
++static DBusConnection *get_dnd_connection(void)
++{
++    DBusError err;
++
++    if (dnd_connection || !load_dbus()) return dnd_connection;
++    p_dbus_error_init( &err );
++    if (!(dnd_connection = p_dbus_bus_get_private( DBUS_BUS_SESSION, &err )))
++    {
++        p_dbus_error_free( &err );
++        return NULL;
++    }
++    p_dbus_connection_set_exit_on_disconnect( dnd_connection, FALSE );
++    p_dbus_bus_add_match( dnd_connection, "type='signal',interface='" PROPS_IFACE "',member='PropertiesChanged',"
++                          "path='" NOTIFY_PATH "',arg0='" NOTIFY_NAME "'", NULL );
++    return dnd_connection;
++}
++
++static int inhibited_from_iter( DBusMessageIter *iter )
++{
++    DBusMessageIter inner;
++    dbus_bool_t value;
++
++    while (p_dbus_message_iter_get_arg_type( iter ) == DBUS_TYPE_VARIANT)
++    {
++        p_dbus_message_iter_recurse( iter, &inner );
++        *iter = inner;
++    }
++    if (p_dbus_message_iter_get_arg_type( iter ) != DBUS_TYPE_BOOLEAN) return DESKTOP_DND_UNAVAILABLE;
++    p_dbus_message_iter_get_basic( iter, &value );
++    return value ? DESKTOP_DND_ON : DESKTOP_DND_OFF;
++}
++
++static int read_inhibited( DBusConnection *conn )
++{
++    const char *iface = NOTIFY_NAME, *name = "Inhibited";
++    DBusMessage *msg, *reply;
++    DBusMessageIter iter;
++    DBusError err;
++    int ret = DESKTOP_DND_UNAVAILABLE;
++
++    if (!(msg = p_dbus_message_new_method_call( NOTIFY_NAME, NOTIFY_PATH, PROPS_IFACE, "Get" ))) return ret;
++    p_dbus_message_append_args( msg, DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID );
++    p_dbus_error_init( &err );
++    reply = p_dbus_connection_send_with_reply_and_block( conn, msg, 5000, &err );
++    p_dbus_message_unref( msg );
++    if (p_dbus_error_is_set( &err )) p_dbus_error_free( &err );
++    if (!reply) return ret;
++    if (p_dbus_message_iter_init( reply, &iter )) ret = inhibited_from_iter( &iter );
++    p_dbus_message_unref( reply );
++    return ret;
++}
++
++/* PropertiesChanged( interface, {name: value}, [invalidated names] ) */
++static int wait_inhibited( DBusConnection *conn )
++{
++    for (;;)
++    {
++        DBusMessage *msg;
++
++        while ((msg = p_dbus_connection_pop_message( conn )))
++        {
++            DBusMessageIter iter, dict, entry;
++            int ret = DESKTOP_DND_UNAVAILABLE;
++            BOOL invalidated = FALSE;
++
++            if (p_dbus_message_is_signal( msg, PROPS_IFACE, "PropertiesChanged" ) &&
++                p_dbus_message_iter_init( msg, &iter ) && p_dbus_message_iter_next( &iter ) &&
++                p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_ARRAY)
++            {
++                p_dbus_message_iter_recurse( &iter, &dict );
++                while (p_dbus_message_iter_get_arg_type( &dict ) == DBUS_TYPE_DICT_ENTRY)
++                {
++                    const char *name;
++
++                    p_dbus_message_iter_recurse( &dict, &entry );
++                    p_dbus_message_iter_get_basic( &entry, &name );
++                    if (!strcmp( name, "Inhibited" ) && p_dbus_message_iter_next( &entry ))
++                        ret = inhibited_from_iter( &entry );
++                    p_dbus_message_iter_next( &dict );
++                }
++                if (ret == DESKTOP_DND_UNAVAILABLE && p_dbus_message_iter_next( &iter ) &&
++                    p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_ARRAY)
++                {
++                    DBusMessageIter names;
++
++                    p_dbus_message_iter_recurse( &iter, &names );
++                    while (p_dbus_message_iter_get_arg_type( &names ) == DBUS_TYPE_STRING)
++                    {
++                        const char *name;
++                        p_dbus_message_iter_get_basic( &names, &name );
++                        if (!strcmp( name, "Inhibited" )) invalidated = TRUE;
++                        p_dbus_message_iter_next( &names );
++                    }
++                }
++            }
++            p_dbus_message_unref( msg );
++            if (invalidated) ret = read_inhibited( conn );
++            if (ret != DESKTOP_DND_UNAVAILABLE) return ret;
++        }
++        if (!p_dbus_connection_read_write_dispatch( conn, -1 )) return DESKTOP_DND_UNAVAILABLE;
++    }
++}
++
+ #endif /* SONAME_LIBDBUS_1 */
+ 
++static NTSTATUS do_not_disturb( void *args )
++{
++    struct do_not_disturb_params *params = args;
++#ifdef SONAME_LIBDBUS_1
++    DBusConnection *conn;
++
++    params->result = DESKTOP_DND_UNAVAILABLE;
++    if (!(conn = get_dnd_connection())) return STATUS_SUCCESS;
++    params->result = params->wait ? wait_inhibited( conn ) : read_inhibited( conn );
++#else
++    params->result = DESKTOP_DND_UNAVAILABLE;
++#endif
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS color_scheme( void *args )
+ {
+     struct color_scheme_params *params = args;
+@@ -183,6 +309,7 @@ static NTSTATUS color_scheme( void *args )
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     color_scheme,
++    do_not_disturb,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -192,6 +319,7 @@ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ {
+     color_scheme,
++    do_not_disturb,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+diff --git a/dlls/uxtheme/unixlib.h b/dlls/uxtheme/unixlib.h
+index 6b9d15e..8b7f1f2 100644
+--- a/dlls/uxtheme/unixlib.h
++++ b/dlls/uxtheme/unixlib.h
+@@ -34,8 +34,22 @@ struct color_scheme_params
+     int result;   /* out: enum desktop_color_scheme */
+ };
+ 
++enum desktop_do_not_disturb
++{
++    DESKTOP_DND_UNAVAILABLE = -1,     /* no libdbus, session bus or notification server property */
++    DESKTOP_DND_OFF = 0,
++    DESKTOP_DND_ON = 1,
++};
++
++struct do_not_disturb_params
++{
++    int wait;     /* in: wait for the next change instead of reading it now */
++    int result;   /* out: enum desktop_do_not_disturb */
++};
++
+ enum uxtheme_funcs
+ {
+     unix_color_scheme,
++    unix_do_not_disturb,
+     unix_funcs_count
+ };
+diff --git a/dlls/uxtheme/uxtheme.spec b/dlls/uxtheme/uxtheme.spec
+index 74abf4c..c97e6cf 100644
+--- a/dlls/uxtheme/uxtheme.spec
++++ b/dlls/uxtheme/uxtheme.spec
+@@ -125,3 +125,4 @@
+ 
+ # Wine extensions
+ @ stdcall __wine_follow_desktop_color_scheme()
++@ stdcall __wine_follow_desktop_do_not_disturb()
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index 7567593..e951d68 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -67,6 +67,9 @@ static void follow_desktop_color_scheme(void)
+     if ((uxtheme = LoadLibraryW( L"uxtheme.dll" )) &&
+         (follow = (void *)GetProcAddress( uxtheme, "__wine_follow_desktop_color_scheme" )))
+         follow();
++    /* Stained Glass OS: and Focus Assist follows the desktop's Do Not Disturb */
++    if (uxtheme && (follow = (void *)GetProcAddress( uxtheme, "__wine_follow_desktop_do_not_disturb" )))
++        follow();
+ }
+ static void sg_create_progman_window(void);
+ 
