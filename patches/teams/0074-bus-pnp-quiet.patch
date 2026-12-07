@@ -1,0 +1,75 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winebus.sys, winebth.sys: Pass the bus's PnP queries down quietly; close unstarted devices.
+
+Both bus function drivers logged IRP_MN_QUERY_ID (and would log the other
+queries a bus device answers) as unhandled, though they already passed them
+down to the bus PDO, which is what a function driver does on Windows. They
+are now passed down without a FIXME.
+
+winebus's udev backend logged "could not find poll entry" when a device
+that was never started was stopped (removed before its start), and leaked
+its file descriptor. It now closes the descriptor and logs a trace.
+
+Checked with a short Teams start in the test prefix: no hid or winebth
+messages; the Bluetooth radio and the HID devices still enumerate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/winebth.sys/winebth.c b/dlls/winebth.sys/winebth.c
+index 7b7bc28..fe7126b 100644
+--- a/dlls/winebth.sys/winebth.c
++++ b/dlls/winebth.sys/winebth.c
+@@ -562,6 +562,15 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+             IoDeleteDevice( bus_fdo );
+             return ret;
+         }
++        case IRP_MN_QUERY_ID:
++        case IRP_MN_QUERY_CAPABILITIES:
++        case IRP_MN_QUERY_PNP_DEVICE_STATE:
++        case IRP_MN_QUERY_DEVICE_TEXT:
++        case IRP_MN_QUERY_RESOURCE_REQUIREMENTS:
++        case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
++        case IRP_MN_QUERY_BUS_INFORMATION:
++            /* the bus's own device answers these, as for any function driver */
++            break;
+         default:
+             FIXME( "Unhandled minor function %s.\n", debugstr_minor_function_code( stack->MinorFunction ) );
+     }
+diff --git a/dlls/winebus.sys/bus_udev.c b/dlls/winebus.sys/bus_udev.c
+index 561f0cd..a0755f5 100644
+--- a/dlls/winebus.sys/bus_udev.c
++++ b/dlls/winebus.sys/bus_udev.c
+@@ -217,7 +217,12 @@ static void stop_polling_device(struct unix_device *iface)
+         if (poll_fds[i].fd == impl->device_fd) break;
+ 
+     if (i == poll_count)
+-        ERR("could not find poll entry matching device %p fd\n", iface);
++    {
++        /* never started (removed before its start): not polled, but its fd is still open */
++        TRACE("device %p was not being polled\n", iface);
++        close_fds[close_count++] = impl->device_fd;
++        impl->device_fd = -1;
++    }
+     else
+     {
+         poll_count--;
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 82bc866..3b2ae40 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -1088,6 +1088,15 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+         IoDetachDevice(bus_pdo);
+         IoDeleteDevice(device);
+         return ret;
++    case IRP_MN_QUERY_ID:
++    case IRP_MN_QUERY_CAPABILITIES:
++    case IRP_MN_QUERY_PNP_DEVICE_STATE:
++    case IRP_MN_QUERY_DEVICE_TEXT:
++    case IRP_MN_QUERY_RESOURCE_REQUIREMENTS:
++    case IRP_MN_FILTER_RESOURCE_REQUIREMENTS:
++    case IRP_MN_QUERY_BUS_INFORMATION:
++        /* the bus's own device answers these, as for any function driver */
++        break;
+     default:
+         FIXME("Unhandled minor function %#x.\n", irpsp->MinorFunction);
+     }
