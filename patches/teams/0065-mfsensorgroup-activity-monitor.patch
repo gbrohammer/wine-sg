@@ -1,0 +1,1274 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mfsensorgroup: The sensor activity monitor reports which processes stream a camera.
+
+Teams' calling engine (RtmCodecs CameraActivitiesObserver: IsInUse,
+IsControllable) asks MFCreateSensorActivityMonitor who streams its
+camera; the stub failed it. Answers as Windows 11 does, compared with
+the guest with a camera idle, streamed by the caller and by another
+process (wine-sg/probes/sensor-activity-probe.c):
+- creating checks COM on the thread first (CO_E_NOTINITIALIZED), then
+  the callback (E_INVALIDARG), the out pointer (E_POINTER) and that
+  Media Foundation is started (MF_E_SHUTDOWN); the monitor holds the
+  callback until its last release, which also stops it;
+- Start reports on another thread: the process's last known state at
+  once (none the first time), the current one 200 ms later (always after
+  the first start, later when a camera is in use or it changed), then
+  each change; a second Start is MF_E_INVALIDREQUEST; Stop always
+  succeeds;
+- a report lists the cameras in use: friendly name, the interface's
+  symbolic link as SetupAPI writes it (\\?\USB#VID_..#..\GLOBAL), and
+  per process its id, streaming, Controller mode and when it was first
+  seen; MF_E_INVALIDINDEX past the end, MF_E_NOT_FOUND for an unknown
+  device name, E_INVALIDARG for none.
+On Linux whoever holds the camera's /dev/videoN streams it:
+winegstreamer's new wg_capture_users scans /proc/*/fd for that character
+device, and ntdll's new ProcessWineUnixPid maps a Unix pid to the
+Windows id of a process of this prefix (others keep their Unix pid).
+The interfaces are declared in mfidl.idl (IIDs confirmed against
+Windows and Teams' RtmCodecs).
+
+Tests: 28 pass on Windows (no camera) and on Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index e5377ac..584dc56 100755
+--- a/configure
++++ b/configure
+@@ -22622,6 +22622,7 @@ wine_fn_config_makefile dlls/mfplay/tests enable_tests
+ wine_fn_config_makefile dlls/mfreadwrite enable_mfreadwrite
+ wine_fn_config_makefile dlls/mfreadwrite/tests enable_tests
+ wine_fn_config_makefile dlls/mfsensorgroup enable_mfsensorgroup
++wine_fn_config_makefile dlls/mfsensorgroup/tests enable_tests
+ wine_fn_config_makefile dlls/mfsrcsnk enable_mfsrcsnk
+ wine_fn_config_makefile dlls/mfsrcsnk/tests enable_tests
+ wine_fn_config_makefile dlls/mgmtapi enable_mgmtapi
+diff --git a/configure.ac b/configure.ac
+index 5bddcf3..8184205 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2810,6 +2810,7 @@ WINE_CONFIG_MAKEFILE(dlls/mfplay/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mfreadwrite)
+ WINE_CONFIG_MAKEFILE(dlls/mfreadwrite/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mfsensorgroup)
++WINE_CONFIG_MAKEFILE(dlls/mfsensorgroup/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mfsrcsnk)
+ WINE_CONFIG_MAKEFILE(dlls/mfsrcsnk/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mgmtapi)
+diff --git a/dlls/mfsensorgroup/Makefile.in b/dlls/mfsensorgroup/Makefile.in
+index 3349fce..627b6a4 100644
+--- a/dlls/mfsensorgroup/Makefile.in
++++ b/dlls/mfsensorgroup/Makefile.in
+@@ -1,5 +1,7 @@
+ MODULE    = mfsensorgroup.dll
+ IMPORTLIB = mfsensorgroup
++IMPORTS   = mfplat ole32 ntdll
+ 
+ SOURCES = \
++	activity.c \
+ 	main.c
+diff --git a/dlls/mfsensorgroup/activity.c b/dlls/mfsensorgroup/activity.c
+new file mode 100644
+index 0000000..a0e8a7a
+--- /dev/null
++++ b/dlls/mfsensorgroup/activity.c
+@@ -0,0 +1,670 @@
++/*
++ * The sensor activity monitor (MFCreateSensorActivityMonitor)
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Stained Glass OS: which processes stream a camera, as Windows' frame server reports it to
++ * Teams' calling engine (CameraActivitiesObserver::IsInUse / IsControllable). Answers as
++ * Windows 11 does (wine-sg/probes/sensor-activity-probe.c, with a camera idle, streamed by the
++ * caller and by another process):
++ * - creating needs COM usable on the thread (CO_E_NOTINITIALIZED, checked first), a callback
++ *   (E_INVALIDARG), an out pointer (E_POINTER) and Media Foundation started (MF_E_SHUTDOWN);
++ *   the monitor keeps a reference on the callback;
++ * - Start reports on another thread at once and again whenever a camera's users change; a
++ *   second Start is MF_E_INVALIDREQUEST; Stop always succeeds and Start then reports again;
++ * - a report lists the cameras in use: friendly name, symbolic link (the device part and
++ *   GLOBAL in capitals, as SetupAPI keeps the interface) and per process its id, streaming,
++ *   Controller mode and when it was first seen streaming; indexes past the end are
++ *   MF_E_INVALIDINDEX, an unknown device name MF_E_NOT_FOUND.
++ * On Linux whoever holds the camera's /dev/videoN streams it (winegstreamer finds them); a
++ * process of this prefix is reported by its Windows id (ProcessWineUnixPid), any other by its
++ * Unix pid. A V4L2 stream is exclusive, so every user is a controller. */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "tlhelp32.h"
++#include "initguid.h"
++#include "mfapi.h"
++#include "mfidl.h"
++#include "mferror.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mfsensorgroup);
++
++#define POLL_MS 1000
++#define ANSWER_MS 200
++
++/* ---- what is streamed: cameras and their users ---- */
++
++struct sg_vidcap_device   /* winegstreamer's */
++{
++    WCHAR link[256];
++    WCHAR name[128];
++    WCHAR path[64];
++};
++
++struct user
++{
++    ULONG pid;
++    FILETIME since;
++};
++
++struct camera
++{
++    WCHAR name[128];
++    WCHAR link[256];          /* as the report gives it */
++    UINT32 count;
++    struct user users[64];
++};
++
++struct state
++{
++    UINT32 count;
++    struct camera cameras[16];
++};
++
++static HRESULT (WINAPI *enum_devices)(struct sg_vidcap_device **devices, UINT32 *count);
++static HRESULT (WINAPI *capture_users)(const WCHAR *path, UINT32 *pids, UINT32 max, UINT32 *count);
++
++static BOOL WINAPI init_funcs(INIT_ONCE *once, void *param, void **context)
++{
++    HMODULE module = LoadLibraryW(L"winegstreamer.dll");
++
++    if (module)
++    {
++        enum_devices = (void *)GetProcAddress(module, "winegstreamer_enum_video_capture_devices");
++        capture_users = (void *)GetProcAddress(module, "winegstreamer_video_capture_users");
++    }
++    if (!enum_devices || !capture_users) WARN("No camera support: no activity is reported.\n");
++    return TRUE;
++}
++
++/* the interface's path as Windows' report writes it: \\?\USB#VID_0C45&PID_6366&MI_00#...\GLOBAL */
++static void report_link(const WCHAR *link, WCHAR *out, DWORD size)
++{
++    WCHAR *p, *end;
++    int hashes = 0;
++
++    lstrcpynW(out, link, size);
++    if (wcsncmp(out, L"\\\\?\\", 4)) return;
++    for (p = out + 4; *p && hashes < 2; p++)
++    {
++        if (*p == '#' && ++hashes == 2) break;
++        *p = towupper(*p);
++    }
++    if ((end = wcsrchr(out, '\\')) && !wcsicmp(end, L"\\global")) wcscpy(end, L"\\GLOBAL");
++}
++
++/* Unix pid -> Windows id for this prefix's processes */
++struct pid_map
++{
++    UINT32 count;
++    struct { ULONG unix_pid, pid; } entries[1024];
++};
++
++static void build_pid_map(struct pid_map *map)
++{
++    PROCESSENTRY32W entry = {sizeof(entry)};
++    HANDLE snap, process;
++    ULONG unix_pid;
++
++    map->count = 0;
++    if ((snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) == INVALID_HANDLE_VALUE) return;
++    for (BOOL more = Process32FirstW(snap, &entry); more && map->count < ARRAY_SIZE(map->entries);
++         more = Process32NextW(snap, &entry))
++    {
++        /* the Unix pid comes from one of its threads, which needs query access */
++        if (!(process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, entry.th32ProcessID))) continue;
++        if (!NtQueryInformationProcess(process, ProcessWineUnixPid, &unix_pid, sizeof(unix_pid), NULL))
++        {
++            map->entries[map->count].unix_pid = unix_pid;
++            map->entries[map->count++].pid = entry.th32ProcessID;
++        }
++        CloseHandle(process);
++    }
++    CloseHandle(snap);
++}
++
++static ULONG map_pid(const struct pid_map *map, ULONG unix_pid)
++{
++    UINT32 i;
++
++    for (i = 0; i < map->count; i++) if (map->entries[i].unix_pid == unix_pid) return map->entries[i].pid;
++    return unix_pid;
++}
++
++/* the cameras in use now; a user keeps the time it was first seen from the previous state */
++static void take_state(struct state *state, const struct state *previous)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    struct sg_vidcap_device *devices = NULL;
++    struct pid_map *map = NULL;
++    UINT32 count = 0, i, j, k, n, pids[64];
++    FILETIME now;
++
++    state->count = 0;
++    InitOnceExecuteOnce(&once, init_funcs, NULL, NULL);
++    if (!enum_devices || FAILED(enum_devices(&devices, &count))) return;
++    GetSystemTimeAsFileTime(&now);
++    for (i = 0; i < count && state->count < ARRAY_SIZE(state->cameras); i++)
++    {
++        struct camera *camera = &state->cameras[state->count];
++
++        if (FAILED(capture_users(devices[i].path, pids, ARRAY_SIZE(pids), &n)) || !n) continue;
++        if (!map && (map = malloc(sizeof(*map)))) build_pid_map(map);
++        lstrcpynW(camera->name, devices[i].name, ARRAY_SIZE(camera->name));
++        report_link(devices[i].link, camera->link, ARRAY_SIZE(camera->link));
++        camera->count = 0;
++        for (j = 0; j < n && camera->count < ARRAY_SIZE(camera->users); j++)
++        {
++            struct user *user = &camera->users[camera->count++];
++
++            user->pid = map ? map_pid(map, pids[j]) : pids[j];
++            user->since = now;
++            for (k = 0; previous && k < previous->count; k++)
++            {
++                const struct camera *old = &previous->cameras[k];
++                UINT32 u;
++
++                if (wcscmp(old->link, camera->link)) continue;
++                for (u = 0; u < old->count; u++) if (old->users[u].pid == user->pid) user->since = old->users[u].since;
++            }
++        }
++        state->count++;
++    }
++    free(map);
++    CoTaskMemFree(devices);
++}
++
++/* the same cameras with the same users */
++static BOOL same_state(const struct state *a, const struct state *b)
++{
++    UINT32 i, j;
++
++    if (a->count != b->count) return FALSE;
++    for (i = 0; i < a->count; i++)
++    {
++        if (wcscmp(a->cameras[i].link, b->cameras[i].link) || a->cameras[i].count != b->cameras[i].count) return FALSE;
++        for (j = 0; j < a->cameras[i].count; j++)
++            if (a->cameras[i].users[j].pid != b->cameras[i].users[j].pid) return FALSE;
++    }
++    return TRUE;
++}
++
++/* ---- IMFSensorProcessActivity ---- */
++
++struct process_activity
++{
++    IMFSensorProcessActivity IMFSensorProcessActivity_iface;
++    LONG ref;
++    struct user user;
++};
++
++static struct process_activity *impl_from_IMFSensorProcessActivity(IMFSensorProcessActivity *iface)
++{
++    return CONTAINING_RECORD(iface, struct process_activity, IMFSensorProcessActivity_iface);
++}
++
++static HRESULT WINAPI process_QueryInterface(IMFSensorProcessActivity *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IMFSensorProcessActivity) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFSensorProcessActivity_AddRef((IMFSensorProcessActivity *)(*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI process_AddRef(IMFSensorProcessActivity *iface)
++{
++    return InterlockedIncrement(&impl_from_IMFSensorProcessActivity(iface)->ref);
++}
++
++static ULONG WINAPI process_Release(IMFSensorProcessActivity *iface)
++{
++    struct process_activity *impl = impl_from_IMFSensorProcessActivity(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    if (!ref) free(impl);
++    return ref;
++}
++
++static HRESULT WINAPI process_GetProcessId(IMFSensorProcessActivity *iface, ULONG *pid)
++{
++    if (!pid) return E_POINTER;
++    *pid = impl_from_IMFSensorProcessActivity(iface)->user.pid;
++    return S_OK;
++}
++
++static HRESULT WINAPI process_GetStreamingState(IMFSensorProcessActivity *iface, BOOL *streaming)
++{
++    if (!streaming) return E_POINTER;
++    *streaming = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI process_GetStreamingMode(IMFSensorProcessActivity *iface, MFSensorDeviceMode *mode)
++{
++    if (!mode) return E_POINTER;
++    *mode = MFSensorDeviceMode_Controller;
++    return S_OK;
++}
++
++static HRESULT WINAPI process_GetReportTime(IMFSensorProcessActivity *iface, FILETIME *time)
++{
++    if (!time) return E_POINTER;
++    *time = impl_from_IMFSensorProcessActivity(iface)->user.since;
++    return S_OK;
++}
++
++static const IMFSensorProcessActivityVtbl process_vtbl =
++{
++    process_QueryInterface, process_AddRef, process_Release, process_GetProcessId,
++    process_GetStreamingState, process_GetStreamingMode, process_GetReportTime,
++};
++
++/* ---- IMFSensorActivityReport ---- */
++
++struct activity_report
++{
++    IMFSensorActivityReport IMFSensorActivityReport_iface;
++    LONG ref;
++    struct camera camera;
++};
++
++static struct activity_report *impl_from_IMFSensorActivityReport(IMFSensorActivityReport *iface)
++{
++    return CONTAINING_RECORD(iface, struct activity_report, IMFSensorActivityReport_iface);
++}
++
++static HRESULT WINAPI report_QueryInterface(IMFSensorActivityReport *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IMFSensorActivityReport) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFSensorActivityReport_AddRef((IMFSensorActivityReport *)(*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI report_AddRef(IMFSensorActivityReport *iface)
++{
++    return InterlockedIncrement(&impl_from_IMFSensorActivityReport(iface)->ref);
++}
++
++static ULONG WINAPI report_Release(IMFSensorActivityReport *iface)
++{
++    struct activity_report *impl = impl_from_IMFSensorActivityReport(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    if (!ref) free(impl);
++    return ref;
++}
++
++/* the length counts the terminator; a short buffer gets what fits, as Windows answers S_OK */
++static HRESULT copy_string(const WCHAR *str, WCHAR *buffer, ULONG size, ULONG *written)
++{
++    ULONG len = wcslen(str) + 1;
++
++    if (!written) return E_POINTER;
++    if (size && !buffer) return E_POINTER;
++    if (size) lstrcpynW(buffer, str, size);
++    *written = len;
++    return S_OK;
++}
++
++static HRESULT WINAPI report_GetFriendlyName(IMFSensorActivityReport *iface, WCHAR *name, ULONG size, ULONG *written)
++{
++    return copy_string(impl_from_IMFSensorActivityReport(iface)->camera.name, name, size, written);
++}
++
++static HRESULT WINAPI report_GetSymbolicLink(IMFSensorActivityReport *iface, WCHAR *link, ULONG size, ULONG *written)
++{
++    return copy_string(impl_from_IMFSensorActivityReport(iface)->camera.link, link, size, written);
++}
++
++static HRESULT WINAPI report_GetProcessCount(IMFSensorActivityReport *iface, ULONG *count)
++{
++    if (!count) return E_POINTER;
++    *count = impl_from_IMFSensorActivityReport(iface)->camera.count;
++    return S_OK;
++}
++
++static HRESULT WINAPI report_GetProcessActivity(IMFSensorActivityReport *iface, ULONG index, IMFSensorProcessActivity **out)
++{
++    struct activity_report *impl = impl_from_IMFSensorActivityReport(iface);
++    struct process_activity *activity;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (index >= impl->camera.count) return MF_E_INVALIDINDEX;
++    if (!(activity = calloc(1, sizeof(*activity)))) return E_OUTOFMEMORY;
++    activity->IMFSensorProcessActivity_iface.lpVtbl = &process_vtbl;
++    activity->ref = 1;
++    activity->user = impl->camera.users[index];
++    *out = &activity->IMFSensorProcessActivity_iface;
++    return S_OK;
++}
++
++static const IMFSensorActivityReportVtbl report_vtbl =
++{
++    report_QueryInterface, report_AddRef, report_Release, report_GetFriendlyName,
++    report_GetSymbolicLink, report_GetProcessCount, report_GetProcessActivity,
++};
++
++static HRESULT report_create(const struct camera *camera, IMFSensorActivityReport **out)
++{
++    struct activity_report *impl;
++
++    if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
++    impl->IMFSensorActivityReport_iface.lpVtbl = &report_vtbl;
++    impl->ref = 1;
++    impl->camera = *camera;
++    *out = &impl->IMFSensorActivityReport_iface;
++    return S_OK;
++}
++
++/* ---- IMFSensorActivitiesReport ---- */
++
++struct activities_report
++{
++    IMFSensorActivitiesReport IMFSensorActivitiesReport_iface;
++    LONG ref;
++    struct state state;
++};
++
++static struct activities_report *impl_from_IMFSensorActivitiesReport(IMFSensorActivitiesReport *iface)
++{
++    return CONTAINING_RECORD(iface, struct activities_report, IMFSensorActivitiesReport_iface);
++}
++
++static HRESULT WINAPI reports_QueryInterface(IMFSensorActivitiesReport *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IMFSensorActivitiesReport) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFSensorActivitiesReport_AddRef((IMFSensorActivitiesReport *)(*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI reports_AddRef(IMFSensorActivitiesReport *iface)
++{
++    return InterlockedIncrement(&impl_from_IMFSensorActivitiesReport(iface)->ref);
++}
++
++static ULONG WINAPI reports_Release(IMFSensorActivitiesReport *iface)
++{
++    struct activities_report *impl = impl_from_IMFSensorActivitiesReport(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    if (!ref) free(impl);
++    return ref;
++}
++
++static HRESULT WINAPI reports_GetCount(IMFSensorActivitiesReport *iface, ULONG *count)
++{
++    if (!count) return E_POINTER;
++    *count = impl_from_IMFSensorActivitiesReport(iface)->state.count;
++    return S_OK;
++}
++
++static HRESULT WINAPI reports_GetActivityReport(IMFSensorActivitiesReport *iface, ULONG index, IMFSensorActivityReport **out)
++{
++    struct activities_report *impl = impl_from_IMFSensorActivitiesReport(iface);
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (index >= impl->state.count) return MF_E_INVALIDINDEX;
++    return report_create(&impl->state.cameras[index], out);
++}
++
++/* by the camera's symbolic link, whichever way it is written */
++static HRESULT WINAPI reports_GetActivityReportByDeviceName(IMFSensorActivitiesReport *iface, const WCHAR *name,
++                                                            IMFSensorActivityReport **out)
++{
++    struct activities_report *impl = impl_from_IMFSensorActivitiesReport(iface);
++    UINT32 i;
++
++    if (!name) return E_INVALIDARG;
++    if (!out) return E_POINTER;
++    *out = NULL;
++    for (i = 0; i < impl->state.count; i++)
++        if (!wcsicmp(impl->state.cameras[i].link, name)) return report_create(&impl->state.cameras[i], out);
++    return MF_E_NOT_FOUND;
++}
++
++static const IMFSensorActivitiesReportVtbl reports_vtbl =
++{
++    reports_QueryInterface, reports_AddRef, reports_Release, reports_GetCount,
++    reports_GetActivityReport, reports_GetActivityReportByDeviceName,
++};
++
++/* ---- IMFSensorActivityMonitor ---- */
++
++struct activity_monitor
++{
++    IMFSensorActivityMonitor IMFSensorActivityMonitor_iface;
++    LONG ref;
++    IMFSensorActivitiesReportCallback *callback;
++    CRITICAL_SECTION cs;
++    HANDLE thread, stop;
++    DWORD thread_id;
++    LONG free_on_exit;        /* released from its own report: the thread frees it */
++};
++
++static void monitor_free(struct activity_monitor *impl)
++{
++    IMFSensorActivitiesReportCallback_Release(impl->callback);
++    if (impl->thread) CloseHandle(impl->thread);
++    if (impl->stop) CloseHandle(impl->stop);
++    impl->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection(&impl->cs);
++    free(impl);
++}
++
++static struct activity_monitor *impl_from_IMFSensorActivityMonitor(IMFSensorActivityMonitor *iface)
++{
++    return CONTAINING_RECORD(iface, struct activity_monitor, IMFSensorActivityMonitor_iface);
++}
++
++static void deliver(struct activity_monitor *monitor, const struct state *state)
++{
++    struct activities_report *report;
++
++    if (!(report = calloc(1, sizeof(*report)))) return;
++    report->IMFSensorActivitiesReport_iface.lpVtbl = &reports_vtbl;
++    report->ref = 1;
++    report->state = *state;
++    TRACE("monitor %p: %u cameras in use.\n", monitor, state->count);
++    IMFSensorActivitiesReportCallback_OnActivitiesReport(monitor->callback, &report->IMFSensorActivitiesReport_iface);
++    IMFSensorActivitiesReport_Release(&report->IMFSensorActivitiesReport_iface);
++}
++
++/* As on Windows, Start reports the process's last known state at once -- none at the first
++ * start -- and the state as it is a moment later (the frame server's answer), then each change. */
++static struct state last_state;
++static SRWLOCK last_state_lock = SRWLOCK_INIT;
++static LONG answered_once;
++
++static DWORD WINAPI monitor_thread(void *arg)
++{
++    struct activity_monitor *monitor = arg;
++    struct state *state, *previous;
++
++    SetThreadDescription(GetCurrentThread(), L"wine_mfsensorgroup_activity");
++    state = calloc(1, sizeof(*state));
++    previous = calloc(1, sizeof(*previous));
++    if (state && previous)
++    {
++        AcquireSRWLockShared(&last_state_lock);
++        *previous = last_state;
++        ReleaseSRWLockShared(&last_state_lock);
++        deliver(monitor, previous);
++        /* Windows' answer follows within half a second */
++        if (WaitForSingleObject(monitor->stop, ANSWER_MS) != WAIT_TIMEOUT) goto done;
++        take_state(state, previous);
++        /* as Windows: always after the process's first start, and later when a camera is in use
++         * or the state changed (an idle restart gets only the first report) */
++        if (!InterlockedExchange(&answered_once, TRUE) || state->count || !same_state(state, previous))
++            deliver(monitor, state);
++        while (WaitForSingleObject(monitor->stop, POLL_MS) == WAIT_TIMEOUT)
++        {
++            struct state *swap = previous;
++
++            previous = state;
++            state = swap;
++            take_state(state, previous);
++            if (!same_state(state, previous)) deliver(monitor, state);
++        }
++        AcquireSRWLockExclusive(&last_state_lock);
++        last_state = *state;
++        ReleaseSRWLockExclusive(&last_state_lock);
++    }
++done:
++    free(state);
++    free(previous);
++    if (monitor->free_on_exit) monitor_free(monitor);
++    return 0;
++}
++
++static HRESULT WINAPI monitor_QueryInterface(IMFSensorActivityMonitor *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IMFSensorActivityMonitor) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFSensorActivityMonitor_AddRef((IMFSensorActivityMonitor *)(*out = iface));
++        return S_OK;
++    }
++    WARN("%s not implemented.\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI monitor_AddRef(IMFSensorActivityMonitor *iface)
++{
++    return InterlockedIncrement(&impl_from_IMFSensorActivityMonitor(iface)->ref);
++}
++
++static HRESULT WINAPI monitor_Stop(IMFSensorActivityMonitor *iface);
++
++static ULONG WINAPI monitor_Release(IMFSensorActivityMonitor *iface)
++{
++    struct activity_monitor *impl = impl_from_IMFSensorActivityMonitor(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++
++    if (!ref)
++    {
++        /* the last reference stops the reports */
++        SetEvent(impl->stop);
++        if (impl->thread && GetCurrentThreadId() == impl->thread_id) impl->free_on_exit = TRUE;
++        else
++        {
++            if (impl->thread) WaitForSingleObject(impl->thread, INFINITE);
++            monitor_free(impl);
++        }
++    }
++    return ref;
++}
++
++static HRESULT WINAPI monitor_Start(IMFSensorActivityMonitor *iface)
++{
++    struct activity_monitor *impl = impl_from_IMFSensorActivityMonitor(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("%p.\n", iface);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->thread && WaitForSingleObject(impl->thread, 0) == WAIT_TIMEOUT && WaitForSingleObject(impl->stop, 0))
++        hr = MF_E_INVALIDREQUEST;
++    else
++    {
++        if (impl->thread) CloseHandle(impl->thread);
++        ResetEvent(impl->stop);
++        if (!(impl->thread = CreateThread(NULL, 0, monitor_thread, impl, 0, &impl->thread_id)))
++            hr = HRESULT_FROM_WIN32(GetLastError());
++    }
++    LeaveCriticalSection(&impl->cs);
++    return hr;
++}
++
++static HRESULT WINAPI monitor_Stop(IMFSensorActivityMonitor *iface)
++{
++    struct activity_monitor *impl = impl_from_IMFSensorActivityMonitor(iface);
++    HANDLE thread = NULL;
++
++    TRACE("%p.\n", iface);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->thread)
++    {
++        SetEvent(impl->stop);
++        DuplicateHandle(GetCurrentProcess(), impl->thread, GetCurrentProcess(), &thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
++    }
++    LeaveCriticalSection(&impl->cs);
++    /* no report comes after Stop returns, unless it is called from the report itself */
++    if (thread)
++    {
++        if (GetCurrentThreadId() != impl->thread_id) WaitForSingleObject(thread, INFINITE);
++        CloseHandle(thread);
++    }
++    return S_OK;
++}
++
++static const IMFSensorActivityMonitorVtbl monitor_vtbl =
++{
++    monitor_QueryInterface, monitor_AddRef, monitor_Release, monitor_Start, monitor_Stop,
++};
++
++HRESULT WINAPI MFCreateSensorActivityMonitor(IMFSensorActivitiesReportCallback *callback, IMFSensorActivityMonitor **monitor)
++{
++    struct activity_monitor *impl;
++    DWORD queue;
++    HRESULT hr;
++
++    APTTYPEQUALIFIER qualifier;
++    APTTYPE type;
++
++    TRACE("callback %p, monitor %p.\n", callback, monitor);
++
++    /* first of all, as on Windows: COM usable on this thread (Media Foundation's threads make
++     * every thread an implicit member of the multithreaded apartment) */
++    if (FAILED(CoGetApartmentType(&type, &qualifier))) return CO_E_NOTINITIALIZED;
++    if (!callback) return E_INVALIDARG;
++    if (!monitor) return E_POINTER;
++    *monitor = NULL;
++    /* Media Foundation must be started */
++    if (FAILED(hr = MFAllocateWorkQueue(&queue))) return hr;
++    MFUnlockWorkQueue(queue);
++
++    if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
++    impl->IMFSensorActivityMonitor_iface.lpVtbl = &monitor_vtbl;
++    impl->ref = 1;
++    IMFSensorActivitiesReportCallback_AddRef((impl->callback = callback));
++    InitializeCriticalSectionEx(&impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": activity_monitor.cs");
++    impl->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
++    *monitor = &impl->IMFSensorActivityMonitor_iface;
++    return S_OK;
++}
+diff --git a/dlls/mfsensorgroup/main.c b/dlls/mfsensorgroup/main.c
+index 1648952..489eb68 100644
+--- a/dlls/mfsensorgroup/main.c
++++ b/dlls/mfsensorgroup/main.c
+@@ -29,7 +29,8 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(mfsensorgroup);
+ 
+ /* Sensor groups (Windows' frame server camera grouping), virtual cameras and the
+- * camera monitors are not supported yet: every creator fails cleanly. */
++ * camera monitors are not supported yet: every creator fails cleanly. The sensor
++ * activity monitor is activity.c's. */
+ 
+ HRESULT WINAPI DllCanUnloadNow(void)
+ {
+@@ -71,13 +72,6 @@ HRESULT WINAPI MFCreateSensorProfileCollection(void **collection)
+     return E_NOTIMPL;
+ }
+ 
+-HRESULT WINAPI MFCreateSensorActivityMonitor(void *callback, void **monitor)
+-{
+-    FIXME("callback %p, monitor %p.\n", callback, monitor);
+-    if (monitor) *monitor = NULL;
+-    return E_NOTIMPL;
+-}
+-
+ HRESULT WINAPI MFCreateCameraOcclusionStateMonitor(const WCHAR *link, void *callback, void **monitor)
+ {
+     FIXME("link %s, callback %p, monitor %p.\n", debugstr_w(link), callback, monitor);
+diff --git a/dlls/mfsensorgroup/tests/Makefile.in b/dlls/mfsensorgroup/tests/Makefile.in
+new file mode 100644
+index 0000000..7800564
+--- /dev/null
++++ b/dlls/mfsensorgroup/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = mfsensorgroup.dll
++IMPORTS   = mfsensorgroup mfplat ole32
++
++SOURCES = \
++	activity.c
+diff --git a/dlls/mfsensorgroup/tests/activity.c b/dlls/mfsensorgroup/tests/activity.c
+new file mode 100644
+index 0000000..b35d468
+--- /dev/null
++++ b/dlls/mfsensorgroup/tests/activity.c
+@@ -0,0 +1,200 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The sensor activity monitor, with or without a camera streaming. */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "initguid.h"
++#include "mfapi.h"
++#include "mfidl.h"
++#include "mferror.h"
++#include "objbase.h"
++
++#include "wine/test.h"
++
++struct callback
++{
++    IMFSensorActivitiesReportCallback IMFSensorActivitiesReportCallback_iface;
++    LONG ref;
++    LONG reports;
++    DWORD thread;
++    HANDLE event;
++    HRESULT count_hr, index_hr, name_hr, null_name_hr;
++    ULONG count;
++};
++
++static struct callback *impl_from_callback(IMFSensorActivitiesReportCallback *iface)
++{
++    return CONTAINING_RECORD(iface, struct callback, IMFSensorActivitiesReportCallback_iface);
++}
++
++static HRESULT WINAPI callback_QueryInterface(IMFSensorActivitiesReportCallback *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IMFSensorActivitiesReportCallback) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFSensorActivitiesReportCallback_AddRef((*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI callback_AddRef(IMFSensorActivitiesReportCallback *iface)
++{
++    return InterlockedIncrement(&impl_from_callback(iface)->ref);
++}
++
++static ULONG WINAPI callback_Release(IMFSensorActivitiesReportCallback *iface)
++{
++    return InterlockedDecrement(&impl_from_callback(iface)->ref);
++}
++
++static HRESULT WINAPI callback_OnActivitiesReport(IMFSensorActivitiesReportCallback *iface, IMFSensorActivitiesReport *report)
++{
++    struct callback *impl = impl_from_callback(iface);
++    IMFSensorActivityReport *item = (void *)0xdeadbeef;
++    IUnknown *unk;
++
++    impl->thread = GetCurrentThreadId();
++    impl->count_hr = IMFSensorActivitiesReport_GetCount(report, &impl->count);
++    impl->index_hr = IMFSensorActivitiesReport_GetActivityReport(report, impl->count, &item);
++    impl->name_hr = IMFSensorActivitiesReport_GetActivityReportByDeviceName(report, L"\\\\?\\bogus", &item);
++    impl->null_name_hr = IMFSensorActivitiesReport_GetActivityReportByDeviceName(report, NULL, &item);
++    if (SUCCEEDED(IMFSensorActivitiesReport_QueryInterface(report, &IID_IAgileObject, (void **)&unk)))
++    {
++        ok(0, "reports answer IAgileObject.\n");
++        IUnknown_Release(unk);
++    }
++    if (impl->count)
++    {
++        IMFSensorProcessActivity *activity;
++        WCHAR link[512];
++        ULONG len, processes;
++        HRESULT hr;
++
++        /* a camera in use: its link names the camera interface, its users are controllers */
++        hr = IMFSensorActivitiesReport_GetActivityReport(report, 0, &item);
++        ok(hr == S_OK, "got hr %#lx.\n", hr);
++        hr = IMFSensorActivityReport_GetSymbolicLink(item, link, ARRAY_SIZE(link), &len);
++        ok(hr == S_OK && len == wcslen(link) + 1, "got hr %#lx, len %lu.\n", hr, len);
++        ok(!wcsncmp(link, L"\\\\?\\", 4), "got %s.\n", debugstr_w(link));
++        hr = IMFSensorActivityReport_GetProcessCount(item, &processes);
++        ok(hr == S_OK && processes, "got hr %#lx, %lu.\n", hr, processes);
++        hr = IMFSensorActivityReport_GetProcessActivity(item, processes, &activity);
++        ok(hr == MF_E_INVALIDINDEX, "got hr %#lx.\n", hr);
++        if (SUCCEEDED(IMFSensorActivityReport_GetProcessActivity(item, 0, &activity)))
++        {
++            MFSensorDeviceMode mode = 99;
++            BOOL streaming = FALSE;
++
++            hr = IMFSensorProcessActivity_GetStreamingState(activity, &streaming);
++            ok(hr == S_OK && streaming, "got hr %#lx, %d.\n", hr, streaming);
++            hr = IMFSensorProcessActivity_GetStreamingMode(activity, &mode);
++            ok(hr == S_OK && mode == MFSensorDeviceMode_Controller, "got hr %#lx, %d.\n", hr, mode);
++            IMFSensorProcessActivity_Release(activity);
++        }
++        IMFSensorActivityReport_Release(item);
++    }
++    InterlockedIncrement(&impl->reports);
++    SetEvent(impl->event);
++    return S_OK;
++}
++
++static const IMFSensorActivitiesReportCallbackVtbl callback_vtbl =
++{
++    callback_QueryInterface, callback_AddRef, callback_Release, callback_OnActivitiesReport,
++};
++
++static void test_activity_monitor(void)
++{
++    struct callback callback = {{&callback_vtbl}, 1};
++    IMFSensorActivityMonitor *monitor = NULL;
++    IUnknown *unk;
++    HRESULT hr;
++
++    callback.event = CreateEventW(NULL, FALSE, FALSE, NULL);
++
++    /* COM is checked first */
++    hr = MFCreateSensorActivityMonitor(NULL, &monitor);
++    ok(hr == CO_E_NOTINITIALIZED, "got hr %#lx.\n", hr);
++    hr = MFCreateSensorActivityMonitor(&callback.IMFSensorActivitiesReportCallback_iface, &monitor);
++    ok(hr == CO_E_NOTINITIALIZED, "got hr %#lx.\n", hr);
++
++    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    hr = MFCreateSensorActivityMonitor(NULL, &monitor);
++    ok(hr == E_INVALIDARG, "got hr %#lx.\n", hr);
++    hr = MFCreateSensorActivityMonitor(&callback.IMFSensorActivitiesReportCallback_iface, NULL);
++    ok(hr == E_POINTER, "got hr %#lx.\n", hr);
++    /* Media Foundation must be started */
++    hr = MFCreateSensorActivityMonitor(&callback.IMFSensorActivitiesReportCallback_iface, &monitor);
++    ok(hr == MF_E_SHUTDOWN, "got hr %#lx.\n", hr);
++    ok(!monitor, "got %p.\n", monitor);
++
++    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    hr = MFCreateSensorActivityMonitor(&callback.IMFSensorActivitiesReportCallback_iface, &monitor);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    ok(callback.ref == 2, "got ref %ld.\n", callback.ref);
++    hr = IMFSensorActivityMonitor_QueryInterface(monitor, &IID_IAgileObject, (void **)&unk);
++    ok(hr == E_NOINTERFACE, "got hr %#lx.\n", hr);
++
++    hr = IMFSensorActivityMonitor_Stop(monitor);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    hr = IMFSensorActivityMonitor_Start(monitor);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    ok(!WaitForSingleObject(callback.event, 5000), "no report.\n");
++    ok(callback.thread && callback.thread != GetCurrentThreadId(), "reported on thread %#lx.\n", callback.thread);
++    ok(callback.count_hr == S_OK, "got hr %#lx.\n", callback.count_hr);
++    ok(callback.index_hr == MF_E_INVALIDINDEX, "got hr %#lx.\n", callback.index_hr);
++    ok(callback.name_hr == MF_E_NOT_FOUND, "got hr %#lx.\n", callback.name_hr);
++    ok(callback.null_name_hr == E_INVALIDARG, "got hr %#lx.\n", callback.null_name_hr);
++    /* the frame server's answer follows */
++    ok(!WaitForSingleObject(callback.event, 5000), "no second report.\n");
++
++    hr = IMFSensorActivityMonitor_Start(monitor);
++    ok(hr == MF_E_INVALIDREQUEST, "got hr %#lx.\n", hr);
++    hr = IMFSensorActivityMonitor_Stop(monitor);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    hr = IMFSensorActivityMonitor_Stop(monitor);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    ResetEvent(callback.event);
++    hr = IMFSensorActivityMonitor_Start(monitor);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    ok(!WaitForSingleObject(callback.event, 5000), "no report after restarting.\n");
++    hr = IMFSensorActivityMonitor_Stop(monitor);
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++
++    IMFSensorActivityMonitor_Release(monitor);
++    /* Windows may let go of the callback a moment later */
++    ok(callback.ref == 1 || broken(callback.ref == 3), "got ref %ld.\n", callback.ref);
++
++    hr = MFShutdown();
++    ok(hr == S_OK, "got hr %#lx.\n", hr);
++    CoUninitialize();
++    CloseHandle(callback.event);
++}
++
++START_TEST(activity)
++{
++    test_activity_monitor();
++}
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index a744b29..ec100e1 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -2284,6 +2284,20 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+         else ret = STATUS_INFO_LENGTH_MISMATCH;
+         break;
+ 
++    case ProcessWineUnixPid:
++        /* Stained Glass OS: a process's Unix pid (a ULONG), for what reports host processes by
++         * theirs (mfsensorgroup's camera activity); another process's handle needs
++         * PROCESS_QUERY_INFORMATION, as its pid comes from one of its threads */
++        if (size != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
++        {
++            int unix_pid = handle == GetCurrentProcess() ? getpid() : get_process_unix_pid( handle );
++
++            if (unix_pid == -1) return STATUS_INVALID_HANDLE;
++            *(ULONG *)info = unix_pid;
++            len = sizeof(ULONG);
++        }
++        break;
++
+     case ProcessWinePackage:
+         /* a ULONG (1: it broke away from a package, and has none) and the process's package full
+          * name, nul-terminated; an empty string for none */
+diff --git a/dlls/winegstreamer/capture_source.c b/dlls/winegstreamer/capture_source.c
+index 0c7a3b3..95ecebe 100644
+--- a/dlls/winegstreamer/capture_source.c
++++ b/dlls/winegstreamer/capture_source.c
+@@ -110,6 +110,24 @@ static HRESULT capture_call(unsigned int code, void *params)
+     return status ? HRESULT_FROM_NT(status) : S_OK;
+ }
+ 
++/* the Unix pids of the processes that have a camera's device node (its path from the
++ * enumeration) open, for mfsensorgroup's activity monitor */
++HRESULT WINAPI winegstreamer_video_capture_users(const WCHAR *path, UINT32 *pids, UINT32 max, UINT32 *count)
++{
++    struct wg_capture_users_params params = {0};
++    HRESULT hr;
++
++    TRACE("%s, %p, %u, %p.\n", debugstr_w(path), pids, max, count);
++
++    if (!path || !count || (max && !pids)) return E_POINTER;
++    *count = 0;
++    WideCharToMultiByte(CP_UTF8, 0, path, -1, params.path, sizeof(params.path), NULL, NULL);
++    if (FAILED(hr = capture_call(unix_wg_capture_users, &params))) return hr;
++    *count = min(params.count, max);
++    memcpy(pids, params.pids, *count * sizeof(*pids));
++    return S_OK;
++}
++
+ /* the devices, for mf.dll: an array of sg_vidcap_device in CoTaskMem */
+ HRESULT WINAPI winegstreamer_enum_video_capture_devices(struct sg_vidcap_device **devices, UINT32 *count)
+ {
+diff --git a/dlls/winegstreamer/unix_private.h b/dlls/winegstreamer/unix_private.h
+index d7fffc5..6b8aa92 100644
+--- a/dlls/winegstreamer/unix_private.h
++++ b/dlls/winegstreamer/unix_private.h
+@@ -98,6 +98,7 @@ extern NTSTATUS wg_capture_destroy(void *args);
+ extern NTSTATUS wg_capture_start(void *args);
+ extern NTSTATUS wg_capture_stop(void *args);
+ extern NTSTATUS wg_capture_read(void *args);
++extern NTSTATUS wg_capture_users(void *args);
+ 
+ /* wg_allocator.c */
+ 
+diff --git a/dlls/winegstreamer/unixlib.h b/dlls/winegstreamer/unixlib.h
+index e9e10f2..41707e5 100644
+--- a/dlls/winegstreamer/unixlib.h
++++ b/dlls/winegstreamer/unixlib.h
+@@ -446,6 +446,15 @@ struct wg_capture_enum_params
+     struct wg_capture_device devices[WG_CAPTURE_MAX_DEVICES];
+ };
+ 
++/* the Unix processes that have a camera's device node open (wg_capture_users) */
++#define WG_CAPTURE_MAX_USERS 64
++struct wg_capture_users_params
++{
++    char path[64];
++    UINT32 count;
++    UINT32 pids[WG_CAPTURE_MAX_USERS];
++};
++
+ struct wg_capture_format
+ {
+     UINT32 width, height;
+@@ -540,6 +549,7 @@ enum unix_funcs
+     unix_wg_capture_start,
+     unix_wg_capture_stop,
+     unix_wg_capture_read,
++    unix_wg_capture_users,
+ 
+     unix_wg_funcs_count,
+ };
+diff --git a/dlls/winegstreamer/wg_capture.c b/dlls/winegstreamer/wg_capture.c
+index a32b88b..b8573e7 100644
+--- a/dlls/winegstreamer/wg_capture.c
++++ b/dlls/winegstreamer/wg_capture.c
+@@ -34,6 +34,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #ifdef __linux__
+ #include <linux/videodev2.h>
+@@ -216,6 +217,45 @@ static bool is_fake(const char *path)
+     return !strncmp(path, FAKE_PREFIX, strlen(FAKE_PREFIX));
+ }
+ 
++/* Stained Glass OS: the processes that have the camera's device node open -- on Linux whoever
++ * holds /dev/videoN streams it (a V4L2 stream is exclusive), the way Windows' frame server knows
++ * who streams a camera (mfsensorgroup's activity monitor). Every /proc/<pid>/fd entry that is the
++ * same character device counts; another user's processes are not readable and do not show. */
++NTSTATUS wg_capture_users(void *args)
++{
++    struct wg_capture_users_params *params = args;
++#ifdef __linux__
++    struct stat node, st;
++    struct dirent *proc_entry, *fd_entry;
++    DIR *proc, *fds;
++    char fd_dir[300], fd_path[600];
++
++    params->count = 0;
++    params->path[sizeof(params->path) - 1] = 0;
++    if (stat(params->path, &node) || !S_ISCHR(node.st_mode)) return STATUS_SUCCESS;
++    if (!(proc = opendir("/proc"))) return STATUS_SUCCESS;
++    while ((proc_entry = readdir(proc)) && params->count < WG_CAPTURE_MAX_USERS)
++    {
++        if (proc_entry->d_name[0] < '0' || proc_entry->d_name[0] > '9') continue;
++        snprintf(fd_dir, sizeof(fd_dir), "/proc/%s/fd", proc_entry->d_name);
++        if (!(fds = opendir(fd_dir))) continue;
++        while ((fd_entry = readdir(fds)))
++        {
++            if (fd_entry->d_name[0] == '.') continue;
++            snprintf(fd_path, sizeof(fd_path), "%s/%s", fd_dir, fd_entry->d_name);
++            if (stat(fd_path, &st) || !S_ISCHR(st.st_mode) || st.st_rdev != node.st_rdev) continue;
++            params->pids[params->count++] = strtoul(proc_entry->d_name, NULL, 10);
++            break;
++        }
++        closedir(fds);
++    }
++    closedir(proc);
++#else
++    params->count = 0;
++#endif
++    return STATUS_SUCCESS;
++}
++
+ NTSTATUS wg_capture_enum(void *args)
+ {
+     struct wg_capture_enum_params *params = args;
+diff --git a/dlls/winegstreamer/wg_parser.c b/dlls/winegstreamer/wg_parser.c
+index 31679a1..1c594f9 100644
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -1984,6 +1984,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     X(wg_capture_start),
+     X(wg_capture_stop),
+     X(wg_capture_read),
++    X(wg_capture_users),
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_wg_funcs_count);
+@@ -2419,6 +2420,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     X(wg_capture_start),
+     X(wg_capture_stop),
+     X64(wg_capture_read),
++    X(wg_capture_users),
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_wg_funcs_count);
+diff --git a/dlls/winegstreamer/winegstreamer.spec b/dlls/winegstreamer/winegstreamer.spec
+index c9848ae..662a6d3 100644
+--- a/dlls/winegstreamer/winegstreamer.spec
++++ b/dlls/winegstreamer/winegstreamer.spec
+@@ -6,6 +6,7 @@
+ @ stdcall winegstreamer_create_video_decoder(ptr)
+ @ stdcall winegstreamer_enum_video_capture_devices(ptr ptr)
+ @ stdcall winegstreamer_create_video_capture_source(wstr ptr ptr)
++@ stdcall winegstreamer_video_capture_users(wstr ptr long ptr)
+ @ stdcall winegstreamer_wm_encoder_create(ptr ptr ptr)
+ @ stdcall winegstreamer_wm_encoder_get_output(ptr ptr ptr)
+ @ stdcall winegstreamer_wm_encoder_push(ptr ptr long int64 int64)
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 2effb57..b9a08ee 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -573,6 +573,7 @@ NTSTATUS WINAPI wow64_NtQueryInformationProcess( UINT *args )
+     case ProcessIoPriority:  /* ULONG */
+     case ProcessProtectionInformation:  /* PS_PROTECTION */
+     case ProcessWinePackage:  /* WCHAR[] */
++    case ProcessWineUnixPid:  /* ULONG */
+     case ProcessWorkingSetWatch:  /* never enabled: nothing to return */
+     case ProcessHandleTracing:  /* never enabled: nothing to return */
+         /* FIXME: check buffer alignment */
+diff --git a/include/mfidl.idl b/include/mfidl.idl
+index 3c9bc57..293f8a9 100644
+--- a/include/mfidl.idl
++++ b/include/mfidl.idl
+@@ -1758,3 +1758,71 @@ cpp_quote("HRESULT WINAPI MFCreateDeviceSourceActivate(IMFAttributes *attributes
+ cpp_quote("HRESULT WINAPI MFTranscodeGetAudioOutputAvailableTypes(REFGUID subtype, DWORD flags, IMFAttributes *codec_config, IMFCollection **types);")
+ cpp_quote("HRESULT WINAPI MFCreateWMAEncoderActivate(IMFMediaType *media_type, IPropertyStore *encoding_props, IMFActivate **activate);")
+ cpp_quote("HRESULT WINAPI MFCreateWMVEncoderActivate(IMFMediaType *media_type, IPropertyStore *encoding_props, IMFActivate **activate);")
++
++/* Sensor activity: which processes stream a camera (mfsensorgroup) */
++typedef enum MFSensorDeviceMode
++{
++    MFSensorDeviceMode_Controller = 0,
++    MFSensorDeviceMode_Shared,
++} MFSensorDeviceMode;
++
++[
++    object,
++    uuid(39dc7f4a-b141-4719-813c-a7f46162a2b8),
++    local
++]
++interface IMFSensorProcessActivity : IUnknown
++{
++    HRESULT GetProcessId([out] ULONG *pid);
++    HRESULT GetStreamingState([out] BOOL *streaming);
++    HRESULT GetStreamingMode([out] MFSensorDeviceMode *mode);
++    HRESULT GetReportTime([out] FILETIME *time);
++}
++
++[
++    object,
++    uuid(3e8c4be1-a8c2-4528-90de-2851bde5fead),
++    local
++]
++interface IMFSensorActivityReport : IUnknown
++{
++    HRESULT GetFriendlyName([out, size_is(cch)] LPWSTR name, [in] ULONG cch, [out] ULONG *written);
++    HRESULT GetSymbolicLink([out, size_is(cch)] LPWSTR link, [in] ULONG cch, [out] ULONG *written);
++    HRESULT GetProcessCount([out] ULONG *count);
++    HRESULT GetProcessActivity([in] ULONG index, [out] IMFSensorProcessActivity **activity);
++}
++
++[
++    object,
++    uuid(683f7a5e-4a19-43cd-b1a9-dbf4ab3f7777),
++    local
++]
++interface IMFSensorActivitiesReport : IUnknown
++{
++    HRESULT GetCount([out] ULONG *count);
++    HRESULT GetActivityReport([in] ULONG index, [out] IMFSensorActivityReport **report);
++    HRESULT GetActivityReportByDeviceName([in] LPCWSTR name, [out] IMFSensorActivityReport **report);
++}
++
++[
++    object,
++    uuid(de5072ee-dbe3-46dc-8a87-b6f631194751),
++    local
++]
++interface IMFSensorActivitiesReportCallback : IUnknown
++{
++    HRESULT OnActivitiesReport([in] IMFSensorActivitiesReport *report);
++}
++
++[
++    object,
++    uuid(d0cef145-b3f4-4340-a2e5-7a5080ca05cb),
++    local
++]
++interface IMFSensorActivityMonitor : IUnknown
++{
++    HRESULT Start();
++    HRESULT Stop();
++}
++
++cpp_quote("HRESULT WINAPI MFCreateSensorActivityMonitor(IMFSensorActivitiesReportCallback *callback, IMFSensorActivityMonitor **monitor);")
+diff --git a/include/winternl.h b/include/winternl.h
+index c93b189..d04594a 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -1941,6 +1941,7 @@ typedef enum _PROCESSINFOCLASS {
+     ProcessWineLdtCopy,
+     ProcessWineGrantAdminToken,
+     ProcessWinePackage,
++    ProcessWineUnixPid,
+ #endif
+ } PROCESSINFOCLASS;
+ 
