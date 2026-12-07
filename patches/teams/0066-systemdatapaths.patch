@@ -1,0 +1,840 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.storage: Add Windows.Storage.SystemDataPaths.
+
+Teams' ms-teams.exe looks the class up at start. GetDefault returns a new
+object each time with the system's known folders; SystemHost, SystemX64 and
+SystemArm read as a one-character string holding a null, as on x64 Windows.
+The factory has no class name (E_ILLEGAL_METHOD_CALL) and no instances
+(E_NOTIMPL); both objects are agile with the free-threaded marshaler, and
+the paths object has a weak reference. IIDs and members follow Windows'
+metadata (UniversalApiContract 5).
+
+The new test passes on Windows 11 and Wine (160 checks each).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.storage/Makefile.in b/dlls/windows.storage/Makefile.in
+index e389e3e..92e8264 100644
+--- a/dlls/windows.storage/Makefile.in
++++ b/dlls/windows.storage/Makefile.in
+@@ -6,6 +6,7 @@ SOURCES = \
+ 	async.c \
+ 	buffer.c \
+ 	collections.c \
++	datapaths.c \
+ 	fileio.c \
+ 	classes.idl \
+ 	files.idl \
+diff --git a/dlls/windows.storage/datapaths.c b/dlls/windows.storage/datapaths.c
+new file mode 100644
+index 0000000..b69c1f7
+--- /dev/null
++++ b/dlls/windows.storage/datapaths.c
+@@ -0,0 +1,490 @@
++/*
++ * Windows.Storage.SystemDataPaths
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "initguid.h"
++#include "weakreference.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(storage);
++
++/* The system's folders, as known folders give them. A folder this machine doesn't have
++ * (SystemHost, SystemX64 and SystemArm on x64 Windows) reads as a one-character string
++ * holding a null, as Windows answers. */
++
++enum system_path
++{
++    PATH_FONTS, PATH_PROGRAM_DATA, PATH_PUBLIC, PATH_PUBLIC_DESKTOP, PATH_PUBLIC_DOCUMENTS,
++    PATH_PUBLIC_DOWNLOADS, PATH_PUBLIC_MUSIC, PATH_PUBLIC_PICTURES, PATH_PUBLIC_VIDEOS, PATH_SYSTEM,
++    PATH_SYSTEM_HOST, PATH_SYSTEM_X86, PATH_SYSTEM_X64, PATH_SYSTEM_ARM, PATH_USER_PROFILES, PATH_WINDOWS,
++    PATH_COUNT
++};
++
++static const KNOWNFOLDERID *const system_path_ids[PATH_COUNT] =
++{
++    &FOLDERID_Fonts, &FOLDERID_ProgramData, &FOLDERID_Public, &FOLDERID_PublicDesktop,
++    &FOLDERID_PublicDocuments, &FOLDERID_PublicDownloads, &FOLDERID_PublicMusic,
++    &FOLDERID_PublicPictures, &FOLDERID_PublicVideos, &FOLDERID_System,
++    NULL, &FOLDERID_SystemX86, NULL, NULL, &FOLDERID_UserProfiles, &FOLDERID_Windows,
++};
++
++struct system_data_paths
++{
++    ISystemDataPaths ISystemDataPaths_iface;
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IUnknown *marshal;
++    HSTRING paths[PATH_COUNT];
++};
++
++static void paths_free( struct system_data_paths *impl )
++{
++    int i;
++    for (i = 0; i < PATH_COUNT; i++) WindowsDeleteString( impl->paths[i] );
++    if (impl->marshal) IUnknown_Release( impl->marshal );
++    free( impl );
++}
++
++static inline struct system_data_paths *impl_from_ISystemDataPaths( ISystemDataPaths *iface )
++{
++    return CONTAINING_RECORD( iface, struct system_data_paths, ISystemDataPaths_iface );
++}
++
++static HRESULT WINAPI paths_QueryInterface( ISystemDataPaths *iface, REFIID iid, void **out )
++{
++    struct system_data_paths *impl = impl_from_ISystemDataPaths( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISystemDataPaths ))
++    {
++        ISystemDataPaths_AddRef( (ISystemDataPaths *)(*out = &impl->ISystemDataPaths_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        ISystemDataPaths_AddRef( iface );
++        *out = &impl->IWeakReferenceSource_iface;
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IMarshal ))
++    {
++        IUnknown *marshal;
++
++        if (!impl->marshal)
++        {
++            HRESULT hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->ISystemDataPaths_iface, &marshal );
++            if (FAILED(hr)) return hr;
++            if (InterlockedCompareExchangePointer( (void **)&impl->marshal, marshal, NULL ))
++                IUnknown_Release( marshal );
++        }
++        return IUnknown_QueryInterface( impl->marshal, iid, out );
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI paths_AddRef( ISystemDataPaths *iface )
++{
++    struct system_data_paths *impl = impl_from_ISystemDataPaths( iface );
++    ULONG ref = InterlockedIncrement( &impl->strong );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI paths_Release( ISystemDataPaths *iface )
++{
++    struct system_data_paths *impl = impl_from_ISystemDataPaths( iface );
++    ULONG ref = InterlockedDecrement( &impl->strong );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref) IWeakReference_Release( &impl->IWeakReference_iface );
++    return ref;
++}
++
++static HRESULT WINAPI paths_GetIids( ISystemDataPaths *iface, ULONG *count, IID **iids )
++{
++    IID *list;
++
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++
++    if (!(list = CoTaskMemAlloc( 2 * sizeof(*list) ))) return E_OUTOFMEMORY;
++    list[0] = IID_ISystemDataPaths;
++    list[1] = IID_IWeakReferenceSource;
++    *count = 2;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI paths_GetRuntimeClassName( ISystemDataPaths *iface, HSTRING *name )
++{
++    TRACE( "iface %p, name %p.\n", iface, name );
++    return WindowsCreateString( RuntimeClass_Windows_Storage_SystemDataPaths,
++                                wcslen( RuntimeClass_Windows_Storage_SystemDataPaths ), name );
++}
++
++static HRESULT WINAPI paths_GetTrustLevel( ISystemDataPaths *iface, TrustLevel *level )
++{
++    TRACE( "iface %p, level %p.\n", iface, level );
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT get_path( ISystemDataPaths *iface, enum system_path index, HSTRING *value )
++{
++    struct system_data_paths *impl = impl_from_ISystemDataPaths( iface );
++
++    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
++
++    if (!value) return E_INVALIDARG;
++    return WindowsDuplicateString( impl->paths[index], value );
++}
++
++#define DEFINE_PATH_GETTER( name, index ) \
++    static HRESULT WINAPI paths_get_##name( ISystemDataPaths *iface, HSTRING *value ) \
++    { \
++        return get_path( iface, index, value ); \
++    }
++
++DEFINE_PATH_GETTER( Fonts, PATH_FONTS )
++DEFINE_PATH_GETTER( ProgramData, PATH_PROGRAM_DATA )
++DEFINE_PATH_GETTER( Public, PATH_PUBLIC )
++DEFINE_PATH_GETTER( PublicDesktop, PATH_PUBLIC_DESKTOP )
++DEFINE_PATH_GETTER( PublicDocuments, PATH_PUBLIC_DOCUMENTS )
++DEFINE_PATH_GETTER( PublicDownloads, PATH_PUBLIC_DOWNLOADS )
++DEFINE_PATH_GETTER( PublicMusic, PATH_PUBLIC_MUSIC )
++DEFINE_PATH_GETTER( PublicPictures, PATH_PUBLIC_PICTURES )
++DEFINE_PATH_GETTER( PublicVideos, PATH_PUBLIC_VIDEOS )
++DEFINE_PATH_GETTER( System, PATH_SYSTEM )
++DEFINE_PATH_GETTER( SystemHost, PATH_SYSTEM_HOST )
++DEFINE_PATH_GETTER( SystemX86, PATH_SYSTEM_X86 )
++DEFINE_PATH_GETTER( SystemX64, PATH_SYSTEM_X64 )
++DEFINE_PATH_GETTER( SystemArm, PATH_SYSTEM_ARM )
++DEFINE_PATH_GETTER( UserProfiles, PATH_USER_PROFILES )
++DEFINE_PATH_GETTER( Windows, PATH_WINDOWS )
++
++static const struct ISystemDataPathsVtbl paths_vtbl =
++{
++    paths_QueryInterface,
++    paths_AddRef,
++    paths_Release,
++    /* IInspectable methods */
++    paths_GetIids,
++    paths_GetRuntimeClassName,
++    paths_GetTrustLevel,
++    /* ISystemDataPaths methods */
++    paths_get_Fonts,
++    paths_get_ProgramData,
++    paths_get_Public,
++    paths_get_PublicDesktop,
++    paths_get_PublicDocuments,
++    paths_get_PublicDownloads,
++    paths_get_PublicMusic,
++    paths_get_PublicPictures,
++    paths_get_PublicVideos,
++    paths_get_System,
++    paths_get_SystemHost,
++    paths_get_SystemX86,
++    paths_get_SystemX64,
++    paths_get_SystemArm,
++    paths_get_UserProfiles,
++    paths_get_Windows,
++};
++
++static inline struct system_data_paths *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct system_data_paths, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    return ISystemDataPaths_QueryInterface( &impl_from_IWeakReferenceSource( iface )->ISystemDataPaths_iface, iid, out );
++}
++
++static ULONG WINAPI weak_source_AddRef( IWeakReferenceSource *iface )
++{
++    return ISystemDataPaths_AddRef( &impl_from_IWeakReferenceSource( iface )->ISystemDataPaths_iface );
++}
++
++static ULONG WINAPI weak_source_Release( IWeakReferenceSource *iface )
++{
++    return ISystemDataPaths_Release( &impl_from_IWeakReferenceSource( iface )->ISystemDataPaths_iface );
++}
++
++static HRESULT WINAPI weak_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct system_data_paths *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_source_vtbl =
++{
++    weak_source_QueryInterface,
++    weak_source_AddRef,
++    weak_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_source_GetWeakReference,
++};
++
++static inline struct system_data_paths *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct system_data_paths, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (IWeakReference *)(*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IWeakReference( iface )->weak );
++}
++
++/* the strong references hold one weak reference between them */
++static ULONG WINAPI weak_Release( IWeakReference *iface )
++{
++    struct system_data_paths *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) paths_free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct system_data_paths *impl = impl_from_IWeakReference( iface );
++    HRESULT hr;
++    LONG ref;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = ISystemDataPaths_QueryInterface( &impl->ISystemDataPaths_iface, iid, (void **)out );
++    ISystemDataPaths_Release( &impl->ISystemDataPaths_iface );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_vtbl =
++{
++    weak_QueryInterface,
++    weak_AddRef,
++    weak_Release,
++    /* IWeakReference methods */
++    weak_Resolve,
++};
++
++static HRESULT system_path_string( const KNOWNFOLDERID *id, HSTRING *out )
++{
++    WCHAR *path;
++    HRESULT hr;
++
++    if (!id || FAILED(SHGetKnownFolderPath( id, KF_FLAG_DONT_VERIFY, NULL, &path )))
++        return WindowsCreateString( L"", 1, out );
++    hr = WindowsCreateString( path, wcslen( path ), out );
++    CoTaskMemFree( path );
++    return hr;
++}
++
++static HRESULT system_data_paths_create( ISystemDataPaths **out )
++{
++    struct system_data_paths *impl;
++    HRESULT hr;
++    int i;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISystemDataPaths_iface.lpVtbl = &paths_vtbl;
++    impl->IWeakReferenceSource_iface.lpVtbl = &weak_source_vtbl;
++    impl->IWeakReference_iface.lpVtbl = &weak_vtbl;
++    impl->strong = 1;
++    impl->weak = 1;
++
++    for (i = 0; i < PATH_COUNT; i++)
++    {
++        if (FAILED(hr = system_path_string( system_path_ids[i], &impl->paths[i] )))
++        {
++            paths_free( impl );
++            return hr;
++        }
++    }
++
++    *out = &impl->ISystemDataPaths_iface;
++    TRACE( "created %p.\n", *out );
++    return S_OK;
++}
++
++/* ---- the class factory ---- */
++
++struct paths_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    ISystemDataPathsStatics ISystemDataPathsStatics_iface;
++    IUnknown *marshal;
++};
++
++static inline struct paths_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct paths_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct paths_factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_ISystemDataPathsStatics ))
++    {
++        *out = &impl->ISystemDataPathsStatics_iface;
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IMarshal ))
++    {
++        IUnknown *marshal;
++
++        if (!impl->marshal)
++        {
++            HRESULT hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IActivationFactory_iface, &marshal );
++            if (FAILED(hr)) return hr;
++            if (InterlockedCompareExchangePointer( (void **)&impl->marshal, marshal, NULL ))
++                IUnknown_Release( marshal );
++        }
++        return IUnknown_QueryInterface( impl->marshal, iid, out );
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    IID *list;
++
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++
++    if (!(list = CoTaskMemAlloc( 2 * sizeof(*list) ))) return E_OUTOFMEMORY;
++    list[0] = IID_IActivationFactory;
++    list[1] = IID_ISystemDataPathsStatics;
++    *count = 2;
++    *iids = list;
++    return S_OK;
++}
++
++/* Windows' factory has no class name */
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    TRACE( "iface %p, name %p.\n", iface, name );
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    TRACE( "iface %p, level %p.\n", iface, level );
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, ISystemDataPathsStatics, struct paths_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_GetDefault( ISystemDataPathsStatics *iface, ISystemDataPaths **result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    return system_data_paths_create( result );
++}
++
++static const struct ISystemDataPathsStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* ISystemDataPathsStatics methods */
++    statics_GetDefault,
++};
++
++static struct paths_factory paths_factory =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++};
++
++IActivationFactory *system_data_paths_factory = &paths_factory.IActivationFactory_iface;
+diff --git a/dlls/windows.storage/main.c b/dlls/windows.storage/main.c
+index a590aa6..049fd33 100644
+--- a/dlls/windows.storage/main.c
++++ b/dlls/windows.storage/main.c
+@@ -64,6 +64,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( item_property_definition_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_Storage_KnownFolders ))
+         IActivationFactory_QueryInterface( known_folders_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, RuntimeClass_Windows_Storage_SystemDataPaths ))
++        IActivationFactory_QueryInterface( system_data_paths_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/windows.storage/private.h b/dlls/windows.storage/private.h
+index e85df8e..a008534 100644
+--- a/dlls/windows.storage/private.h
++++ b/dlls/windows.storage/private.h
+@@ -56,6 +56,7 @@ extern IActivationFactory *stream_reference_factory;
+ extern IActivationFactory *storage_folder_factory;
+ extern IActivationFactory *storage_file_factory;
+ extern IActivationFactory *known_folders_factory;
++extern IActivationFactory *system_data_paths_factory;
+ extern IActivationFactory *file_io_factory;
+ extern IActivationFactory *path_io_factory;
+ extern IActivationFactory *sync_root_manager_factory;
+diff --git a/dlls/windows.storage/tests/Makefile.in b/dlls/windows.storage/tests/Makefile.in
+index dc3d2ad..d210026 100644
+--- a/dlls/windows.storage/tests/Makefile.in
++++ b/dlls/windows.storage/tests/Makefile.in
+@@ -1,5 +1,6 @@
+ TESTDLL = windows.storage.dll
+-IMPORTS = combase advapi32
++IMPORTS = combase advapi32 shell32 ole32
+ 
+ SOURCES = \
++	datapaths.c \
+ 	storage.c
+diff --git a/dlls/windows.storage/tests/datapaths.c b/dlls/windows.storage/tests/datapaths.c
+new file mode 100644
+index 0000000..3c79ba4
+--- /dev/null
++++ b/dlls/windows.storage/tests/datapaths.c
+@@ -0,0 +1,207 @@
++/*
++ * Unit tests for Windows.Storage.SystemDataPaths
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "initguid.h"
++#include "roapi.h"
++#include "winstring.h"
++#include "activation.h"
++#include "weakreference.h"
++#include "shlobj.h"
++#include "knownfolders.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Storage
++#include "windows.foundation.h"
++#include "windows.storage.h"
++
++#include "wine/test.h"
++
++static void check_iids( IInspectable *obj, const IID *expect, ULONG expect_count )
++{
++    ULONG count = 0, i;
++    IID *iids = NULL;
++    HRESULT hr;
++
++    hr = IInspectable_GetIids( obj, &count, &iids );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( count == expect_count, "got %lu iids.\n", count );
++    for (i = 0; i < count && i < expect_count; i++)
++        ok( IsEqualGUID( &iids[i], &expect[i] ), "iid %lu: got %s.\n", i, wine_dbgstr_guid( &iids[i] ) );
++    CoTaskMemFree( iids );
++}
++
++static void check_interface( void *obj, const IID *iid, BOOL supported )
++{
++    IUnknown *unk;
++    HRESULT hr = IUnknown_QueryInterface( (IUnknown *)obj, iid, (void **)&unk );
++    ok( hr == (supported ? S_OK : E_NOINTERFACE), "%s: got hr %#lx.\n", wine_dbgstr_guid( iid ), hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++}
++
++/* a folder the machine has, or Windows' one null character */
++static void check_path( const char *name, HRESULT hr, HSTRING value, const KNOWNFOLDERID *id )
++{
++    const WCHAR *buffer;
++    WCHAR *path = NULL;
++    UINT32 len;
++
++    ok( hr == S_OK, "%s: got hr %#lx.\n", name, hr );
++    ok( value != NULL, "%s: got NULL.\n", name );
++    buffer = WindowsGetStringRawBuffer( value, &len );
++    if (id && SUCCEEDED(SHGetKnownFolderPath( id, KF_FLAG_DONT_VERIFY, NULL, &path )))
++        ok( len == wcslen( path ) && !wcscmp( buffer, path ), "%s: got %s, expected %s.\n",
++            name, wine_dbgstr_wn( buffer, len ), wine_dbgstr_w( path ) );
++    else
++        ok( len == 1 && !buffer[0], "%s: got %s (%u).\n", name, wine_dbgstr_wn( buffer, len ), len );
++    CoTaskMemFree( path );
++    WindowsDeleteString( value );
++}
++
++static void test_system_data_paths(void)
++{
++    static const IID factory_iids[] = { {0x00000035, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}}, {0} };
++    ISystemDataPaths *paths, *paths2;
++    ISystemDataPathsStatics *statics;
++    IActivationFactory *factory;
++    IWeakReferenceSource *source;
++    IWeakReference *weak;
++    IInspectable *inspectable;
++    IID paths_iids[2];
++    TrustLevel level;
++    HSTRING name, value;
++    IID iids[2];
++    HRESULT hr;
++    BOOL sys64;
++
++    WindowsCreateString( RuntimeClass_Windows_Storage_SystemDataPaths,
++                         wcslen( RuntimeClass_Windows_Storage_SystemDataPaths ), &name );
++    hr = RoGetActivationFactory( name, &IID_IActivationFactory, (void **)&factory );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
++    if (hr != S_OK)
++    {
++        win_skip( "SystemDataPaths is not available.\n" );
++        WindowsDeleteString( name );
++        return;
++    }
++
++    iids[0] = factory_iids[0];
++    iids[1] = IID_ISystemDataPathsStatics;
++    check_iids( (IInspectable *)factory, iids, 2 );
++    check_interface( factory, &IID_IAgileObject, TRUE );
++    check_interface( factory, &IID_IMarshal, TRUE );
++    check_interface( factory, &IID_IWeakReferenceSource, FALSE );
++    value = (HSTRING)0xdeadbeef;
++    hr = IActivationFactory_GetRuntimeClassName( factory, &value );
++    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
++    hr = IActivationFactory_GetTrustLevel( factory, &level );
++    ok( hr == S_OK && level == BaseTrust, "got hr %#lx, level %d.\n", hr, level );
++    inspectable = (IInspectable *)0xdeadbeef;
++    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++    hr = RoActivateInstance( name, &inspectable );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++    WindowsDeleteString( name );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_ISystemDataPathsStatics, (void **)&statics );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = ISystemDataPathsStatics_GetDefault( statics, &paths );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = ISystemDataPathsStatics_GetDefault( statics, &paths2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( paths != paths2, "got the same object.\n" );
++    ISystemDataPaths_Release( paths2 );
++
++    paths_iids[0] = IID_ISystemDataPaths;
++    paths_iids[1] = IID_IWeakReferenceSource;
++    check_iids( (IInspectable *)paths, paths_iids, 2 );
++    check_interface( paths, &IID_IAgileObject, TRUE );
++    check_interface( paths, &IID_IMarshal, TRUE );
++    check_interface( paths, &IID_ISystemDataPathsStatics, FALSE );
++    hr = ISystemDataPaths_GetRuntimeClassName( paths, &value );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( value, NULL ), RuntimeClass_Windows_Storage_SystemDataPaths ),
++        "got %s.\n", debugstr_hstring( value ) );
++    WindowsDeleteString( value );
++    hr = ISystemDataPaths_GetTrustLevel( paths, &level );
++    ok( hr == S_OK && level == BaseTrust, "got hr %#lx, level %d.\n", hr, level );
++
++    hr = ISystemDataPaths_get_Fonts( paths, NULL );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++#define CHECK( prop, id ) hr = ISystemDataPaths_get_##prop( paths, &value ); check_path( #prop, hr, value, id )
++    CHECK( Fonts, &FOLDERID_Fonts );
++    CHECK( ProgramData, &FOLDERID_ProgramData );
++    CHECK( Public, &FOLDERID_Public );
++    CHECK( PublicDesktop, &FOLDERID_PublicDesktop );
++    CHECK( PublicDocuments, &FOLDERID_PublicDocuments );
++    CHECK( PublicDownloads, &FOLDERID_PublicDownloads );
++    CHECK( PublicMusic, &FOLDERID_PublicMusic );
++    CHECK( PublicPictures, &FOLDERID_PublicPictures );
++    CHECK( PublicVideos, &FOLDERID_PublicVideos );
++    CHECK( System, &FOLDERID_System );
++    CHECK( UserProfiles, &FOLDERID_UserProfiles );
++    CHECK( Windows, &FOLDERID_Windows );
++    /* x86 and x64 Windows have no host, x64 or ARM folder */
++    sys64 = sizeof(void *) == 8 || (IsWow64Process( GetCurrentProcess(), &sys64 ) && sys64);
++    if (sys64)
++    {
++        CHECK( SystemHost, NULL );
++        CHECK( SystemX64, NULL );
++        CHECK( SystemArm, NULL );
++        CHECK( SystemX86, &FOLDERID_SystemX86 );
++    }
++#undef CHECK
++
++    hr = ISystemDataPaths_QueryInterface( paths, &IID_IWeakReferenceSource, (void **)&source );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IWeakReferenceSource_Release( source );
++    hr = IWeakReference_Resolve( weak, &IID_ISystemDataPaths, (IInspectable **)&paths2 );
++    ok( hr == S_OK && paths2 == paths, "got hr %#lx, %p.\n", hr, paths2 );
++    if (paths2) ISystemDataPaths_Release( paths2 );
++    ISystemDataPaths_Release( paths );
++    paths2 = (void *)0xdeadbeef;
++    hr = IWeakReference_Resolve( weak, &IID_ISystemDataPaths, (IInspectable **)&paths2 );
++    ok( hr == S_OK && !paths2, "got hr %#lx, %p.\n", hr, paths2 );
++    IWeakReference_Release( weak );
++
++    ISystemDataPathsStatics_Release( statics );
++    IActivationFactory_Release( factory );
++}
++
++START_TEST(datapaths)
++{
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_system_data_paths();
++    RoUninitialize();
++
++    /* single-threaded too */
++    hr = RoInitialize( RO_INIT_SINGLETHREADED );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_system_data_paths();
++    RoUninitialize();
++}
+diff --git a/include/windows.storage.idl b/include/windows.storage.idl
+index 222c27e..ec58b36 100644
+--- a/include/windows.storage.idl
++++ b/include/windows.storage.idl
+@@ -106,6 +106,9 @@ namespace Windows.Storage {
+     runtimeclass FileIO;
+     runtimeclass PathIO;
+     runtimeclass KnownFolders;
++    runtimeclass SystemDataPaths;
++    interface ISystemDataPaths;
++    interface ISystemDataPathsStatics;
+     runtimeclass SetVersionDeferral;
+     runtimeclass SetVersionRequest;
+     runtimeclass StorageFolder;
+@@ -760,6 +763,52 @@ namespace Windows.Storage {
+         SG_STATICS_ONLY_CLASS
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Storage.SystemDataPaths),
++        uuid(e32abf70-d8fa-45ec-a942-d2e26fb60ba5)
++    ]
++    interface ISystemDataPaths : IInspectable
++    {
++        [propget] HRESULT Fonts([out, retval] HSTRING *value);
++        [propget] HRESULT ProgramData([out, retval] HSTRING *value);
++        [propget] HRESULT Public([out, retval] HSTRING *value);
++        [propget] HRESULT PublicDesktop([out, retval] HSTRING *value);
++        [propget] HRESULT PublicDocuments([out, retval] HSTRING *value);
++        [propget] HRESULT PublicDownloads([out, retval] HSTRING *value);
++        [propget] HRESULT PublicMusic([out, retval] HSTRING *value);
++        [propget] HRESULT PublicPictures([out, retval] HSTRING *value);
++        [propget] HRESULT PublicVideos([out, retval] HSTRING *value);
++        [propget] HRESULT System([out, retval] HSTRING *value);
++        [propget] HRESULT SystemHost([out, retval] HSTRING *value);
++        [propget] HRESULT SystemX86([out, retval] HSTRING *value);
++        [propget] HRESULT SystemX64([out, retval] HSTRING *value);
++        [propget] HRESULT SystemArm([out, retval] HSTRING *value);
++        [propget] HRESULT UserProfiles([out, retval] HSTRING *value);
++        [propget] HRESULT Windows([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Storage.SystemDataPaths),
++        uuid(e0f96fd0-9920-4bca-b379-f96fdf7caad8)
++    ]
++    interface ISystemDataPathsStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.Storage.SystemDataPaths **result);
++    }
++
++    [
++        SG_FILES_STATIC(Windows.Storage.ISystemDataPathsStatics, Windows.Foundation.UniversalApiContract, 5.0)
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass SystemDataPaths
++    {
++        [default] interface Windows.Storage.ISystemDataPaths;
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         marshaling_behavior(agile)
