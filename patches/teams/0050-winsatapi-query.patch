@@ -1,0 +1,1070 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winsatapi: Add CQueryWinSAT, answering as Windows 11 does without an assessment.
+
+WebView2's GPU process creates CQueryWinSAT in-process for the Windows
+Experience Index; Wine reported the class not registered.
+
+The new module registers the class as Windows does (InprocServer32, Both;
+ProgID QueryWinSAT) and embeds the WINSATLib type library, so late-bound
+callers work too. The answers follow the Windows 11 reference guest, which
+has no assessment: XML gives OLE_E_NOSTORAGE, the state is
+WINSAT_ASSESSMENT_STATE_NOT_AVAILABLE, the date 30 November 1999, the
+rating 0 and "Windows Experience Index : Unrated". Each assessment's score
+is -1 (0 through IDispatch, as on Windows), its title as on Windows, and its
+description the system's own figures in Windows' format: installed memory,
+the processor name, the system drive's free and total GiB, and the first
+DXGI adapter's memory and name. Other assessment types give 0x80040015.
+
+include: Add winsatcominterfacei.idl with the SDK's WinSAT interfaces and
+declare GetPhysicallyInstalledSystemMemory.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index 88cc5d6..71c79c8 100755
+--- a/configure
++++ b/configure
+@@ -1576,6 +1576,7 @@ enable_wininet
+ enable_winmm
+ enable_winnls32
+ enable_winprint
++enable_winsatapi
+ enable_winscard
+ enable_winspool_drv
+ enable_winsta
+@@ -23146,6 +23147,7 @@ wine_fn_config_makefile dlls/winmm/tests enable_tests
+ wine_fn_config_makefile dlls/winnls.dll16 enable_win16
+ wine_fn_config_makefile dlls/winnls32 enable_winnls32
+ wine_fn_config_makefile dlls/winprint enable_winprint
++wine_fn_config_makefile dlls/winsatapi enable_winsatapi
+ wine_fn_config_makefile dlls/winscard enable_winscard
+ wine_fn_config_makefile dlls/winscard/tests enable_tests
+ wine_fn_config_makefile dlls/winsock.dll16 enable_win16
+diff --git a/configure.ac b/configure.ac
+index 31dfc82..68c5baa 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3340,6 +3340,7 @@ WINE_CONFIG_MAKEFILE(dlls/winmm/tests)
+ WINE_CONFIG_MAKEFILE(dlls/winnls.dll16,enable_win16)
+ WINE_CONFIG_MAKEFILE(dlls/winnls32)
+ WINE_CONFIG_MAKEFILE(dlls/winprint)
++WINE_CONFIG_MAKEFILE(dlls/winsatapi)
+ WINE_CONFIG_MAKEFILE(dlls/winscard)
+ WINE_CONFIG_MAKEFILE(dlls/winscard/tests)
+ WINE_CONFIG_MAKEFILE(dlls/winsock.dll16,enable_win16)
+diff --git a/dlls/winsatapi/Makefile.in b/dlls/winsatapi/Makefile.in
+new file mode 100644
+index 0000000..4a8c6c9
+--- /dev/null
++++ b/dlls/winsatapi/Makefile.in
+@@ -0,0 +1,10 @@
++MODULE    = winsatapi.dll
++IMPORTS   = dxguid uuid oleaut32 advapi32
++DELAYIMPORTS = dxgi
++
++EXTRADLLFLAGS = -Wb,--prefer-native
++
++SOURCES = \
++	main.c \
++	winsatapi_classes.idl \
++	winsatapi_tlb.idl
+diff --git a/dlls/winsatapi/main.c b/dlls/winsatapi/main.c
+new file mode 100644
+index 0000000..ac6a3e4
+--- /dev/null
++++ b/dlls/winsatapi/main.c
+@@ -0,0 +1,675 @@
++/*
++ * WinSAT query objects (CQueryWinSAT)
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "objbase.h"
++#include "oleauto.h"
++#include "rpcproxy.h"
++#include "dxgi.h"
++#include "initguid.h"
++#include "winsatcominterfacei.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winsat);
++
++static HINSTANCE winsat_instance;
++
++/* What Windows 11 answers with no assessment in its data store: no XML, state
++ * "not available", rating 0, every score -1, and the system's own figures as
++ * the descriptions. */
++#define WINSAT_E_INVALID_ASSESSMENT 0x80040015
++
++/* 30 November 1999, the date Windows reports for a missing assessment */
++#define WINSAT_NO_ASSESSMENT_DATE 36494.0
++
++enum type_id
++{
++    QUERY_TID,
++    RESULTS_TID,
++    ASSESSMENT_TID,
++    LAST_TID
++};
++
++static ITypeLib *typelib;
++static ITypeInfo *typeinfos[LAST_TID];
++
++static REFIID tid_ids[] =
++{
++    &IID_IQueryRecentWinSATAssessment,
++    &IID_IProvideWinSATResultsInfo,
++    &IID_IProvideWinSATAssessmentInfo,
++};
++
++static HRESULT get_typeinfo(enum type_id tid, ITypeInfo **ret)
++{
++    HRESULT hr;
++
++    if (!typelib)
++    {
++        WCHAR path[MAX_PATH];
++        ITypeLib *lib;
++
++        /* the type library is embedded in the module, as on Windows */
++        GetModuleFileNameW(winsat_instance, path, ARRAY_SIZE(path));
++        if (FAILED(hr = LoadTypeLibEx(path, REGKIND_NONE, &lib)))
++        {
++            ERR("LoadTypeLibEx failed, hr %#lx.\n", hr);
++            return hr;
++        }
++        if (InterlockedCompareExchangePointer((void **)&typelib, lib, NULL))
++            ITypeLib_Release(lib);
++    }
++
++    if (!typeinfos[tid])
++    {
++        ITypeInfo *info;
++
++        if (FAILED(hr = ITypeLib_GetTypeInfoOfGuid(typelib, tid_ids[tid], &info)))
++        {
++            ERR("GetTypeInfoOfGuid(%s) failed, hr %#lx.\n", debugstr_guid(tid_ids[tid]), hr);
++            return hr;
++        }
++        if (InterlockedCompareExchangePointer((void **)(typeinfos + tid), info, NULL))
++            ITypeInfo_Release(info);
++    }
++
++    ITypeInfo_AddRef(*ret = typeinfos[tid]);
++    return S_OK;
++}
++
++static HRESULT dispatch_get_type_info(enum type_id tid, UINT index, ITypeInfo **info)
++{
++    if (!info) return E_INVALIDARG;
++    *info = NULL;
++    if (index) return DISP_E_BADINDEX;
++    return get_typeinfo(tid, info);
++}
++
++static HRESULT dispatch_get_ids(enum type_id tid, REFIID riid, LPOLESTR *names, UINT count, DISPID *ids)
++{
++    ITypeInfo *info;
++    HRESULT hr;
++
++    if (!IsEqualGUID(riid, &IID_NULL)) return DISP_E_UNKNOWNINTERFACE;
++    if (FAILED(hr = get_typeinfo(tid, &info))) return hr;
++    hr = ITypeInfo_GetIDsOfNames(info, names, count, ids);
++    ITypeInfo_Release(info);
++    return hr;
++}
++
++static HRESULT dispatch_invoke(enum type_id tid, void *iface, DISPID id, REFIID riid, WORD flags,
++        DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err)
++{
++    ITypeInfo *info;
++    HRESULT hr;
++
++    if (!IsEqualGUID(riid, &IID_NULL)) return DISP_E_UNKNOWNINTERFACE;
++    if (FAILED(hr = get_typeinfo(tid, &info))) return hr;
++    hr = ITypeInfo_Invoke(info, iface, id, flags, params, result, excep, arg_err);
++    ITypeInfo_Release(info);
++    return hr;
++}
++
++/* The figures Windows shows next to each assessment. */
++
++static BSTR memory_description(void)
++{
++    ULONGLONG kb = 0;
++    MEMORYSTATUSEX status = { sizeof(status) };
++    WCHAR buf[64];
++
++    if (!GetPhysicallyInstalledSystemMemory(&kb) && GlobalMemoryStatusEx(&status))
++        kb = status.ullTotalPhys / 1024;
++    swprintf(buf, ARRAY_SIZE(buf), L"%.2f GB", kb / (1024.0 * 1024.0));
++    return SysAllocString(buf);
++}
++
++static BSTR processor_description(void)
++{
++    WCHAR buf[256], *start = buf, *end;
++    DWORD size = sizeof(buf);
++
++    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
++            L"ProcessorNameString", RRF_RT_REG_SZ, NULL, buf, &size))
++        return SysAllocString(L"");
++    while (*start == ' ') start++;
++    end = start + wcslen(start);
++    while (end > start && end[-1] == ' ') *--end = 0;
++    return SysAllocString(start);
++}
++
++static BSTR disk_description(void)
++{
++    ULARGE_INTEGER avail, total, free;
++    WCHAR root[MAX_PATH], buf[64];
++
++    if (!GetWindowsDirectoryW(root, ARRAY_SIZE(root)) || root[1] != ':') wcscpy(root, L"C:");
++    wcscpy(root + 2, L"\\");
++    if (!GetDiskFreeSpaceExW(root, &avail, &total, &free)) return SysAllocString(L"");
++    /* whole GiB, rounded */
++    swprintf(buf, ARRAY_SIZE(buf), L"%I64uGB Free (%I64uGB Total)",
++             (free.QuadPart + (1 << 29)) >> 30, (total.QuadPart + (1 << 29)) >> 30);
++    return SysAllocString(buf);
++}
++
++static HRESULT get_adapter_desc(DXGI_ADAPTER_DESC *desc)
++{
++    IDXGIFactory *factory;
++    IDXGIAdapter *adapter;
++    HRESULT hr;
++
++    if (FAILED(hr = CreateDXGIFactory(&IID_IDXGIFactory, (void **)&factory))) return hr;
++    if (SUCCEEDED(hr = IDXGIFactory_EnumAdapters(factory, 0, &adapter)))
++    {
++        hr = IDXGIAdapter_GetDesc(adapter, desc);
++        IDXGIAdapter_Release(adapter);
++    }
++    IDXGIFactory_Release(factory);
++    return hr;
++}
++
++static BSTR graphics_memory_description(void)
++{
++    DXGI_ADAPTER_DESC desc;
++    WCHAR buf[96];
++
++    if (FAILED(get_adapter_desc(&desc))) return SysAllocString(L"");
++    swprintf(buf, ARRAY_SIZE(buf), L"%I64u MB Total available graphics memory",
++             ((ULONGLONG)desc.DedicatedVideoMemory + desc.DedicatedSystemMemory + desc.SharedSystemMemory) >> 20);
++    return SysAllocString(buf);
++}
++
++static BSTR graphics_description(void)
++{
++    DXGI_ADAPTER_DESC desc;
++
++    if (FAILED(get_adapter_desc(&desc))) return SysAllocString(L"");
++    return SysAllocString(desc.Description);
++}
++
++/* IProvideWinSATAssessmentInfo */
++
++struct assessment
++{
++    IProvideWinSATAssessmentInfo IProvideWinSATAssessmentInfo_iface;
++    LONG ref;
++    WINSAT_ASSESSMENT_TYPE type;
++};
++
++static inline struct assessment *impl_from_IProvideWinSATAssessmentInfo(IProvideWinSATAssessmentInfo *iface)
++{
++    return CONTAINING_RECORD(iface, struct assessment, IProvideWinSATAssessmentInfo_iface);
++}
++
++static HRESULT WINAPI assessment_QueryInterface(IProvideWinSATAssessmentInfo *iface, REFIID riid, void **out)
++{
++    TRACE("%p, %s, %p.\n", iface, debugstr_guid(riid), out);
++
++    if (IsEqualGUID(riid, &IID_IProvideWinSATAssessmentInfo) || IsEqualGUID(riid, &IID_IDispatch)
++            || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        IProvideWinSATAssessmentInfo_AddRef((*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI assessment_AddRef(IProvideWinSATAssessmentInfo *iface)
++{
++    struct assessment *assessment = impl_from_IProvideWinSATAssessmentInfo(iface);
++    return InterlockedIncrement(&assessment->ref);
++}
++
++static ULONG WINAPI assessment_Release(IProvideWinSATAssessmentInfo *iface)
++{
++    struct assessment *assessment = impl_from_IProvideWinSATAssessmentInfo(iface);
++    ULONG ref = InterlockedDecrement(&assessment->ref);
++
++    if (!ref) free(assessment);
++    return ref;
++}
++
++static HRESULT WINAPI assessment_GetTypeInfoCount(IProvideWinSATAssessmentInfo *iface, UINT *count)
++{
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI assessment_GetTypeInfo(IProvideWinSATAssessmentInfo *iface, UINT index, LCID lcid, ITypeInfo **info)
++{
++    return dispatch_get_type_info(ASSESSMENT_TID, index, info);
++}
++
++static HRESULT WINAPI assessment_GetIDsOfNames(IProvideWinSATAssessmentInfo *iface, REFIID riid, LPOLESTR *names,
++        UINT count, LCID lcid, DISPID *ids)
++{
++    return dispatch_get_ids(ASSESSMENT_TID, riid, names, count, ids);
++}
++
++static HRESULT WINAPI assessment_Invoke(IProvideWinSATAssessmentInfo *iface, DISPID id, REFIID riid, LCID lcid,
++        WORD flags, DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err)
++{
++    /* Windows answers Score through IDispatch with 0, though the vtable method gives -1 */
++    if (id == 1 && (flags & DISPATCH_PROPERTYGET) && IsEqualGUID(riid, &IID_NULL)
++            && params && !params->cArgs && result)
++    {
++        V_VT(result) = VT_R4;
++        V_R4(result) = 0.0f;
++        return S_OK;
++    }
++    return dispatch_invoke(ASSESSMENT_TID, iface, id, riid, flags, params, result, excep, arg_err);
++}
++
++static HRESULT WINAPI assessment_get_Score(IProvideWinSATAssessmentInfo *iface, float *score)
++{
++    TRACE("%p, %p.\n", iface, score);
++
++    if (!score) return E_POINTER;
++    *score = -1.0f;
++    return S_OK;
++}
++
++static HRESULT WINAPI assessment_get_Title(IProvideWinSATAssessmentInfo *iface, BSTR *title)
++{
++    static const WCHAR *titles[] =
++    {
++        L"Memory (RAM):",
++        L"Processor:",
++        L"Primary hard disk:",
++        L"Gaming graphics:",
++        L"Graphics:",
++    };
++    struct assessment *assessment = impl_from_IProvideWinSATAssessmentInfo(iface);
++
++    TRACE("%p, %p.\n", iface, title);
++
++    if (!title) return E_POINTER;
++    return (*title = SysAllocString(titles[assessment->type])) ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI assessment_get_Description(IProvideWinSATAssessmentInfo *iface, BSTR *description)
++{
++    struct assessment *assessment = impl_from_IProvideWinSATAssessmentInfo(iface);
++
++    TRACE("%p, %p.\n", iface, description);
++
++    if (!description) return E_POINTER;
++    switch (assessment->type)
++    {
++    case WINSAT_ASSESSMENT_MEMORY: *description = memory_description(); break;
++    case WINSAT_ASSESSMENT_CPU: *description = processor_description(); break;
++    case WINSAT_ASSESSMENT_DISK: *description = disk_description(); break;
++    case WINSAT_ASSESSMENT_D3D: *description = graphics_memory_description(); break;
++    case WINSAT_ASSESSMENT_GRAPHICS: *description = graphics_description(); break;
++    }
++    return *description ? S_OK : E_OUTOFMEMORY;
++}
++
++static const IProvideWinSATAssessmentInfoVtbl assessment_vtbl =
++{
++    assessment_QueryInterface,
++    assessment_AddRef,
++    assessment_Release,
++    assessment_GetTypeInfoCount,
++    assessment_GetTypeInfo,
++    assessment_GetIDsOfNames,
++    assessment_Invoke,
++    assessment_get_Score,
++    assessment_get_Title,
++    assessment_get_Description,
++};
++
++/* IProvideWinSATResultsInfo */
++
++struct results
++{
++    IProvideWinSATResultsInfo IProvideWinSATResultsInfo_iface;
++    LONG ref;
++};
++
++static inline struct results *impl_from_IProvideWinSATResultsInfo(IProvideWinSATResultsInfo *iface)
++{
++    return CONTAINING_RECORD(iface, struct results, IProvideWinSATResultsInfo_iface);
++}
++
++static HRESULT WINAPI results_QueryInterface(IProvideWinSATResultsInfo *iface, REFIID riid, void **out)
++{
++    TRACE("%p, %s, %p.\n", iface, debugstr_guid(riid), out);
++
++    if (IsEqualGUID(riid, &IID_IProvideWinSATResultsInfo) || IsEqualGUID(riid, &IID_IDispatch)
++            || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        IProvideWinSATResultsInfo_AddRef((*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI results_AddRef(IProvideWinSATResultsInfo *iface)
++{
++    struct results *results = impl_from_IProvideWinSATResultsInfo(iface);
++    return InterlockedIncrement(&results->ref);
++}
++
++static ULONG WINAPI results_Release(IProvideWinSATResultsInfo *iface)
++{
++    struct results *results = impl_from_IProvideWinSATResultsInfo(iface);
++    ULONG ref = InterlockedDecrement(&results->ref);
++
++    if (!ref) free(results);
++    return ref;
++}
++
++static HRESULT WINAPI results_GetTypeInfoCount(IProvideWinSATResultsInfo *iface, UINT *count)
++{
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI results_GetTypeInfo(IProvideWinSATResultsInfo *iface, UINT index, LCID lcid, ITypeInfo **info)
++{
++    return dispatch_get_type_info(RESULTS_TID, index, info);
++}
++
++static HRESULT WINAPI results_GetIDsOfNames(IProvideWinSATResultsInfo *iface, REFIID riid, LPOLESTR *names,
++        UINT count, LCID lcid, DISPID *ids)
++{
++    return dispatch_get_ids(RESULTS_TID, riid, names, count, ids);
++}
++
++static HRESULT WINAPI results_Invoke(IProvideWinSATResultsInfo *iface, DISPID id, REFIID riid, LCID lcid,
++        WORD flags, DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err)
++{
++    return dispatch_invoke(RESULTS_TID, iface, id, riid, flags, params, result, excep, arg_err);
++}
++
++static HRESULT WINAPI results_GetAssessmentInfo(IProvideWinSATResultsInfo *iface, WINSAT_ASSESSMENT_TYPE type,
++        IProvideWinSATAssessmentInfo **info)
++{
++    struct assessment *assessment;
++
++    TRACE("%p, %d, %p.\n", iface, type, info);
++
++    if (!info) return E_POINTER;
++    *info = NULL;
++    if ((unsigned int)type > WINSAT_ASSESSMENT_GRAPHICS) return WINSAT_E_INVALID_ASSESSMENT;
++    if (!(assessment = calloc(1, sizeof(*assessment)))) return E_OUTOFMEMORY;
++    assessment->IProvideWinSATAssessmentInfo_iface.lpVtbl = &assessment_vtbl;
++    assessment->ref = 1;
++    assessment->type = type;
++    *info = &assessment->IProvideWinSATAssessmentInfo_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI results_get_AssessmentState(IProvideWinSATResultsInfo *iface, WINSAT_ASSESSMENT_STATE *state)
++{
++    TRACE("%p, %p.\n", iface, state);
++
++    if (!state) return E_POINTER;
++    *state = WINSAT_ASSESSMENT_STATE_NOT_AVAILABLE;
++    return S_OK;
++}
++
++static HRESULT WINAPI results_get_AssessmentDateTime(IProvideWinSATResultsInfo *iface, VARIANT *time)
++{
++    TRACE("%p, %p.\n", iface, time);
++
++    if (!time) return E_POINTER;
++    V_VT(time) = VT_DATE;
++    V_DATE(time) = WINSAT_NO_ASSESSMENT_DATE;
++    return S_OK;
++}
++
++static HRESULT WINAPI results_get_SystemRating(IProvideWinSATResultsInfo *iface, float *level)
++{
++    TRACE("%p, %p.\n", iface, level);
++
++    if (!level) return E_POINTER;
++    *level = 0.0f;
++    return S_OK;
++}
++
++static HRESULT WINAPI results_get_RatingStateDesc(IProvideWinSATResultsInfo *iface, BSTR *description)
++{
++    TRACE("%p, %p.\n", iface, description);
++
++    if (!description) return E_POINTER;
++    return (*description = SysAllocString(L"Windows Experience Index : Unrated")) ? S_OK : E_OUTOFMEMORY;
++}
++
++static const IProvideWinSATResultsInfoVtbl results_vtbl =
++{
++    results_QueryInterface,
++    results_AddRef,
++    results_Release,
++    results_GetTypeInfoCount,
++    results_GetTypeInfo,
++    results_GetIDsOfNames,
++    results_Invoke,
++    results_GetAssessmentInfo,
++    results_get_AssessmentState,
++    results_get_AssessmentDateTime,
++    results_get_SystemRating,
++    results_get_RatingStateDesc,
++};
++
++/* IQueryRecentWinSATAssessment */
++
++struct query
++{
++    IQueryRecentWinSATAssessment IQueryRecentWinSATAssessment_iface;
++    LONG ref;
++};
++
++static inline struct query *impl_from_IQueryRecentWinSATAssessment(IQueryRecentWinSATAssessment *iface)
++{
++    return CONTAINING_RECORD(iface, struct query, IQueryRecentWinSATAssessment_iface);
++}
++
++static HRESULT WINAPI query_QueryInterface(IQueryRecentWinSATAssessment *iface, REFIID riid, void **out)
++{
++    TRACE("%p, %s, %p.\n", iface, debugstr_guid(riid), out);
++
++    if (IsEqualGUID(riid, &IID_IQueryRecentWinSATAssessment) || IsEqualGUID(riid, &IID_IDispatch)
++            || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        IQueryRecentWinSATAssessment_AddRef((*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI query_AddRef(IQueryRecentWinSATAssessment *iface)
++{
++    struct query *query = impl_from_IQueryRecentWinSATAssessment(iface);
++    return InterlockedIncrement(&query->ref);
++}
++
++static ULONG WINAPI query_Release(IQueryRecentWinSATAssessment *iface)
++{
++    struct query *query = impl_from_IQueryRecentWinSATAssessment(iface);
++    ULONG ref = InterlockedDecrement(&query->ref);
++
++    if (!ref) free(query);
++    return ref;
++}
++
++static HRESULT WINAPI query_GetTypeInfoCount(IQueryRecentWinSATAssessment *iface, UINT *count)
++{
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI query_GetTypeInfo(IQueryRecentWinSATAssessment *iface, UINT index, LCID lcid, ITypeInfo **info)
++{
++    return dispatch_get_type_info(QUERY_TID, index, info);
++}
++
++static HRESULT WINAPI query_GetIDsOfNames(IQueryRecentWinSATAssessment *iface, REFIID riid, LPOLESTR *names,
++        UINT count, LCID lcid, DISPID *ids)
++{
++    return dispatch_get_ids(QUERY_TID, riid, names, count, ids);
++}
++
++static HRESULT WINAPI query_Invoke(IQueryRecentWinSATAssessment *iface, DISPID id, REFIID riid, LCID lcid,
++        WORD flags, DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err)
++{
++    return dispatch_invoke(QUERY_TID, iface, id, riid, flags, params, result, excep, arg_err);
++}
++
++static HRESULT WINAPI query_get_XML(IQueryRecentWinSATAssessment *iface, BSTR xpath, BSTR namespaces,
++        IXMLDOMNodeList **nodes)
++{
++    TRACE("%p, %s, %s, %p.\n", iface, debugstr_w(xpath), debugstr_w(namespaces), nodes);
++
++    if (nodes) *nodes = NULL;
++    /* no assessment in the data store */
++    return OLE_E_NOSTORAGE;
++}
++
++static HRESULT WINAPI query_get_Info(IQueryRecentWinSATAssessment *iface, IProvideWinSATResultsInfo **info)
++{
++    struct results *results;
++
++    TRACE("%p, %p.\n", iface, info);
++
++    if (!info) return E_POINTER;
++    if (!(results = calloc(1, sizeof(*results))))
++    {
++        *info = NULL;
++        return E_OUTOFMEMORY;
++    }
++    results->IProvideWinSATResultsInfo_iface.lpVtbl = &results_vtbl;
++    results->ref = 1;
++    *info = &results->IProvideWinSATResultsInfo_iface;
++    return S_OK;
++}
++
++static const IQueryRecentWinSATAssessmentVtbl query_vtbl =
++{
++    query_QueryInterface,
++    query_AddRef,
++    query_Release,
++    query_GetTypeInfoCount,
++    query_GetTypeInfo,
++    query_GetIDsOfNames,
++    query_Invoke,
++    query_get_XML,
++    query_get_Info,
++};
++
++/* class factory */
++
++static HRESULT WINAPI factory_QueryInterface(IClassFactory *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IClassFactory) || IsEqualGUID(riid, &IID_IUnknown))
++    {
++        IClassFactory_AddRef((*out = iface));
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef(IClassFactory *iface)
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release(IClassFactory *iface)
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID riid, void **out)
++{
++    struct query *query;
++    HRESULT hr;
++
++    TRACE("%p, %s, %p.\n", outer, debugstr_guid(riid), out);
++
++    *out = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!(query = calloc(1, sizeof(*query)))) return E_OUTOFMEMORY;
++    query->IQueryRecentWinSATAssessment_iface.lpVtbl = &query_vtbl;
++    query->ref = 1;
++    hr = IQueryRecentWinSATAssessment_QueryInterface(&query->IQueryRecentWinSATAssessment_iface, riid, out);
++    IQueryRecentWinSATAssessment_Release(&query->IQueryRecentWinSATAssessment_iface);
++    return hr;
++}
++
++static HRESULT WINAPI factory_LockServer(IClassFactory *iface, BOOL lock)
++{
++    return S_OK;
++}
++
++static const IClassFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_CreateInstance,
++    factory_LockServer,
++};
++
++static IClassFactory query_factory = { &factory_vtbl };
++
++BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
++{
++    switch (reason)
++    {
++    case DLL_PROCESS_ATTACH:
++        winsat_instance = instance;
++        DisableThreadLibraryCalls(instance);
++        break;
++    case DLL_PROCESS_DETACH:
++    {
++        unsigned int i;
++
++        if (reserved) break;
++        for (i = 0; i < ARRAY_SIZE(typeinfos); i++)
++            if (typeinfos[i]) ITypeInfo_Release(typeinfos[i]);
++        if (typelib) ITypeLib_Release(typelib);
++        break;
++    }
++    }
++    return TRUE;
++}
++
++HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
++{
++    TRACE("%s, %s, %p.\n", debugstr_guid(clsid), debugstr_guid(riid), out);
++
++    if (IsEqualGUID(clsid, &CLSID_CQueryWinSAT))
++        return IClassFactory_QueryInterface(&query_factory, riid, out);
++
++    FIXME("class %s not implemented.\n", debugstr_guid(clsid));
++    *out = NULL;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/winsatapi/winsatapi.spec b/dlls/winsatapi/winsatapi.spec
+new file mode 100644
+index 0000000..b16365d
+--- /dev/null
++++ b/dlls/winsatapi/winsatapi.spec
+@@ -0,0 +1,4 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/dlls/winsatapi/winsatapi_classes.idl b/dlls/winsatapi/winsatapi_classes.idl
+new file mode 100644
+index 0000000..7881be4
+--- /dev/null
++++ b/dlls/winsatapi/winsatapi_classes.idl
+@@ -0,0 +1,28 @@
++/*
++ * WinSAT classes
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++[
++    helpstring("CQueryWinSAT Class"),
++    progid("QueryWinSAT"),
++    threading(both),
++    uuid(f3bdfad3-f276-49e9-9b17-c474f48f0764)
++]
++coclass CQueryWinSAT { interface IQueryRecentWinSATAssessment; }
+diff --git a/dlls/winsatapi/winsatapi_tlb.idl b/dlls/winsatapi/winsatapi_tlb.idl
+new file mode 100644
+index 0000000..6a412fe
+--- /dev/null
++++ b/dlls/winsatapi/winsatapi_tlb.idl
+@@ -0,0 +1,22 @@
++/*
++ * WinSAT typelib
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep typelib
++
++#include "winsatcominterfacei.idl"
+diff --git a/include/Makefile.in b/include/Makefile.in
+index aadc46f..46ba459 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1023,6 +1023,7 @@ SOURCES = \
+ 	winreg.h \
+ 	winresrc.h \
+ 	winsafer.h \
++	winsatcominterfacei.idl \
+ 	winscard.h \
+ 	winsmcrd.h \
+ 	winsnmp.h \
+diff --git a/include/winbase.h b/include/winbase.h
+index 3452bf8..f4ad946 100644
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -2437,6 +2437,7 @@ WINADVAPI  BOOL        WINAPI GetNumberOfEventLogRecords(HANDLE,PDWORD);
+ WINADVAPI  BOOL        WINAPI GetOldestEventLogRecord(HANDLE,PDWORD);
+ WINBASEAPI BOOL        WINAPI GetOverlappedResult(HANDLE,LPOVERLAPPED,LPDWORD,BOOL);
+ WINBASEAPI BOOL        WINAPI GetOverlappedResultEx(HANDLE,OVERLAPPED*,DWORD*,DWORD,BOOL);
++WINBASEAPI BOOL        WINAPI GetPhysicallyInstalledSystemMemory(PULONGLONG);
+ WINBASEAPI DWORD       WINAPI GetPriorityClass(HANDLE);
+ WINADVAPI  BOOL        WINAPI GetPrivateObjectSecurity(PSECURITY_DESCRIPTOR,SECURITY_INFORMATION,PSECURITY_DESCRIPTOR,DWORD,PDWORD);
+ WINBASEAPI UINT        WINAPI GetPrivateProfileIntA(LPCSTR,LPCSTR,INT,LPCSTR);
+diff --git a/include/winsatcominterfacei.idl b/include/winsatcominterfacei.idl
+new file mode 100644
+index 0000000..953ec45
+--- /dev/null
++++ b/include/winsatcominterfacei.idl
+@@ -0,0 +1,217 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "oaidl.idl";
++import "ocidl.idl";
++import "oleacc.idl";
++import "msxml.idl";
++
++typedef enum __WIDL_winsatcominterfacei_0001
++{
++    WINSAT_OEM_DATA_VALID,
++    WINSAT_OEM_DATA_NON_SYS_CONFIG_MATCH,
++    WINSAT_OEM_DATA_INVALID,
++    WINSAT_OEM_NO_DATA_SUPPLIED
++} WINSAT_OEM_CUSTOMIZATION_STATE;
++
++typedef enum __WIDL_winsatcominterfacei_0002
++{
++    WINSAT_ASSESSMENT_STATE_MIN = 0,
++    WINSAT_ASSESSMENT_STATE_UNKNOWN = 0,
++    WINSAT_ASSESSMENT_STATE_VALID = 1,
++    WINSAT_ASSESSMENT_STATE_INCOHERENT_WITH_HARDWARE = 2,
++    WINSAT_ASSESSMENT_STATE_NOT_AVAILABLE = 3,
++    WINSAT_ASSESSMENT_STATE_INVALID = 4,
++    WINSAT_ASSESSMENT_STATE_MAX = 4
++} WINSAT_ASSESSMENT_STATE;
++
++typedef enum __WIDL_winsatcominterfacei_0003
++{
++    WINSAT_ASSESSMENT_MEMORY,
++    WINSAT_ASSESSMENT_CPU,
++    WINSAT_ASSESSMENT_DISK,
++    WINSAT_ASSESSMENT_D3D,
++    WINSAT_ASSESSMENT_GRAPHICS
++} WINSAT_ASSESSMENT_TYPE;
++
++typedef enum __WIDL_winsatcominterfacei_0004
++{
++    WINSAT_BITMAP_SIZE_SMALL,
++    WINSAT_BITMAP_SIZE_NORMAL
++} WINSAT_BITMAP_SIZE;
++
++[
++    object,
++    uuid(0cd1c380-52d3-4678-ac6f-e929e480be9e),
++    dual,
++    helpstring("IProvideWinSATAssessmentInfo Interface"),
++    pointer_default(unique)
++]
++interface IProvideWinSATAssessmentInfo : IDispatch
++{
++    [propget, id(1)] HRESULT Score([out, retval] float *score);
++    [propget, id(3)] HRESULT Title([out, retval] BSTR *title);
++    [propget, id(4)] HRESULT Description([out, retval] BSTR *description);
++}
++
++[
++    object,
++    uuid(f8334d5d-568e-4075-875f-9df341506640),
++    dual,
++    helpstring("IProvideWinSATResultsInfo Interface"),
++    pointer_default(unique)
++]
++interface IProvideWinSATResultsInfo : IDispatch
++{
++    [id(1)] HRESULT GetAssessmentInfo([in] WINSAT_ASSESSMENT_TYPE assessment,
++            [out, retval] IProvideWinSATAssessmentInfo **info);
++    [propget, id(2)] HRESULT AssessmentState([out, retval] WINSAT_ASSESSMENT_STATE *state);
++    [propget, id(3)] HRESULT AssessmentDateTime([out, retval] VARIANT *time);
++    [propget, id(4)] HRESULT SystemRating([out, retval] float *level);
++    [propget, id(5)] HRESULT RatingStateDesc([out, retval] BSTR *description);
++}
++
++[
++    object,
++    uuid(f8ad5d1f-3b47-4bdc-9375-7c6b1da4eca7),
++    dual,
++    helpstring("IQueryWinSAT Interface"),
++    pointer_default(unique)
++]
++interface IQueryRecentWinSATAssessment : IDispatch
++{
++    [propget, id(1)] HRESULT XML([in] BSTR xpath, [in, optional, defaultvalue("")] BSTR namespaces,
++            [out, retval] IXMLDOMNodeList **nodes);
++    [propget, id(2)] HRESULT Info([out, retval] IProvideWinSATResultsInfo **info);
++}
++
++[
++    object,
++    uuid(0b89ed1d-6398-4fea-87fc-567d8d19176f),
++    dual,
++    helpstring("IQueryWinSAT Interface"),
++    pointer_default(unique)
++]
++interface IQueryAllWinSATAssessments : IDispatch
++{
++    [propget, id(1)] HRESULT AllXML([in] BSTR xpath, [in, optional, defaultvalue("")] BSTR namespaces,
++            [out, retval] IXMLDOMNodeList **nodes);
++}
++
++[
++    object,
++    uuid(262a1918-ba0d-41d5-92c2-fab4633ee74f),
++    pointer_default(unique)
++]
++interface IWinSATInitiateEvents : IUnknown
++{
++    HRESULT WinSATComplete([in] HRESULT hresult, [in, string] LPCWSTR description);
++    HRESULT WinSATUpdate([in] UINT current_tick, [in] UINT tick_total, [in, string] LPCWSTR current_state);
++}
++
++[
++    object,
++    uuid(d983fc50-f5bf-49d5-b5ed-cccb18aa7fc1),
++    pointer_default(unique)
++]
++interface IInitiateWinSATAssessment : IUnknown
++{
++    HRESULT InitiateAssessment([in, string] LPCWSTR cmdline, [in, unique] IWinSATInitiateEvents *callbacks,
++            [in] HWND hwnd);
++    HRESULT InitiateFormalAssessment([in, unique] IWinSATInitiateEvents *callbacks, [in] HWND hwnd);
++    HRESULT CancelAssessment(void);
++}
++
++[
++    object,
++    uuid(a9f4ade0-871a-42a3-b813-3078d25162c9),
++    helpstring("IProvideWinSATVisuals Interface"),
++    pointer_default(unique)
++]
++interface IProvideWinSATVisuals : IUnknown
++{
++    HRESULT get_Bitmap([in] WINSAT_BITMAP_SIZE size, [in] WINSAT_ASSESSMENT_STATE state, [in] float rating,
++            [out] HBITMAP *bitmap);
++}
++
++[
++    object,
++    uuid(30e6018a-94a8-4ff8-a69a-71b67413f07b),
++    oleautomation,
++    pointer_default(unique)
++]
++interface IAccessibleWinSAT : IAccessible
++{
++    HRESULT SetAccessiblityData([in, string] LPCWSTR name, [in, string] LPCWSTR value, [in, string] LPCWSTR desc);
++}
++
++[
++    object,
++    uuid(bc9a6a9f-ad4e-420e-9953-b34671e9df22),
++    pointer_default(unique)
++]
++interface IQueryOEMWinSATCustomization : IUnknown
++{
++    HRESULT GetOEMPrePopulationInfo([out, retval] WINSAT_OEM_CUSTOMIZATION_STATE *state);
++}
++
++[
++    uuid(15ae3a36-e53b-454d-a816-a7c61cbab8a4),
++    version(1.0),
++    helpstring("WinSAT 1.0 Type Library")
++]
++library WINSATLib
++{
++    importlib("stdole2.tlb");
++
++    [uuid(489331dc-f5e0-4528-9fda-45331bf4a571)]
++    coclass CInitiateWinSAT
++    {
++        [default] interface IInitiateWinSATAssessment;
++    }
++
++    [uuid(f3bdfad3-f276-49e9-9b17-c474f48f0764)]
++    coclass CQueryWinSAT
++    {
++        [default] interface IQueryRecentWinSATAssessment;
++    }
++
++    [uuid(05df8d13-c355-47f4-a11e-851b338cefb8)]
++    coclass CQueryAllWinSAT
++    {
++        [default] interface IQueryAllWinSATAssessments;
++    }
++
++    [uuid(9f377d7e-e551-44f8-9f94-9db392b03b7b)]
++    coclass CProvideWinSATVisuals
++    {
++        [default] interface IProvideWinSATVisuals;
++    }
++
++    [uuid(6e18f9c6-a3eb-495a-89b7-956482e19f7a)]
++    coclass CAccessiblityWinSAT
++    {
++        [default] interface IAccessibleWinSAT;
++    }
++
++    [uuid(c47a41b7-b729-424f-9af9-5cb3934f2dfa)]
++    coclass CQueryOEMWinSATCustomization
++    {
++        [default] interface IQueryOEMWinSATCustomization;
++    }
++}
