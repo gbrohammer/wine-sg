@@ -1,0 +1,186 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] kernelbase: Show system files' versions as GetVersionEx does; combase, mfplat, qcap fixes.
+
+- kernelbase: Windows 11 gives a program not marked for Windows 10 the
+  file version 6.2 for its own files (kernel32, notepad, combase: 6.2.26100,
+  product 10.0; with a Windows 10 manifest 10.0.26100; WebView2's 158.0
+  unchanged): a file whose file version is the real Windows version now
+  shows the version GetVersionEx gives, build kept. GetFileVersionInfoEx
+  takes any flags, as Windows does (FILE_VER_GET_NEUTRAL already reads the
+  file itself); no FIXME for them.
+- combase: a version resource; GetFileVersionInfo failed for it
+  (ERROR_RESOURCE_DATA_NOT_FOUND), Windows' has one.
+- mfplat: MFTEnum2 names the attributes it ignores; MFT_ENUM_ADAPTER_LUID
+  only narrows hardware MFTs, which Wine does not register.
+- qcap: the capture pin's KSP_Get answers only AMPROPERTY_PIN_CATEGORY
+  (E_PROP_ID_UNSUPPORTED otherwise, as KSP_QuerySupported says); the
+  preview comes from the capture graph builder's smart tee, without a FIXME.
+
+Probes on Windows 11 and Wine (verlie.*.txt); version.dll's info test
+passes on Wine (237).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/combase/Makefile.in b/dlls/combase/Makefile.in
+index f0acc33..171debb 100644
+--- a/dlls/combase/Makefile.in
++++ b/dlls/combase/Makefile.in
+@@ -17,4 +17,5 @@ SOURCES = \
+ 	rpc.c \
+ 	string.c \
+ 	stubmanager.c \
+-	usrmarshal.c
++	usrmarshal.c \
++	version.rc
+diff --git a/dlls/combase/version.rc b/dlls/combase/version.rc
+new file mode 100644
+index 0000000..559823a
+--- /dev/null
++++ b/dlls/combase/version.rc
+@@ -0,0 +1,28 @@
++/*
++ * combase.dll's version resource, as Windows' system DLLs have one
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define WINE_FILEDESCRIPTION_STR "Microsoft COM for Windows"
++#define WINE_FILENAME_STR "combase.dll"
++#define WINE_FILEVERSION 10,0,19043,1466
++#define WINE_FILEVERSION_STR "10.0.19043.1466"
++#define WINE_PRODUCTVERSION 10,0,19043,1466
++#define WINE_PRODUCTVERSION_STR "10.0.19043.1466"
++
++#include "wine/wine_common_ver.rc"
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+index c7b58ac..21eb40c 100644
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -774,8 +774,9 @@ DWORD WINAPI GetFileVersionInfoSizeExW( DWORD flags, LPCWSTR filename, LPDWORD r
+         SetLastError(ERROR_BAD_PATHNAME);
+         return 0;
+     }
+-    if (flags & ~FILE_VER_GET_LOCALISED)
+-        FIXME("flags 0x%lx ignored\n", flags & ~FILE_VER_GET_LOCALISED);
++    /* FILE_VER_GET_NEUTRAL reads the file itself, as this does; Windows takes any other bits */
++    if (flags & ~(FILE_VER_GET_LOCALISED | FILE_VER_GET_NEUTRAL | FILE_VER_GET_PREFETCHED))
++        TRACE("flags 0x%lx ignored\n", flags);
+ 
+     if ((hModule = LoadLibraryExW( filename, 0, LOAD_LIBRARY_AS_IMAGE_RESOURCE )))
+     {
+@@ -861,6 +862,21 @@ DWORD WINAPI GetFileVersionInfoSizeExA( DWORD flags, LPCSTR filename, LPDWORD ha
+     return retval;
+ }
+ 
++/* Stained Glass OS: a file of the system itself -- its file version is the real Windows version --
++ * shows the version the program is told, as GetVersionEx does: Windows 8's 6.2 for a program not
++ * marked for Windows 10, with the build kept (Windows 11: kernel32 6.2.26100, product 10.0) */
++static void fixed_info_version_compat( VS_FIXEDFILEINFO *info )
++{
++    RTL_OSVERSIONINFOEXW real = { sizeof(real) };
++    OSVERSIONINFOW told = { sizeof(told) };
++
++    if (info->dwSignature != VS_FFI_SIGNATURE) return;
++    if (RtlGetVersion( &real ) || !GetVersionExW( &told )) return;
++    if (told.dwMajorVersion == real.dwMajorVersion && told.dwMinorVersion == real.dwMinorVersion) return;
++    if (info->dwFileVersionMS != MAKELONG( real.dwMinorVersion, real.dwMajorVersion )) return;
++    info->dwFileVersionMS = MAKELONG( told.dwMinorVersion, told.dwMajorVersion );
++}
++
+ /***********************************************************************
+  *           GetFileVersionInfoExW           (kernelbase.@)
+  */
+@@ -879,8 +895,9 @@ BOOL WINAPI GetFileVersionInfoExW( DWORD flags, LPCWSTR filename, DWORD ignored,
+         SetLastError(ERROR_INVALID_DATA);
+         return FALSE;
+     }
+-    if (flags & ~FILE_VER_GET_LOCALISED)
+-        FIXME("flags 0x%lx ignored\n", flags & ~FILE_VER_GET_LOCALISED);
++    /* FILE_VER_GET_NEUTRAL reads the file itself, as this does; Windows takes any other bits */
++    if (flags & ~(FILE_VER_GET_LOCALISED | FILE_VER_GET_NEUTRAL | FILE_VER_GET_PREFETCHED))
++        TRACE("flags 0x%lx ignored\n", flags);
+ 
+     if ((hModule = LoadLibraryExW( filename, 0, LOAD_LIBRARY_AS_IMAGE_RESOURCE )))
+     {
+@@ -931,6 +948,9 @@ BOOL WINAPI GetFileVersionInfoExW( DWORD flags, LPCWSTR filename, DWORD ignored,
+          */
+         len = vvis->wLength + sizeof(signature);
+         if (datasize >= len) memcpy( (char*)data + vvis->wLength, signature, sizeof(signature) );
++        if (datasize >= (const BYTE *)VersionInfo32_Value( vvis ) - (const BYTE *)data + sizeof(VS_FIXEDFILEINFO) &&
++            vvis->wValueLength >= sizeof(VS_FIXEDFILEINFO))
++            fixed_info_version_compat( (VS_FIXEDFILEINFO *)VersionInfo32_Value( vvis ) );
+         if (TRACE_ON(ver))
+             print_vffi_debug( (VS_FIXEDFILEINFO *)VersionInfo32_Value( vvis ));
+         SetLastError(0);
+diff --git a/dlls/mfplat/main.c b/dlls/mfplat/main.c
+index ad91a18..eb62164 100644
+--- a/dlls/mfplat/main.c
++++ b/dlls/mfplat/main.c
+@@ -1428,7 +1428,23 @@ HRESULT WINAPI MFTEnum2(GUID category, UINT32 flags, const MFT_REGISTER_TYPE_INF
+             debugstr_reg_typeinfo(output_type), attributes, activate, count);
+ 
+     if (attributes)
+-        FIXME("Ignoring attributes.\n");
++    {
++        UINT32 i, items = 0;
++        PROPVARIANT value;
++        GUID key;
++
++        IMFAttributes_GetCount(attributes, &items);
++        for (i = 0; i < items; i++)
++        {
++            if (FAILED(IMFAttributes_GetItemByIndex(attributes, i, &key, &value))) continue;
++            /* hardware MFTs only: one adapter's; Wine registers no hardware MFTs */
++            if (IsEqualGUID(&key, &MFT_ENUM_ADAPTER_LUID))
++                TRACE("Adapter LUID %#I64x.\n", value.uhVal.QuadPart);
++            else
++                FIXME("Ignoring attribute %s.\n", debugstr_mf_guid(&key));
++            PropVariantClear(&value);
++        }
++    }
+ 
+     return mft_enum(category, flags, input_type, output_type, attributes, activate, count);
+ }
+diff --git a/dlls/qcap/vfwcapture.c b/dlls/qcap/vfwcapture.c
+index 565f43c..223e21e 100644
+--- a/dlls/qcap/vfwcapture.c
++++ b/dlls/qcap/vfwcapture.c
+@@ -699,10 +699,12 @@ KSP_Get( IKsPropertySet * iface, REFGUID guidPropSet, DWORD dwPropID,
+ {
+     LPGUID pGuid;
+ 
+-    TRACE("()\n");
++    TRACE("iface %p, set %s, id %lu.\n", iface, debugstr_guid(guidPropSet), dwPropID);
+ 
+     if (!IsEqualIID(guidPropSet, &AMPROPSETID_Pin))
+         return E_PROP_SET_UNSUPPORTED;
++    if (dwPropID != AMPROPERTY_PIN_CATEGORY)
++        return E_PROP_ID_UNSUPPORTED;
+     if (pPropData == NULL && pcbReturned == NULL)
+         return E_POINTER;
+     if (pcbReturned)
+@@ -712,8 +714,9 @@ KSP_Get( IKsPropertySet * iface, REFGUID guidPropSet, DWORD dwPropID,
+     if (cbPropData < sizeof(GUID))
+         return E_UNEXPECTED;
+     pGuid = pPropData;
++    /* a camera's capture pin; its preview comes from the capture graph builder's smart tee, as for
++     * cameras on Windows whose driver offers no preview pin */
+     *pGuid = PIN_CATEGORY_CAPTURE;
+-    FIXME("() Not adding a pin with PIN_CATEGORY_PREVIEW\n");
+     return S_OK;
+ }
+ 
