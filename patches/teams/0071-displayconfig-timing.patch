@@ -1,0 +1,287 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: Report the monitor's own timing and the adapter name in DisplayConfig.
+
+DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, QueryDisplayConfig's
+target modes and the paths' refresh rates gave timing made up from the
+refresh rate (no blanking, totals equal to the active size). Windows'
+display drivers report the panel's timing; for the EDID's native mode that
+is its detailed timing: the pixel clock, totals with blanking, and rates as
+fractions of the pixel clock. The host's LG 4K monitors now read
+533250000 Hz, 4000x2222, refresh 533250000/8888000. Other modes keep the
+old values. (The reference guest's virtio-gpu reports no timing at all, so
+the fraction form follows Windows with real drivers.)
+
+DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME was a stub (ERROR_NOT_SUPPORTED);
+it now gives the adapter's display adapter interface path, as on Windows.
+The target name's output technology now matches the paths' (it said
+internal while the paths say DisplayPort; on Windows they agree).
+
+user32's monitor test: the adapter name check is no longer todo, it checks
+the path's form, and the target name's technology against the path's; these
+pass on Windows 11 and Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/user32/tests/monitor.c b/dlls/user32/tests/monitor.c
+index 2de76e6..bb80461 100644
+--- a/dlls/user32/tests/monitor.c
++++ b/dlls/user32/tests/monitor.c
+@@ -2012,6 +2012,8 @@ static void test_QueryDisplayConfig_result(UINT32 flags,
+         ret = pDisplayConfigGetDeviceInfo(&target_name.header);
+         ok(!ret, "Expected 0, got %ld\n", ret);
+         check_device_path(target_name.monitorDevicePath, &target_name.header.adapterId, target_name.header.id);
++        ok(target_name.outputTechnology == pi[i].targetInfo.outputTechnology, "got %d, path %d\n",
++           target_name.outputTechnology, pi[i].targetInfo.outputTechnology);
+ 
+         preferred_mode.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+         preferred_mode.header.size = sizeof(preferred_mode);
+@@ -2024,7 +2026,6 @@ static void test_QueryDisplayConfig_result(UINT32 flags,
+                 preferred_mode.width, preferred_mode.height);
+         check_preferred_mode(&preferred_mode, source_name.viewGdiDeviceName);
+ 
+-        todo_wine {
+         adapter_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+         adapter_name.header.size = sizeof(adapter_name);
+         adapter_name.header.adapterId = pi[i].sourceInfo.adapterId;
+@@ -2032,7 +2033,10 @@ static void test_QueryDisplayConfig_result(UINT32 flags,
+         ret = pDisplayConfigGetDeviceInfo(&adapter_name.header);
+         ok(!ret, "Expected 0, got %ld\n", ret);
+         ok(adapter_name.adapterDevicePath[0] != '\0', "Expected adapter device path, got empty string\n");
+-        }
++        /* the display adapter interface of the adapter's device */
++        ok(!wcsncmp(adapter_name.adapterDevicePath, L"\\\\?\\", 4), "got %s\n", wine_dbgstr_w(adapter_name.adapterDevicePath));
++        ok(!!wcsstr(adapter_name.adapterDevicePath, L"5B45201D") || !!wcsstr(adapter_name.adapterDevicePath, L"5b45201d"),
++           "got %s\n", wine_dbgstr_w(adapter_name.adapterDevicePath));
+ 
+         /* Check corresponding modes */
+         if (flags & QDC_VIRTUAL_MODE_AWARE)
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 9935d7e..833784d 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -137,6 +137,9 @@ struct edid_monitor_info
+     WCHAR monitor_name[14];
+     /* MONITOR_INFO_HAS_PREFERRED_MODE */
+     unsigned int preferred_width, preferred_height;
++    /* Stained Glass OS: the preferred mode's detailed timing (pixel clock in Hz,
++     * totals with blanking), which Windows' display drivers report as the signal */
++    unsigned int pixel_clock, total_width, total_height;
+     /* Stained Glass OS: MONITOR_INFO_HAS_MONITOR_ID -- the serial number and
+      * the week and year of manufacture, which tell one monitor of a model
+      * from another (its own scale, PerMonitorSettings) */
+@@ -455,6 +458,10 @@ static void get_monitor_info_from_edid( struct edid_monitor_info *info, const un
+             if (info->flags & MONITOR_INFO_HAS_PREFERRED_MODE) continue;
+             info->preferred_width = edid[54 + i * 18 + 2] | ((UINT32)(edid[54 + i * 18 + 4] & 0xf0) << 4);
+             info->preferred_height = edid[54 + i * 18 + 5] | ((UINT32)(edid[54 + i * 18 + 7] & 0xf0) << 4);
++            info->pixel_clock = (edid[54 + i * 18] | ((UINT32)edid[54 + i * 18 + 1] << 8)) * 10000;
++            info->total_width = info->preferred_width + (edid[54 + i * 18 + 3] | ((UINT32)(edid[54 + i * 18 + 4] & 0x0f) << 8));
++            info->total_height = info->preferred_height + (edid[54 + i * 18 + 6] | ((UINT32)(edid[54 + i * 18 + 7] & 0x0f) << 8));
++            if (edid[54 + i * 18 + 17] & 0x80) info->pixel_clock = 0; /* interlaced: no timing kept */
+             if (info->preferred_width && info->preferred_height)
+                 info->flags |= MONITOR_INFO_HAS_PREFERRED_MODE;
+             continue;
+@@ -3616,40 +3623,64 @@ static DISPLAYCONFIG_PIXELFORMAT get_dc_pixelformat( DWORD dmBitsPerPel )
+         return DISPLAYCONFIG_PIXELFORMAT_NONGDI;
+ }
+ 
+-static void set_mode_target_info( DISPLAYCONFIG_MODE_INFO *info, const LUID *gpu_luid, UINT32 target_id,
+-                                  UINT32 flags, const DEVMODEW *devmode )
++/* Stained Glass OS: the monitor's own timing for a mode, from its EDID's detailed timing: the
++ * native mode at the refresh the timing gives (rounded as the mode lists it) */
++static BOOL monitor_mode_timing( const struct monitor *monitor, const DEVMODEW *devmode )
+ {
+-    DISPLAYCONFIG_TARGET_MODE *mode = &info->targetMode;
++    const struct edid_monitor_info *edid = &monitor->edid_info;
++    unsigned int refresh;
+ 
+-    info->infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+-    info->adapterId = *gpu_luid;
+-    info->id = target_id;
++    if (!(edid->flags & MONITOR_INFO_HAS_PREFERRED_MODE) || !edid->pixel_clock) return FALSE;
++    if (devmode->dmPelsWidth != edid->preferred_width || devmode->dmPelsHeight != edid->preferred_height) return FALSE;
++    refresh = (edid->pixel_clock + edid->total_width * edid->total_height / 2) / (edid->total_width * edid->total_height);
++    return !devmode->dmDisplayFrequency || devmode->dmDisplayFrequency == refresh;
++}
++
++/* the signal of a mode: the monitor's timing when its EDID has one for the mode, as Windows'
++ * display drivers report it (rates as fractions of the pixel clock), else from the refresh rate */
++static void set_signal_info( DISPLAYCONFIG_VIDEO_SIGNAL_INFO *signal, const struct monitor *monitor,
++                             const DEVMODEW *devmode, BOOL totals )
++{
++    const struct edid_monitor_info *edid = &monitor->edid_info;
+ 
+-    /* FIXME: Populate pixelRate/hSyncFreq/totalSize with real data */
+-    mode->targetVideoSignalInfo.pixelRate = devmode->dmDisplayFrequency * devmode->dmPelsWidth * devmode->dmPelsHeight;
+-    mode->targetVideoSignalInfo.hSyncFreq.Numerator = devmode->dmDisplayFrequency * devmode->dmPelsWidth;
+-    mode->targetVideoSignalInfo.hSyncFreq.Denominator = 1;
+-    mode->targetVideoSignalInfo.vSyncFreq.Numerator = devmode->dmDisplayFrequency;
+-    mode->targetVideoSignalInfo.vSyncFreq.Denominator = 1;
+-    mode->targetVideoSignalInfo.activeSize.cx = devmode->dmPelsWidth;
+-    mode->targetVideoSignalInfo.activeSize.cy = devmode->dmPelsHeight;
+-    if (flags & QDC_DATABASE_CURRENT)
++    signal->activeSize.cx = devmode->dmPelsWidth;
++    signal->activeSize.cy = devmode->dmPelsHeight;
++    if (monitor_mode_timing( monitor, devmode ))
+     {
+-        mode->targetVideoSignalInfo.totalSize.cx = 0;
+-        mode->targetVideoSignalInfo.totalSize.cy = 0;
++        signal->pixelRate = edid->pixel_clock;
++        signal->hSyncFreq.Numerator = edid->pixel_clock;
++        signal->hSyncFreq.Denominator = edid->total_width;
++        signal->vSyncFreq.Numerator = edid->pixel_clock;
++        signal->vSyncFreq.Denominator = edid->total_width * edid->total_height;
++        signal->totalSize.cx = totals ? edid->total_width : 0;
++        signal->totalSize.cy = totals ? edid->total_height : 0;
+     }
+     else
+     {
+-        mode->targetVideoSignalInfo.totalSize.cx = devmode->dmPelsWidth;
+-        mode->targetVideoSignalInfo.totalSize.cy = devmode->dmPelsHeight;
++        signal->pixelRate = devmode->dmDisplayFrequency * devmode->dmPelsWidth * devmode->dmPelsHeight;
++        signal->hSyncFreq.Numerator = devmode->dmDisplayFrequency * devmode->dmPelsWidth;
++        signal->hSyncFreq.Denominator = 1;
++        signal->vSyncFreq.Numerator = devmode->dmDisplayFrequency;
++        signal->vSyncFreq.Denominator = 1;
++        signal->totalSize.cx = totals ? devmode->dmPelsWidth : 0;
++        signal->totalSize.cy = totals ? devmode->dmPelsHeight : 0;
+     }
+-    mode->targetVideoSignalInfo.videoStandard = D3DKMDT_VSS_OTHER;
+-    mode->targetVideoSignalInfo.scanLineOrdering = get_dc_scanline_ordering( devmode );
++    signal->videoStandard = D3DKMDT_VSS_OTHER;
++    signal->scanLineOrdering = get_dc_scanline_ordering( devmode );
++}
++
++static void set_mode_target_info( DISPLAYCONFIG_MODE_INFO *info, const LUID *gpu_luid, UINT32 target_id,
++                                  UINT32 flags, const DEVMODEW *devmode, const struct monitor *monitor )
++{
++    info->infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
++    info->adapterId = *gpu_luid;
++    info->id = target_id;
++    set_signal_info( &info->targetMode.targetVideoSignalInfo, monitor, devmode, !(flags & QDC_DATABASE_CURRENT) );
+ }
+ 
+ static void set_path_target_info( DISPLAYCONFIG_PATH_TARGET_INFO *info, const LUID *gpu_luid,
+                                   UINT32 target_id, UINT32 mode_index, UINT32 desktop_mode_index,
+-                                  UINT32 flags, const DEVMODEW *devmode )
++                                  UINT32 flags, const DEVMODEW *devmode, const struct monitor *monitor )
+ {
+     info->adapterId = *gpu_luid;
+     info->id = target_id;
+@@ -3662,8 +3693,16 @@ static void set_path_target_info( DISPLAYCONFIG_PATH_TARGET_INFO *info, const LU
+     info->outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+     info->rotation = get_dc_rotation( devmode );
+     info->scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+-    info->refreshRate.Numerator = devmode->dmDisplayFrequency;
+-    info->refreshRate.Denominator = 1;
++    if (monitor_mode_timing( monitor, devmode ))
++    {
++        info->refreshRate.Numerator = monitor->edid_info.pixel_clock;
++        info->refreshRate.Denominator = monitor->edid_info.total_width * monitor->edid_info.total_height;
++    }
++    else
++    {
++        info->refreshRate.Numerator = devmode->dmDisplayFrequency;
++        info->refreshRate.Denominator = 1;
++    }
+     info->scanLineOrdering = get_dc_scanline_ordering( devmode );
+     info->targetAvailable = TRUE;
+     info->statusFlags = DISPLAYCONFIG_TARGET_IN_USE;
+@@ -3830,7 +3869,7 @@ LONG WINAPI NtUserQueryDisplayConfig( UINT32 flags, UINT32 *paths_count, DISPLAY
+         }
+ 
+         paths[path_index].flags = DISPLAYCONFIG_PATH_ACTIVE;
+-        set_mode_target_info( &modes[mode_index], gpu_luid, output_id, flags, &devmode );
++        set_mode_target_info( &modes[mode_index], gpu_luid, output_id, flags, &devmode, monitor );
+         if (flags & QDC_VIRTUAL_MODE_AWARE)
+         {
+             paths[path_index].flags |= DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+@@ -3841,9 +3880,9 @@ LONG WINAPI NtUserQueryDisplayConfig( UINT32 flags, UINT32 *paths_count, DISPLAY
+             }
+             set_mode_desktop_info( &modes[mode_index], gpu_luid, output_id, &modes[source_mode_index].sourceMode );
+             set_path_target_info( &paths[path_index].targetInfo, gpu_luid, output_id, mode_index - 1, mode_index,
+-                                  flags, &devmode );
++                                  flags, &devmode, monitor );
+         }
+-        else set_path_target_info( &paths[path_index].targetInfo, gpu_luid, output_id, mode_index, ~0u, flags, &devmode );
++        else set_path_target_info( &paths[path_index].targetInfo, gpu_luid, output_id, mode_index, ~0u, flags, &devmode, monitor );
+         ++mode_index;
+ 
+         set_path_source_info( &paths[path_index].sourceInfo, gpu_luid, source_index, source_mode_index, flags );
+@@ -8605,7 +8644,8 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
+                         sizeof(monitor->source->gpu->luid) ))
+                 continue;
+ 
+-            target_name->outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
++            /* the same as the paths say, as on Windows */
++            target_name->outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+             snprintf( buffer, ARRAY_SIZE(buffer), "Display%u", monitor->output_id + 1 );
+             asciiz_to_unicode( target_name->monitorFriendlyDeviceName, buffer );
+             monitor_get_interface_name( monitor, target_name->monitorDevicePath );
+@@ -8631,12 +8671,12 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
+     {
+         DISPLAYCONFIG_TARGET_PREFERRED_MODE *preferred_mode = (DISPLAYCONFIG_TARGET_PREFERRED_MODE *)packet;
+         DISPLAYCONFIG_VIDEO_SIGNAL_INFO *signal_info = &preferred_mode->targetMode.targetVideoSignalInfo;
+-        unsigned int i, display_freq;
++        unsigned int i;
+         DEVMODEW *found_mode = NULL;
+         BOOL have_edid_mode = FALSE;
+         struct monitor *monitor;
+ 
+-        FIXME( "DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE semi-stub.\n" );
++        TRACE( "DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE.\n" );
+ 
+         if (packet->size < sizeof(*preferred_mode))
+             return STATUS_INVALID_PARAMETER;
+@@ -8682,18 +8722,7 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
+             }
+             preferred_mode->width = found_mode->dmPelsWidth;
+             preferred_mode->height = found_mode->dmPelsHeight;
+-            display_freq = found_mode->dmDisplayFrequency;
+-
+-            signal_info->pixelRate = display_freq * preferred_mode->width * preferred_mode->height;
+-            signal_info->hSyncFreq.Numerator = display_freq * preferred_mode->width;
+-            signal_info->hSyncFreq.Denominator = 1;
+-            signal_info->vSyncFreq.Numerator = display_freq;
+-            signal_info->vSyncFreq.Denominator = 1;
+-            signal_info->activeSize.cx = preferred_mode->width;
+-            signal_info->activeSize.cy = preferred_mode->height;
+-            signal_info->totalSize.cx = preferred_mode->width;
+-            signal_info->totalSize.cy = preferred_mode->height;
+-            signal_info->videoStandard = D3DKMDT_VSS_OTHER;
++            set_signal_info( signal_info, monitor, found_mode, TRUE );
+             if (!(found_mode->dmFields & DM_DISPLAYFLAGS))
+                 signal_info->scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+             else if (found_mode->dmDisplayFlags & DM_INTERLACED)
+@@ -8711,12 +8740,30 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
+     {
+         DISPLAYCONFIG_ADAPTER_NAME *adapter_name = (DISPLAYCONFIG_ADAPTER_NAME *)packet;
+ 
+-        FIXME( "DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME stub.\n" );
++        char path[ARRAY_SIZE(adapter_name->adapterDevicePath)], *tmp;
++        struct gpu *gpu;
++
++        TRACE( "DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME.\n" );
+ 
+         if (packet->size < sizeof(*adapter_name))
+             return STATUS_INVALID_PARAMETER;
+ 
+-        return STATUS_NOT_SUPPORTED;
++        if (!lock_display_devices( FALSE )) return STATUS_UNSUCCESSFUL;
++
++        /* the adapter's display adapter interface, as its device is linked */
++        LIST_FOR_EACH_ENTRY(gpu, &gpus, struct gpu, entry)
++        {
++            if (memcmp( &adapter_name->header.adapterId, &gpu->luid, sizeof(gpu->luid) )) continue;
++            if (snprintf( path, sizeof(path), "\\\\?\\%s#%s", gpu->path, guid_devinterface_display_adapterA ) >= sizeof(path))
++                break;
++            for (tmp = path + 4; *tmp; tmp++) if (*tmp == '\\') *tmp = '#';
++            asciiz_to_unicode( adapter_name->adapterDevicePath, path );
++            ret = STATUS_SUCCESS;
++            break;
++        }
++
++        unlock_display_devices();
++        return ret;
+     }
+     case DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO:
+     case DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL:
