@@ -1,0 +1,4226 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] voiprt: Add Windows.ApplicationModel.Calls VoipCallCoordinator, VoipPhoneCall and the call options.
+
+Teams' HfpVoipCallCoordinatorImpl tells the coordinator about its calls so
+that a Bluetooth headset's call buttons control them; without the class
+it did without. New VoipRT.dll (as on Windows) and the CallsVoipContract
+IDL, from Windows' metadata. Answers as Windows 11 does on a PC with no
+call control device, inside and outside a package (probe
+wine-sg/probes/voip-probe.c): one coordinator per process; a
+MuteStateChanged handler is called once when added (not muted);
+ReserveCallResourcesAsync fails with 0xc000000d; the cellular upgrade
+methods are E_NOTIMPL; Bluetooth is the only device kind for
+association, with Windows' selector. A call needs audio; outgoing calls
+start with NotifyCallActive, accepted ones are started; incoming and
+app-initiated calls are only answered by the system, so NotifyCallActive
+fails with ERROR_INVALID_STATE and RejectRequested(InvalidCallState)
+follows; ended calls answer ERROR_NOT_FOUND; device ids are kept and
+switch the call to its associated devices list. The four options classes
+start empty. Not listed: Windows' private interfaces of the coordinator
+and the call. The Linux desktop has no way yet for an application to put
+its calls on a headset (PipeWire's telephony API is for the PC as a
+phone's hands-free unit), so nothing goes further.
+
+Tests: 240 pass on Windows (packaged and not) and on Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index f362346..e40f630 100755
+--- a/configure
++++ b/configure
+@@ -1504,6 +1504,7 @@ enable_vdmdbg
+ enable_version
+ enable_vga
+ enable_virtdisk
++enable_voiprt
+ enable_vssapi
+ enable_vulkan_1
+ enable_wbemdisp
+@@ -23030,6 +23031,8 @@ wine_fn_config_makefile dlls/virtdisk/tests enable_tests
+ wine_fn_config_makefile dlls/vmm.vxd enable_win16
+ wine_fn_config_makefile dlls/vnbt.vxd enable_win16
+ wine_fn_config_makefile dlls/vnetbios.vxd enable_win16
++wine_fn_config_makefile dlls/voiprt enable_voiprt
++wine_fn_config_makefile dlls/voiprt/tests enable_tests
+ wine_fn_config_makefile dlls/vssapi enable_vssapi
+ wine_fn_config_makefile dlls/vtdapi.vxd enable_win16
+ wine_fn_config_makefile dlls/vulkan-1 enable_vulkan_1
+diff --git a/configure.ac b/configure.ac
+index 2ca8f1e..ab8368a 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3220,6 +3220,8 @@ WINE_CONFIG_MAKEFILE(dlls/virtdisk/tests)
+ WINE_CONFIG_MAKEFILE(dlls/vmm.vxd,enable_win16)
+ WINE_CONFIG_MAKEFILE(dlls/vnbt.vxd,enable_win16)
+ WINE_CONFIG_MAKEFILE(dlls/vnetbios.vxd,enable_win16)
++WINE_CONFIG_MAKEFILE(dlls/voiprt)
++WINE_CONFIG_MAKEFILE(dlls/voiprt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/vssapi)
+ WINE_CONFIG_MAKEFILE(dlls/vtdapi.vxd,enable_win16)
+ WINE_CONFIG_MAKEFILE(dlls/vulkan-1)
+diff --git a/dlls/voiprt/Makefile.in b/dlls/voiprt/Makefile.in
+new file mode 100644
+index 0000000..17f872b
+--- /dev/null
++++ b/dlls/voiprt/Makefile.in
+@@ -0,0 +1,11 @@
++MODULE  = voiprt.dll
++IMPORTS = combase
++
++SOURCES = \
++	call.c \
++	classes.idl \
++	coordinator.c \
++	main.c \
++	options.c \
++	vector.c \
++	weakref.c
+diff --git a/dlls/voiprt/call.c b/dlls/voiprt/call.c
+new file mode 100644
+index 0000000..44be7e5
+--- /dev/null
++++ b/dlls/voiprt/call.c
+@@ -0,0 +1,633 @@
++/*
++ * VoipPhoneCall and the event arguments of its events
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A call's states as Windows 11 keeps them on a PC without call control devices
++ * (wine-sg/probes/voip-probe.c, inside and outside a package):
++ * - an outgoing call becomes active with NotifyCallActive, which sets its start time; an
++ *   accepted call (SetupNewAcceptedCall) is active and started from the beginning;
++ * - an incoming or app-initiated call is only answered by the system (a device's
++ *   AnswerRequested), so NotifyCallActive fails with ERROR_INVALID_STATE and, shortly
++ *   after, RejectRequested says InvalidCallState; its start time stays unknown;
++ * - NotifyCallHeld, NotifyCallReady and NotifyCallAccepted succeed until the call ends;
++ *   once ended every notification and StartTime fail with ERROR_NOT_FOUND;
++ * - StartTime of a call that hasn't started fails with ERROR_INVALID_STATE;
++ * - the media must include audio; TryShowAppUI is ERROR_NOT_SUPPORTED;
++ * - associating a device id (any string) switches to the associated devices list. */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(voip);
++
++#define CALL_E_INVALID_STATE HRESULT_FROM_WIN32( ERROR_INVALID_STATE )   /* 0x8007139f */
++#define CALL_E_ENDED         HRESULT_FROM_WIN32( ERROR_NOT_FOUND )       /* 0x80070490 */
++
++/* ---- CallRejectEventArgs ---- */
++
++struct reject_args
++{
++    ICallRejectEventArgs ICallRejectEventArgs_iface;
++    LONG ref;
++    VoipPhoneCallRejectReason reason;
++};
++
++static inline struct reject_args *impl_from_ICallRejectEventArgs( ICallRejectEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct reject_args, ICallRejectEventArgs_iface );
++}
++
++static HRESULT WINAPI reject_args_QueryInterface( ICallRejectEventArgs *iface, REFIID iid, void **out )
++{
++    struct reject_args *impl = impl_from_ICallRejectEventArgs( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICallRejectEventArgs ))
++    {
++        ICallRejectEventArgs_AddRef( (*out = &impl->ICallRejectEventArgs_iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI reject_args_AddRef( ICallRejectEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_ICallRejectEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI reject_args_Release( ICallRejectEventArgs *iface )
++{
++    struct reject_args *impl = impl_from_ICallRejectEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI reject_args_GetIids( ICallRejectEventArgs *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_ICallRejectEventArgs );
++}
++
++static HRESULT WINAPI reject_args_GetRuntimeClassName( ICallRejectEventArgs *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Calls_CallRejectEventArgs, name );
++}
++
++static HRESULT WINAPI reject_args_GetTrustLevel( ICallRejectEventArgs *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI reject_args_get_RejectReason( ICallRejectEventArgs *iface, VoipPhoneCallRejectReason *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_ICallRejectEventArgs( iface )->reason;
++    return S_OK;
++}
++
++static const ICallRejectEventArgsVtbl reject_args_vtbl =
++{
++    reject_args_QueryInterface, reject_args_AddRef, reject_args_Release, reject_args_GetIids,
++    reject_args_GetRuntimeClassName, reject_args_GetTrustLevel, reject_args_get_RejectReason,
++};
++
++/* ---- VoipPhoneCall ---- */
++
++enum call_state { STATE_NEW, STATE_ACTIVE, STATE_HELD, STATE_ENDED };
++
++struct call
++{
++    IVoipPhoneCall IVoipPhoneCall_iface;
++    IVoipPhoneCall2 IVoipPhoneCall2_iface;
++    IVoipPhoneCall3 IVoipPhoneCall3_iface;
++    IVoipPhoneCall4 IVoipPhoneCall4_iface;
++    struct weak_ref weak;
++
++    CRITICAL_SECTION cs;
++    enum call_kind kind;
++    enum call_state state;
++    HSTRING contact_name;
++    VoipPhoneCallMedia media;
++    DateTime start_time;
++    BOOL started;                     /* the start time is known */
++    IVector_HSTRING *devices;         /* the associated call control devices */
++    BOOL using_devices;
++
++    struct event_list end_handlers, hold_handlers, resume_handlers, answer_handlers, reject_handlers;
++};
++
++static inline struct call *impl_from_IVoipPhoneCall( IVoipPhoneCall *iface )
++{
++    return CONTAINING_RECORD( iface, struct call, IVoipPhoneCall_iface );
++}
++
++static HRESULT WINAPI call_QueryInterface( IVoipPhoneCall *iface, REFIID iid, void **out )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVoipPhoneCall ))
++        *out = &impl->IVoipPhoneCall_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipPhoneCall2 )) *out = &impl->IVoipPhoneCall2_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipPhoneCall3 )) *out = &impl->IVoipPhoneCall3_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipPhoneCall4 )) *out = &impl->IVoipPhoneCall4_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource )) *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI call_AddRef( IVoipPhoneCall *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IVoipPhoneCall( iface )->weak );
++}
++
++static void call_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct call, weak ) );
++}
++
++static ULONG WINAPI call_Release( IVoipPhoneCall *iface )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        event_list_clear( &impl->end_handlers );
++        event_list_clear( &impl->hold_handlers );
++        event_list_clear( &impl->resume_handlers );
++        event_list_clear( &impl->answer_handlers );
++        event_list_clear( &impl->reject_handlers );
++        if (impl->devices) IVector_HSTRING_Release( impl->devices );
++        WindowsDeleteString( impl->contact_name );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++/* as Windows lists them, less its three private interfaces ({d31bfb3a-4430-5d06-80c8-7b87bba6dac1},
++ * {141863d2-c712-5abe-bf93-36655c935e63}, {80e8f32d-0b5b-568e-8861-250183b27e8e}) */
++static HRESULT WINAPI call_GetIids( IVoipPhoneCall *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IVoipPhoneCall, &IID_IWeakReferenceSource, &IID_IVoipPhoneCall2,
++                        &IID_IVoipPhoneCall3, &IID_IVoipPhoneCall4 );
++}
++
++static HRESULT WINAPI call_GetRuntimeClassName( IVoipPhoneCall *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Calls_VoipPhoneCall, name );
++}
++
++static HRESULT WINAPI call_GetTrustLevel( IVoipPhoneCall *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI call_add_EndRequested( IVoipPhoneCall *iface,
++        ITypedEventHandler_VoipPhoneCall_CallStateChangeEventArgs *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IVoipPhoneCall( iface )->end_handlers, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI call_remove_EndRequested( IVoipPhoneCall *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IVoipPhoneCall( iface )->end_handlers, token );
++}
++
++static HRESULT WINAPI call_add_HoldRequested( IVoipPhoneCall *iface,
++        ITypedEventHandler_VoipPhoneCall_CallStateChangeEventArgs *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IVoipPhoneCall( iface )->hold_handlers, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI call_remove_HoldRequested( IVoipPhoneCall *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IVoipPhoneCall( iface )->hold_handlers, token );
++}
++
++static HRESULT WINAPI call_add_ResumeRequested( IVoipPhoneCall *iface,
++        ITypedEventHandler_VoipPhoneCall_CallStateChangeEventArgs *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IVoipPhoneCall( iface )->resume_handlers, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI call_remove_ResumeRequested( IVoipPhoneCall *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IVoipPhoneCall( iface )->resume_handlers, token );
++}
++
++static HRESULT WINAPI call_add_AnswerRequested( IVoipPhoneCall *iface,
++        ITypedEventHandler_VoipPhoneCall_CallAnswerEventArgs *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IVoipPhoneCall( iface )->answer_handlers, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI call_remove_AnswerRequested( IVoipPhoneCall *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IVoipPhoneCall( iface )->answer_handlers, token );
++}
++
++static HRESULT WINAPI call_add_RejectRequested( IVoipPhoneCall *iface,
++        ITypedEventHandler_VoipPhoneCall_CallRejectEventArgs *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IVoipPhoneCall( iface )->reject_handlers, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI call_remove_RejectRequested( IVoipPhoneCall *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IVoipPhoneCall( iface )->reject_handlers, token );
++}
++
++/* RejectRequested(InvalidCallState), after the failing NotifyCallActive has returned */
++static void CALLBACK reject_invalid_state( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct call *impl = context;
++    struct reject_args *args;
++
++    if ((args = calloc( 1, sizeof(*args) )))
++    {
++        args->ICallRejectEventArgs_iface.lpVtbl = &reject_args_vtbl;
++        args->ref = 1;
++        args->reason = VoipPhoneCallRejectReason_InvalidCallState;
++        event_list_invoke( &impl->reject_handlers, (IInspectable *)&impl->IVoipPhoneCall_iface,
++                           (IInspectable *)&args->ICallRejectEventArgs_iface );
++        ICallRejectEventArgs_Release( &args->ICallRejectEventArgs_iface );
++    }
++    IVoipPhoneCall_Release( &impl->IVoipPhoneCall_iface );
++}
++
++static HRESULT notify_active( struct call *impl )
++{
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->state == STATE_ENDED) hr = CALL_E_ENDED;
++    else if (impl->kind == CALL_INCOMING || impl->kind == CALL_APP_INITIATED) hr = CALL_E_INVALID_STATE;
++    else
++    {
++        impl->state = STATE_ACTIVE;
++        if (!impl->started)
++        {
++            GetSystemTimeAsFileTime( (FILETIME *)&impl->start_time.UniversalTime );
++            impl->started = TRUE;
++        }
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    if (hr == CALL_E_INVALID_STATE)
++    {
++        IVoipPhoneCall_AddRef( &impl->IVoipPhoneCall_iface );
++        if (!TrySubmitThreadpoolCallback( reject_invalid_state, impl, NULL ))
++            IVoipPhoneCall_Release( &impl->IVoipPhoneCall_iface );
++    }
++    return hr;
++}
++
++/* a notification that only needs the call not to have ended */
++static HRESULT check_not_ended( struct call *impl, enum call_state new_state )
++{
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->state == STATE_ENDED) hr = CALL_E_ENDED;
++    else if (new_state == STATE_HELD && impl->state == STATE_ACTIVE) impl->state = STATE_HELD;
++    else if (new_state == STATE_ENDED) impl->state = STATE_ENDED;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI call_NotifyCallHeld( IVoipPhoneCall *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return check_not_ended( impl_from_IVoipPhoneCall( iface ), STATE_HELD );
++}
++
++static HRESULT WINAPI call_NotifyCallActive( IVoipPhoneCall *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return notify_active( impl_from_IVoipPhoneCall( iface ) );
++}
++
++static HRESULT WINAPI call_NotifyCallEnded( IVoipPhoneCall *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return check_not_ended( impl_from_IVoipPhoneCall( iface ), STATE_ENDED );
++}
++
++static HRESULT WINAPI call_get_ContactName( IVoipPhoneCall *iface, HSTRING *value )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    hr = WindowsDuplicateString( impl->contact_name, value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI call_put_ContactName( IVoipPhoneCall *iface, HSTRING value )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++    HSTRING name, old;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    if (FAILED(hr = WindowsDuplicateString( value, &name ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    old = impl->contact_name;
++    impl->contact_name = name;
++    LeaveCriticalSection( &impl->cs );
++    WindowsDeleteString( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI call_get_StartTime( IVoipPhoneCall *iface, DateTime *value )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++    HRESULT hr = S_OK;
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (impl->state == STATE_ENDED) hr = CALL_E_ENDED;
++    else if (!impl->started) hr = CALL_E_INVALID_STATE;
++    else *value = impl->start_time;
++    LeaveCriticalSection( &impl->cs );
++    if (FAILED(hr)) value->UniversalTime = -1;
++    return hr;
++}
++
++/* the start time an application gives is kept; it reads back once the call has started */
++static HRESULT WINAPI call_put_StartTime( IVoipPhoneCall *iface, DateTime value )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++
++    TRACE( "iface %p, value %I64d.\n", iface, value.UniversalTime );
++    EnterCriticalSection( &impl->cs );
++    impl->start_time = value;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI call_get_CallMedia( IVoipPhoneCall *iface, VoipPhoneCallMedia *value )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->media;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI call_put_CallMedia( IVoipPhoneCall *iface, VoipPhoneCallMedia value )
++{
++    struct call *impl = impl_from_IVoipPhoneCall( iface );
++
++    TRACE( "iface %p, value %#x.\n", iface, value );
++    if (!(value & VoipPhoneCallMedia_Audio)) return E_INVALIDARG;
++    EnterCriticalSection( &impl->cs );
++    impl->media = value;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI call_NotifyCallReady( IVoipPhoneCall *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return check_not_ended( impl_from_IVoipPhoneCall( iface ), STATE_NEW );
++}
++
++static const IVoipPhoneCallVtbl call_vtbl =
++{
++    call_QueryInterface, call_AddRef, call_Release, call_GetIids, call_GetRuntimeClassName, call_GetTrustLevel,
++    call_add_EndRequested, call_remove_EndRequested, call_add_HoldRequested, call_remove_HoldRequested,
++    call_add_ResumeRequested, call_remove_ResumeRequested, call_add_AnswerRequested, call_remove_AnswerRequested,
++    call_add_RejectRequested, call_remove_RejectRequested, call_NotifyCallHeld, call_NotifyCallActive,
++    call_NotifyCallEnded, call_get_ContactName, call_put_ContactName, call_get_StartTime, call_put_StartTime,
++    call_get_CallMedia, call_put_CallMedia, call_NotifyCallReady,
++};
++
++DEFINE_IINSPECTABLE( call2, IVoipPhoneCall2, struct call, IVoipPhoneCall_iface )
++
++/* there is no system call UI to bring the application forward from */
++static HRESULT WINAPI call2_TryShowAppUI( IVoipPhoneCall2 *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++}
++
++static const IVoipPhoneCall2Vtbl call2_vtbl =
++{
++    call2_QueryInterface, call2_AddRef, call2_Release, call2_GetIids, call2_GetRuntimeClassName,
++    call2_GetTrustLevel, call2_TryShowAppUI,
++};
++
++DEFINE_IINSPECTABLE( call3, IVoipPhoneCall3, struct call, IVoipPhoneCall_iface )
++
++static HRESULT WINAPI call3_NotifyCallAccepted( IVoipPhoneCall3 *iface, VoipPhoneCallMedia media )
++{
++    TRACE( "iface %p, media %#x.\n", iface, media );
++    return check_not_ended( impl_from_IVoipPhoneCall3( iface ), STATE_NEW );
++}
++
++static const IVoipPhoneCall3Vtbl call3_vtbl =
++{
++    call3_QueryInterface, call3_AddRef, call3_Release, call3_GetIids, call3_GetRuntimeClassName,
++    call3_GetTrustLevel, call3_NotifyCallAccepted,
++};
++
++DEFINE_IINSPECTABLE( call4, IVoipPhoneCall4, struct call, IVoipPhoneCall_iface )
++
++static HRESULT WINAPI call4_get_IsUsingAssociatedDevicesList( IVoipPhoneCall4 *iface, boolean *value )
++{
++    struct call *impl = impl_from_IVoipPhoneCall4( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->using_devices;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++/* the devices of an iterable replace the call's list */
++static HRESULT set_devices( struct call *impl, IIterable_HSTRING *ids )
++{
++    IIterator_HSTRING *iterator;
++    boolean has = FALSE;
++    HSTRING id;
++    HRESULT hr;
++
++    if (!ids) return E_INVALIDARG;
++    if (FAILED(hr = IIterable_HSTRING_First( ids, &iterator ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    IVector_HSTRING_Clear( impl->devices );
++    for (hr = IIterator_HSTRING_get_HasCurrent( iterator, &has ); SUCCEEDED(hr) && has;
++         hr = IIterator_HSTRING_MoveNext( iterator, &has ))
++    {
++        if (FAILED(hr = IIterator_HSTRING_get_Current( iterator, &id ))) break;
++        IVector_HSTRING_Append( impl->devices, id );
++        WindowsDeleteString( id );
++    }
++    if (SUCCEEDED(hr)) impl->using_devices = TRUE;
++    LeaveCriticalSection( &impl->cs );
++    IIterator_HSTRING_Release( iterator );
++    return SUCCEEDED(hr) ? S_OK : hr;
++}
++
++static HRESULT WINAPI call4_NotifyCallActive( IVoipPhoneCall4 *iface, IIterable_HSTRING *ids )
++{
++    struct call *impl = impl_from_IVoipPhoneCall4( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, ids %p.\n", iface, ids );
++    if (FAILED(hr = set_devices( impl, ids ))) return hr;
++    return notify_active( impl );
++}
++
++static HRESULT WINAPI call4_AddAssociatedCallControlDevice( IVoipPhoneCall4 *iface, HSTRING id )
++{
++    struct call *impl = impl_from_IVoipPhoneCall4( iface );
++    boolean found = FALSE;
++    UINT32 index;
++
++    TRACE( "iface %p, id %s.\n", iface, debugstr_hstring( id ) );
++    EnterCriticalSection( &impl->cs );
++    IVector_HSTRING_IndexOf( impl->devices, id, &index, &found );
++    if (!found) IVector_HSTRING_Append( impl->devices, id );
++    impl->using_devices = TRUE;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI call4_RemoveAssociatedCallControlDevice( IVoipPhoneCall4 *iface, HSTRING id )
++{
++    struct call *impl = impl_from_IVoipPhoneCall4( iface );
++    boolean found = FALSE;
++    UINT32 index;
++
++    TRACE( "iface %p, id %s.\n", iface, debugstr_hstring( id ) );
++    EnterCriticalSection( &impl->cs );
++    IVector_HSTRING_IndexOf( impl->devices, id, &index, &found );
++    if (found) IVector_HSTRING_RemoveAt( impl->devices, index );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI call4_SetAssociatedCallControlDevices( IVoipPhoneCall4 *iface, IIterable_HSTRING *ids )
++{
++    TRACE( "iface %p, ids %p.\n", iface, ids );
++    return set_devices( impl_from_IVoipPhoneCall4( iface ), ids );
++}
++
++static HRESULT WINAPI call4_GetAssociatedCallControlDevices( IVoipPhoneCall4 *iface, IVectorView_HSTRING **result )
++{
++    struct call *impl = impl_from_IVoipPhoneCall4( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (!result) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    hr = IVector_HSTRING_GetView( impl->devices, result );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static const IVoipPhoneCall4Vtbl call4_vtbl =
++{
++    call4_QueryInterface, call4_AddRef, call4_Release, call4_GetIids, call4_GetRuntimeClassName,
++    call4_GetTrustLevel, call4_get_IsUsingAssociatedDevicesList, call4_NotifyCallActive,
++    call4_AddAssociatedCallControlDevice, call4_RemoveAssociatedCallControlDevice,
++    call4_SetAssociatedCallControlDevices, call4_GetAssociatedCallControlDevices,
++};
++
++HRESULT call_create( enum call_kind kind, HSTRING contact_name, VoipPhoneCallMedia media,
++                     IVector_HSTRING *associated, IVoipPhoneCall **out )
++{
++    struct call *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = hstring_vector_create( &impl->devices )) ||
++        FAILED(hr = WindowsDuplicateString( contact_name, &impl->contact_name )))
++    {
++        if (impl->devices) IVector_HSTRING_Release( impl->devices );
++        free( impl );
++        return hr;
++    }
++    impl->IVoipPhoneCall_iface.lpVtbl = &call_vtbl;
++    impl->IVoipPhoneCall2_iface.lpVtbl = &call2_vtbl;
++    impl->IVoipPhoneCall3_iface.lpVtbl = &call3_vtbl;
++    impl->IVoipPhoneCall4_iface.lpVtbl = &call4_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IVoipPhoneCall_iface, call_free );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": call.cs");
++    InitializeSRWLock( &impl->end_handlers.lock );
++    InitializeSRWLock( &impl->hold_handlers.lock );
++    InitializeSRWLock( &impl->resume_handlers.lock );
++    InitializeSRWLock( &impl->answer_handlers.lock );
++    InitializeSRWLock( &impl->reject_handlers.lock );
++    impl->kind = kind;
++    impl->media = media;
++    if (kind == CALL_ACCEPTED)
++    {
++        /* an accepted call is active from the start */
++        impl->state = STATE_ACTIVE;
++        GetSystemTimeAsFileTime( (FILETIME *)&impl->start_time.UniversalTime );
++        impl->started = TRUE;
++    }
++    if (associated)
++    {
++        IIterable_HSTRING *ids;
++        UINT32 size = 0;
++
++        if (SUCCEEDED(IVector_HSTRING_get_Size( associated, &size )) && size &&
++            SUCCEEDED(IVector_HSTRING_QueryInterface( associated, &IID_IIterable_HSTRING, (void **)&ids )))
++        {
++            set_devices( impl, ids );
++            IIterable_HSTRING_Release( ids );
++        }
++    }
++    TRACE( "kind %d, contact %s, media %#x -> %p.\n", kind, debugstr_hstring( contact_name ), media, impl );
++    *out = &impl->IVoipPhoneCall_iface;
++    return S_OK;
++}
+diff --git a/dlls/voiprt/classes.idl b/dlls/voiprt/classes.idl
+new file mode 100644
+index 0000000..3decff4
+--- /dev/null
++++ b/dlls/voiprt/classes.idl
+@@ -0,0 +1,36 @@
++/*
++ * Runtime classes for voiprt.dll
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "windows.applicationmodel.calls.idl";
++
++namespace Windows.ApplicationModel.Calls
++{
++    runtimeclass AcceptedVoipPhoneCallOptions;
++    runtimeclass AppInitiatedVoipPhoneCallOptions;
++    runtimeclass IncomingVoipPhoneCallOptions;
++    runtimeclass OutgoingVoipPhoneCallOptions;
++    runtimeclass VoipCallCoordinator;
++}
+diff --git a/dlls/voiprt/coordinator.c b/dlls/voiprt/coordinator.c
+new file mode 100644
+index 0000000..545851e
+--- /dev/null
++++ b/dlls/voiprt/coordinator.c
+@@ -0,0 +1,640 @@
++/*
++ * VoipCallCoordinator, its statics, MuteChangeEventArgs, and event handler lists
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Answers as Windows 11 does, inside and outside a package (wine-sg/probes/voip-probe.c):
++ * one coordinator per process; ReserveCallResourcesAsync fails with 0xc000000d; the
++ * upgrade and cellular methods are E_NOTIMPL; a MuteStateChanged handler is called once
++ * when it is added (not muted: no device), and NotifyMuted/NotifyUnmuted call nobody;
++ * call control devices are Bluetooth ones, with Windows' selector. */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(voip);
++
++/* ---- event handler lists ---- */
++
++HRESULT event_list_add( struct event_list *list, IUnknown *handler, EventRegistrationToken *token )
++{
++    static LONG64 next_token;
++    struct event_entry *entries;
++
++    if (!token) return E_POINTER;
++    if (!handler) return E_INVALIDARG;
++    AcquireSRWLockExclusive( &list->lock );
++    if (!(entries = realloc( list->entries, (list->count + 1) * sizeof(*entries) )))
++    {
++        ReleaseSRWLockExclusive( &list->lock );
++        return E_OUTOFMEMORY;
++    }
++    list->entries = entries;
++    entries[list->count].token.value = InterlockedIncrement64( &next_token );
++    entries[list->count].handler = handler;
++    IUnknown_AddRef( handler );
++    *token = entries[list->count++].token;
++    ReleaseSRWLockExclusive( &list->lock );
++    return S_OK;
++}
++
++/* an unknown token is not an error, as on Windows */
++HRESULT event_list_remove( struct event_list *list, EventRegistrationToken token )
++{
++    IUnknown *handler = NULL;
++    UINT32 i;
++
++    AcquireSRWLockExclusive( &list->lock );
++    for (i = 0; i < list->count; i++)
++    {
++        if (list->entries[i].token.value != token.value) continue;
++        handler = list->entries[i].handler;
++        list->entries[i] = list->entries[--list->count];
++        break;
++    }
++    ReleaseSRWLockExclusive( &list->lock );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++/* every TypedEventHandler<TSender, TResult> has Invoke( sender, args ) after IUnknown */
++typedef HRESULT (WINAPI *handler_invoke)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++void event_list_invoke( struct event_list *list, IInspectable *sender, IInspectable *args )
++{
++    IUnknown **handlers = NULL;
++    UINT32 count, i;
++
++    AcquireSRWLockShared( &list->lock );
++    if ((count = list->count) && (handlers = malloc( count * sizeof(*handlers) )))
++        for (i = 0; i < count; i++)
++        {
++            handlers[i] = list->entries[i].handler;
++            IUnknown_AddRef( handlers[i] );
++        }
++    ReleaseSRWLockShared( &list->lock );
++    if (!handlers) return;
++    for (i = 0; i < count; i++)
++    {
++        ((handler_invoke)((void **)handlers[i]->lpVtbl)[3])( handlers[i], sender, args );
++        IUnknown_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
++void event_list_clear( struct event_list *list )
++{
++    UINT32 i;
++
++    for (i = 0; i < list->count; i++) IUnknown_Release( list->entries[i].handler );
++    free( list->entries );
++    list->entries = NULL;
++    list->count = 0;
++}
++
++/* ---- MuteChangeEventArgs ---- */
++
++struct mute_args
++{
++    IMuteChangeEventArgs IMuteChangeEventArgs_iface;
++    LONG ref;
++    boolean muted;
++};
++
++static inline struct mute_args *impl_from_IMuteChangeEventArgs( IMuteChangeEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct mute_args, IMuteChangeEventArgs_iface );
++}
++
++static HRESULT WINAPI mute_args_QueryInterface( IMuteChangeEventArgs *iface, REFIID iid, void **out )
++{
++    struct mute_args *impl = impl_from_IMuteChangeEventArgs( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMuteChangeEventArgs ))
++    {
++        IMuteChangeEventArgs_AddRef( (*out = &impl->IMuteChangeEventArgs_iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI mute_args_AddRef( IMuteChangeEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IMuteChangeEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI mute_args_Release( IMuteChangeEventArgs *iface )
++{
++    struct mute_args *impl = impl_from_IMuteChangeEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI mute_args_GetIids( IMuteChangeEventArgs *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IMuteChangeEventArgs );
++}
++
++static HRESULT WINAPI mute_args_GetRuntimeClassName( IMuteChangeEventArgs *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Calls_MuteChangeEventArgs, name );
++}
++
++static HRESULT WINAPI mute_args_GetTrustLevel( IMuteChangeEventArgs *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI mute_args_get_Muted( IMuteChangeEventArgs *iface, boolean *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IMuteChangeEventArgs( iface )->muted;
++    return S_OK;
++}
++
++static const IMuteChangeEventArgsVtbl mute_args_vtbl =
++{
++    mute_args_QueryInterface, mute_args_AddRef, mute_args_Release, mute_args_GetIids,
++    mute_args_GetRuntimeClassName, mute_args_GetTrustLevel, mute_args_get_Muted,
++};
++
++/* ---- VoipCallCoordinator ---- */
++
++struct coordinator
++{
++    IVoipCallCoordinator IVoipCallCoordinator_iface;
++    IVoipCallCoordinator2 IVoipCallCoordinator2_iface;
++    IVoipCallCoordinator3 IVoipCallCoordinator3_iface;
++    IVoipCallCoordinator4 IVoipCallCoordinator4_iface;
++    IVoipCallCoordinator5 IVoipCallCoordinator5_iface;
++    struct weak_ref weak;
++    struct event_list mute_handlers;
++    LONG muted;                       /* what the application said with NotifyMuted/NotifyUnmuted */
++};
++
++static inline struct coordinator *impl_from_IVoipCallCoordinator( IVoipCallCoordinator *iface )
++{
++    return CONTAINING_RECORD( iface, struct coordinator, IVoipCallCoordinator_iface );
++}
++
++static HRESULT WINAPI coordinator_QueryInterface( IVoipCallCoordinator *iface, REFIID iid, void **out )
++{
++    struct coordinator *impl = impl_from_IVoipCallCoordinator( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVoipCallCoordinator ))
++        *out = &impl->IVoipCallCoordinator_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipCallCoordinator2 )) *out = &impl->IVoipCallCoordinator2_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipCallCoordinator3 )) *out = &impl->IVoipCallCoordinator3_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipCallCoordinator4 )) *out = &impl->IVoipCallCoordinator4_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipCallCoordinator5 )) *out = &impl->IVoipCallCoordinator5_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource )) *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI coordinator_AddRef( IVoipCallCoordinator *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IVoipCallCoordinator( iface )->weak );
++}
++
++static ULONG WINAPI coordinator_Release( IVoipCallCoordinator *iface )
++{
++    /* the process's coordinator stays: GetDefault keeps a reference */
++    return weak_ref_strong_release( &impl_from_IVoipCallCoordinator( iface )->weak );
++}
++
++/* as Windows lists them, less its private interface {4603702c-d932-5c2b-b617-66846277a5dc} */
++static HRESULT WINAPI coordinator_GetIids( IVoipCallCoordinator *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IVoipCallCoordinator, &IID_IWeakReferenceSource, &IID_IVoipCallCoordinator2,
++                        &IID_IVoipCallCoordinator3, &IID_IVoipCallCoordinator4, &IID_IVoipCallCoordinator5 );
++}
++
++static HRESULT WINAPI coordinator_GetRuntimeClassName( IVoipCallCoordinator *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Calls_VoipCallCoordinator, name );
++}
++
++static HRESULT WINAPI coordinator_GetTrustLevel( IVoipCallCoordinator *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++/* Windows answers both overloads with STATUS_INVALID_PARAMETER as the HRESULT */
++static HRESULT WINAPI coordinator_ReserveCallResourcesAsync( IVoipCallCoordinator *iface, HSTRING entry_point,
++                                                             IAsyncOperation_VoipPhoneCallResourceReservationStatus **operation )
++{
++    TRACE( "iface %p, entry_point %s, operation %p.\n", iface, debugstr_hstring( entry_point ), operation );
++    if (operation) *operation = NULL;
++    return 0xc000000d;
++}
++
++static HRESULT WINAPI coordinator_add_MuteStateChanged( IVoipCallCoordinator *iface,
++        ITypedEventHandler_VoipCallCoordinator_MuteChangeEventArgs *handler, EventRegistrationToken *token )
++{
++    struct coordinator *impl = impl_from_IVoipCallCoordinator( iface );
++    struct mute_args *args;
++    HRESULT hr;
++
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++
++    if (FAILED(hr = event_list_add( &impl->mute_handlers, (IUnknown *)handler, token ))) return hr;
++    /* the handler hears the devices' mute state at once: not muted, there are none */
++    if ((args = calloc( 1, sizeof(*args) )))
++    {
++        args->IMuteChangeEventArgs_iface.lpVtbl = &mute_args_vtbl;
++        args->ref = 1;
++        ITypedEventHandler_VoipCallCoordinator_MuteChangeEventArgs_Invoke( handler, iface, &args->IMuteChangeEventArgs_iface );
++        IMuteChangeEventArgs_Release( &args->IMuteChangeEventArgs_iface );
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI coordinator_remove_MuteStateChanged( IVoipCallCoordinator *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IVoipCallCoordinator( iface )->mute_handlers, token );
++}
++
++/* a call needs audio: VoipPhoneCallMedia without Audio is refused, as on Windows */
++static HRESULT new_call( enum call_kind kind, HSTRING contact_name, VoipPhoneCallMedia media,
++                         IVector_HSTRING *associated, IVoipPhoneCall **call )
++{
++    if (!call) return E_POINTER;
++    *call = NULL;
++    if (!(media & VoipPhoneCallMedia_Audio)) return E_INVALIDARG;
++    return call_create( kind, contact_name, media, associated, call );
++}
++
++static HRESULT WINAPI coordinator_RequestNewIncomingCall( IVoipCallCoordinator *iface, HSTRING context, HSTRING contact_name,
++        HSTRING contact_number, IUriRuntimeClass *contact_image, HSTRING service_name, IUriRuntimeClass *branding_image,
++        HSTRING call_details, IUriRuntimeClass *ringtone, VoipPhoneCallMedia media, TimeSpan ring_timeout, IVoipPhoneCall **call )
++{
++    TRACE( "iface %p, context %s, contact_name %s, media %#x, ring_timeout %I64d, call %p.\n", iface,
++           debugstr_hstring( context ), debugstr_hstring( contact_name ), media, ring_timeout.Duration, call );
++    return new_call( CALL_INCOMING, contact_name, media, NULL, call );
++}
++
++static HRESULT WINAPI coordinator_RequestNewOutgoingCall( IVoipCallCoordinator *iface, HSTRING context, HSTRING contact_name,
++        HSTRING service_name, VoipPhoneCallMedia media, IVoipPhoneCall **call )
++{
++    TRACE( "iface %p, context %s, contact_name %s, media %#x, call %p.\n", iface,
++           debugstr_hstring( context ), debugstr_hstring( contact_name ), media, call );
++    return new_call( CALL_OUTGOING, contact_name, media, NULL, call );
++}
++
++static HRESULT WINAPI coordinator_NotifyMuted( IVoipCallCoordinator *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    InterlockedExchange( &impl_from_IVoipCallCoordinator( iface )->muted, TRUE );
++    return S_OK;
++}
++
++static HRESULT WINAPI coordinator_NotifyUnmuted( IVoipCallCoordinator *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    InterlockedExchange( &impl_from_IVoipCallCoordinator( iface )->muted, FALSE );
++    return S_OK;
++}
++
++/* the cellular upgrade methods are for phones: E_NOTIMPL on a PC */
++static HRESULT WINAPI coordinator_RequestOutgoingUpgradeToVideoCall( IVoipCallCoordinator *iface, GUID guid, HSTRING context,
++        HSTRING contact_name, HSTRING service_name, IVoipPhoneCall **call )
++{
++    TRACE( "iface %p, guid %s.\n", iface, debugstr_guid( &guid ) );
++    if (call) *call = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI coordinator_RequestIncomingUpgradeToVideoCall( IVoipCallCoordinator *iface, HSTRING context,
++        HSTRING contact_name, HSTRING contact_number, IUriRuntimeClass *contact_image, HSTRING service_name,
++        IUriRuntimeClass *branding_image, HSTRING call_details, IUriRuntimeClass *ringtone, TimeSpan ring_timeout,
++        IVoipPhoneCall **call )
++{
++    TRACE( "iface %p.\n", iface );
++    if (call) *call = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI coordinator_TerminateCellularCall( IVoipCallCoordinator *iface, GUID guid )
++{
++    TRACE( "iface %p, guid %s.\n", iface, debugstr_guid( &guid ) );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI coordinator_CancelUpgrade( IVoipCallCoordinator *iface, GUID guid )
++{
++    TRACE( "iface %p, guid %s.\n", iface, debugstr_guid( &guid ) );
++    return E_NOTIMPL;
++}
++
++static const IVoipCallCoordinatorVtbl coordinator_vtbl =
++{
++    coordinator_QueryInterface, coordinator_AddRef, coordinator_Release, coordinator_GetIids,
++    coordinator_GetRuntimeClassName, coordinator_GetTrustLevel, coordinator_ReserveCallResourcesAsync,
++    coordinator_add_MuteStateChanged, coordinator_remove_MuteStateChanged, coordinator_RequestNewIncomingCall,
++    coordinator_RequestNewOutgoingCall, coordinator_NotifyMuted, coordinator_NotifyUnmuted,
++    coordinator_RequestOutgoingUpgradeToVideoCall, coordinator_RequestIncomingUpgradeToVideoCall,
++    coordinator_TerminateCellularCall, coordinator_CancelUpgrade,
++};
++
++DEFINE_IINSPECTABLE( coordinator2, IVoipCallCoordinator2, struct coordinator, IVoipCallCoordinator_iface )
++
++static HRESULT WINAPI coordinator2_SetupNewAcceptedCall( IVoipCallCoordinator2 *iface, HSTRING context, HSTRING contact_name,
++        HSTRING contact_number, HSTRING service_name, VoipPhoneCallMedia media, IVoipPhoneCall **call )
++{
++    TRACE( "iface %p, context %s, contact_name %s, media %#x, call %p.\n", iface,
++           debugstr_hstring( context ), debugstr_hstring( contact_name ), media, call );
++    return new_call( CALL_ACCEPTED, contact_name, media, NULL, call );
++}
++
++static const IVoipCallCoordinator2Vtbl coordinator2_vtbl =
++{
++    coordinator2_QueryInterface, coordinator2_AddRef, coordinator2_Release, coordinator2_GetIids,
++    coordinator2_GetRuntimeClassName, coordinator2_GetTrustLevel, coordinator2_SetupNewAcceptedCall,
++};
++
++DEFINE_IINSPECTABLE( coordinator3, IVoipCallCoordinator3, struct coordinator, IVoipCallCoordinator_iface )
++
++static HRESULT WINAPI coordinator3_RequestNewAppInitiatedCall( IVoipCallCoordinator3 *iface, HSTRING context, HSTRING contact_name,
++        HSTRING contact_number, HSTRING service_name, VoipPhoneCallMedia media, IVoipPhoneCall **call )
++{
++    TRACE( "iface %p, context %s, contact_name %s, media %#x, call %p.\n", iface,
++           debugstr_hstring( context ), debugstr_hstring( contact_name ), media, call );
++    return new_call( CALL_APP_INITIATED, contact_name, media, NULL, call );
++}
++
++static HRESULT WINAPI coordinator3_RequestNewIncomingCall( IVoipCallCoordinator3 *iface, HSTRING context, HSTRING contact_name,
++        HSTRING contact_number, IUriRuntimeClass *contact_image, HSTRING service_name, IUriRuntimeClass *branding_image,
++        HSTRING call_details, IUriRuntimeClass *ringtone, VoipPhoneCallMedia media, TimeSpan ring_timeout,
++        HSTRING contact_remote_id, IVoipPhoneCall **call )
++{
++    TRACE( "iface %p, context %s, contact_name %s, media %#x, remote id %s, call %p.\n", iface, debugstr_hstring( context ),
++           debugstr_hstring( contact_name ), media, debugstr_hstring( contact_remote_id ), call );
++    return new_call( CALL_INCOMING, contact_name, media, NULL, call );
++}
++
++static const IVoipCallCoordinator3Vtbl coordinator3_vtbl =
++{
++    coordinator3_QueryInterface, coordinator3_AddRef, coordinator3_Release, coordinator3_GetIids,
++    coordinator3_GetRuntimeClassName, coordinator3_GetTrustLevel, coordinator3_RequestNewAppInitiatedCall,
++    coordinator3_RequestNewIncomingCall,
++};
++
++DEFINE_IINSPECTABLE( coordinator4, IVoipCallCoordinator4, struct coordinator, IVoipCallCoordinator_iface )
++
++static HRESULT WINAPI coordinator4_ReserveCallResourcesAsync( IVoipCallCoordinator4 *iface,
++        IAsyncOperation_VoipPhoneCallResourceReservationStatus **operation )
++{
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++    if (operation) *operation = NULL;
++    return 0xc000000d;
++}
++
++static const IVoipCallCoordinator4Vtbl coordinator4_vtbl =
++{
++    coordinator4_QueryInterface, coordinator4_AddRef, coordinator4_Release, coordinator4_GetIids,
++    coordinator4_GetRuntimeClassName, coordinator4_GetTrustLevel, coordinator4_ReserveCallResourcesAsync,
++};
++
++DEFINE_IINSPECTABLE( coordinator5, IVoipCallCoordinator5, struct coordinator, IVoipCallCoordinator_iface )
++
++static HRESULT WINAPI coordinator5_RequestNewIncomingCallWithOptions( IVoipCallCoordinator5 *iface,
++        IIncomingVoipPhoneCallOptions *options, IVoipPhoneCall **call )
++{
++    struct call_options *opts;
++
++    TRACE( "iface %p, options %p, call %p.\n", iface, options, call );
++    if (!options || !(opts = call_options_from_incoming( options ))) return E_POINTER;
++    return new_call( CALL_INCOMING, opts->contact_name, opts->media, opts->associated, call );
++}
++
++static HRESULT WINAPI coordinator5_RequestNewOutgoingCallWithOptions( IVoipCallCoordinator5 *iface,
++        IOutgoingVoipPhoneCallOptions *options, IVoipPhoneCall **call )
++{
++    struct call_options *opts;
++
++    TRACE( "iface %p, options %p, call %p.\n", iface, options, call );
++    if (!options || !(opts = call_options_from_outgoing( options ))) return E_POINTER;
++    return new_call( CALL_OUTGOING, opts->contact_name, opts->media, opts->associated, call );
++}
++
++static HRESULT WINAPI coordinator5_SetupNewAcceptedCallWithOptions( IVoipCallCoordinator5 *iface,
++        IAcceptedVoipPhoneCallOptions *options, IVoipPhoneCall **call )
++{
++    struct call_options *opts;
++
++    TRACE( "iface %p, options %p, call %p.\n", iface, options, call );
++    if (!options || !(opts = call_options_from_accepted( options ))) return E_POINTER;
++    return new_call( CALL_ACCEPTED, opts->contact_name, opts->media, opts->associated, call );
++}
++
++static HRESULT WINAPI coordinator5_RequestNewAppInitiatedCallWithOptions( IVoipCallCoordinator5 *iface,
++        IAppInitiatedVoipPhoneCallOptions *options, IVoipPhoneCall **call )
++{
++    struct call_options *opts;
++
++    TRACE( "iface %p, options %p, call %p.\n", iface, options, call );
++    if (!options || !(opts = call_options_from_app_initiated( options ))) return E_POINTER;
++    return new_call( CALL_APP_INITIATED, opts->contact_name, opts->media, opts->associated, call );
++}
++
++static const IVoipCallCoordinator5Vtbl coordinator5_vtbl =
++{
++    coordinator5_QueryInterface, coordinator5_AddRef, coordinator5_Release, coordinator5_GetIids,
++    coordinator5_GetRuntimeClassName, coordinator5_GetTrustLevel, coordinator5_RequestNewIncomingCallWithOptions,
++    coordinator5_RequestNewOutgoingCallWithOptions, coordinator5_SetupNewAcceptedCallWithOptions,
++    coordinator5_RequestNewAppInitiatedCallWithOptions,
++};
++
++static void coordinator_free( struct weak_ref *weak )
++{
++    /* never: the process keeps its coordinator */
++}
++
++static struct coordinator *default_coordinator;
++static INIT_ONCE coordinator_once = INIT_ONCE_STATIC_INIT;
++
++static BOOL WINAPI init_coordinator( INIT_ONCE *once, void *param, void **context )
++{
++    struct coordinator *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return FALSE;
++    impl->IVoipCallCoordinator_iface.lpVtbl = &coordinator_vtbl;
++    impl->IVoipCallCoordinator2_iface.lpVtbl = &coordinator2_vtbl;
++    impl->IVoipCallCoordinator3_iface.lpVtbl = &coordinator3_vtbl;
++    impl->IVoipCallCoordinator4_iface.lpVtbl = &coordinator4_vtbl;
++    impl->IVoipCallCoordinator5_iface.lpVtbl = &coordinator5_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IVoipCallCoordinator_iface, coordinator_free );
++    InitializeSRWLock( &impl->mute_handlers.lock );
++    default_coordinator = impl;
++    return TRUE;
++}
++
++/* ---- the statics ---- */
++
++struct coordinator_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IVoipCallCoordinatorStatics IVoipCallCoordinatorStatics_iface;
++    IVoipCallCoordinatorStatics2 IVoipCallCoordinatorStatics2_iface;
++    LONG ref;
++};
++
++static inline struct coordinator_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct coordinator_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct coordinator_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipCallCoordinatorStatics )) *out = &impl->IVoipCallCoordinatorStatics_iface;
++    else if (IsEqualGUID( iid, &IID_IVoipCallCoordinatorStatics2 )) *out = &impl->IVoipCallCoordinatorStatics2_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return InterlockedIncrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return InterlockedDecrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IActivationFactory, &IID_IVoipCallCoordinatorStatics,
++                        &IID_IVoipCallCoordinatorStatics2 );
++}
++
++/* Windows' factory has no class name of its own */
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    if (name) *name = NULL;
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    if (instance) *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids,
++    factory_GetRuntimeClassName, factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IVoipCallCoordinatorStatics, struct coordinator_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_GetDefault( IVoipCallCoordinatorStatics *iface, IVoipCallCoordinator **coordinator )
++{
++    TRACE( "iface %p, coordinator %p.\n", iface, coordinator );
++
++    if (!coordinator) return E_POINTER;
++    *coordinator = NULL;
++    if (!InitOnceExecuteOnce( &coordinator_once, init_coordinator, NULL, NULL )) return E_OUTOFMEMORY;
++    IVoipCallCoordinator_AddRef( (*coordinator = &default_coordinator->IVoipCallCoordinator_iface) );
++    return S_OK;
++}
++
++static const IVoipCallCoordinatorStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids,
++    statics_GetRuntimeClassName, statics_GetTrustLevel, statics_GetDefault,
++};
++
++DEFINE_IINSPECTABLE( statics2, IVoipCallCoordinatorStatics2, struct coordinator_statics, IActivationFactory_iface )
++
++/* Windows associates calls with Bluetooth call control devices only */
++static HRESULT WINAPI statics2_IsCallControlDeviceKindSupportedForAssociation( IVoipCallCoordinatorStatics2 *iface,
++                                                                                 VoipCallControlDeviceKind kind, boolean *value )
++{
++    TRACE( "iface %p, kind %d, value %p.\n", iface, kind, value );
++    if (!value) return E_POINTER;
++    *value = kind == VoipCallControlDeviceKind_Bluetooth;
++    return S_OK;
++}
++
++/* Windows' selector of call control devices: connected Hands-Free devices (the HFP
++ * service class 0000111e) and LE call control clients */
++static HRESULT WINAPI statics2_GetDeviceSelectorForCallControl( IVoipCallCoordinatorStatics2 *iface, HSTRING *value )
++{
++    static const WCHAR selector[] =
++        L"System.Devices.DevObjectType:=8 AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True "
++        L"AND ( (System.Devices.PhoneLineTransportDevice.Connected:=System.StructuredQueryType.Boolean#True  "
++        L"AND System.Devices.DeviceInstanceId:~~\"{0000111e-0000-1000-8000-00805f9b34fb}\") "
++        L"OR System.Devices.Aep.Bluetooth.Le.IsCallControlClient:=System.StructuredQueryType.Boolean#True )";
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    return WindowsCreateString( selector, ARRAY_SIZE(selector) - 1, value );
++}
++
++static const IVoipCallCoordinatorStatics2Vtbl statics2_vtbl =
++{
++    statics2_QueryInterface, statics2_AddRef, statics2_Release, statics2_GetIids,
++    statics2_GetRuntimeClassName, statics2_GetTrustLevel, statics2_IsCallControlDeviceKindSupportedForAssociation,
++    statics2_GetDeviceSelectorForCallControl,
++};
++
++static struct coordinator_statics coordinator_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++    {&statics2_vtbl},
++    1,
++};
++
++IActivationFactory *coordinator_factory = &coordinator_statics.IActivationFactory_iface;
+diff --git a/dlls/voiprt/main.c b/dlls/voiprt/main.c
+new file mode 100644
+index 0000000..e7892fb
+--- /dev/null
++++ b/dlls/voiprt/main.c
+@@ -0,0 +1,57 @@
++/*
++ * Windows.ApplicationModel.Calls VoIP runtime classes (VoipRT.dll)
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Stained Glass OS: the VoIP call coordinator that Teams (HfpVoipCallCoordinatorImpl)
++ * tells about its calls so that a Bluetooth headset's call buttons control them. It
++ * answers as Windows 11 does on a PC with no call control device: calls are kept and
++ * their states checked as on Windows, and no device ever asks anything of them. The
++ * Linux desktop has no way yet for an application to put its calls on a Bluetooth
++ * headset (PipeWire's telephony API is for the PC as a phone's hands-free unit), so
++ * nothing goes further than this. */
++
++#include "initguid.h"
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(voip);
++
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
++{
++    WARN( "clsid %s, riid %s, out %p: no class objects.\n", debugstr_guid(clsid), debugstr_guid(riid), out );
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( classid, NULL );
++    IActivationFactory *found = NULL;
++
++    TRACE( "classid %s, factory %p.\n", debugstr_hstring(classid), factory );
++
++    *factory = NULL;
++    if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Calls_VoipCallCoordinator )) found = coordinator_factory;
++    else if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions )) found = incoming_options_factory;
++    else if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions )) found = outgoing_options_factory;
++    else if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions )) found = accepted_options_factory;
++    else if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions )) found = app_initiated_options_factory;
++    if (!found) return CLASS_E_CLASSNOTAVAILABLE;
++    return IActivationFactory_QueryInterface( found, &IID_IActivationFactory, (void **)factory );
++}
+diff --git a/dlls/voiprt/options.c b/dlls/voiprt/options.c
+new file mode 100644
+index 0000000..539b8e0
+--- /dev/null
++++ b/dlls/voiprt/options.c
+@@ -0,0 +1,506 @@
++/*
++ * IncomingVoipPhoneCallOptions, OutgoingVoipPhoneCallOptions, AcceptedVoipPhoneCallOptions,
++ * AppInitiatedVoipPhoneCallOptions and their factories
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* As on Windows: every property starts empty (strings ""; images, ringtone and the
++ * associated device ids null; media None; ring timeout 0) and takes any value; the
++ * factory's CreateInstance gives the associated device ids as a vector. The objects
++ * list their interface and IWeakReferenceSource. */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(voip);
++
++enum options_kind { OPTIONS_INCOMING, OPTIONS_OUTGOING, OPTIONS_ACCEPTED, OPTIONS_APP_INITIATED };
++
++struct options
++{
++    union
++    {
++        IIncomingVoipPhoneCallOptions IIncomingVoipPhoneCallOptions_iface;
++        IOutgoingVoipPhoneCallOptions IOutgoingVoipPhoneCallOptions_iface;
++        IAcceptedVoipPhoneCallOptions IAcceptedVoipPhoneCallOptions_iface;
++        IAppInitiatedVoipPhoneCallOptions IAppInitiatedVoipPhoneCallOptions_iface;
++        IInspectable IInspectable_iface;
++    };
++    struct weak_ref weak;
++    enum options_kind kind;
++    SRWLOCK lock;
++    struct call_options opts;
++};
++
++static const GUID *const options_iids[] =
++{
++    &IID_IIncomingVoipPhoneCallOptions, &IID_IOutgoingVoipPhoneCallOptions,
++    &IID_IAcceptedVoipPhoneCallOptions, &IID_IAppInitiatedVoipPhoneCallOptions,
++};
++
++static const WCHAR *const options_classes[] =
++{
++    RuntimeClass_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions,
++    RuntimeClass_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions,
++    RuntimeClass_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions,
++    RuntimeClass_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions,
++};
++
++static inline struct options *impl_from_inspectable( void *iface )
++{
++    return CONTAINING_RECORD( (IInspectable *)iface, struct options, IInspectable_iface );
++}
++
++static HRESULT options_query_interface( struct options *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, options_iids[impl->kind] ))
++        *out = &impl->IInspectable_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static void options_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct options, weak ) );
++}
++
++static ULONG options_release( struct options *impl )
++{
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        struct call_options *o = &impl->opts;
++        WindowsDeleteString( o->context );
++        WindowsDeleteString( o->contact_name );
++        WindowsDeleteString( o->contact_number );
++        WindowsDeleteString( o->service_name );
++        WindowsDeleteString( o->call_details );
++        WindowsDeleteString( o->contact_remote_id );
++        if (o->contact_image) IUriRuntimeClass_Release( o->contact_image );
++        if (o->branding_image) IUriRuntimeClass_Release( o->branding_image );
++        if (o->ringtone) IUriRuntimeClass_Release( o->ringtone );
++        if (o->associated) IVector_HSTRING_Release( o->associated );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT get_string( struct options *impl, HSTRING *field, HSTRING *value )
++{
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    AcquireSRWLockShared( &impl->lock );
++    hr = WindowsDuplicateString( *field, value );
++    ReleaseSRWLockShared( &impl->lock );
++    return hr;
++}
++
++static HRESULT put_string( struct options *impl, HSTRING *field, HSTRING value )
++{
++    HSTRING copy, old;
++    HRESULT hr;
++
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    AcquireSRWLockExclusive( &impl->lock );
++    old = *field;
++    *field = copy;
++    ReleaseSRWLockExclusive( &impl->lock );
++    WindowsDeleteString( old );
++    return S_OK;
++}
++
++static HRESULT get_uri( struct options *impl, IUriRuntimeClass **field, IUriRuntimeClass **value )
++{
++    if (!value) return E_POINTER;
++    AcquireSRWLockShared( &impl->lock );
++    if ((*value = *field)) IUriRuntimeClass_AddRef( *value );
++    ReleaseSRWLockShared( &impl->lock );
++    return S_OK;
++}
++
++static HRESULT put_uri( struct options *impl, IUriRuntimeClass **field, IUriRuntimeClass *value )
++{
++    IUriRuntimeClass *old;
++
++    if (value) IUriRuntimeClass_AddRef( value );
++    AcquireSRWLockExclusive( &impl->lock );
++    old = *field;
++    *field = value;
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (old) IUriRuntimeClass_Release( old );
++    return S_OK;
++}
++
++static HRESULT get_media( struct options *impl, VoipPhoneCallMedia *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl->opts.media;
++    return S_OK;
++}
++
++static HRESULT put_media( struct options *impl, VoipPhoneCallMedia value )
++{
++    impl->opts.media = value;
++    return S_OK;
++}
++
++static HRESULT get_devices( struct options *impl, IVector_HSTRING **value )
++{
++    if (!value) return E_POINTER;
++    AcquireSRWLockShared( &impl->lock );
++    if ((*value = impl->opts.associated)) IVector_HSTRING_AddRef( *value );
++    ReleaseSRWLockShared( &impl->lock );
++    return S_OK;
++}
++
++/* the members every options interface has, in the same order: Context, ContactName ... */
++#define OPTIONS_IINSPECTABLE( pfx, type )                                                                         \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out )                             \
++    { return options_query_interface( impl_from_inspectable( iface ), iid, out ); }                               \
++    static ULONG WINAPI pfx##_AddRef( type *iface )                                                               \
++    { return weak_ref_strong_addref( &impl_from_inspectable( iface )->weak ); }                                   \
++    static ULONG WINAPI pfx##_Release( type *iface )                                                              \
++    { return options_release( impl_from_inspectable( iface ) ); }                                                 \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids )                                  \
++    { return SG_GET_IIDS( count, iids, options_iids[impl_from_inspectable( iface )->kind], &IID_IWeakReferenceSource ); } \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name )                                 \
++    { return sg_class_name( options_classes[impl_from_inspectable( iface )->kind], name ); }                      \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level )                                   \
++    { return sg_get_trust_level( level ); }
++
++#define OPTIONS_STRING( pfx, type, name, field )                                                                  \
++    static HRESULT WINAPI pfx##_get_##name( type *iface, HSTRING *value )                                         \
++    { return get_string( impl_from_inspectable( iface ), &impl_from_inspectable( iface )->opts.field, value ); }  \
++    static HRESULT WINAPI pfx##_put_##name( type *iface, HSTRING value )                                          \
++    { return put_string( impl_from_inspectable( iface ), &impl_from_inspectable( iface )->opts.field, value ); }
++
++#define OPTIONS_URI( pfx, type, name, field )                                                                     \
++    static HRESULT WINAPI pfx##_get_##name( type *iface, IUriRuntimeClass **value )                               \
++    { return get_uri( impl_from_inspectable( iface ), &impl_from_inspectable( iface )->opts.field, value ); }     \
++    static HRESULT WINAPI pfx##_put_##name( type *iface, IUriRuntimeClass *value )                                \
++    { return put_uri( impl_from_inspectable( iface ), &impl_from_inspectable( iface )->opts.field, value ); }
++
++#define OPTIONS_MEDIA_DEVICES( pfx, type )                                                                        \
++    static HRESULT WINAPI pfx##_get_Media( type *iface, VoipPhoneCallMedia *value )                               \
++    { return get_media( impl_from_inspectable( iface ), value ); }                                                \
++    static HRESULT WINAPI pfx##_put_Media( type *iface, VoipPhoneCallMedia value )                                \
++    { return put_media( impl_from_inspectable( iface ), value ); }                                                \
++    static HRESULT WINAPI pfx##_get_AssociatedDeviceIds( type *iface, IVector_HSTRING **value )                   \
++    { return get_devices( impl_from_inspectable( iface ), value ); }
++
++/* IncomingVoipPhoneCallOptions */
++OPTIONS_IINSPECTABLE( incoming, IIncomingVoipPhoneCallOptions )
++OPTIONS_STRING( incoming, IIncomingVoipPhoneCallOptions, Context, context )
++OPTIONS_STRING( incoming, IIncomingVoipPhoneCallOptions, ContactName, contact_name )
++OPTIONS_STRING( incoming, IIncomingVoipPhoneCallOptions, ContactNumber, contact_number )
++OPTIONS_URI( incoming, IIncomingVoipPhoneCallOptions, ContactImage, contact_image )
++OPTIONS_STRING( incoming, IIncomingVoipPhoneCallOptions, ServiceName, service_name )
++OPTIONS_URI( incoming, IIncomingVoipPhoneCallOptions, BrandingImage, branding_image )
++OPTIONS_STRING( incoming, IIncomingVoipPhoneCallOptions, CallDetails, call_details )
++OPTIONS_URI( incoming, IIncomingVoipPhoneCallOptions, Ringtone, ringtone )
++OPTIONS_STRING( incoming, IIncomingVoipPhoneCallOptions, ContactRemoteId, contact_remote_id )
++OPTIONS_MEDIA_DEVICES( incoming, IIncomingVoipPhoneCallOptions )
++
++static HRESULT WINAPI incoming_get_RingTimeout( IIncomingVoipPhoneCallOptions *iface, TimeSpan *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_inspectable( iface )->opts.ring_timeout;
++    return S_OK;
++}
++
++static HRESULT WINAPI incoming_put_RingTimeout( IIncomingVoipPhoneCallOptions *iface, TimeSpan value )
++{
++    impl_from_inspectable( iface )->opts.ring_timeout = value;
++    return S_OK;
++}
++
++static const IIncomingVoipPhoneCallOptionsVtbl incoming_vtbl =
++{
++    incoming_QueryInterface, incoming_AddRef, incoming_Release, incoming_GetIids, incoming_GetRuntimeClassName,
++    incoming_GetTrustLevel, incoming_get_Context, incoming_put_Context, incoming_get_ContactName,
++    incoming_put_ContactName, incoming_get_ContactNumber, incoming_put_ContactNumber, incoming_get_ContactImage,
++    incoming_put_ContactImage, incoming_get_ServiceName, incoming_put_ServiceName, incoming_get_BrandingImage,
++    incoming_put_BrandingImage, incoming_get_CallDetails, incoming_put_CallDetails, incoming_get_Ringtone,
++    incoming_put_Ringtone, incoming_get_Media, incoming_put_Media, incoming_get_RingTimeout, incoming_put_RingTimeout,
++    incoming_get_ContactRemoteId, incoming_put_ContactRemoteId, incoming_get_AssociatedDeviceIds,
++};
++
++/* OutgoingVoipPhoneCallOptions */
++OPTIONS_IINSPECTABLE( outgoing, IOutgoingVoipPhoneCallOptions )
++OPTIONS_STRING( outgoing, IOutgoingVoipPhoneCallOptions, Context, context )
++OPTIONS_STRING( outgoing, IOutgoingVoipPhoneCallOptions, ContactName, contact_name )
++OPTIONS_STRING( outgoing, IOutgoingVoipPhoneCallOptions, ServiceName, service_name )
++OPTIONS_MEDIA_DEVICES( outgoing, IOutgoingVoipPhoneCallOptions )
++
++static const IOutgoingVoipPhoneCallOptionsVtbl outgoing_vtbl =
++{
++    outgoing_QueryInterface, outgoing_AddRef, outgoing_Release, outgoing_GetIids, outgoing_GetRuntimeClassName,
++    outgoing_GetTrustLevel, outgoing_get_Context, outgoing_put_Context, outgoing_get_ContactName,
++    outgoing_put_ContactName, outgoing_get_ServiceName, outgoing_put_ServiceName, outgoing_get_Media,
++    outgoing_put_Media, outgoing_get_AssociatedDeviceIds,
++};
++
++/* AcceptedVoipPhoneCallOptions */
++OPTIONS_IINSPECTABLE( accepted, IAcceptedVoipPhoneCallOptions )
++OPTIONS_STRING( accepted, IAcceptedVoipPhoneCallOptions, Context, context )
++OPTIONS_STRING( accepted, IAcceptedVoipPhoneCallOptions, ContactName, contact_name )
++OPTIONS_STRING( accepted, IAcceptedVoipPhoneCallOptions, ContactNumber, contact_number )
++OPTIONS_STRING( accepted, IAcceptedVoipPhoneCallOptions, ServiceName, service_name )
++OPTIONS_MEDIA_DEVICES( accepted, IAcceptedVoipPhoneCallOptions )
++
++static const IAcceptedVoipPhoneCallOptionsVtbl accepted_vtbl =
++{
++    accepted_QueryInterface, accepted_AddRef, accepted_Release, accepted_GetIids, accepted_GetRuntimeClassName,
++    accepted_GetTrustLevel, accepted_get_Context, accepted_put_Context, accepted_get_ContactName,
++    accepted_put_ContactName, accepted_get_ContactNumber, accepted_put_ContactNumber, accepted_get_ServiceName,
++    accepted_put_ServiceName, accepted_get_Media, accepted_put_Media, accepted_get_AssociatedDeviceIds,
++};
++
++/* AppInitiatedVoipPhoneCallOptions */
++OPTIONS_IINSPECTABLE( app, IAppInitiatedVoipPhoneCallOptions )
++OPTIONS_STRING( app, IAppInitiatedVoipPhoneCallOptions, Context, context )
++OPTIONS_STRING( app, IAppInitiatedVoipPhoneCallOptions, ContactName, contact_name )
++OPTIONS_STRING( app, IAppInitiatedVoipPhoneCallOptions, ContactNumber, contact_number )
++OPTIONS_STRING( app, IAppInitiatedVoipPhoneCallOptions, ServiceName, service_name )
++OPTIONS_MEDIA_DEVICES( app, IAppInitiatedVoipPhoneCallOptions )
++
++static const IAppInitiatedVoipPhoneCallOptionsVtbl app_vtbl =
++{
++    app_QueryInterface, app_AddRef, app_Release, app_GetIids, app_GetRuntimeClassName,
++    app_GetTrustLevel, app_get_Context, app_put_Context, app_get_ContactName, app_put_ContactName,
++    app_get_ContactNumber, app_put_ContactNumber, app_get_ServiceName, app_put_ServiceName,
++    app_get_Media, app_put_Media, app_get_AssociatedDeviceIds,
++};
++
++static const void *const options_vtbls[] = { &incoming_vtbl, &outgoing_vtbl, &accepted_vtbl, &app_vtbl };
++
++static struct call_options *options_from( void *iface, const void *vtbl )
++{
++    if (*(const void **)iface != vtbl) return NULL;   /* not one of ours */
++    return &impl_from_inspectable( iface )->opts;
++}
++
++struct call_options *call_options_from_incoming( IIncomingVoipPhoneCallOptions *iface ) { return options_from( iface, &incoming_vtbl ); }
++struct call_options *call_options_from_outgoing( IOutgoingVoipPhoneCallOptions *iface ) { return options_from( iface, &outgoing_vtbl ); }
++struct call_options *call_options_from_accepted( IAcceptedVoipPhoneCallOptions *iface ) { return options_from( iface, &accepted_vtbl ); }
++struct call_options *call_options_from_app_initiated( IAppInitiatedVoipPhoneCallOptions *iface ) { return options_from( iface, &app_vtbl ); }
++
++/* a new options object; with ids (the factory's CreateInstance) its device ids are a vector of them */
++static HRESULT options_create( enum options_kind kind, IIterable_HSTRING *ids, IInspectable **out )
++{
++    struct options *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInspectable_iface.lpVtbl = (IInspectableVtbl *)options_vtbls[kind];
++    impl->kind = kind;
++    InitializeSRWLock( &impl->lock );
++    weak_ref_init( &impl->weak, &impl->IInspectable_iface, options_free );
++    if (ids)
++    {
++        IIterator_HSTRING *iterator;
++        boolean has = FALSE;
++        HSTRING id;
++
++        if (FAILED(hr = hstring_vector_create( &impl->opts.associated )) ||
++            FAILED(hr = IIterable_HSTRING_First( ids, &iterator )))
++        {
++            options_release( impl );
++            return hr;
++        }
++        for (hr = IIterator_HSTRING_get_HasCurrent( iterator, &has ); SUCCEEDED(hr) && has;
++             hr = IIterator_HSTRING_MoveNext( iterator, &has ))
++        {
++            if (FAILED(hr = IIterator_HSTRING_get_Current( iterator, &id ))) break;
++            IVector_HSTRING_Append( impl->opts.associated, id );
++            WindowsDeleteString( id );
++        }
++        IIterator_HSTRING_Release( iterator );
++        if (FAILED(hr))
++        {
++            options_release( impl );
++            return hr;
++        }
++    }
++    *out = &impl->IInspectable_iface;
++    return S_OK;
++}
++
++/* ---- the factories: IActivationFactory and the class's own I*OptionsFactory ---- */
++
++struct options_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IInspectable IFactory_iface;      /* I*VoipPhoneCallOptionsFactory: CreateInstance( ids, out ) */
++    LONG ref;
++    enum options_kind kind;
++};
++
++static const GUID *const factory_iids[] =
++{
++    &IID_IIncomingVoipPhoneCallOptionsFactory, &IID_IOutgoingVoipPhoneCallOptionsFactory,
++    &IID_IAcceptedVoipPhoneCallOptionsFactory, &IID_IAppInitiatedVoipPhoneCallOptionsFactory,
++};
++
++static inline struct options_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct options_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct options_factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, factory_iids[impl->kind] )) *out = &impl->IFactory_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return InterlockedIncrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return InterlockedDecrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IActivationFactory, factory_iids[impl_from_IActivationFactory( iface )->kind] );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    if (name) *name = NULL;
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    if (!instance) return E_POINTER;
++    return options_create( impl_from_IActivationFactory( iface )->kind, NULL, instance );
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids,
++    factory_GetRuntimeClassName, factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++/* the four I*OptionsFactory interfaces have the same layout: IInspectable, CreateInstance */
++static inline struct options_factory *impl_from_IFactory( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct options_factory, IFactory_iface );
++}
++
++static HRESULT WINAPI options_factory_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    return factory_QueryInterface( &impl_from_IFactory( iface )->IActivationFactory_iface, iid, out );
++}
++
++static ULONG WINAPI options_factory_AddRef( IInspectable *iface )
++{
++    return factory_AddRef( &impl_from_IFactory( iface )->IActivationFactory_iface );
++}
++
++static ULONG WINAPI options_factory_Release( IInspectable *iface )
++{
++    return factory_Release( &impl_from_IFactory( iface )->IActivationFactory_iface );
++}
++
++static HRESULT WINAPI options_factory_GetIids( IInspectable *iface, ULONG *count, IID **iids )
++{
++    return factory_GetIids( &impl_from_IFactory( iface )->IActivationFactory_iface, count, iids );
++}
++
++static HRESULT WINAPI options_factory_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
++{
++    return factory_GetRuntimeClassName( &impl_from_IFactory( iface )->IActivationFactory_iface, name );
++}
++
++static HRESULT WINAPI options_factory_GetTrustLevel( IInspectable *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI options_factory_CreateInstance( IInspectable *iface, IIterable_HSTRING *ids, IInspectable **out )
++{
++    struct options_factory *impl = impl_from_IFactory( iface );
++
++    TRACE( "iface %p, ids %p, out %p.\n", iface, ids, out );
++    if (!out) return E_POINTER;
++    if (!ids) return E_INVALIDARG;
++    return options_create( impl->kind, ids, out );
++}
++
++static const struct
++{
++    IInspectableVtbl inspectable;
++    HRESULT (WINAPI *CreateInstance)( IInspectable *iface, IIterable_HSTRING *ids, IInspectable **out );
++} options_factory_vtbl =
++{
++    {
++        options_factory_QueryInterface, options_factory_AddRef, options_factory_Release, options_factory_GetIids,
++        options_factory_GetRuntimeClassName, options_factory_GetTrustLevel,
++    },
++    options_factory_CreateInstance,
++};
++
++static struct options_factory factories[] =
++{
++    {{&factory_vtbl}, {(IInspectableVtbl *)&options_factory_vtbl}, 1, OPTIONS_INCOMING},
++    {{&factory_vtbl}, {(IInspectableVtbl *)&options_factory_vtbl}, 1, OPTIONS_OUTGOING},
++    {{&factory_vtbl}, {(IInspectableVtbl *)&options_factory_vtbl}, 1, OPTIONS_ACCEPTED},
++    {{&factory_vtbl}, {(IInspectableVtbl *)&options_factory_vtbl}, 1, OPTIONS_APP_INITIATED},
++};
++
++IActivationFactory *incoming_options_factory = &factories[OPTIONS_INCOMING].IActivationFactory_iface;
++IActivationFactory *outgoing_options_factory = &factories[OPTIONS_OUTGOING].IActivationFactory_iface;
++IActivationFactory *accepted_options_factory = &factories[OPTIONS_ACCEPTED].IActivationFactory_iface;
++IActivationFactory *app_initiated_options_factory = &factories[OPTIONS_APP_INITIATED].IActivationFactory_iface;
+diff --git a/dlls/voiprt/private.h b/dlls/voiprt/private.h
+new file mode 100644
+index 0000000..d3b1885
+--- /dev/null
++++ b/dlls/voiprt/private.h
+@@ -0,0 +1,164 @@
++/*
++ * Windows.ApplicationModel.Calls VoIP runtime classes (VoipRT.dll)
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_VOIPRT_PRIVATE_H
++#define __WINE_VOIPRT_PRIVATE_H
++
++#include <stdarg.h>
++#include <stddef.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "activation.h"
++#include "weakreference.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_ApplicationModel_Calls
++#include "windows.applicationmodel.calls.h"
++
++#define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
++    static inline impl_type *impl_from( iface_type *iface )                                        \
++    {                                                                                              \
++        return CONTAINING_RECORD( iface, impl_type, iface_mem );                                   \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_QueryInterface( (IInspectable *)(expr), iid, out );                    \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                          \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_AddRef( (IInspectable *)(expr) );                                      \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_Release( iface_type *iface )                                         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_Release( (IInspectable *)(expr) );                                     \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *iid_count, IID **iids )         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetIids( (IInspectable *)(expr), iid_count, iids );                    \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *class_name )      \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetRuntimeClassName( (IInspectable *)(expr), class_name );             \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *trust_level )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetTrustLevel( (IInspectable *)(expr), trust_level );                  \
++    }
++#define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
++
++static inline HRESULT sg_get_iids( ULONG *count, IID **iids, const GUID *const *list, ULONG n )
++{
++    IID *out;
++    ULONG i;
++
++    if (!count || !iids) return E_POINTER;
++    *count = 0;
++    *iids = NULL;
++    if (!(out = CoTaskMemAlloc( n * sizeof(*out) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < n; i++) out[i] = *list[i];
++    *iids = out;
++    *count = n;
++    return S_OK;
++}
++
++#define SG_GET_IIDS( count, iids, ... ) \
++    sg_get_iids( count, iids, (const GUID *const[]){ __VA_ARGS__ }, ARRAY_SIZE( ((const GUID *const[]){ __VA_ARGS__ }) ) )
++
++static inline HRESULT sg_get_trust_level( TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static inline HRESULT sg_class_name( const WCHAR *name, HSTRING *class_name )
++{
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++/* weakref.c: IWeakReferenceSource for an object */
++struct weak_ref
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IInspectable *outer;
++    void (*free_object)( struct weak_ref *weak );
++};
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) );
++ULONG weak_ref_strong_addref( struct weak_ref *weak );
++ULONG weak_ref_strong_release( struct weak_ref *weak );
++void weak_ref_drop( struct weak_ref *weak );
++
++/* vector.c: IVector<HSTRING> */
++extern HRESULT hstring_vector_create( IVector_HSTRING **out );
++
++/* coordinator.c: the event handlers of one event, any TypedEventHandler<sender, args> */
++struct event_list
++{
++    SRWLOCK lock;
++    struct event_entry { EventRegistrationToken token; IUnknown *handler; } *entries;
++    UINT32 count;
++};
++HRESULT event_list_add( struct event_list *list, IUnknown *handler, EventRegistrationToken *token );
++HRESULT event_list_remove( struct event_list *list, EventRegistrationToken token );
++void event_list_invoke( struct event_list *list, IInspectable *sender, IInspectable *args );
++void event_list_clear( struct event_list *list );
++
++/* call.c */
++enum call_kind { CALL_OUTGOING, CALL_INCOMING, CALL_ACCEPTED, CALL_APP_INITIATED };
++HRESULT call_create( enum call_kind kind, HSTRING contact_name, VoipPhoneCallMedia media,
++                     IVector_HSTRING *associated, IVoipPhoneCall **out );
++
++/* options.c: what a call is requested with */
++struct call_options
++{
++    HSTRING context, contact_name, contact_number, service_name, call_details, contact_remote_id;
++    IUriRuntimeClass *contact_image, *branding_image, *ringtone;
++    VoipPhoneCallMedia media;
++    TimeSpan ring_timeout;
++    IVector_HSTRING *associated;   /* NULL unless created with the factory */
++};
++struct call_options *call_options_from_incoming( IIncomingVoipPhoneCallOptions *iface );
++struct call_options *call_options_from_outgoing( IOutgoingVoipPhoneCallOptions *iface );
++struct call_options *call_options_from_accepted( IAcceptedVoipPhoneCallOptions *iface );
++struct call_options *call_options_from_app_initiated( IAppInitiatedVoipPhoneCallOptions *iface );
++
++extern IActivationFactory *coordinator_factory;
++extern IActivationFactory *incoming_options_factory;
++extern IActivationFactory *outgoing_options_factory;
++extern IActivationFactory *accepted_options_factory;
++extern IActivationFactory *app_initiated_options_factory;
++
++#endif /* __WINE_VOIPRT_PRIVATE_H */
+diff --git a/dlls/voiprt/tests/Makefile.in b/dlls/voiprt/tests/Makefile.in
+new file mode 100644
+index 0000000..073fbf2
+--- /dev/null
++++ b/dlls/voiprt/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL = voiprt.dll
++IMPORTS = combase
++
++SOURCES = \
++	voip.c
+diff --git a/dlls/voiprt/tests/voip.c b/dlls/voiprt/tests/voip.c
+new file mode 100644
+index 0000000..9f264e5
+--- /dev/null
++++ b/dlls/voiprt/tests/voip.c
+@@ -0,0 +1,502 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Windows 11 on a PC without call control devices, inside or outside a package. */
++
++#define COBJMACROS
++#include "initguid.h"
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_ApplicationModel_Calls
++#include "windows.applicationmodel.calls.h"
++#include "weakreference.h"
++
++#include "wine/test.h"
++
++#define check_interface( obj, iid, supported ) check_interface_( __LINE__, obj, iid, supported )
++static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
++{
++    IUnknown *iface = obj, *unk;
++    HRESULT hr = IUnknown_QueryInterface( iface, iid, (void **)&unk );
++    ok_(__FILE__, line)( supported ? hr == S_OK : hr == E_NOINTERFACE, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++}
++
++/* a handler for any TypedEventHandler: it counts calls and keeps the last args' value */
++struct handler
++{
++    IUnknown IUnknown_iface;   /* Invoke( sender, args ) follows IUnknown */
++    LONG invoked;
++    INT32 value;
++    HANDLE event;
++};
++
++static HRESULT WINAPI handler_QueryInterface( IUnknown *iface, REFIID iid, void **out )
++{
++    *out = iface;
++    return S_OK;
++}
++
++static ULONG WINAPI handler_AddRef( IUnknown *iface ) { return 2; }
++static ULONG WINAPI handler_Release( IUnknown *iface ) { return 1; }
++
++static HRESULT WINAPI handler_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
++{
++    struct handler *impl = CONTAINING_RECORD( iface, struct handler, IUnknown_iface );
++    INT32 value = 0;
++
++    /* each args class has one property, at slot 6 */
++    if (args) ((HRESULT (WINAPI *)(IInspectable *, INT32 *))((void **)args->lpVtbl)[6])( args, &value );
++    impl->value = value;
++    InterlockedIncrement( &impl->invoked );
++    if (impl->event) SetEvent( impl->event );
++    return S_OK;
++}
++
++static const struct { IUnknownVtbl unk; void *invoke; } handler_vtbl =
++{
++    { handler_QueryInterface, handler_AddRef, handler_Release },
++    handler_Invoke,
++};
++
++static void handler_init( struct handler *handler )
++{
++    memset( handler, 0, sizeof(*handler) );
++    handler->IUnknown_iface.lpVtbl = (IUnknownVtbl *)&handler_vtbl;
++}
++
++static HSTRING hs( const WCHAR *str )
++{
++    HSTRING ret = NULL;
++    WindowsCreateString( str, wcslen( str ), &ret );
++    return ret;
++}
++
++static void check_iids( IInspectable *obj, const IID *const *expect, ULONG expect_count, ULONG extra )
++{
++    ULONG count, i;
++    IID *iids;
++    HRESULT hr;
++
++    hr = IInspectable_GetIids( obj, &count, &iids );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* Windows adds private interfaces after the public ones */
++    ok( count == expect_count || broken( count == expect_count + extra ), "got count %lu.\n", count );
++    for (i = 0; i < expect_count && i < count; i++)
++        ok( IsEqualGUID( &iids[i], expect[i] ), "%lu: got %s.\n", i, debugstr_guid( &iids[i] ) );
++    CoTaskMemFree( iids );
++}
++
++static void test_statics( IVoipCallCoordinatorStatics **out )
++{
++    static const WCHAR selector[] =
++        L"System.Devices.DevObjectType:=8 AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True "
++        L"AND ( (System.Devices.PhoneLineTransportDevice.Connected:=System.StructuredQueryType.Boolean#True  "
++        L"AND System.Devices.DeviceInstanceId:~~\"{0000111e-0000-1000-8000-00805f9b34fb}\") "
++        L"OR System.Devices.Aep.Bluetooth.Le.IsCallControlClient:=System.StructuredQueryType.Boolean#True )";
++    static const IID *const factory_iids[] = { &IID_IActivationFactory, &IID_IVoipCallCoordinatorStatics, &IID_IVoipCallCoordinatorStatics2 };
++    IVoipCallCoordinatorStatics2 *statics2;
++    IActivationFactory *factory;
++    IInspectable *instance;
++    HSTRING str;
++    boolean value;
++    HRESULT hr;
++
++    *out = NULL;
++    str = hs( RuntimeClass_Windows_ApplicationModel_Calls_VoipCallCoordinator );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "got hr %#lx.\n", hr );
++    if (FAILED(hr)) return;
++
++    check_interface( factory, &IID_IAgileObject, TRUE );
++    check_iids( (IInspectable *)factory, factory_iids, ARRAY_SIZE(factory_iids), 0 );
++    hr = IActivationFactory_GetRuntimeClassName( factory, &str );
++    ok( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
++    hr = IActivationFactory_ActivateInstance( factory, &instance );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IVoipCallCoordinatorStatics2, (void **)&statics2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    value = FALSE;
++    hr = IVoipCallCoordinatorStatics2_IsCallControlDeviceKindSupportedForAssociation( statics2, VoipCallControlDeviceKind_Bluetooth, &value );
++    ok( hr == S_OK && value, "got hr %#lx, value %d.\n", hr, value );
++    value = TRUE;
++    hr = IVoipCallCoordinatorStatics2_IsCallControlDeviceKindSupportedForAssociation( statics2, VoipCallControlDeviceKind_Usb, &value );
++    ok( hr == S_OK && !value, "got hr %#lx, value %d.\n", hr, value );
++    value = TRUE;
++    hr = IVoipCallCoordinatorStatics2_IsCallControlDeviceKindSupportedForAssociation( statics2, 2, &value );
++    ok( hr == S_OK && !value, "got hr %#lx, value %d.\n", hr, value );
++    hr = IVoipCallCoordinatorStatics2_GetDeviceSelectorForCallControl( statics2, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), selector ), "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    IVoipCallCoordinatorStatics2_Release( statics2 );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IVoipCallCoordinatorStatics, (void **)out );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IActivationFactory_Release( factory );
++}
++
++static void test_coordinator( IVoipCallCoordinator *coordinator, IVoipCallCoordinatorStatics *statics )
++{
++    static const IID *const iids[] = { &IID_IVoipCallCoordinator, &IID_IWeakReferenceSource, &IID_IVoipCallCoordinator2,
++                                       &IID_IVoipCallCoordinator3, &IID_IVoipCallCoordinator4, &IID_IVoipCallCoordinator5 };
++    IAsyncOperation_VoipPhoneCallResourceReservationStatus *op = (void *)0xdeadbeef;
++    IVoipCallCoordinator4 *coordinator4;
++    IVoipCallCoordinator *again;
++    EventRegistrationToken token;
++    struct handler handler;
++    IVoipPhoneCall *call;
++    GUID guid = {0};
++    HSTRING str;
++    HRESULT hr;
++
++    hr = IVoipCallCoordinatorStatics_GetDefault( statics, &again );
++    ok( hr == S_OK && again == coordinator, "got hr %#lx, %p, %p.\n", hr, again, coordinator );
++    IVoipCallCoordinator_Release( again );
++    check_interface( coordinator, &IID_IAgileObject, TRUE );
++    check_iids( (IInspectable *)coordinator, iids, ARRAY_SIZE(iids), 1 );
++    hr = IVoipCallCoordinator_GetRuntimeClassName( coordinator, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), RuntimeClass_Windows_ApplicationModel_Calls_VoipCallCoordinator ),
++        "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++
++    /* a mute handler hears the devices' state once, when it is added */
++    handler_init( &handler );
++    hr = IVoipCallCoordinator_add_MuteStateChanged( coordinator, NULL, &token );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    handler.value = -1;
++    hr = IVoipCallCoordinator_add_MuteStateChanged( coordinator, (void *)&handler.IUnknown_iface, &token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( handler.invoked == 1 && !(handler.value & 0xff), "got invoked %ld, value %#x.\n", handler.invoked, handler.value );
++    hr = IVoipCallCoordinator_NotifyMuted( coordinator );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator_NotifyUnmuted( coordinator );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( handler.invoked == 1, "got invoked %ld.\n", handler.invoked );
++    hr = IVoipCallCoordinator_remove_MuteStateChanged( coordinator, token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator_remove_MuteStateChanged( coordinator, token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    str = hs( L"Bogus.EntryPoint" );
++    hr = IVoipCallCoordinator_ReserveCallResourcesAsync( coordinator, str, &op );
++    ok( hr == 0xc000000d, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    hr = IVoipCallCoordinator_QueryInterface( coordinator, &IID_IVoipCallCoordinator4, (void **)&coordinator4 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator4_ReserveCallResourcesAsync( coordinator4, &op );
++    ok( hr == 0xc000000d, "got hr %#lx.\n", hr );
++    IVoipCallCoordinator4_Release( coordinator4 );
++
++    str = hs( L"ctx" );
++    hr = IVoipCallCoordinator_RequestOutgoingUpgradeToVideoCall( coordinator, guid, str, str, str, &call );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator_TerminateCellularCall( coordinator, guid );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator_CancelUpgrade( coordinator, guid );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++    /* a call needs audio */
++    hr = IVoipCallCoordinator_RequestNewOutgoingCall( coordinator, str, str, str, VoipPhoneCallMedia_None, &call );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator_RequestNewOutgoingCall( coordinator, str, str, str, 4, &call );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++}
++
++static void check_start_time( IVoipPhoneCall *call, HRESULT expect, int line )
++{
++    DateTime time = {0};
++    HRESULT hr = IVoipPhoneCall_get_StartTime( call, &time );
++    ok_(__FILE__, line)( hr == expect, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) ok_(__FILE__, line)( time.UniversalTime > 0, "got %I64d.\n", time.UniversalTime );
++}
++
++static void test_call( IVoipPhoneCall *call, BOOL can_activate )
++{
++    static const IID *const iids[] = { &IID_IVoipPhoneCall, &IID_IWeakReferenceSource, &IID_IVoipPhoneCall2,
++                                       &IID_IVoipPhoneCall3, &IID_IVoipPhoneCall4 };
++    struct handler reject;
++    EventRegistrationToken token;
++    IVectorView_HSTRING *view;
++    IVoipPhoneCall2 *call2;
++    IVoipPhoneCall4 *call4;
++    VoipPhoneCallMedia media;
++    boolean using;
++    UINT32 size;
++    HSTRING str;
++    HRESULT hr;
++
++    check_interface( call, &IID_IAgileObject, TRUE );
++    check_iids( (IInspectable *)call, iids, ARRAY_SIZE(iids), 3 );
++    hr = IVoipPhoneCall_GetRuntimeClassName( call, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), RuntimeClass_Windows_ApplicationModel_Calls_VoipPhoneCall ),
++        "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    hr = IVoipPhoneCall_get_ContactName( call, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Contact" ), "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++
++    hr = IVoipPhoneCall_add_EndRequested( call, NULL, &token );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    handler_init( &reject );
++    reject.event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    hr = IVoipPhoneCall_add_RejectRequested( call, (void *)&reject.IUnknown_iface, &token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = IVoipPhoneCall_QueryInterface( call, &IID_IVoipPhoneCall2, (void **)&call2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall2_TryShowAppUI( call2 );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ), "got hr %#lx.\n", hr );
++    IVoipPhoneCall2_Release( call2 );
++
++    hr = IVoipPhoneCall_NotifyCallActive( call );
++    if (can_activate)
++    {
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        check_start_time( call, S_OK, __LINE__ );
++    }
++    else
++    {
++        /* only the system answers an incoming call; RejectRequested says so after the call returns */
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), "got hr %#lx.\n", hr );
++        ok( !WaitForSingleObject( reject.event, 5000 ), "no RejectRequested.\n" );
++        ok( reject.value == VoipPhoneCallRejectReason_InvalidCallState, "got reason %d.\n", reject.value );
++        check_start_time( call, HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), __LINE__ );
++    }
++    hr = IVoipPhoneCall_NotifyCallHeld( call );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = IVoipPhoneCall_put_CallMedia( call, VoipPhoneCallMedia_Video );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall_put_CallMedia( call, 7 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall_get_CallMedia( call, &media );
++    ok( hr == S_OK && media == 7, "got hr %#lx, media %#x.\n", hr, media );
++
++    hr = IVoipPhoneCall_QueryInterface( call, &IID_IVoipPhoneCall4, (void **)&call4 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    using = TRUE;
++    hr = IVoipPhoneCall4_get_IsUsingAssociatedDevicesList( call4, &using );
++    ok( hr == S_OK && !using, "got hr %#lx, using %d.\n", hr, using );
++    str = hs( L"bogus-device" );
++    hr = IVoipPhoneCall4_AddAssociatedCallControlDevice( call4, str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall4_RemoveAssociatedCallControlDevice( call4, str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    hr = IVoipPhoneCall4_AddAssociatedCallControlDevice( call4, NULL );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall4_SetAssociatedCallControlDevices( call4, NULL );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall4_NotifyCallActive( call4, NULL );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall4_get_IsUsingAssociatedDevicesList( call4, &using );
++    ok( hr == S_OK && using, "got hr %#lx, using %d.\n", hr, using );
++    hr = IVoipPhoneCall4_GetAssociatedCallControlDevices( call4, &view );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    size = 0;
++    hr = IVectorView_HSTRING_get_Size( view, &size );
++    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
++    hr = IVectorView_HSTRING_GetRuntimeClassName( view, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Windows.Foundation.Collections.IVectorView`1<String>" ),
++        "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    IVectorView_HSTRING_Release( view );
++    IVoipPhoneCall4_Release( call4 );
++
++    hr = IVoipPhoneCall_NotifyCallEnded( call );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall_NotifyCallEnded( call );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall_NotifyCallActive( call );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
++    hr = IVoipPhoneCall_NotifyCallHeld( call );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
++    check_start_time( call, HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), __LINE__ );
++    hr = IVoipPhoneCall_remove_RejectRequested( call, token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    CloseHandle( reject.event );
++}
++
++static void test_calls( IVoipCallCoordinator *coordinator )
++{
++    HSTRING ctx = hs( L"ctx" ), name = hs( L"Contact" ), number = hs( L"+15550100" ), service = hs( L"Service" );
++    IVoipCallCoordinator2 *coordinator2;
++    IVoipCallCoordinator3 *coordinator3;
++    TimeSpan timeout = { 300000000 };
++    IVoipPhoneCall *call, *other;
++    HRESULT hr;
++
++    hr = IVoipCallCoordinator_RequestNewOutgoingCall( coordinator, ctx, name, service, VoipPhoneCallMedia_Audio, &call );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_start_time( call, HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), __LINE__ );
++    test_call( call, TRUE );
++    IVoipPhoneCall_Release( call );
++
++    hr = IVoipCallCoordinator_RequestNewIncomingCall( coordinator, ctx, name, number, NULL, service, NULL, NULL, NULL,
++                                                      VoipPhoneCallMedia_Audio, timeout, &call );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* calls can be there side by side */
++    hr = IVoipCallCoordinator_RequestNewOutgoingCall( coordinator, ctx, name, service, VoipPhoneCallMedia_Audio, &other );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IVoipPhoneCall_NotifyCallEnded( other );
++    IVoipPhoneCall_Release( other );
++    test_call( call, FALSE );
++    IVoipPhoneCall_Release( call );
++
++    hr = IVoipCallCoordinator_QueryInterface( coordinator, &IID_IVoipCallCoordinator2, (void **)&coordinator2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator2_SetupNewAcceptedCall( coordinator2, ctx, name, number, service, VoipPhoneCallMedia_Audio, &call );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* an accepted call has started */
++    check_start_time( call, S_OK, __LINE__ );
++    test_call( call, TRUE );
++    IVoipPhoneCall_Release( call );
++    IVoipCallCoordinator2_Release( coordinator2 );
++
++    hr = IVoipCallCoordinator_QueryInterface( coordinator, &IID_IVoipCallCoordinator3, (void **)&coordinator3 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IVoipCallCoordinator3_RequestNewAppInitiatedCall( coordinator3, ctx, name, number, service, VoipPhoneCallMedia_Audio, &call );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_call( call, FALSE );
++    IVoipPhoneCall_Release( call );
++    IVoipCallCoordinator3_Release( coordinator3 );
++
++    WindowsDeleteString( ctx );
++    WindowsDeleteString( name );
++    WindowsDeleteString( number );
++    WindowsDeleteString( service );
++}
++
++static void test_options( IVoipCallCoordinator *coordinator )
++{
++    static const IID *const iids[] = { &IID_IIncomingVoipPhoneCallOptions, &IID_IWeakReferenceSource };
++    IOutgoingVoipPhoneCallOptions *outgoing;
++    IIncomingVoipPhoneCallOptions *incoming;
++    IVoipCallCoordinator5 *coordinator5;
++    IVector_HSTRING *ids;
++    IInspectable *insp;
++    VoipPhoneCallMedia media;
++    IUriRuntimeClass *uri;
++    IVoipPhoneCall *call;
++    TimeSpan timeout;
++    HSTRING str;
++    HRESULT hr;
++
++    str = hs( RuntimeClass_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions );
++    hr = RoActivateInstance( str, &insp );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (FAILED(hr)) return;
++    hr = IInspectable_QueryInterface( insp, &IID_IIncomingVoipPhoneCallOptions, (void **)&incoming );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IInspectable_Release( insp );
++    check_iids( (IInspectable *)incoming, iids, ARRAY_SIZE(iids), 0 );
++    hr = IIncomingVoipPhoneCallOptions_get_Context( incoming, &str );
++    ok( hr == S_OK && !WindowsGetStringLen( str ), "got hr %#lx, %s.\n", hr, debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    uri = (void *)0xdeadbeef;
++    hr = IIncomingVoipPhoneCallOptions_get_ContactImage( incoming, &uri );
++    ok( hr == S_OK && !uri, "got hr %#lx, %p.\n", hr, uri );
++    media = 99;
++    hr = IIncomingVoipPhoneCallOptions_get_Media( incoming, &media );
++    ok( hr == S_OK && media == VoipPhoneCallMedia_None, "got hr %#lx, %d.\n", hr, media );
++    timeout.Duration = -1;
++    hr = IIncomingVoipPhoneCallOptions_get_RingTimeout( incoming, &timeout );
++    ok( hr == S_OK && !timeout.Duration, "got hr %#lx, %I64d.\n", hr, timeout.Duration );
++    ids = (void *)0xdeadbeef;
++    hr = IIncomingVoipPhoneCallOptions_get_AssociatedDeviceIds( incoming, &ids );
++    ok( hr == S_OK && !ids, "got hr %#lx, %p.\n", hr, ids );
++    hr = IIncomingVoipPhoneCallOptions_put_Media( incoming, 7 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    timeout.Duration = -1;
++    hr = IIncomingVoipPhoneCallOptions_put_RingTimeout( incoming, timeout );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = IVoipCallCoordinator_QueryInterface( coordinator, &IID_IVoipCallCoordinator5, (void **)&coordinator5 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    str = hs( L"Contact" );
++    IIncomingVoipPhoneCallOptions_put_ContactName( incoming, str );
++    WindowsDeleteString( str );
++    IIncomingVoipPhoneCallOptions_put_Media( incoming, VoipPhoneCallMedia_Audio );
++    timeout.Duration = 300000000;
++    IIncomingVoipPhoneCallOptions_put_RingTimeout( incoming, timeout );
++    hr = IVoipCallCoordinator5_RequestNewIncomingCallWithOptions( coordinator5, (void *)incoming, &call );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr))
++    {
++        IVoipPhoneCall_NotifyCallEnded( call );
++        IVoipPhoneCall_Release( call );
++    }
++    IIncomingVoipPhoneCallOptions_Release( incoming );
++
++    /* default options have no media */
++    str = hs( RuntimeClass_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions );
++    hr = RoActivateInstance( str, &insp );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IInspectable_QueryInterface( insp, &IID_IOutgoingVoipPhoneCallOptions, (void **)&outgoing );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IInspectable_Release( insp );
++    hr = IVoipCallCoordinator5_RequestNewOutgoingCallWithOptions( coordinator5, (void *)outgoing, &call );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    IOutgoingVoipPhoneCallOptions_Release( outgoing );
++    IVoipCallCoordinator5_Release( coordinator5 );
++}
++
++START_TEST(voip)
++{
++    IVoipCallCoordinatorStatics *statics;
++    IVoipCallCoordinator *coordinator;
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
++
++    test_statics( &statics );
++    if (!statics)
++    {
++        win_skip( "VoipCallCoordinator is not available.\n" );
++        RoUninitialize();
++        return;
++    }
++    hr = IVoipCallCoordinatorStatics_GetDefault( statics, &coordinator );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_coordinator( coordinator, statics );
++    test_calls( coordinator );
++    test_options( coordinator );
++    IVoipCallCoordinator_Release( coordinator );
++    IVoipCallCoordinatorStatics_Release( statics );
++
++    RoUninitialize();
++}
+diff --git a/dlls/voiprt/vector.c b/dlls/voiprt/vector.c
+new file mode 100644
+index 0000000..459d24b
+--- /dev/null
++++ b/dlls/voiprt/vector.c
+@@ -0,0 +1,740 @@
++/* IVector<HSTRING>, its view and iterator: the associated call control devices.
++ *
++ * The vector, its (live) view and its iterator follow the documented
++ * Windows.Foundation.Collections contracts: out-of-range indexes are
++ * E_BOUNDS, and an iterator whose vector was modified after it was created
++ * fails with E_CHANGED_STATE.
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(voip);
++
++struct hs_vector
++{
++    IVector_HSTRING IVector_HSTRING_iface;
++    IIterable_HSTRING IIterable_HSTRING_iface;
++    LONG ref;
++
++    CRITICAL_SECTION cs;
++    HSTRING *items;
++    UINT32 size, capacity;
++    UINT32 version;
++};
++
++struct hs_view
++{
++    IVectorView_HSTRING IVectorView_HSTRING_iface;
++    IIterable_HSTRING IIterable_HSTRING_iface;
++    LONG ref;
++    struct hs_vector *vec;
++};
++
++struct hs_iterator
++{
++    IIterator_HSTRING IIterator_HSTRING_iface;
++    LONG ref;
++    struct hs_vector *vec;
++    UINT32 index, version;
++};
++
++static const WCHAR vector_class[] = L"Windows.Foundation.Collections.IVector`1<String>";
++static const WCHAR view_class[] = L"Windows.Foundation.Collections.IVectorView`1<String>";
++static const WCHAR iterator_class[] = L"Windows.Foundation.Collections.IIterator`1<String>";
++
++static inline struct hs_vector *impl_from_IVector_HSTRING( IVector_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct hs_vector, IVector_HSTRING_iface );
++}
++static inline struct hs_view *impl_from_IVectorView_HSTRING( IVectorView_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct hs_view, IVectorView_HSTRING_iface );
++}
++static inline struct hs_iterator *impl_from_IIterator_HSTRING( IIterator_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct hs_iterator, IIterator_HSTRING_iface );
++}
++
++/* Shared element operations, on the locked vector. */
++static HRESULT vec_get_at( struct hs_vector *vec, UINT32 index, HSTRING *value )
++{
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    EnterCriticalSection( &vec->cs );
++    if (index >= vec->size) hr = E_BOUNDS;
++    else hr = WindowsDuplicateString( vec->items[index], value );
++    LeaveCriticalSection( &vec->cs );
++    return hr;
++}
++
++static HRESULT vec_index_of( struct hs_vector *vec, HSTRING element, UINT32 *index, BOOLEAN *found )
++{
++    UINT32 i;
++
++    if (!index || !found) return E_POINTER;
++    *index = 0;
++    *found = FALSE;
++    EnterCriticalSection( &vec->cs );
++    for (i = 0; i < vec->size; i++)
++    {
++        INT32 cmp;
++        if (SUCCEEDED( WindowsCompareStringOrdinal( vec->items[i], element, &cmp ) ) && !cmp)
++        {
++            *index = i;
++            *found = TRUE;
++            break;
++        }
++    }
++    LeaveCriticalSection( &vec->cs );
++    return S_OK;
++}
++
++static HRESULT vec_get_many( struct hs_vector *vec, UINT32 start, UINT32 items_size, HSTRING *items, UINT32 *count )
++{
++    HRESULT hr = S_OK;
++    UINT32 i, n = 0;
++
++    if (!count) return E_POINTER;
++    *count = 0;
++    EnterCriticalSection( &vec->cs );
++    if (start > vec->size) hr = E_BOUNDS;
++    else
++    {
++        if (!items && items_size) hr = E_POINTER;
++        for (i = start; SUCCEEDED( hr ) && i < vec->size && n < items_size; i++, n++)
++            hr = WindowsDuplicateString( vec->items[i], &items[n] );
++        if (FAILED( hr )) while (n--) WindowsDeleteString( items[n] ), items[n] = NULL;
++        else *count = n;
++    }
++    LeaveCriticalSection( &vec->cs );
++    return hr;
++}
++
++/* Iterator */
++
++static HRESULT WINAPI iterator_QueryInterface( IIterator_HSTRING *iface, REFIID iid, void **out )
++{
++    struct hs_iterator *impl = impl_from_IIterator_HSTRING( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_HSTRING ))
++    {
++        *out = &impl->IIterator_HSTRING_iface;
++        IIterator_HSTRING_AddRef( *out );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_AddRef( IIterator_HSTRING *iface )
++{
++    struct hs_iterator *impl = impl_from_IIterator_HSTRING( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI iterator_Release( IIterator_HSTRING *iface )
++{
++    struct hs_iterator *impl = impl_from_IIterator_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IVector_HSTRING_Release( &impl->vec->IVector_HSTRING_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetIids( IIterator_HSTRING *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++    return SG_GET_IIDS( count, iids, &IID_IIterator_HSTRING );
++}
++
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_HSTRING *iface, HSTRING *class_name )
++{
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return sg_class_name( iterator_class, class_name );
++}
++
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_HSTRING *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    return sg_get_trust_level( trust_level );
++}
++
++static HRESULT iterator_check( struct hs_iterator *impl )
++{
++#ifdef SG_MUTANT_MC_CHANGED_STATE
++    return S_OK;
++#else
++    return impl->version == impl->vec->version ? S_OK : E_CHANGED_STATE;
++#endif
++}
++
++static HRESULT WINAPI iterator_get_Current( IIterator_HSTRING *iface, HSTRING *value )
++{
++    struct hs_iterator *impl = impl_from_IIterator_HSTRING( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (FAILED( hr = iterator_check( impl ) )) return hr;
++    return vec_get_at( impl->vec, impl->index, value );
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_HSTRING *iface, boolean *value )
++{
++    struct hs_iterator *impl = impl_from_IIterator_HSTRING( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = FALSE;
++    if (FAILED( hr = iterator_check( impl ) )) return hr;
++    EnterCriticalSection( &impl->vec->cs );
++    *value = impl->index < impl->vec->size;
++    LeaveCriticalSection( &impl->vec->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( IIterator_HSTRING *iface, boolean *value )
++{
++    struct hs_iterator *impl = impl_from_IIterator_HSTRING( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = FALSE;
++    if (FAILED( hr = iterator_check( impl ) )) return hr;
++    EnterCriticalSection( &impl->vec->cs );
++    if (impl->index < impl->vec->size) impl->index++;
++    *value = impl->index < impl->vec->size;
++    LeaveCriticalSection( &impl->vec->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_GetMany( IIterator_HSTRING *iface, UINT32 items_size, HSTRING *items, UINT32 *count )
++{
++    struct hs_iterator *impl = impl_from_IIterator_HSTRING( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, items_size %u, items %p, count %p.\n", iface, items_size, items, count );
++
++    if (!count) return E_POINTER;
++    *count = 0;
++    if (FAILED( hr = iterator_check( impl ) )) return hr;
++    if (FAILED( hr = vec_get_many( impl->vec, impl->index, items_size, items, count ) )) return hr;
++    EnterCriticalSection( &impl->vec->cs );
++    impl->index += *count;
++    LeaveCriticalSection( &impl->vec->cs );
++    return S_OK;
++}
++
++static const IIterator_HSTRINGVtbl iterator_vtbl =
++{
++    iterator_QueryInterface,
++    iterator_AddRef,
++    iterator_Release,
++    iterator_GetIids,
++    iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel,
++    iterator_get_Current,
++    iterator_get_HasCurrent,
++    iterator_MoveNext,
++    iterator_GetMany,
++};
++
++static HRESULT iterator_create( struct hs_vector *vec, IIterator_HSTRING **out )
++{
++    struct hs_iterator *impl;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IIterator_HSTRING_iface.lpVtbl = &iterator_vtbl;
++    impl->ref = 1;
++    impl->vec = vec;
++    IVector_HSTRING_AddRef( &vec->IVector_HSTRING_iface );
++    EnterCriticalSection( &vec->cs );
++    impl->version = vec->version;
++    LeaveCriticalSection( &vec->cs );
++    *out = &impl->IIterator_HSTRING_iface;
++    return S_OK;
++}
++
++/* View */
++
++static HRESULT WINAPI view_QueryInterface( IVectorView_HSTRING *iface, REFIID iid, void **out )
++{
++    struct hs_view *impl = impl_from_IVectorView_HSTRING( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVectorView_HSTRING ))
++    {
++        *out = &impl->IVectorView_HSTRING_iface;
++        IVectorView_HSTRING_AddRef( *out );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IIterable_HSTRING ))
++    {
++        *out = &impl->IIterable_HSTRING_iface;
++        IVectorView_HSTRING_AddRef( &impl->IVectorView_HSTRING_iface );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI view_AddRef( IVectorView_HSTRING *iface )
++{
++    struct hs_view *impl = impl_from_IVectorView_HSTRING( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI view_Release( IVectorView_HSTRING *iface )
++{
++    struct hs_view *impl = impl_from_IVectorView_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IVector_HSTRING_Release( &impl->vec->IVector_HSTRING_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI view_GetIids( IVectorView_HSTRING *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++    return SG_GET_IIDS( count, iids, &IID_IVectorView_HSTRING, &IID_IIterable_HSTRING );
++}
++
++static HRESULT WINAPI view_GetRuntimeClassName( IVectorView_HSTRING *iface, HSTRING *class_name )
++{
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return sg_class_name( view_class, class_name );
++}
++
++static HRESULT WINAPI view_GetTrustLevel( IVectorView_HSTRING *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    return sg_get_trust_level( trust_level );
++}
++
++static HRESULT WINAPI view_GetAt( IVectorView_HSTRING *iface, UINT32 index, HSTRING *value )
++{
++    return vec_get_at( impl_from_IVectorView_HSTRING( iface )->vec, index, value );
++}
++
++static HRESULT WINAPI view_get_Size( IVectorView_HSTRING *iface, UINT32 *value )
++{
++    struct hs_vector *vec = impl_from_IVectorView_HSTRING( iface )->vec;
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &vec->cs );
++    *value = vec->size;
++    LeaveCriticalSection( &vec->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI view_IndexOf( IVectorView_HSTRING *iface, HSTRING element, UINT32 *index, BOOLEAN *found )
++{
++    return vec_index_of( impl_from_IVectorView_HSTRING( iface )->vec, element, index, found );
++}
++
++static HRESULT WINAPI view_GetMany( IVectorView_HSTRING *iface, UINT32 start, UINT32 items_size, HSTRING *items, UINT32 *count )
++{
++    return vec_get_many( impl_from_IVectorView_HSTRING( iface )->vec, start, items_size, items, count );
++}
++
++static const IVectorView_HSTRINGVtbl view_vtbl =
++{
++    view_QueryInterface,
++    view_AddRef,
++    view_Release,
++    view_GetIids,
++    view_GetRuntimeClassName,
++    view_GetTrustLevel,
++    view_GetAt,
++    view_get_Size,
++    view_IndexOf,
++    view_GetMany,
++};
++
++static inline struct hs_view *view_from_IIterable( IIterable_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct hs_view, IIterable_HSTRING_iface );
++}
++static HRESULT WINAPI view_iterable_QueryInterface( IIterable_HSTRING *iface, REFIID iid, void **out )
++{
++    return view_QueryInterface( &view_from_IIterable( iface )->IVectorView_HSTRING_iface, iid, out );
++}
++static ULONG WINAPI view_iterable_AddRef( IIterable_HSTRING *iface )
++{
++    return view_AddRef( &view_from_IIterable( iface )->IVectorView_HSTRING_iface );
++}
++static ULONG WINAPI view_iterable_Release( IIterable_HSTRING *iface )
++{
++    return view_Release( &view_from_IIterable( iface )->IVectorView_HSTRING_iface );
++}
++static HRESULT WINAPI view_iterable_GetIids( IIterable_HSTRING *iface, ULONG *count, IID **iids )
++{
++    return view_GetIids( &view_from_IIterable( iface )->IVectorView_HSTRING_iface, count, iids );
++}
++static HRESULT WINAPI view_iterable_GetRuntimeClassName( IIterable_HSTRING *iface, HSTRING *name )
++{
++    return view_GetRuntimeClassName( &view_from_IIterable( iface )->IVectorView_HSTRING_iface, name );
++}
++static HRESULT WINAPI view_iterable_GetTrustLevel( IIterable_HSTRING *iface, TrustLevel *trust )
++{
++    return view_GetTrustLevel( &view_from_IIterable( iface )->IVectorView_HSTRING_iface, trust );
++}
++static HRESULT WINAPI view_iterable_First( IIterable_HSTRING *iface, IIterator_HSTRING **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return iterator_create( view_from_IIterable( iface )->vec, value );
++}
++
++static const IIterable_HSTRINGVtbl view_iterable_vtbl =
++{
++    view_iterable_QueryInterface,
++    view_iterable_AddRef,
++    view_iterable_Release,
++    view_iterable_GetIids,
++    view_iterable_GetRuntimeClassName,
++    view_iterable_GetTrustLevel,
++    view_iterable_First,
++};
++
++/* Vector */
++
++static HRESULT WINAPI vector_QueryInterface( IVector_HSTRING *iface, REFIID iid, void **out )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVector_HSTRING ))
++    {
++        *out = &impl->IVector_HSTRING_iface;
++        IVector_HSTRING_AddRef( *out );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IIterable_HSTRING ))
++    {
++        *out = &impl->IIterable_HSTRING_iface;
++        IVector_HSTRING_AddRef( &impl->IVector_HSTRING_iface );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI vector_AddRef( IVector_HSTRING *iface )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI vector_Release( IVector_HSTRING *iface )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref ), i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->size; i++) WindowsDeleteString( impl->items[i] );
++        free( impl->items );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI vector_GetIids( IVector_HSTRING *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++    return SG_GET_IIDS( count, iids, &IID_IVector_HSTRING, &IID_IIterable_HSTRING );
++}
++
++static HRESULT WINAPI vector_GetRuntimeClassName( IVector_HSTRING *iface, HSTRING *class_name )
++{
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return sg_class_name( vector_class, class_name );
++}
++
++static HRESULT WINAPI vector_GetTrustLevel( IVector_HSTRING *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    return sg_get_trust_level( trust_level );
++}
++
++static HRESULT WINAPI vector_GetAt( IVector_HSTRING *iface, UINT32 index, HSTRING *value )
++{
++    return vec_get_at( impl_from_IVector_HSTRING( iface ), index, value );
++}
++
++static HRESULT WINAPI vector_get_Size( IVector_HSTRING *iface, UINT32 *value )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->size;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_GetView( IVector_HSTRING *iface, IVectorView_HSTRING **value )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    struct hs_view *view;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!(view = calloc( 1, sizeof(*view) ))) return E_OUTOFMEMORY;
++    view->IVectorView_HSTRING_iface.lpVtbl = &view_vtbl;
++    view->IIterable_HSTRING_iface.lpVtbl = &view_iterable_vtbl;
++    view->ref = 1;
++    view->vec = impl;
++    IVector_HSTRING_AddRef( iface );
++    *value = &view->IVectorView_HSTRING_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_IndexOf( IVector_HSTRING *iface, HSTRING element, UINT32 *index, BOOLEAN *found )
++{
++    return vec_index_of( impl_from_IVector_HSTRING( iface ), element, index, found );
++}
++
++/* Make room for one more element at position index; the vector is locked. */
++static HRESULT vec_reserve( struct hs_vector *impl )
++{
++    if (impl->size == impl->capacity)
++    {
++        UINT32 capacity = impl->capacity ? impl->capacity * 2 : 4;
++        HSTRING *items = realloc( impl->items, capacity * sizeof(*items) );
++        if (!items) return E_OUTOFMEMORY;
++        impl->items = items;
++        impl->capacity = capacity;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_SetAt( IVector_HSTRING *iface, UINT32 index, HSTRING value )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    HSTRING copy;
++    HRESULT hr;
++
++    TRACE( "iface %p, index %u, value %s.\n", iface, index, debugstr_hstring( value ) );
++
++    EnterCriticalSection( &impl->cs );
++    if (index >= impl->size) hr = E_BOUNDS;
++    else if (SUCCEEDED( hr = WindowsDuplicateString( value, &copy ) ))
++    {
++        WindowsDeleteString( impl->items[index] );
++        impl->items[index] = copy;
++        impl->version++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI vector_InsertAt( IVector_HSTRING *iface, UINT32 index, HSTRING value )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    HSTRING copy;
++    HRESULT hr;
++
++    TRACE( "iface %p, index %u, value %s.\n", iface, index, debugstr_hstring( value ) );
++
++    EnterCriticalSection( &impl->cs );
++    if (index > impl->size) hr = E_BOUNDS;
++    else if (SUCCEEDED( hr = WindowsDuplicateString( value, &copy ) ))
++    {
++        if (FAILED( hr = vec_reserve( impl ) )) WindowsDeleteString( copy );
++        else
++        {
++            memmove( impl->items + index + 1, impl->items + index, (impl->size - index) * sizeof(*impl->items) );
++            impl->items[index] = copy;
++            impl->size++;
++            impl->version++;
++        }
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI vector_RemoveAt( IVector_HSTRING *iface, UINT32 index )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, index %u.\n", iface, index );
++
++    EnterCriticalSection( &impl->cs );
++    if (index >= impl->size) hr = E_BOUNDS;
++    else
++    {
++        WindowsDeleteString( impl->items[index] );
++        memmove( impl->items + index, impl->items + index + 1, (impl->size - index - 1) * sizeof(*impl->items) );
++        impl->size--;
++        impl->version++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI vector_Append( IVector_HSTRING *iface, HSTRING value )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    UINT32 size;
++
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++
++    EnterCriticalSection( &impl->cs );
++    size = impl->size;
++    LeaveCriticalSection( &impl->cs );
++    return vector_InsertAt( iface, size, value );
++}
++
++static HRESULT WINAPI vector_RemoveAtEnd( IVector_HSTRING *iface )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    UINT32 size;
++
++    TRACE( "iface %p.\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    size = impl->size;
++    LeaveCriticalSection( &impl->cs );
++    if (!size) return E_BOUNDS;
++    return vector_RemoveAt( iface, size - 1 );
++}
++
++static void vec_clear( struct hs_vector *impl )
++{
++    UINT32 i;
++
++    for (i = 0; i < impl->size; i++) WindowsDeleteString( impl->items[i] );
++    impl->size = 0;
++    impl->version++;
++}
++
++static HRESULT WINAPI vector_Clear( IVector_HSTRING *iface )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++
++    TRACE( "iface %p.\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    vec_clear( impl );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI vector_GetMany( IVector_HSTRING *iface, UINT32 start, UINT32 items_size, HSTRING *items, UINT32 *count )
++{
++    return vec_get_many( impl_from_IVector_HSTRING( iface ), start, items_size, items, count );
++}
++
++static HRESULT WINAPI vector_ReplaceAll( IVector_HSTRING *iface, UINT32 count, HSTRING *items )
++{
++    struct hs_vector *impl = impl_from_IVector_HSTRING( iface );
++    HRESULT hr = S_OK;
++    UINT32 i;
++
++    TRACE( "iface %p, count %u, items %p.\n", iface, count, items );
++
++    if (count && !items) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    vec_clear( impl );
++    for (i = 0; i < count && SUCCEEDED( hr ); i++)
++    {
++        HSTRING copy;
++        if (SUCCEEDED( hr = WindowsDuplicateString( items[i], &copy ) ))
++        {
++            if (FAILED( hr = vec_reserve( impl ) )) WindowsDeleteString( copy );
++            else impl->items[impl->size++] = copy;
++        }
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static const IVector_HSTRINGVtbl vector_vtbl =
++{
++    vector_QueryInterface,
++    vector_AddRef,
++    vector_Release,
++    vector_GetIids,
++    vector_GetRuntimeClassName,
++    vector_GetTrustLevel,
++    vector_GetAt,
++    vector_get_Size,
++    vector_GetView,
++    vector_IndexOf,
++    vector_SetAt,
++    vector_InsertAt,
++    vector_RemoveAt,
++    vector_Append,
++    vector_RemoveAtEnd,
++    vector_Clear,
++    vector_GetMany,
++    vector_ReplaceAll,
++};
++
++DEFINE_IINSPECTABLE( vector_iterable, IIterable_HSTRING, struct hs_vector, IVector_HSTRING_iface )
++
++static HRESULT WINAPI vector_iterable_First( IIterable_HSTRING *iface, IIterator_HSTRING **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return iterator_create( impl_from_IIterable_HSTRING( iface ), value );
++}
++
++static const IIterable_HSTRINGVtbl vector_iterable_vtbl =
++{
++    vector_iterable_QueryInterface,
++    vector_iterable_AddRef,
++    vector_iterable_Release,
++    vector_iterable_GetIids,
++    vector_iterable_GetRuntimeClassName,
++    vector_iterable_GetTrustLevel,
++    vector_iterable_First,
++};
++
++HRESULT hstring_vector_create( IVector_HSTRING **out )
++{
++    struct hs_vector *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IVector_HSTRING_iface.lpVtbl = &vector_vtbl;
++    impl->IIterable_HSTRING_iface.lpVtbl = &vector_iterable_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": hs_vector.cs");
++    *out = &impl->IVector_HSTRING_iface;
++    return S_OK;
++}
+diff --git a/dlls/voiprt/voiprt.spec b/dlls/voiprt/voiprt.spec
+new file mode 100644
+index 0000000..31a5eaf
+--- /dev/null
++++ b/dlls/voiprt/voiprt.spec
+@@ -0,0 +1,3 @@
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+diff --git a/dlls/voiprt/weakref.c b/dlls/voiprt/weakref.c
+new file mode 100644
+index 0000000..522ad3d
+--- /dev/null
++++ b/dlls/voiprt/weakref.c
+@@ -0,0 +1,159 @@
++/*
++ * Weak references for the runtime objects
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(voip);
++
++/* An object keeps a struct weak_ref: its strong count, and a weak count that
++ * the strong references hold one of. The memory goes when both reach zero. */
++
++static inline struct weak_ref *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_reference_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (*out = &impl->IWeakReference_iface) );
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_reference_AddRef( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    return InterlockedIncrement( &impl->weak );
++}
++
++static ULONG WINAPI weak_reference_Release( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) impl->free_object( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_reference_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    LONG ref;
++    HRESULT hr;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = IInspectable_QueryInterface( impl->outer, iid, (void **)out );
++    IInspectable_Release( impl->outer );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_reference_vtbl =
++{
++    weak_reference_QueryInterface,
++    weak_reference_AddRef,
++    weak_reference_Release,
++    /* IWeakReference methods */
++    weak_reference_Resolve,
++};
++
++static inline struct weak_ref *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_reference_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI weak_reference_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_AddRef( impl->outer );
++}
++
++static ULONG WINAPI weak_reference_source_Release( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_Release( impl->outer );
++}
++
++static HRESULT WINAPI weak_reference_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_reference_source_vtbl =
++{
++    weak_reference_source_QueryInterface,
++    weak_reference_source_AddRef,
++    weak_reference_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_reference_source_GetWeakReference,
++};
++
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) )
++{
++    weak->IWeakReferenceSource_iface.lpVtbl = &weak_reference_source_vtbl;
++    weak->IWeakReference_iface.lpVtbl = &weak_reference_vtbl;
++    weak->strong = 1;
++    weak->weak = 1;
++    weak->outer = outer;
++    weak->free_object = free_object;
++}
++
++ULONG weak_ref_strong_addref( struct weak_ref *weak )
++{
++    return InterlockedIncrement( &weak->strong );
++}
++
++/* returns the strong count; at zero the caller frees what the object holds, then calls weak_ref_drop */
++ULONG weak_ref_strong_release( struct weak_ref *weak )
++{
++    return InterlockedDecrement( &weak->strong );
++}
++
++void weak_ref_drop( struct weak_ref *weak )
++{
++    IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index cfaaba8..f043247 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -849,6 +849,7 @@ SOURCES = \
+ 	windot11.h \
+ 	windows.applicationmodel.activation.idl \
+ 	windows.applicationmodel.background.idl \
++	windows.applicationmodel.calls.idl \
+ 	windows.applicationmodel.core.idl \
+ 	windows.applicationmodel.datatransfer.dragdrop.core.idl \
+ 	windows.applicationmodel.datatransfer.dragdrop.idl \
+diff --git a/include/windows.applicationmodel.calls.idl b/include/windows.applicationmodel.calls.idl
+new file mode 100644
+index 0000000..5be9a69
+--- /dev/null
++++ b/include/windows.applicationmodel.calls.idl
+@@ -0,0 +1,601 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The VoIP part of Windows.ApplicationModel.Calls (CallsVoipContract 5), members in the
++ * order of Windows' metadata. */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++
++namespace Windows.ApplicationModel.Calls
++{
++    typedef enum VoipCallControlDeviceKind VoipCallControlDeviceKind;
++    typedef enum VoipPhoneCallMedia VoipPhoneCallMedia;
++    typedef enum VoipPhoneCallRejectReason VoipPhoneCallRejectReason;
++    typedef enum VoipPhoneCallResourceReservationStatus VoipPhoneCallResourceReservationStatus;
++    typedef enum VoipPhoneCallState VoipPhoneCallState;
++
++    interface IAcceptedVoipPhoneCallOptions;
++    interface IAcceptedVoipPhoneCallOptionsFactory;
++    interface IAppInitiatedVoipPhoneCallOptions;
++    interface IAppInitiatedVoipPhoneCallOptionsFactory;
++    interface ICallAnswerEventArgs;
++    interface ICallAnswerEventArgs2;
++    interface ICallRejectEventArgs;
++    interface ICallStateChangeEventArgs;
++    interface IIncomingVoipPhoneCallOptions;
++    interface IIncomingVoipPhoneCallOptionsFactory;
++    interface IMuteChangeEventArgs;
++    interface IOutgoingVoipPhoneCallOptions;
++    interface IOutgoingVoipPhoneCallOptionsFactory;
++    interface IVoipCallCoordinator;
++    interface IVoipCallCoordinator2;
++    interface IVoipCallCoordinator3;
++    interface IVoipCallCoordinator4;
++    interface IVoipCallCoordinator5;
++    interface IVoipCallCoordinatorStatics;
++    interface IVoipCallCoordinatorStatics2;
++    interface IVoipPhoneCall;
++    interface IVoipPhoneCall2;
++    interface IVoipPhoneCall3;
++    interface IVoipPhoneCall4;
++
++    runtimeclass AcceptedVoipPhoneCallOptions;
++    runtimeclass AppInitiatedVoipPhoneCallOptions;
++    runtimeclass CallAnswerEventArgs;
++    runtimeclass CallRejectEventArgs;
++    runtimeclass CallStateChangeEventArgs;
++    runtimeclass IncomingVoipPhoneCallOptions;
++    runtimeclass MuteChangeEventArgs;
++    runtimeclass OutgoingVoipPhoneCallOptions;
++    runtimeclass VoipCallCoordinator;
++    runtimeclass VoipPhoneCall;
++
++    declare
++    {
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.ApplicationModel.Calls.VoipPhoneCallResourceReservationStatus>;
++        interface Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.Calls.VoipPhoneCallResourceReservationStatus>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipCallCoordinator *, Windows.ApplicationModel.Calls.MuteChangeEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallAnswerEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallRejectEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallStateChangeEventArgs *>;
++    }
++
++    [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0)]
++    enum VoipCallControlDeviceKind
++    {
++        Bluetooth = 0,
++        Usb = 1,
++    };
++
++    [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0), flags]
++    enum VoipPhoneCallMedia
++    {
++        None = 0x0,
++        Audio = 0x1,
++        Video = 0x2,
++    };
++
++    [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0)]
++    enum VoipPhoneCallRejectReason
++    {
++        UserIgnored = 0,
++        TimedOut = 1,
++        OtherIncomingCall = 2,
++        EmergencyCallExists = 3,
++        InvalidCallState = 4,
++    };
++
++    [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0)]
++    enum VoipPhoneCallResourceReservationStatus
++    {
++        Success = 0,
++        ResourcesNotAvailable = 1,
++    };
++
++    [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0)]
++    enum VoipPhoneCallState
++    {
++        Ended = 0,
++        Held = 1,
++        Active = 2,
++        Incoming = 3,
++        Outgoing = 4,
++    };
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.AcceptedVoipPhoneCallOptions),
++        uuid(e519c726-b86f-5add-8ae2-0f46acd9232d)
++    ]
++    interface IAcceptedVoipPhoneCallOptions : IInspectable
++    {
++        [propget] HRESULT Context([out, retval] HSTRING *value);
++        [propput] HRESULT Context([in] HSTRING value);
++        [propget] HRESULT ContactName([out, retval] HSTRING *value);
++        [propput] HRESULT ContactName([in] HSTRING value);
++        [propget] HRESULT ContactNumber([out, retval] HSTRING *value);
++        [propput] HRESULT ContactNumber([in] HSTRING value);
++        [propget] HRESULT ServiceName([out, retval] HSTRING *value);
++        [propput] HRESULT ServiceName([in] HSTRING value);
++        [propget] HRESULT Media([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallMedia *value);
++        [propput] HRESULT Media([in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia value);
++        [propget] HRESULT AssociatedDeviceIds([out, retval] Windows.Foundation.Collections.IVector<HSTRING> **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.AcceptedVoipPhoneCallOptions),
++        uuid(6cf8a79b-acc1-54ce-a75d-cc78d17690c8)
++    ]
++    interface IAcceptedVoipPhoneCallOptionsFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] Windows.Foundation.Collections.IIterable<HSTRING> *associated_device_ids,
++                               [out, retval] Windows.ApplicationModel.Calls.AcceptedVoipPhoneCallOptions **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.AppInitiatedVoipPhoneCallOptions),
++        uuid(86bebf63-ff5a-57fd-84c6-2d2cf18302f8)
++    ]
++    interface IAppInitiatedVoipPhoneCallOptions : IInspectable
++    {
++        [propget] HRESULT Context([out, retval] HSTRING *value);
++        [propput] HRESULT Context([in] HSTRING value);
++        [propget] HRESULT ContactName([out, retval] HSTRING *value);
++        [propput] HRESULT ContactName([in] HSTRING value);
++        [propget] HRESULT ContactNumber([out, retval] HSTRING *value);
++        [propput] HRESULT ContactNumber([in] HSTRING value);
++        [propget] HRESULT ServiceName([out, retval] HSTRING *value);
++        [propput] HRESULT ServiceName([in] HSTRING value);
++        [propget] HRESULT Media([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallMedia *value);
++        [propput] HRESULT Media([in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia value);
++        [propget] HRESULT AssociatedDeviceIds([out, retval] Windows.Foundation.Collections.IVector<HSTRING> **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.AppInitiatedVoipPhoneCallOptions),
++        uuid(ca46c30c-f779-5f3b-8ebc-a635e7f652b5)
++    ]
++    interface IAppInitiatedVoipPhoneCallOptionsFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] Windows.Foundation.Collections.IIterable<HSTRING> *associated_device_ids,
++                               [out, retval] Windows.ApplicationModel.Calls.AppInitiatedVoipPhoneCallOptions **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Calls.CallAnswerEventArgs),
++        uuid(fd789617-2dd7-4c8c-b2bd-95d17a5bb733)
++    ]
++    interface ICallAnswerEventArgs : IInspectable
++    {
++        [propget] HRESULT AcceptedMedia([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallMedia *value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.CallAnswerEventArgs),
++        uuid(408208f7-c3f7-579a-800d-541082cba051)
++    ]
++    interface ICallAnswerEventArgs2 : IInspectable
++    {
++        [propget] HRESULT SourceDeviceId([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Calls.CallRejectEventArgs),
++        uuid(da47fad7-13d4-4d92-a1c2-b77811ee37ec)
++    ]
++    interface ICallRejectEventArgs : IInspectable
++    {
++        [propget] HRESULT RejectReason([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallRejectReason *value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Calls.CallStateChangeEventArgs),
++        uuid(eab2349e-66f5-47f9-9fb5-459c5198c720)
++    ]
++    interface ICallStateChangeEventArgs : IInspectable
++    {
++        [propget] HRESULT State([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallState *value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.IncomingVoipPhoneCallOptions),
++        uuid(4379fcd6-ddd0-5e9b-81d8-5110495764ae)
++    ]
++    interface IIncomingVoipPhoneCallOptions : IInspectable
++    {
++        [propget] HRESULT Context([out, retval] HSTRING *value);
++        [propput] HRESULT Context([in] HSTRING value);
++        [propget] HRESULT ContactName([out, retval] HSTRING *value);
++        [propput] HRESULT ContactName([in] HSTRING value);
++        [propget] HRESULT ContactNumber([out, retval] HSTRING *value);
++        [propput] HRESULT ContactNumber([in] HSTRING value);
++        [propget] HRESULT ContactImage([out, retval] Windows.Foundation.Uri **value);
++        [propput] HRESULT ContactImage([in] Windows.Foundation.Uri *value);
++        [propget] HRESULT ServiceName([out, retval] HSTRING *value);
++        [propput] HRESULT ServiceName([in] HSTRING value);
++        [propget] HRESULT BrandingImage([out, retval] Windows.Foundation.Uri **value);
++        [propput] HRESULT BrandingImage([in] Windows.Foundation.Uri *value);
++        [propget] HRESULT CallDetails([out, retval] HSTRING *value);
++        [propput] HRESULT CallDetails([in] HSTRING value);
++        [propget] HRESULT Ringtone([out, retval] Windows.Foundation.Uri **value);
++        [propput] HRESULT Ringtone([in] Windows.Foundation.Uri *value);
++        [propget] HRESULT Media([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallMedia *value);
++        [propput] HRESULT Media([in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia value);
++        [propget] HRESULT RingTimeout([out, retval] Windows.Foundation.TimeSpan *value);
++        [propput] HRESULT RingTimeout([in] Windows.Foundation.TimeSpan value);
++        [propget] HRESULT ContactRemoteId([out, retval] HSTRING *value);
++        [propput] HRESULT ContactRemoteId([in] HSTRING value);
++        [propget] HRESULT AssociatedDeviceIds([out, retval] Windows.Foundation.Collections.IVector<HSTRING> **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.IncomingVoipPhoneCallOptions),
++        uuid(74062de4-08f0-5649-bd80-89ea87185c78)
++    ]
++    interface IIncomingVoipPhoneCallOptionsFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] Windows.Foundation.Collections.IIterable<HSTRING> *associated_device_ids,
++                               [out, retval] Windows.ApplicationModel.Calls.IncomingVoipPhoneCallOptions **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Calls.MuteChangeEventArgs),
++        uuid(8585e159-0c41-432c-814d-c5f1fdf530be)
++    ]
++    interface IMuteChangeEventArgs : IInspectable
++    {
++        [propget] HRESULT Muted([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.OutgoingVoipPhoneCallOptions),
++        uuid(d6c59b57-57be-524f-9dc1-f2c12e5d1bcc)
++    ]
++    interface IOutgoingVoipPhoneCallOptions : IInspectable
++    {
++        [propget] HRESULT Context([out, retval] HSTRING *value);
++        [propput] HRESULT Context([in] HSTRING value);
++        [propget] HRESULT ContactName([out, retval] HSTRING *value);
++        [propput] HRESULT ContactName([in] HSTRING value);
++        [propget] HRESULT ServiceName([out, retval] HSTRING *value);
++        [propput] HRESULT ServiceName([in] HSTRING value);
++        [propget] HRESULT Media([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallMedia *value);
++        [propput] HRESULT Media([in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia value);
++        [propget] HRESULT AssociatedDeviceIds([out, retval] Windows.Foundation.Collections.IVector<HSTRING> **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.OutgoingVoipPhoneCallOptions),
++        uuid(2ea2c6f4-0b7a-5789-9d33-fe3271fdefa8)
++    ]
++    interface IOutgoingVoipPhoneCallOptionsFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] Windows.Foundation.Collections.IIterable<HSTRING> *associated_device_ids,
++                               [out, retval] Windows.ApplicationModel.Calls.OutgoingVoipPhoneCallOptions **value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipCallCoordinator),
++        uuid(4f118bcf-e8ef-4434-9c5f-a8d893fafe79)
++    ]
++    interface IVoipCallCoordinator : IInspectable
++    {
++        HRESULT ReserveCallResourcesAsync([in] HSTRING task_entry_point,
++                                          [out, retval] Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.Calls.VoipPhoneCallResourceReservationStatus> **operation);
++        [eventadd] HRESULT MuteStateChanged([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipCallCoordinator *, Windows.ApplicationModel.Calls.MuteChangeEventArgs *> *handler,
++                                            [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT MuteStateChanged([in] EventRegistrationToken token);
++        HRESULT RequestNewIncomingCall([in] HSTRING context, [in] HSTRING contact_name, [in] HSTRING contact_number,
++                                       [in] Windows.Foundation.Uri *contact_image, [in] HSTRING service_name,
++                                       [in] Windows.Foundation.Uri *branding_image, [in] HSTRING call_details,
++                                       [in] Windows.Foundation.Uri *ringtone, [in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia media,
++                                       [in] Windows.Foundation.TimeSpan ring_timeout,
++                                       [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT RequestNewOutgoingCall([in] HSTRING context, [in] HSTRING contact_name, [in] HSTRING service_name,
++                                       [in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia media,
++                                       [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT NotifyMuted();
++        HRESULT NotifyUnmuted();
++        HRESULT RequestOutgoingUpgradeToVideoCall([in] GUID call_upgrade_guid, [in] HSTRING context, [in] HSTRING contact_name,
++                                                  [in] HSTRING service_name, [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT RequestIncomingUpgradeToVideoCall([in] HSTRING context, [in] HSTRING contact_name, [in] HSTRING contact_number,
++                                                  [in] Windows.Foundation.Uri *contact_image, [in] HSTRING service_name,
++                                                  [in] Windows.Foundation.Uri *branding_image, [in] HSTRING call_details,
++                                                  [in] Windows.Foundation.Uri *ringtone, [in] Windows.Foundation.TimeSpan ring_timeout,
++                                                  [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT TerminateCellularCall([in] GUID call_upgrade_guid);
++        HRESULT CancelUpgrade([in] GUID call_upgrade_guid);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 2.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipCallCoordinator),
++        uuid(beb4a9f3-c704-4234-89ce-e88cc0d28fbe)
++    ]
++    interface IVoipCallCoordinator2 : IInspectable
++    {
++        HRESULT SetupNewAcceptedCall([in] HSTRING context, [in] HSTRING contact_name, [in] HSTRING contact_number,
++                                     [in] HSTRING service_name, [in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia media,
++                                     [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipCallCoordinator),
++        uuid(338d0cbf-9b55-4021-87ca-e64b9bd666c7)
++    ]
++    interface IVoipCallCoordinator3 : IInspectable
++    {
++        HRESULT RequestNewAppInitiatedCall([in] HSTRING context, [in] HSTRING contact_name, [in] HSTRING contact_number,
++                                           [in] HSTRING service_name, [in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia media,
++                                           [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT RequestNewIncomingCall([in] HSTRING context, [in] HSTRING contact_name, [in] HSTRING contact_number,
++                                       [in] Windows.Foundation.Uri *contact_image, [in] HSTRING service_name,
++                                       [in] Windows.Foundation.Uri *branding_image, [in] HSTRING call_details,
++                                       [in] Windows.Foundation.Uri *ringtone, [in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia media,
++                                       [in] Windows.Foundation.TimeSpan ring_timeout, [in] HSTRING contact_remote_id,
++                                       [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 4.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipCallCoordinator),
++        uuid(83737239-9311-468f-bb49-47e0dfb5d93e)
++    ]
++    interface IVoipCallCoordinator4 : IInspectable
++    {
++        HRESULT ReserveCallResourcesAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.Calls.VoipPhoneCallResourceReservationStatus> **operation);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipCallCoordinator),
++        uuid(d4f79017-d1c1-5820-955e-7a1676355d00)
++    ]
++    interface IVoipCallCoordinator5 : IInspectable
++    {
++        HRESULT RequestNewIncomingCallWithOptions([in] Windows.ApplicationModel.Calls.IncomingVoipPhoneCallOptions *call_options,
++                                                  [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT RequestNewOutgoingCallWithOptions([in] Windows.ApplicationModel.Calls.OutgoingVoipPhoneCallOptions *call_options,
++                                                  [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT SetupNewAcceptedCallWithOptions([in] Windows.ApplicationModel.Calls.AcceptedVoipPhoneCallOptions *call_options,
++                                                [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++        HRESULT RequestNewAppInitiatedCallWithOptions([in] Windows.ApplicationModel.Calls.AppInitiatedVoipPhoneCallOptions *call_options,
++                                                      [out, retval] Windows.ApplicationModel.Calls.VoipPhoneCall **call);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipCallCoordinator),
++        uuid(7f5d1f2b-e04a-4d10-b31a-a55c922cc2fb)
++    ]
++    interface IVoipCallCoordinatorStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.ApplicationModel.Calls.VoipCallCoordinator **coordinator);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipCallCoordinator),
++        uuid(b8d0288b-01ea-5478-8404-a1fb06f2b83b)
++    ]
++    interface IVoipCallCoordinatorStatics2 : IInspectable
++    {
++        HRESULT IsCallControlDeviceKindSupportedForAssociation([in] Windows.ApplicationModel.Calls.VoipCallControlDeviceKind kind,
++                                                               [out, retval] boolean *value);
++        HRESULT GetDeviceSelectorForCallControl([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipPhoneCall),
++        uuid(6cf1f19a-7794-4a5a-8c68-ae87947a6990)
++    ]
++    interface IVoipPhoneCall : IInspectable
++    {
++        [eventadd] HRESULT EndRequested([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallStateChangeEventArgs *> *handler,
++                                        [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT EndRequested([in] EventRegistrationToken token);
++        [eventadd] HRESULT HoldRequested([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallStateChangeEventArgs *> *handler,
++                                         [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT HoldRequested([in] EventRegistrationToken token);
++        [eventadd] HRESULT ResumeRequested([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallStateChangeEventArgs *> *handler,
++                                           [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT ResumeRequested([in] EventRegistrationToken token);
++        [eventadd] HRESULT AnswerRequested([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallAnswerEventArgs *> *handler,
++                                           [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT AnswerRequested([in] EventRegistrationToken token);
++        [eventadd] HRESULT RejectRequested([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.Calls.VoipPhoneCall *, Windows.ApplicationModel.Calls.CallRejectEventArgs *> *handler,
++                                           [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT RejectRequested([in] EventRegistrationToken token);
++        HRESULT NotifyCallHeld();
++        HRESULT NotifyCallActive();
++        HRESULT NotifyCallEnded();
++        [propget] HRESULT ContactName([out, retval] HSTRING *value);
++        [propput] HRESULT ContactName([in] HSTRING value);
++        [propget] HRESULT StartTime([out, retval] Windows.Foundation.DateTime *value);
++        [propput] HRESULT StartTime([in] Windows.Foundation.DateTime value);
++        [propget] HRESULT CallMedia([out, retval] Windows.ApplicationModel.Calls.VoipPhoneCallMedia *value);
++        [propput] HRESULT CallMedia([in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia value);
++        HRESULT NotifyCallReady();
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 2.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipPhoneCall),
++        uuid(741b46e1-245f-41f3-9399-3141d25b52e3)
++    ]
++    interface IVoipPhoneCall2 : IInspectable
++    {
++        HRESULT TryShowAppUI();
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipPhoneCall),
++        uuid(0d891522-e258-4aa9-907a-1aa413c25523)
++    ]
++    interface IVoipPhoneCall3 : IInspectable
++    {
++        HRESULT NotifyCallAccepted([in] Windows.ApplicationModel.Calls.VoipPhoneCallMedia media);
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.Calls.VoipPhoneCall),
++        uuid(eba66290-ad6d-5899-bdda-81bfe9f999a1)
++    ]
++    interface IVoipPhoneCall4 : IInspectable
++    {
++        [propget] HRESULT IsUsingAssociatedDevicesList([out, retval] boolean *value);
++        HRESULT NotifyCallActive([in] Windows.Foundation.Collections.IIterable<HSTRING> *associated_device_ids);
++        HRESULT AddAssociatedCallControlDevice([in] HSTRING device_id);
++        HRESULT RemoveAssociatedCallControlDevice([in] HSTRING device_id);
++        HRESULT SetAssociatedCallControlDevices([in] Windows.Foundation.Collections.IIterable<HSTRING> *associated_device_ids);
++        HRESULT GetAssociatedCallControlDevices([out, retval] Windows.Foundation.Collections.IVectorView<HSTRING> **result);
++    }
++
++    [
++        activatable(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        activatable(Windows.ApplicationModel.Calls.IAcceptedVoipPhoneCallOptionsFactory, Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass AcceptedVoipPhoneCallOptions
++    {
++        [default] interface Windows.ApplicationModel.Calls.IAcceptedVoipPhoneCallOptions;
++    }
++
++    [
++        activatable(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        activatable(Windows.ApplicationModel.Calls.IAppInitiatedVoipPhoneCallOptionsFactory, Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass AppInitiatedVoipPhoneCallOptions
++    {
++        [default] interface Windows.ApplicationModel.Calls.IAppInitiatedVoipPhoneCallOptions;
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CallAnswerEventArgs
++    {
++        [default] interface Windows.ApplicationModel.Calls.ICallAnswerEventArgs;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0)] interface Windows.ApplicationModel.Calls.ICallAnswerEventArgs2;
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CallRejectEventArgs
++    {
++        [default] interface Windows.ApplicationModel.Calls.ICallRejectEventArgs;
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CallStateChangeEventArgs
++    {
++        [default] interface Windows.ApplicationModel.Calls.ICallStateChangeEventArgs;
++    }
++
++    [
++        activatable(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        activatable(Windows.ApplicationModel.Calls.IIncomingVoipPhoneCallOptionsFactory, Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass IncomingVoipPhoneCallOptions
++    {
++        [default] interface Windows.ApplicationModel.Calls.IIncomingVoipPhoneCallOptions;
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass MuteChangeEventArgs
++    {
++        [default] interface Windows.ApplicationModel.Calls.IMuteChangeEventArgs;
++    }
++
++    [
++        activatable(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        activatable(Windows.ApplicationModel.Calls.IOutgoingVoipPhoneCallOptionsFactory, Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass OutgoingVoipPhoneCallOptions
++    {
++        [default] interface Windows.ApplicationModel.Calls.IOutgoingVoipPhoneCallOptions;
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.ApplicationModel.Calls.IVoipCallCoordinatorStatics, Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        static(Windows.ApplicationModel.Calls.IVoipCallCoordinatorStatics2, Windows.ApplicationModel.Calls.CallsVoipContract, 5.0)
++    ]
++    runtimeclass VoipCallCoordinator
++    {
++        [default] interface Windows.ApplicationModel.Calls.IVoipCallCoordinator;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 2.0)] interface Windows.ApplicationModel.Calls.IVoipCallCoordinator2;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 3.0)] interface Windows.ApplicationModel.Calls.IVoipCallCoordinator3;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 4.0)] interface Windows.ApplicationModel.Calls.IVoipCallCoordinator4;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0)] interface Windows.ApplicationModel.Calls.IVoipCallCoordinator5;
++    }
++
++    [
++        contract(Windows.ApplicationModel.Calls.CallsVoipContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass VoipPhoneCall
++    {
++        [default] interface Windows.ApplicationModel.Calls.IVoipPhoneCall;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 2.0)] interface Windows.ApplicationModel.Calls.IVoipPhoneCall2;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 3.0)] interface Windows.ApplicationModel.Calls.IVoipPhoneCall3;
++        [contract(Windows.ApplicationModel.Calls.CallsVoipContract, 5.0)] interface Windows.ApplicationModel.Calls.IVoipPhoneCall4;
++    }
++}
+diff --git a/include/windowscontracts.idl b/include/windowscontracts.idl
+index 46e1e3d..456fbea 100644
+--- a/include/windowscontracts.idl
++++ b/include/windowscontracts.idl
+@@ -21,6 +21,13 @@
+ #endif
+ 
+ namespace Windows {
++    namespace ApplicationModel {
++        namespace Calls {
++            [contractversion(5)]
++            apicontract CallsVoipContract
++            {};
++        }
++    }
+     namespace Foundation {
+         [contractversion(4)]
+         apicontract FoundationContract
