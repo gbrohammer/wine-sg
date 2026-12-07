@@ -1,0 +1,150 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winemenubuilder: Run autostart entries' programs through winemenubuilder -x.
+
+systemd's autostart generator (used by Plasma and GNOME) unescapes Exec
+arguments once more than the Desktop Entry spec, so no escaping of a
+Windows command line's backslashes works for both it and GLib/KIO; it
+rejected the entries ("error parsing Exec= line"), and nothing started
+at login. An entry's Exec is now "winemenubuilder -x <entry file>", and
+winemenubuilder runs the recorded item as wineboot does at logon: a Run
+value's command line as it is (CreateProcess), a Startup item opened
+(ShellExecute), unless it was turned off meanwhile. Records now name the
+hive.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/programs/winemenubuilder/winemenubuilder.c b/programs/winemenubuilder/winemenubuilder.c
+index ba3b8d1..778b681 100644
+--- a/programs/winemenubuilder/winemenubuilder.c
++++ b/programs/winemenubuilder/winemenubuilder.c
+@@ -3100,13 +3100,6 @@ static void fput_exec_arg( FILE *file, const char *lead, const char *arg )
+     fputc( '"', file );
+ }
+ 
+-static void fput_exec_warg( FILE *file, const WCHAR *arg )
+-{
+-    char *utf8 = wchars_to_utf8_chars( arg );
+-    fput_exec_arg( file, "", utf8 );
+-    free( utf8 );
+-}
+-
+ /* the program's name as Task Manager shows it: its file description, else its file name */
+ static void startup_program_name( const WCHAR *exe, WCHAR *name, DWORD size )
+ {
+@@ -3163,7 +3156,7 @@ static BOOL startup_write( const WCHAR *dir, const char *unix_prefix, const stru
+     BOOL is_folder = !wcscmp( item->list, L"StartupFolder" ), ret = FALSE;
+     char *utf8;
+     FILE *file;
+-    int argc = 0, i;
++    int argc = 0;
+ 
+     if (is_folder) lstrcpynW( program, item->command, ARRAY_SIZE(program) );
+     else if ((argv = CommandLineToArgvW( item->command, &argc )) && argc)
+@@ -3191,18 +3184,13 @@ static BOOL startup_write( const WCHAR *dir, const char *unix_prefix, const stru
+     fprintf( file, "Comment=Starts at logon in the Wine prefix %s\n", unix_prefix );
+     fprintf( file, "Exec=env " );
+     fput_exec_arg( file, "WINEPREFIX=", unix_prefix );
+-    fprintf( file, " %s", wine_loader() );
+-    if (is_folder)
+-    {
+-        /* a Startup item opens as wineboot opens it (ShellExecute) */
+-        fprintf( file, " start /b " );
+-        fput_exec_warg( file, item->command );
+-    }
+-    else for (i = 0; i < argc; i++)
+-    {
+-        fputc( ' ', file );
+-        fput_exec_warg( file, argv[i] );
+-    }
++    /* The command line stays where Windows keeps it: winemenubuilder -x runs
++     * the item as wineboot does. Desktop entry parsers disagree on
++     * backslashes (systemd's autostart generator unescapes arguments once
++     * more than the spec), and a Windows command line is full of them; the
++     * entry's file name has none. */
++    fprintf( file, " %s winemenubuilder -x %s", wine_loader(), (utf8 = wchars_to_utf8_chars( item->file )) );
++    free( utf8 );
+     fprintf( file, "\nIcon=%s\n", icon ? (utf8 = wchars_to_utf8_chars( icon )) : (utf8 = NULL, "wine") );
+     free( utf8 );
+     fprintf( file, "Terminal=false\nX-Wine-Prefix=%s\n", unix_prefix );
+@@ -3250,6 +3238,58 @@ static BOOL startup_entry_turned_off( const WCHAR *path )
+     return off;
+ }
+ 
++/* winemenubuilder -x: an autostart entry's program, run as wineboot runs it
++ * at logon -- a Run value's command line as it is (CreateProcess), a Startup
++ * item opened (ShellExecute) -- unless it was turned off meanwhile */
++static void run_startup_item( const WCHAR *file )
++{
++    WCHAR record[MAX_PATH + 300], *item, *list, *name, cmdline[4096], path[MAX_PATH];
++    DWORD size = sizeof(record), view = 0;
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    HKEY root;
++
++    if (RegGetValueW( HKEY_CURRENT_USER, STARTUP_RECORDS, file, RRF_RT_REG_SZ, NULL, record, &size ) ||
++        !(item = wcschr( record, '|' )))
++    {
++        WINE_WARN( "no startup item recorded for %s\n", wine_dbgstr_w(file) );
++        return;
++    }
++    item++;
++    if (!(list = wcschr( item, '\\' )) || !(name = wcschr( list + 1, '\\' ))) return;
++    *list++ = 0;
++    *name++ = 0;
++    root = !wcscmp( item, L"HKLM" ) ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
++    if (startup_disabled( root, list, name ))
++    {
++        WINE_TRACE( "%s is turned off\n", wine_dbgstr_w(name) );
++        return;
++    }
++    if (!wcscmp( list, L"StartupFolder" ))
++    {
++        if (FAILED(SHGetFolderPathW( NULL, CSIDL_STARTUP, NULL, SHGFP_TYPE_CURRENT, path ))) return;
++        wcscat( path, L"\\" );
++        wcsncat( path, name, ARRAY_SIZE(path) - wcslen( path ) - 1 );
++        ShellExecuteW( NULL, NULL, path, NULL, NULL, SW_SHOWNORMAL );
++        return;
++    }
++    if (root == HKEY_LOCAL_MACHINE) view = !wcscmp( list, L"Run32" ) ? RRF_SUBKEY_WOW6432KEY : RRF_SUBKEY_WOW6464KEY;
++    size = sizeof(cmdline);
++    if (RegGetValueW( root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", name, RRF_RT_REG_SZ | view,
++                      NULL, cmdline, &size ))
++    {
++        WINE_WARN( "Run value %s is gone\n", wine_dbgstr_w(name) );
++        return;
++    }
++    WINE_TRACE( "starting %s\n", wine_dbgstr_w(cmdline) );
++    if (CreateProcessW( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
++    {
++        CloseHandle( pi.hThread );
++        CloseHandle( pi.hProcess );
++    }
++    else WINE_ERR( "couldn't start %s, error %lu\n", wine_dbgstr_w(cmdline), GetLastError() );
++}
++
+ static void sync_autostart(void)
+ {
+     const WCHAR *prefix = _wgetenv( L"WINECONFIGDIR" );
+@@ -3310,7 +3350,8 @@ static void sync_autostart(void)
+     for (i = 0; i < nenabled; i++)
+     {
+         /* the folder it is in, then where it comes from */
+-        swprintf( record, ARRAY_SIZE(record), L"%s|%s\\%s", dir, enabled[i].list, enabled[i].name );
++        swprintf( record, ARRAY_SIZE(record), L"%s|%s\\%s\\%s", dir,
++                  enabled[i].root == HKEY_LOCAL_MACHINE ? L"HKLM" : L"HKCU", enabled[i].list, enabled[i].name );
+         if (startup_write( dir, unix_prefix, &enabled[i] ))
+             RegSetValueExW( records, enabled[i].file, 0, REG_SZ, (BYTE *)record, (wcslen( record ) + 1) * sizeof(WCHAR) );
+     }
+@@ -3446,6 +3487,12 @@ int PASCAL wWinMain (HINSTANCE hInstance, HINSTANCE prev, LPWSTR cmdline, int sh
+             sync_autostart();
+             continue;
+         }
++        if( !wcscmp( token, L"-x" ) )
++        {
++            WCHAR *file = next_token( &p );
++            if (file) run_startup_item( file );
++            continue;
++        }
+         if( !wcscmp( token, L"-j" ) )
+         {
+             WCHAR *appid = next_token( &p ), *exe = appid ? next_token( &p ) : NULL;
