@@ -1,0 +1,608 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll, ws2_32, shcore, bcrypt, win32u: Answer calls Teams makes as Windows 11 does.
+
+Teams' first start with FIXMEs logged showed calls that Wine refused or got
+wrong. Each was compared with Windows 11 (probes/fixme-probe.c and
+probes/des-probe.c, run on the reference guest):
+
+- NtQueryInformationToken: TokenUserClaimAttributes and
+  TokenDeviceClaimAttributes return an empty claims list (16 bytes), as for
+  a local account; ms-teams.exe asked 121 times at start.
+- NtSetInformationFile: FileStorageReserveIdInformation takes no reserve or
+  the soft reserve and refuses the hard reserve with access denied.
+- NtSetInformationProcess: ProcessAltPrefetchParam (SetProcessInformation's
+  ProcessOverrideSubsequentPrefetchParameter) is accepted.
+- ws2_32: IP_ECN and IPV6_ECN set and read the ECN codepoint of a datagram
+  socket's packets (the low bits of IP_TOS or IPV6_TCLASS); stream sockets
+  get WSAEINVAL. Teams sets it on its media sockets.
+- shcore: IsOS(OS_DOMAINMEMBER) asks NetGetJoinInformation instead of
+  always answering yes.
+- bcrypt: the DES provider (CBC, ECB, CFB; 64-bit keys, strength 56),
+  matching Windows' properties and test vectors.
+- win32u: D3DKMTQueryAdapterInfo answers KMTQAITYPE_WDDM_2_0_CAPS,
+  KMTQAITYPE_NODEMETADATA (the one 3D node the statistics report; Teams
+  polls it during meetings), KMTQAITYPE_XBOX and
+  KMTQAITYPE_INDEPENDENTFLIP_SUPPORT, and refuses other types as an invalid
+  parameter, as Windows does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/bcrypt/bcrypt_internal.h b/dlls/bcrypt/bcrypt_internal.h
+index f101233..16c3dcd 100644
+--- a/dlls/bcrypt/bcrypt_internal.h
++++ b/dlls/bcrypt/bcrypt_internal.h
+@@ -126,6 +126,7 @@ enum alg_id
+ {
+     /* cipher */
+     ALG_ID_3DES,
++    ALG_ID_DES,
+     ALG_ID_AES,
+     ALG_ID_RC4,
+ 
+diff --git a/dlls/bcrypt/bcrypt_main.c b/dlls/bcrypt/bcrypt_main.c
+index 1f1e1ef..d344c59 100644
+--- a/dlls/bcrypt/bcrypt_main.c
++++ b/dlls/bcrypt/bcrypt_main.c
+@@ -59,6 +59,7 @@ static const struct
+ builtin_algorithms[] =
+ {
+     {  BCRYPT_3DES_ALGORITHM,       BCRYPT_CIPHER_INTERFACE,                522,    0,    0 },
++    {  BCRYPT_DES_ALGORITHM,        BCRYPT_CIPHER_INTERFACE,                542,    0,    0 },
+     {  BCRYPT_AES_ALGORITHM,        BCRYPT_CIPHER_INTERFACE,                654,    0,    0 },
+     {  BCRYPT_RC4_ALGORITHM,        BCRYPT_CIPHER_INTERFACE,                654,    0,    0 },
+     {  BCRYPT_SHA256_ALGORITHM,     BCRYPT_HASH_INTERFACE,                  286,   32,  512 },
+@@ -673,7 +674,8 @@ static NTSTATUS generic_alg_property( enum alg_id id, const WCHAR *prop, UCHAR *
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+-static NTSTATUS get_3des_property( enum chain_mode mode, const WCHAR *prop, UCHAR *buf, ULONG size, ULONG *ret_size )
++static NTSTATUS get_des_property( enum alg_id id, enum chain_mode mode, const WCHAR *prop, UCHAR *buf, ULONG size,
++                                  ULONG *ret_size )
+ {
+     if (!wcscmp( prop, BCRYPT_BLOCK_LENGTH ))
+     {
+@@ -689,6 +691,7 @@ static NTSTATUS get_3des_property( enum chain_mode mode, const WCHAR *prop, UCHA
+         {
+         case CHAIN_MODE_ECB: str = BCRYPT_CHAIN_MODE_ECB; break;
+         case CHAIN_MODE_CBC: str = BCRYPT_CHAIN_MODE_CBC; break;
++        case CHAIN_MODE_CFB: if (id == ALG_ID_DES) { str = BCRYPT_CHAIN_MODE_CFB; break; } /* fall through */
+         default: return STATUS_NOT_IMPLEMENTED;
+         }
+ 
+@@ -700,16 +703,25 @@ static NTSTATUS get_3des_property( enum chain_mode mode, const WCHAR *prop, UCHA
+     if (!wcscmp( prop, BCRYPT_KEY_LENGTHS ))
+     {
+         BCRYPT_KEY_LENGTHS_STRUCT *key_lengths = (void *)buf;
++        /* DES: a 64-bit key (56 bits and parity), as Windows reports it */
++        ULONG bits = id == ALG_ID_DES ? 64 : 192;
+         *ret_size = sizeof(*key_lengths);
+         if (key_lengths && size < *ret_size) return STATUS_BUFFER_TOO_SMALL;
+         if (key_lengths)
+         {
+-            key_lengths->dwMinLength = 192;
+-            key_lengths->dwMaxLength = 192;
++            key_lengths->dwMinLength = bits;
++            key_lengths->dwMaxLength = bits;
+             key_lengths->dwIncrement = 0;
+         }
+         return STATUS_SUCCESS;
+     }
++    if (id == ALG_ID_DES && !wcscmp( prop, BCRYPT_BLOCK_SIZE_LIST ))
++    {
++        *ret_size = sizeof(ULONG);
++        if (size < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
++        if (buf) *(ULONG *)buf = BLOCK_LENGTH_3DES;
++        return STATUS_SUCCESS;
++    }
+     FIXME( "unsupported property %s\n", debugstr_w(prop) );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -854,7 +866,8 @@ static NTSTATUS get_alg_property( const struct algorithm *alg, const WCHAR *prop
+     switch (alg->id)
+     {
+     case ALG_ID_3DES:
+-        return get_3des_property( alg->mode, prop, buf, size, ret_size );
++    case ALG_ID_DES:
++        return get_des_property( alg->id, alg->mode, prop, buf, size, ret_size );
+ 
+     case ALG_ID_AES:
+         return get_aes_property( alg->mode, prop, buf, size, ret_size );
+@@ -920,6 +933,19 @@ static NTSTATUS set_alg_property( struct algorithm *alg, const WCHAR *prop, UCHA
+         }
+         return STATUS_NOT_SUPPORTED;
+ 
++    case ALG_ID_DES:
++        /* Windows 11 takes CBC, ECB and CFB for DES */
++        if (!wcscmp( prop, BCRYPT_CHAINING_MODE ))
++        {
++            if (!wcscmp( (WCHAR *)value, BCRYPT_CHAIN_MODE_CBC )) alg->mode = CHAIN_MODE_CBC;
++            else if (!wcscmp( (WCHAR *)value, BCRYPT_CHAIN_MODE_ECB )) alg->mode = CHAIN_MODE_ECB;
++            else if (!wcscmp( (WCHAR *)value, BCRYPT_CHAIN_MODE_CFB )) alg->mode = CHAIN_MODE_CFB;
++            else return STATUS_NOT_SUPPORTED;
++            return STATUS_SUCCESS;
++        }
++        FIXME( "unsupported des algorithm property %s\n", debugstr_w(prop) );
++        return STATUS_NOT_IMPLEMENTED;
++
+     case ALG_ID_3DES:
+         if (!wcscmp( prop, BCRYPT_CHAINING_MODE ))
+         {
+@@ -1091,7 +1117,8 @@ static NTSTATUS get_key_property( const struct key *key, const WCHAR *prop, UCHA
+         if (size < sizeof(DWORD)) return STATUS_BUFFER_TOO_SMALL;
+         if (buf)
+         {
+-            if (is_symmetric_key(key)) *(DWORD *)buf = key->u.s.block_size * 8;
++            if (key->alg_id == ALG_ID_DES) *(DWORD *)buf = 56;  /* the key's parity bits do not count */
++            else if (is_symmetric_key(key)) *(DWORD *)buf = key->u.s.block_size * 8;
+             else *(DWORD *)buf = key->u.a.bitlen;
+         }
+         return STATUS_SUCCESS;
+@@ -1123,8 +1150,18 @@ static NTSTATUS get_key_property( const struct key *key, const WCHAR *prop, UCHA
+ 
+     switch (key->alg_id)
+     {
++    case ALG_ID_DES:
++        if (!wcscmp( prop, BCRYPT_KEY_LENGTH ))
++        {
++            /* the key's bits, parity included, as Windows 11 reports a DES key */
++            *ret_size = sizeof(DWORD);
++            if (size < sizeof(DWORD)) return STATUS_BUFFER_TOO_SMALL;
++            if (buf) *(DWORD *)buf = 64;
++            return STATUS_SUCCESS;
++        }
++        /* fall through */
+     case ALG_ID_3DES:
+-        return get_3des_property( key->u.s.mode, prop, buf, size, ret_size );
++        return get_des_property( key->alg_id, key->u.s.mode, prop, buf, size, ret_size );
+ 
+     case ALG_ID_AES:
+         if (!wcscmp( prop, BCRYPT_AUTH_TAG_LENGTH )) return STATUS_NOT_SUPPORTED;
+diff --git a/dlls/bcrypt/gnutls.c b/dlls/bcrypt/gnutls.c
+index 9f003f6..76ecb10 100644
+--- a/dlls/bcrypt/gnutls.c
++++ b/dlls/bcrypt/gnutls.c
+@@ -620,6 +620,18 @@ static gnutls_cipher_algorithm_t get_gnutls_cipher( const struct key *key )
+         FIXME( "3DES mode %u with key length %u not supported\n", key->u.s.mode, key->u.s.secret_len );
+         return GNUTLS_CIPHER_UNKNOWN;
+ 
++    case ALG_ID_DES:
++        switch (key->u.s.mode)
++        {
++        case CHAIN_MODE_ECB: /* emulated with CBC and a vector reset per block, as for 3DES */
++        case CHAIN_MODE_CBC:
++            return GNUTLS_CIPHER_DES_CBC;
++        default:
++            break;
++        }
++        FIXME( "DES mode %u not supported\n", key->u.s.mode );
++        return GNUTLS_CIPHER_UNKNOWN;
++
+     case ALG_ID_AES:
+         WARN( "handle block size\n" );
+         switch (key->u.s.mode)
+@@ -683,7 +695,7 @@ static NTSTATUS init_cipher_handle( struct key *key )
+ 
+     vector.data = key->u.s.vector;
+     vector.size = key->u.s.vector_len;
+-    if (!key->u.s.vector && key->u.s.mode == CHAIN_MODE_ECB && key->alg_id == ALG_ID_3DES)
++    if (!key->u.s.vector && key->u.s.mode == CHAIN_MODE_ECB && (key->alg_id == ALG_ID_3DES || key->alg_id == ALG_ID_DES))
+     {
+         /* ECB made from CBC: a vector of zeros (3DES does not take a missing one: wine-sg 7819) */
+         static UCHAR zeros[16];
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d67e5a8..3ac6bc4 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6554,6 +6554,16 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+         else status = SET_INFO_SHORT;
+         break;
+ 
++    case FileStorageReserveIdInformation:
++        /* which storage reserve the file's space comes from: Linux file systems
++         * have none. Windows 11 lets a program choose none or the soft reserve
++         * and refuses the hard reserve with access denied */
++        if (len != sizeof(ULONG)) status = SET_INFO_SHORT;
++        else if (*(const ULONG *)ptr == 1 /* StorageReserveIdHard */) status = STATUS_ACCESS_DENIED;
++        else if (*(const ULONG *)ptr > 3 /* StorageReserveIdUpdateScratch */) status = STATUS_INVALID_PARAMETER;
++        else status = STATUS_SUCCESS;
++        break;
++
+     default:
+         FIXME("Unsupported class (%d)\n", class);
+         status = STATUS_NOT_IMPLEMENTED;
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 98daa83..a744b29 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -2929,6 +2929,13 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class,
+         return STATUS_SUCCESS;
+ #endif
+ 
++    case ProcessAltPrefetchParam:
++        /* SetProcessInformation( ProcessOverrideSubsequentPrefetchParameter ): a
++         * hint for Windows' prefetcher, which Linux has no counterpart of.
++         * Windows accepts it (checked on Windows 11) */
++        if (size != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
++        break;
++
+     default:
+         FIXME( "(%p,0x%08x,%p,0x%08x) stub\n", handle, class, info, (int)size );
+         ret = STATUS_NOT_IMPLEMENTED;
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index a510e0c..b1928fd 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -303,8 +303,8 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         0,    /* TokenCapabilities */
+         0,    /* TokenAppContainerSid */
+         sizeof(DWORD), /* TokenAppContainerNumber */
+-        0,    /* TokenUserClaimAttributes*/
+-        0,    /* TokenDeviceClaimAttributes */
++        sizeof(CLAIM_SECURITY_ATTRIBUTES_INFORMATION), /* TokenUserClaimAttributes */
++        sizeof(CLAIM_SECURITY_ATTRIBUTES_INFORMATION), /* TokenDeviceClaimAttributes */
+         0,    /* TokenRestrictedUserClaimAttributes */
+         0,    /* TokenRestrictedDeviceClaimAttributes */
+         0,    /* TokenDeviceGroups */
+@@ -710,6 +710,20 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         break;
+     }
+ 
++    case TokenUserClaimAttributes:
++    case TokenDeviceClaimAttributes:
++    {
++        /* Wine's tokens carry no claims: an empty list, as Windows gives a
++         * local account (checked on Windows 11) */
++        CLAIM_SECURITY_ATTRIBUTES_INFORMATION *claims = info;
++
++        claims->Version = CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1;
++        claims->Reserved = 0;
++        claims->AttributeCount = 0;
++        claims->Attribute.pAttributeV1 = NULL;
++        break;
++    }
++
+     default:
+         ERR( "Unhandled token information class %u\n", class );
+         return STATUS_NOT_IMPLEMENTED;
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index 1054b40..b338a20 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1556,6 +1556,73 @@ static int get_sock_type( HANDLE handle )
+ }
+ 
+ 
++/* IP_ECN and IPV6_ECN (Windows 10 and later): the ECN codepoint of a datagram
++ * socket's outgoing packets, the low two bits of the TOS or traffic class.
++ * Windows takes 0 to 3 on UDP sockets and refuses stream sockets
++ * (WSAEINVAL); checked on Windows 11. */
++static NTSTATUS get_ecn( HANDLE handle, IO_STATUS_BLOCK *io, BOOL v6, void *out_buffer, ULONG out_size )
++{
++    int tos = 0, fd, needs_close = FALSE, ret;
++    socklen_t len = sizeof(tos);
++    NTSTATUS status;
++
++    if (out_size < sizeof(DWORD)) return STATUS_BUFFER_TOO_SMALL;
++    if (get_sock_type( handle ) != SOCK_DGRAM) return STATUS_INVALID_PARAMETER;
++    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL ))) return status;
++#ifdef IPV6_TCLASS
++    if (v6) ret = getsockopt( fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, &len );
++    else
++#endif
++    ret = getsockopt( fd, IPPROTO_IP, IP_TOS, &tos, &len );
++    if (needs_close) close( fd );
++    if (ret) return sock_errno_to_status( errno );
++    *(DWORD *)out_buffer = tos & 3;
++    io->Status = STATUS_SUCCESS;
++    io->Information = sizeof(DWORD);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS set_ecn( HANDLE handle, IO_STATUS_BLOCK *io, BOOL v6, const void *in_buffer, ULONG in_size )
++{
++    int tos = 0, fd, needs_close = FALSE, ret = 0;
++    socklen_t len = sizeof(tos);
++    NTSTATUS status;
++    DWORD ecn;
++
++    if (in_size < sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
++    ecn = *(const DWORD *)in_buffer;
++    if (ecn > 3) return STATUS_INVALID_PARAMETER;
++    if (get_sock_type( handle ) != SOCK_DGRAM) return STATUS_INVALID_PARAMETER;
++    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL ))) return status;
++#ifdef IPV6_TCLASS
++    if (v6)
++    {
++        if (!(ret = getsockopt( fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, &len )))
++        {
++            tos = (tos & ~3) | ecn;
++            ret = setsockopt( fd, IPPROTO_IPV6, IPV6_TCLASS, &tos, sizeof(tos) );
++        }
++    }
++    if (!v6 || !ret)
++#endif
++    {
++        /* an IPv6 socket's IPv4-mapped packets take IP_TOS */
++        int ret4;
++        len = sizeof(tos);
++        if (!(ret4 = getsockopt( fd, IPPROTO_IP, IP_TOS, &tos, &len )))
++        {
++            tos = (tos & ~3) | ecn;
++            ret4 = setsockopt( fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos) );
++        }
++        if (!v6) ret = ret4;
++    }
++    if (needs_close) close( fd );
++    if (ret) return sock_errno_to_status( errno );
++    io->Status = STATUS_SUCCESS;
++    return STATUS_SUCCESS;
++}
++
++
+ /* Stained Glass OS: the firewall (sg-session's sg-firewall) opens the ports
+  * an allowed program listens on, while it listens, and asks the person about
+  * a program with no rule. A Windows program's socket is wineserver's -- the
+@@ -2564,6 +2631,18 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+         }
+ #endif
+ 
++        case IOCTL_AFD_WINE_GET_IP_ECN:
++            return get_ecn( handle, io, FALSE, out_buffer, out_size );
++
++        case IOCTL_AFD_WINE_SET_IP_ECN:
++            return set_ecn( handle, io, FALSE, in_buffer, in_size );
++
++        case IOCTL_AFD_WINE_GET_IPV6_ECN:
++            return get_ecn( handle, io, TRUE, out_buffer, out_size );
++
++        case IOCTL_AFD_WINE_SET_IPV6_ECN:
++            return set_ecn( handle, io, TRUE, in_buffer, in_size );
++
+         case IOCTL_AFD_WINE_GET_IP_TOS:
+             return do_getsockopt( handle, io, IPPROTO_IP, IP_TOS, out_buffer, out_size );
+ 
+diff --git a/dlls/shcore/Makefile.in b/dlls/shcore/Makefile.in
+index 70bc7aa..f8c5f09 100644
+--- a/dlls/shcore/Makefile.in
++++ b/dlls/shcore/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = shcore.dll
+ IMPORTLIB = shcore
+ IMPORTS   = advapi32 gdi32 kernelbase
+-DELAYIMPORTS = user32 ole32 oleaut32
++DELAYIMPORTS = user32 ole32 oleaut32 netapi32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/shcore/main.c b/dlls/shcore/main.c
+index b37be13..6d7ef6b 100644
+--- a/dlls/shcore/main.c
++++ b/dlls/shcore/main.c
+@@ -32,6 +32,9 @@
+ #include "shcore.h"
+ #define WINSHLWAPI
+ #include "shlwapi.h"
++#include "lmcons.h"
++#include "lmjoin.h"
++#include "lmapibuf.h"
+ 
+ #include "wine/list.h"
+ #include "wine/debug.h"
+@@ -2722,8 +2725,15 @@ BOOL WINAPI IsOS(DWORD feature)
+         /* the sign-in screen lists the users and switches between them */
+         return TRUE;
+     case OS_DOMAINMEMBER:
+-        FIXME("(OS_DOMAINMEMBER) What should we return here?\n");
+-        return TRUE;
++    {
++        /* as on Windows: joined to a domain, by NetGetJoinInformation */
++        NETSETUP_JOIN_STATUS status = NetSetupUnknownStatus;
++        WCHAR *name = NULL;
++
++        if (NetGetJoinInformation( NULL, &name, &status )) return FALSE;
++        NetApiBufferFree( name );
++        return status == NetSetupDomainName;
++    }
+     case OS_ANYSERVER:
+         ISOS_RETURN(platform == VER_PLATFORM_WIN32_NT);
+     case OS_WOW6432:
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index 5d50647..c9721e9 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -682,6 +682,19 @@ static NTSTATUS query_registry( const LUID *luid, D3DDDI_QUERYREGISTRY_INFO *inf
+     return STATUS_SUCCESS;
+ }
+ 
++/* D3DKMT_NODEMETADATA (KMTQAITYPE_NODEMETADATA): a node's (engine's) type and name */
++struct kmt_node_metadata
++{
++    UINT node_ordinal_and_adapter_index;
++    UINT engine_type;                   /* DXGK_ENGINE_TYPE */
++    WCHAR friendly_name[32];
++    UINT flags;                         /* DXGK_NODEMETADATA_FLAGS */
++    BOOLEAN gpu_mmu_supported;
++    BOOLEAN io_mmu_supported;
++};
++
++#define DXGK_ENGINE_TYPE_3D 1
++
+ /******************************************************************************
+  *           NtGdiDdDDIQueryAdapterInfo    (win32u.@)
+  */
+@@ -703,9 +716,14 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
+     case KMTQAITYPE_GETSEGMENTSIZE:      size = sizeof(struct kmt_segment_size_info); break;
+     case KMTQAITYPE_CURRENTDISPLAYMODE:  size = sizeof(struct kmt_current_display_mode); break;
+     case KMTQAITYPE_QUERYREGISTRY:       size = sizeof(D3DDDI_QUERYREGISTRY_INFO); break;
++    case KMTQAITYPE_WDDM_2_0_CAPS:       size = sizeof(UINT); break;
++    case KMTQAITYPE_NODEMETADATA:        size = sizeof(struct kmt_node_metadata); break;
++    case KMTQAITYPE_XBOX:                size = sizeof(BOOL); break;
++    case KMTQAITYPE_INDEPENDENTFLIP_SUPPORT: size = sizeof(BOOL); break;
+     default:
++        /* Windows refuses a type the driver does not answer as an invalid parameter */
+         FIXME( "desc %p, type %d not supported\n", desc, desc->Type );
+-        return STATUS_NOT_IMPLEMENTED;
++        return STATUS_INVALID_PARAMETER;
+     }
+ #ifndef SG_MUTANT_QAI_NOSIZE
+     if (desc->PrivateDriverDataSize < size) return STATUS_INVALID_PARAMETER;
+@@ -772,6 +790,33 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
+     case KMTQAITYPE_QUERYREGISTRY:
+         status = query_registry( &adapter->luid, desc->pPrivateDriverData, desc->PrivateDriverDataSize );
+         break;
++    case KMTQAITYPE_WDDM_2_0_CAPS:
++        /* D3DKMT_WDDM_2_0_CAPS: 64-bit atomics and GPU virtual addressing (GpuMmu), as a
++         * Vulkan device has them; no IoMmu model, no flip overwrite, no contextless present */
++        *(UINT *)desc->pPrivateDriverData = adapter->vk_device ? 0x1 | 0x2 : 0;
++        break;
++    case KMTQAITYPE_NODEMETADATA:
++    {
++        /* one node, as NtGdiDdDDIQueryStatistics reports: the 3D engine (Chromium and Teams
++         * name the GPU's engines with it). Windows refuses a node the adapter does not have. */
++        struct kmt_node_metadata *meta = desc->pPrivateDriverData;
++
++        if (LOWORD( meta->node_ordinal_and_adapter_index ) != 0) return STATUS_INVALID_PARAMETER;
++        meta->engine_type = DXGK_ENGINE_TYPE_3D;
++        memset( meta->friendly_name, 0, sizeof(meta->friendly_name) );
++        asciiz_to_unicode( meta->friendly_name, "3D" );
++        meta->flags = 0;
++        meta->gpu_mmu_supported = adapter->vk_device != VK_NULL_HANDLE;
++        meta->io_mmu_supported = FALSE;
++        break;
++    }
++    case KMTQAITYPE_XBOX:
++        *(BOOL *)desc->pPrivateDriverData = FALSE;
++        break;
++    case KMTQAITYPE_INDEPENDENTFLIP_SUPPORT:
++        /* the desktop compositor presents Wine's swap chains: no independent flip */
++        *(BOOL *)desc->pPrivateDriverData = FALSE;
++        break;
+     default:
+         break;
+     }
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 4f3ddcc..b66f31d 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -2380,6 +2380,9 @@ int WINAPI getsockopt( SOCKET s, int level, int optname, char *optval, int *optl
+             }
+             return server_getsockopt( s, IOCTL_AFD_WINE_GET_IP_RECVTTL, optval, optlen );
+ 
++        case IP_ECN:
++            return server_getsockopt( s, IOCTL_AFD_WINE_GET_IP_ECN, optval, optlen );
++
+         case IP_TOS:
+             return server_getsockopt( s, IOCTL_AFD_WINE_GET_IP_TOS, optval, optlen );
+ 
+@@ -2461,6 +2464,9 @@ int WINAPI getsockopt( SOCKET s, int level, int optname, char *optval, int *optl
+             }
+             return server_getsockopt( s, IOCTL_AFD_WINE_GET_IPV6_RECVPKTINFO, optval, optlen );
+ 
++        case IPV6_ECN:
++            return server_getsockopt( s, IOCTL_AFD_WINE_GET_IPV6_ECN, optval, optlen );
++
+         case IPV6_RECVTCLASS:
+             if (*optlen < sizeof(DWORD) || !optval)
+             {
+@@ -3898,6 +3904,14 @@ int WINAPI setsockopt( SOCKET s, int level, int optname, const char *optval, int
+             }
+             return server_setsockopt( s, IOCTL_AFD_WINE_SET_IP_RECVTTL, optval, optlen );
+ 
++        case IP_ECN:
++            if (optlen < sizeof(DWORD) || !optval)
++            {
++                SetLastError( WSAEFAULT );
++                return SOCKET_ERROR;
++            }
++            return server_setsockopt( s, IOCTL_AFD_WINE_SET_IP_ECN, optval, optlen );
++
+         case IP_TOS:
+             if (!optlen || !optval)
+             {
+@@ -3995,6 +4009,14 @@ int WINAPI setsockopt( SOCKET s, int level, int optname, const char *optval, int
+             }
+             return server_setsockopt( s, IOCTL_AFD_WINE_SET_IPV6_RECVPKTINFO, optval, optlen );
+ 
++        case IPV6_ECN:
++            if (optlen < sizeof(DWORD) || !optval)
++            {
++                SetLastError( WSAEFAULT );
++                return SOCKET_ERROR;
++            }
++            return server_setsockopt( s, IOCTL_AFD_WINE_SET_IPV6_ECN, optval, optlen );
++
+         case IPV6_PROTECTION_LEVEL:
+             FIXME("IPV6_PROTECTION_LEVEL is ignored!\n");
+             return 0;
+diff --git a/include/wine/afd.h b/include/wine/afd.h
+index 064ad11..a37c0b9 100644
+--- a/include/wine/afd.h
++++ b/include/wine/afd.h
+@@ -296,6 +296,10 @@ C_ASSERT( sizeof(struct afd_get_events_params) == 56 );
+ #define IOCTL_AFD_WINE_DISCONNECT_REUSE                 WINE_AFD_IOC(307)
+ #define IOCTL_AFD_WINE_GET_TCP_MAXRT                    WINE_AFD_IOC(308)
+ #define IOCTL_AFD_WINE_SET_TCP_MAXRT                    WINE_AFD_IOC(309)
++#define IOCTL_AFD_WINE_GET_IP_ECN                       WINE_AFD_IOC(310)
++#define IOCTL_AFD_WINE_SET_IP_ECN                       WINE_AFD_IOC(311)
++#define IOCTL_AFD_WINE_GET_IPV6_ECN                     WINE_AFD_IOC(312)
++#define IOCTL_AFD_WINE_SET_IPV6_ECN                     WINE_AFD_IOC(313)
+ /* Stained Glass OS (8900): SIO_TCP_INITIAL_RTO */
+ #define IOCTL_AFD_WINE_TCP_INITIAL_RTO                  WINE_AFD_IOC(389)
+ 
+diff --git a/include/winnt.h b/include/winnt.h
+index 40cb1f8..f1a18e4 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -5027,6 +5027,52 @@ typedef struct _TOKEN_MANDATORY_LABEL {
+   SID_AND_ATTRIBUTES Label;
+ } TOKEN_MANDATORY_LABEL, * PTOKEN_MANDATORY_LABEL;
+ 
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_INVALID  0x00
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64    0x01
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64   0x02
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING   0x03
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_FQBN     0x04
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_SID      0x05
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_BOOLEAN  0x06
++#define CLAIM_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING 0x10
++
++typedef struct _CLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE {
++  DWORD64 Version;
++  PWSTR Name;
++} CLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE, *PCLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE;
++
++typedef struct _CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE {
++  PVOID pValue;
++  DWORD ValueLength;
++} CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE, *PCLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE;
++
++typedef struct _CLAIM_SECURITY_ATTRIBUTE_V1 {
++  PWSTR Name;
++  WORD ValueType;
++  WORD Reserved;
++  DWORD Flags;
++  DWORD ValueCount;
++  union {
++    PLONG64 pInt64;
++    PDWORD64 pUint64;
++    PWSTR *ppString;
++    PCLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE pFqbn;
++    PCLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE pOctetString;
++  } Values;
++} CLAIM_SECURITY_ATTRIBUTE_V1, *PCLAIM_SECURITY_ATTRIBUTE_V1;
++
++#define CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 1
++#define CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1
++
++typedef struct _CLAIM_SECURITY_ATTRIBUTES_INFORMATION {
++  WORD Version;
++  WORD Reserved;
++  DWORD AttributeCount;
++  union {
++    PCLAIM_SECURITY_ATTRIBUTE_V1 pAttributeV1;
++  } Attribute;
++} CLAIM_SECURITY_ATTRIBUTES_INFORMATION, *PCLAIM_SECURITY_ATTRIBUTES_INFORMATION;
++
+ #define TOKEN_MANDATORY_POLICY_OFF             0x0
+ #define TOKEN_MANDATORY_POLICY_NO_WRITEUP      0x1
+ #define TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN 0x2
