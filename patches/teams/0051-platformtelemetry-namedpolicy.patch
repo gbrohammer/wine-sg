@@ -1,0 +1,2042 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] Add PlatformTelemetryClient and NamedPolicy, and default diagnostic data to its most private level.
+
+Teams and its updater register with PlatformTelemetryClient, and Teams
+reads the Connectivity/AllowPhonePCLinking policy through NamedPolicy;
+neither class existed.
+
+windows.system.diagnostics.telemetry.platformtelemetryclient: Register
+never succeeds, as on a Windows that can't register: it answers
+UnknownFailure and sends nothing; a storage size outside 1 byte to 100 MiB
+gives SettingsOutOfRange, as on the Windows 11 reference guest.
+PlatformTelemetryRegistrationSettings defaults to 8 MiB of storage and no
+upload quota.
+
+windows.management.workplace: NamedPolicy reads a policy's description from
+PolicyManager\default\<area>\<name> and its value from an MDM setting
+(PolicyManager\current\device), the Group Policy paths the description
+names, or its default, with Windows' answers: E_UNEXPECTED for an unknown
+policy or one without device scope, E_FAIL for an unset ADMX policy or a
+getter of the wrong kind, E_NOTIMPL for GetInt64. Changed fires when the
+policy keys change.
+
+wine.inf: the Connectivity area's policy descriptions as on Windows 11, and
+diagnostic data at level 0 (Security: none sent), with tailored experiences
+off.
+
+include: Add windows.management.policies.idl and
+windows.system.diagnostics.telemetry.idl.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index 71c79c8..fc8b63b 100755
+--- a/configure
++++ b/configure
+@@ -1848,6 +1848,8 @@ enable_winemaker
+ enable_wmc
+ enable_wrc
+ enable_year2038
++enable_windows_system_diagnostics_telemetry_platformtelemetryclient
++enable_windows_management_workplace
+ '
+       ac_precious_vars='build_alias
+ host_alias
+@@ -23072,6 +23074,7 @@ wine_fn_config_makefile dlls/windows.gaming.ui.gamebar/tests enable_tests
+ wine_fn_config_makefile dlls/windows.globalization enable_windows_globalization
+ wine_fn_config_makefile dlls/windows.globalization/tests enable_tests
+ wine_fn_config_makefile dlls/windows.graphics.imaging enable_windows_graphics_imaging
++wine_fn_config_makefile dlls/windows.management.workplace enable_windows_management_workplace
+ wine_fn_config_makefile dlls/windows.media.devices enable_windows_media_devices
+ wine_fn_config_makefile dlls/windows.media.devices/tests enable_tests
+ wine_fn_config_makefile dlls/windows.media.mediacontrol enable_windows_media_mediacontrol
+@@ -23102,6 +23105,7 @@ wine_fn_config_makefile dlls/windows.storage enable_windows_storage
+ wine_fn_config_makefile dlls/windows.storage/tests enable_tests
+ wine_fn_config_makefile dlls/windows.storage.applicationdata enable_windows_storage_applicationdata
+ wine_fn_config_makefile dlls/windows.storage.applicationdata/tests enable_tests
++wine_fn_config_makefile dlls/windows.system.diagnostics.telemetry.platformtelemetryclient enable_windows_system_diagnostics_telemetry_platformtelemetryclient
+ wine_fn_config_makefile dlls/windows.system.profile.systemmanufacturers enable_windows_system_profile_systemmanufacturers
+ wine_fn_config_makefile dlls/windows.system.profile.systemmanufacturers/tests enable_tests
+ wine_fn_config_makefile dlls/windows.ui enable_windows_ui
+diff --git a/configure.ac b/configure.ac
+index 68c5baa..273bbbc 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3265,6 +3265,7 @@ WINE_CONFIG_MAKEFILE(dlls/windows.gaming.ui.gamebar/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.globalization)
+ WINE_CONFIG_MAKEFILE(dlls/windows.globalization/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.graphics.imaging)
++WINE_CONFIG_MAKEFILE(dlls/windows.management.workplace)
+ WINE_CONFIG_MAKEFILE(dlls/windows.media.devices)
+ WINE_CONFIG_MAKEFILE(dlls/windows.media.devices/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.media.mediacontrol)
+@@ -3295,6 +3296,7 @@ WINE_CONFIG_MAKEFILE(dlls/windows.storage)
+ WINE_CONFIG_MAKEFILE(dlls/windows.storage/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.storage.applicationdata)
+ WINE_CONFIG_MAKEFILE(dlls/windows.storage.applicationdata/tests)
++WINE_CONFIG_MAKEFILE(dlls/windows.system.diagnostics.telemetry.platformtelemetryclient)
+ WINE_CONFIG_MAKEFILE(dlls/windows.system.profile.systemmanufacturers)
+ WINE_CONFIG_MAKEFILE(dlls/windows.system.profile.systemmanufacturers/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.ui)
+diff --git a/dlls/windows.management.workplace/Makefile.in b/dlls/windows.management.workplace/Makefile.in
+new file mode 100644
+index 0000000..4a703e6
+--- /dev/null
++++ b/dlls/windows.management.workplace/Makefile.in
+@@ -0,0 +1,7 @@
++MODULE  = windows.management.workplace.dll
++IMPORTS = combase advapi32
++
++SOURCES = \
++	classes.idl \
++	main.c \
++	named_policy.c
+diff --git a/dlls/windows.management.workplace/classes.idl b/dlls/windows.management.workplace/classes.idl
+new file mode 100644
+index 0000000..7017a34
+--- /dev/null
++++ b/dlls/windows.management.workplace/classes.idl
+@@ -0,0 +1,23 @@
++/*
++ * Runtime classes for windows.management.workplace.dll
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++#include "windows.management.policies.idl"
+diff --git a/dlls/windows.management.workplace/main.c b/dlls/windows.management.workplace/main.c
+new file mode 100644
+index 0000000..7e2d89e
+--- /dev/null
++++ b/dlls/windows.management.workplace/main.c
+@@ -0,0 +1,47 @@
++/*
++ * Windows.Management.Workplace runtime classes
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "initguid.h"
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(policies);
++
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
++{
++    WARN( "clsid %s, riid %s, out %p: no class objects.\n", debugstr_guid(clsid), debugstr_guid(riid), out );
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( classid, NULL );
++
++    TRACE( "classid %s, factory %p.\n", debugstr_hstring(classid), factory );
++
++    *factory = NULL;
++
++    if (!wcscmp( name, RuntimeClass_Windows_Management_Policies_NamedPolicy ))
++        IActivationFactory_QueryInterface( named_policy_factory, &IID_IActivationFactory, (void **)factory );
++
++    if (*factory) return S_OK;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/windows.management.workplace/named_policy.c b/dlls/windows.management.workplace/named_policy.c
+new file mode 100644
+index 0000000..44d0931
+--- /dev/null
++++ b/dlls/windows.management.workplace/named_policy.c
+@@ -0,0 +1,749 @@
++/*
++ * NamedPolicy: MDM policies, read as Windows 11 reads them
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "winreg.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(policies);
++
++/* A policy's description is HKLM\SOFTWARE\Microsoft\PolicyManager\default\<area>\<name>;
++ * an MDM-set value is under ...\PolicyManager\current\device\<area>, and Group
++ * Policy can set it through the paths the description names. */
++#define POLICY_DEFAULT_KEY L"SOFTWARE\\Microsoft\\PolicyManager\\default"
++#define POLICY_CURRENT_KEY L"SOFTWARE\\Microsoft\\PolicyManager\\current\\device"
++
++/* the description's policytype */
++#define POLICY_TYPE_STRING 1
++#define POLICY_TYPE_BINARY 3
++#define POLICY_TYPE_INT32  4
++
++/* the description's Behavior bits */
++#define POLICY_BEHAVIOR_DEVICE 0x20
++#define POLICY_BEHAVIOR_ADMX   0x40
++
++struct policy_value
++{
++    BOOL managed;
++    DWORD type;
++    DWORD size;
++    BYTE *data;
++};
++
++struct policy
++{
++    INamedPolicyData INamedPolicyData_iface;
++    LONG ref;
++
++    HSTRING area;
++    HSTRING name;
++    WCHAR *key_path;
++    NamedPolicyKind kind;
++
++    struct list handlers;
++    struct list watch_entry;
++    struct policy_value last;
++};
++
++struct handler_entry
++{
++    struct list entry;
++    EventRegistrationToken token;
++    ITypedEventHandler_NamedPolicyData_IInspectable *handler;
++};
++
++static CRITICAL_SECTION policy_cs;
++static CRITICAL_SECTION_DEBUG policy_cs_debug =
++{
++    0, 0, &policy_cs,
++    { &policy_cs_debug.ProcessLocksList, &policy_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": policy_cs") }
++};
++static CRITICAL_SECTION policy_cs = { &policy_cs_debug, -1, 0, 0, 0, 0 };
++static EventRegistrationToken next_token = {.value = 1};
++/* the policies with Changed handlers, each holding a reference */
++static struct list watched_policies = LIST_INIT( watched_policies );
++static HANDLE watch_thread;
++
++static HKEY open_hklm( const WCHAR *path )
++{
++    HKEY key;
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ | KEY_WOW64_64KEY, &key )) return NULL;
++    return key;
++}
++
++static BOOL read_value( HKEY root, const WCHAR *path, const WCHAR *name, struct policy_value *value )
++{
++    DWORD type, size = 0;
++    HKEY key;
++    BOOL ret = FALSE;
++
++    if (path && !(key = open_hklm( path ))) return FALSE;
++    if (!path) key = root;
++    if (!RegQueryValueExW( key, name, NULL, &type, NULL, &size ) && (value->data = malloc( size + sizeof(WCHAR) )))
++    {
++        if (!RegQueryValueExW( key, name, NULL, &type, value->data, &size ))
++        {
++            memset( value->data + size, 0, sizeof(WCHAR) );
++            value->type = type;
++            value->size = size;
++            ret = TRUE;
++        }
++        else
++        {
++            free( value->data );
++            value->data = NULL;
++        }
++    }
++    if (path) RegCloseKey( key );
++    return ret;
++}
++
++static DWORD read_dword( HKEY key, const WCHAR *name, DWORD def )
++{
++    DWORD value, size = sizeof(value), type;
++    if (RegQueryValueExW( key, name, NULL, &type, (BYTE *)&value, &size ) || type != REG_DWORD) return def;
++    return value;
++}
++
++/* a string value of the description, or NULL */
++static WCHAR *read_string( HKEY key, const WCHAR *name )
++{
++    struct policy_value value = {0};
++    if (!read_value( key, NULL, name, &value )) return NULL;
++    if (value.type != REG_SZ && value.type != REG_EXPAND_SZ) { free( value.data ); return NULL; }
++    return (WCHAR *)value.data;
++}
++
++/* The policy's value: an MDM setting, then Group Policy, then the default.
++ * E_UNEXPECTED for a policy that has no device scope, E_FAIL for an ADMX
++ * policy that nothing set, as Windows answers. */
++static HRESULT get_value( struct policy *policy, struct policy_value *value )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( policy->name, NULL );
++    WCHAR path[MAX_PATH], *gp_path, *gp_name;
++    HRESULT hr = S_OK;
++    DWORD behavior;
++    HKEY key;
++
++    memset( value, 0, sizeof(*value) );
++    if (!(key = open_hklm( policy->key_path ))) return E_UNEXPECTED;
++    behavior = read_dword( key, L"Behavior", 0 );
++
++    if (!(behavior & POLICY_BEHAVIOR_DEVICE)) hr = E_UNEXPECTED;
++    else
++    {
++        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", POLICY_CURRENT_KEY, WindowsGetStringRawBuffer( policy->area, NULL ) );
++        if (read_value( NULL, path, name, value )) value->managed = TRUE;
++        if (!value->managed && (gp_path = read_string( key, L"grouppolicypath" )))
++        {
++            if ((gp_name = read_string( key, L"grouppolicyname" )) && read_value( NULL, gp_path, gp_name, value ))
++                value->managed = TRUE;
++            free( gp_name );
++            free( gp_path );
++        }
++        if (!value->managed && (gp_path = read_string( key, L"RegKeyPathRedirect" )))
++        {
++            if ((gp_name = read_string( key, L"RegValueNameRedirect" )) && read_value( NULL, gp_path, gp_name, value ))
++                value->managed = TRUE;
++            free( gp_name );
++            free( gp_path );
++        }
++        if (!value->managed && !read_value( key, NULL, L"value", value ) && (behavior & POLICY_BEHAVIOR_ADMX))
++            hr = E_FAIL;
++    }
++
++    RegCloseKey( key );
++    return hr;
++}
++
++static BOOL get_int32( const struct policy_value *value, INT32 *result )
++{
++    if (!value->data) { *result = 0; return TRUE; }
++    switch (value->type)
++    {
++    case REG_DWORD: if (value->size < sizeof(DWORD)) return FALSE; *result = *(DWORD *)value->data; return TRUE;
++    case REG_QWORD: if (value->size < sizeof(ULONGLONG)) return FALSE; *result = *(ULONGLONG *)value->data; return TRUE;
++    case REG_SZ: case REG_EXPAND_SZ: *result = wcstol( (WCHAR *)value->data, NULL, 0 ); return TRUE;
++    }
++    return FALSE;
++}
++
++static inline struct policy *impl_from_INamedPolicyData( INamedPolicyData *iface )
++{
++    return CONTAINING_RECORD( iface, struct policy, INamedPolicyData_iface );
++}
++
++static HRESULT WINAPI policy_QueryInterface( INamedPolicyData *iface, REFIID iid, void **out )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_INamedPolicyData ))
++    {
++        IInspectable_AddRef( (*out = &impl->INamedPolicyData_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI policy_AddRef( INamedPolicyData *iface )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI policy_Release( INamedPolicyData *iface )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->area );
++        WindowsDeleteString( impl->name );
++        free( impl->last.data );
++        free( impl->key_path );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI policy_GetIids( INamedPolicyData *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI policy_GetRuntimeClassName( INamedPolicyData *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_Management_Policies_NamedPolicyData;
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI policy_GetTrustLevel( INamedPolicyData *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI policy_get_Area( INamedPolicyData *iface, HSTRING *value )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->area, value );
++}
++
++static HRESULT WINAPI policy_get_Name( INamedPolicyData *iface, HSTRING *value )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsDuplicateString( impl->name, value );
++}
++
++static HRESULT WINAPI policy_get_Kind( INamedPolicyData *iface, NamedPolicyKind *value )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->kind;
++    return S_OK;
++}
++
++static HRESULT WINAPI policy_get_IsManaged( INamedPolicyData *iface, boolean *value )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    struct policy_value v;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    *value = FALSE;
++    if (SUCCEEDED( hr = get_value( impl, &v ) )) *value = v.managed;
++    free( v.data );
++    return hr;
++}
++
++static HRESULT WINAPI policy_get_IsUserPolicy( INamedPolicyData *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    /* only device policies so far */
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI policy_get_User( INamedPolicyData *iface, __x_ABI_CWindows_CSystem_CIUser **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI policy_GetBoolean( INamedPolicyData *iface, boolean *result )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    struct policy_value v;
++    INT32 i;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (FAILED( hr = get_value( impl, &v ) )) return hr;
++    if (impl->kind != NamedPolicyKind_Int32 || !get_int32( &v, &i )) hr = E_FAIL;
++    else *result = !!i;
++    free( v.data );
++    return hr;
++}
++
++static HRESULT WINAPI policy_GetBinary( INamedPolicyData *iface, IBuffer **result )
++{
++    static const WCHAR *buffer_class = RuntimeClass_Windows_Storage_Streams_Buffer;
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    IBufferByteAccess *access;
++    IBufferFactory *factory;
++    struct policy_value v;
++    HSTRING str;
++    BYTE *bytes;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    *result = NULL;
++    if (FAILED( hr = get_value( impl, &v ) )) return hr;
++    if (impl->kind != NamedPolicyKind_Binary) { free( v.data ); return E_FAIL; }
++
++    if (SUCCEEDED( hr = WindowsCreateString( buffer_class, wcslen( buffer_class ), &str ) ))
++    {
++        hr = RoGetActivationFactory( str, &IID_IBufferFactory, (void **)&factory );
++        WindowsDeleteString( str );
++    }
++    if (SUCCEEDED( hr ))
++    {
++        hr = IBufferFactory_Create( factory, v.size, result );
++        IBufferFactory_Release( factory );
++    }
++    if (SUCCEEDED( hr ) && SUCCEEDED( hr = IBuffer_QueryInterface( *result, &IID_IBufferByteAccess, (void **)&access ) ))
++    {
++        if (SUCCEEDED( hr = access->lpVtbl->Buffer( access, &bytes ) ))
++        {
++            if (v.size) memcpy( bytes, v.data, v.size );
++            hr = IBuffer_put_Length( *result, v.size );
++        }
++        access->lpVtbl->Release( access );
++    }
++    if (FAILED( hr ) && *result)
++    {
++        IBuffer_Release( *result );
++        *result = NULL;
++    }
++    free( v.data );
++    return hr;
++}
++
++static HRESULT WINAPI policy_GetInt32( INamedPolicyData *iface, INT32 *result )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    struct policy_value v;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (FAILED( hr = get_value( impl, &v ) )) return hr;
++    if (impl->kind != NamedPolicyKind_Int32 || !get_int32( &v, result )) hr = E_FAIL;
++    free( v.data );
++    return hr;
++}
++
++static HRESULT WINAPI policy_GetInt64( INamedPolicyData *iface, INT64 *result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++    /* no policy kind is a 64-bit integer, and Windows doesn't implement this either */
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI policy_GetString( INamedPolicyData *iface, HSTRING *result )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    struct policy_value v;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    *result = NULL;
++    if (FAILED( hr = get_value( impl, &v ) )) return hr;
++    if (impl->kind != NamedPolicyKind_String) hr = E_FAIL;
++    else if (v.data && (v.type == REG_SZ || v.type == REG_EXPAND_SZ || v.type == REG_MULTI_SZ))
++        hr = WindowsCreateString( (WCHAR *)v.data, wcslen( (WCHAR *)v.data ), result );
++    free( v.data );
++    return hr;
++}
++
++static BOOL value_changed( struct policy *policy )
++{
++    struct policy_value v;
++    BOOL changed;
++
++    get_value( policy, &v );
++    changed = v.managed != policy->last.managed || v.type != policy->last.type || v.size != policy->last.size ||
++              (v.size && memcmp( v.data, policy->last.data, v.size ));
++    free( policy->last.data );
++    policy->last = v;
++    return changed;
++}
++
++/* waits for changes under the policy keys and tells the watched policies' handlers */
++static DWORD WINAPI watch_thread_proc( void *arg )
++{
++    static const WCHAR *roots[] = { L"SOFTWARE\\Microsoft\\PolicyManager", L"SOFTWARE\\Policies" };
++    HANDLE events[ARRAY_SIZE(roots)];
++    HKEY keys[ARRAY_SIZE(roots)];
++    unsigned int i, count = 0;
++
++    for (i = 0; i < ARRAY_SIZE(roots); i++)
++    {
++        if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, roots[i], 0, NULL, 0, KEY_NOTIFY | KEY_WOW64_64KEY, NULL, &keys[count], NULL ))
++            continue;
++        events[count++] = CreateEventW( NULL, FALSE, FALSE, NULL );
++    }
++    if (!count) return 0;
++
++    for (;;)
++    {
++        struct policy *policy, **changed = NULL;
++        unsigned int n = 0, j;
++
++        for (i = 0; i < count; i++)
++            RegNotifyChangeKeyValue( keys[i], TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, events[i], TRUE );
++        WaitForMultipleObjects( count, events, FALSE, INFINITE );
++
++        EnterCriticalSection( &policy_cs );
++        if ((changed = calloc( list_count( &watched_policies ) + 1, sizeof(*changed) )))
++            LIST_FOR_EACH_ENTRY( policy, &watched_policies, struct policy, watch_entry )
++                if (value_changed( policy ))
++                {
++                    INamedPolicyData_AddRef( &policy->INamedPolicyData_iface );
++                    changed[n++] = policy;
++                }
++        LeaveCriticalSection( &policy_cs );
++
++        for (j = 0; j < n; j++)
++        {
++            struct handler_entry *entry;
++            ITypedEventHandler_NamedPolicyData_IInspectable **handlers;
++            unsigned int k, m = 0;
++
++            EnterCriticalSection( &policy_cs );
++            if ((handlers = calloc( list_count( &changed[j]->handlers ) + 1, sizeof(*handlers) )))
++                LIST_FOR_EACH_ENTRY( entry, &changed[j]->handlers, struct handler_entry, entry )
++                    ITypedEventHandler_NamedPolicyData_IInspectable_AddRef( (handlers[m++] = entry->handler) );
++            LeaveCriticalSection( &policy_cs );
++
++            for (k = 0; k < m; k++)
++            {
++                ITypedEventHandler_NamedPolicyData_IInspectable_Invoke( handlers[k], &changed[j]->INamedPolicyData_iface, NULL );
++                ITypedEventHandler_NamedPolicyData_IInspectable_Release( handlers[k] );
++            }
++            free( handlers );
++            INamedPolicyData_Release( &changed[j]->INamedPolicyData_iface );
++        }
++        free( changed );
++    }
++    return 0;
++}
++
++static HRESULT WINAPI policy_add_Changed( INamedPolicyData *iface, ITypedEventHandler_NamedPolicyData_IInspectable *handler,
++                                          EventRegistrationToken *cookie )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    struct handler_entry *entry;
++    HANDLE thread = NULL;
++
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++
++    if (!handler) return E_INVALIDARG;
++    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
++    ITypedEventHandler_NamedPolicyData_IInspectable_AddRef( (entry->handler = handler) );
++
++    EnterCriticalSection( &policy_cs );
++    *cookie = entry->token = next_token;
++    next_token.value++;
++    if (list_empty( &impl->handlers ))
++    {
++        /* the watch list holds the policy while it has handlers */
++        INamedPolicyData_AddRef( &impl->INamedPolicyData_iface );
++        free( impl->last.data );
++        get_value( impl, &impl->last );
++        list_add_tail( &watched_policies, &impl->watch_entry );
++    }
++    list_add_tail( &impl->handlers, &entry->entry );
++    if (!watch_thread) thread = watch_thread = CreateThread( NULL, 0, watch_thread_proc, NULL, 0, NULL );
++    LeaveCriticalSection( &policy_cs );
++
++    if (thread) SetThreadDescription( thread, L"wine_namedpolicy_watch" );
++    return S_OK;
++}
++
++static HRESULT WINAPI policy_remove_Changed( INamedPolicyData *iface, EventRegistrationToken cookie )
++{
++    struct policy *impl = impl_from_INamedPolicyData( iface );
++    struct handler_entry *entry, *found = NULL;
++    BOOL unwatch = FALSE;
++
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++
++    EnterCriticalSection( &policy_cs );
++    LIST_FOR_EACH_ENTRY( entry, &impl->handlers, struct handler_entry, entry )
++        if (entry->token.value == cookie.value) { found = entry; break; }
++    if (found)
++    {
++        list_remove( &found->entry );
++        if (list_empty( &impl->handlers ))
++        {
++            list_remove( &impl->watch_entry );
++            unwatch = TRUE;
++        }
++    }
++    LeaveCriticalSection( &policy_cs );
++
++    if (found)
++    {
++        ITypedEventHandler_NamedPolicyData_IInspectable_Release( found->handler );
++        free( found );
++    }
++    if (unwatch) INamedPolicyData_Release( &impl->INamedPolicyData_iface );
++    return S_OK;
++}
++
++static const struct INamedPolicyDataVtbl policy_vtbl =
++{
++    policy_QueryInterface,
++    policy_AddRef,
++    policy_Release,
++    /* IInspectable methods */
++    policy_GetIids,
++    policy_GetRuntimeClassName,
++    policy_GetTrustLevel,
++    /* INamedPolicyData methods */
++    policy_get_Area,
++    policy_get_Name,
++    policy_get_Kind,
++    policy_get_IsManaged,
++    policy_get_IsUserPolicy,
++    policy_get_User,
++    policy_GetBoolean,
++    policy_GetBinary,
++    policy_GetInt32,
++    policy_GetInt64,
++    policy_GetString,
++    policy_add_Changed,
++    policy_remove_Changed,
++};
++
++struct named_policy_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    INamedPolicyStatics INamedPolicyStatics_iface;
++    LONG ref;
++};
++
++static inline struct named_policy_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct named_policy_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct named_policy_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        IInspectable_AddRef( (*out = &impl->IActivationFactory_iface) );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_INamedPolicyStatics ))
++    {
++        IInspectable_AddRef( (*out = &impl->INamedPolicyStatics_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct named_policy_statics *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct named_policy_statics *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    IID *list;
++
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++
++    if (!(list = CoTaskMemAlloc( sizeof(*list) ))) return E_OUTOFMEMORY;
++    *list = IID_INamedPolicyStatics;
++    *iid_count = 1;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_Management_Policies_NamedPolicy;
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = PartialTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* NamedPolicy only has static members */
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, INamedPolicyStatics, struct named_policy_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_GetPolicyFromPath( INamedPolicyStatics *iface, HSTRING area, HSTRING name,
++                                                 INamedPolicyData **result )
++{
++    const WCHAR *area_str = WindowsGetStringRawBuffer( area, NULL ), *name_str = WindowsGetStringRawBuffer( name, NULL );
++    struct policy *impl;
++    DWORD len;
++    HKEY key;
++
++    TRACE( "iface %p, area %s, name %s, result %p.\n", iface, debugstr_hstring( area ), debugstr_hstring( name ), result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!*area_str || !*name_str) return E_INVALIDARG;
++    if (wcschr( area_str, '\\' ) || wcschr( name_str, '\\' ) || wcschr( name_str, '/' )) return E_UNEXPECTED;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    len = wcslen( POLICY_DEFAULT_KEY ) + wcslen( area_str ) + wcslen( name_str ) + 3;
++    if (!(impl->key_path = malloc( len * sizeof(WCHAR) ))) { free( impl ); return E_OUTOFMEMORY; }
++    swprintf( impl->key_path, len, L"%s\\%s\\%s", POLICY_DEFAULT_KEY, area_str, name_str );
++
++    if (!(key = open_hklm( impl->key_path )))
++    {
++        free( impl->key_path );
++        free( impl );
++        return E_UNEXPECTED;
++    }
++    switch (read_dword( key, L"policytype", 0 ))
++    {
++    case POLICY_TYPE_STRING: impl->kind = NamedPolicyKind_String; break;
++    case POLICY_TYPE_BINARY: impl->kind = NamedPolicyKind_Binary; break;
++    case POLICY_TYPE_INT32: impl->kind = NamedPolicyKind_Int32; break;
++    default: impl->kind = NamedPolicyKind_Invalid; break;
++    }
++    RegCloseKey( key );
++
++    impl->INamedPolicyData_iface.lpVtbl = &policy_vtbl;
++    impl->ref = 1;
++    list_init( &impl->handlers );
++    WindowsDuplicateString( area, &impl->area );
++    WindowsDuplicateString( name, &impl->name );
++    *result = &impl->INamedPolicyData_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_GetPolicyFromPathForUser( INamedPolicyStatics *iface, __x_ABI_CWindows_CSystem_CIUser *user, HSTRING area, HSTRING name,
++                                                        INamedPolicyData **result )
++{
++    FIXME( "iface %p, user %p, area %s, name %s, result %p: answering the device policy.\n", iface, user,
++           debugstr_hstring( area ), debugstr_hstring( name ), result );
++    return statics_GetPolicyFromPath( iface, area, name, result );
++}
++
++static const struct INamedPolicyStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* INamedPolicyStatics methods */
++    statics_GetPolicyFromPath,
++    statics_GetPolicyFromPathForUser,
++};
++
++static struct named_policy_statics named_policy_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++    1,
++};
++
++IActivationFactory *named_policy_factory = &named_policy_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.management.workplace/private.h b/dlls/windows.management.workplace/private.h
+new file mode 100644
+index 0000000..b63db19
+--- /dev/null
++++ b/dlls/windows.management.workplace/private.h
+@@ -0,0 +1,90 @@
++/*
++ * Windows.Management.Workplace private header
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#include <stdarg.h>
++#include <stddef.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "activation.h"
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_Management_Policies
++#define WIDL_using_Windows_Storage_Streams
++#define WIDL_using_Windows_System
++#include "windows.management.policies.h"
++#include "wine/list.h"
++
++
++#define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
++    static inline impl_type *impl_from( iface_type *iface )                                        \
++    {                                                                                              \
++        return CONTAINING_RECORD( iface, impl_type, iface_mem );                                   \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_QueryInterface( (IInspectable *)(expr), iid, out );                    \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                          \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_AddRef( (IInspectable *)(expr) );                                      \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_Release( iface_type *iface )                                         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_Release( (IInspectable *)(expr) );                                     \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *iid_count, IID **iids )         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetIids( (IInspectable *)(expr), iid_count, iids );                    \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *class_name )      \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetRuntimeClassName( (IInspectable *)(expr), class_name );             \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *trust_level )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetTrustLevel( (IInspectable *)(expr), trust_level );                  \
++    }
++#define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
++
++extern IActivationFactory *named_policy_factory;
++
++/* robuffer.h: an IBuffer's bytes */
++typedef struct IBufferByteAccess IBufferByteAccess;
++typedef struct IBufferByteAccessVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IBufferByteAccess *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IBufferByteAccess *iface );
++    ULONG (WINAPI *Release)( IBufferByteAccess *iface );
++    HRESULT (WINAPI *Buffer)( IBufferByteAccess *iface, BYTE **value );
++} IBufferByteAccessVtbl;
++struct IBufferByteAccess { const IBufferByteAccessVtbl *lpVtbl; };
++DEFINE_GUID( IID_IBufferByteAccess, 0x905a0fef, 0xbc53, 0x11df, 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda );
+diff --git a/dlls/windows.management.workplace/windows.management.workplace.spec b/dlls/windows.management.workplace/windows.management.workplace.spec
+new file mode 100644
+index 0000000..31a5eaf
+--- /dev/null
++++ b/dlls/windows.management.workplace/windows.management.workplace.spec
+@@ -0,0 +1,3 @@
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+diff --git a/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/Makefile.in b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/Makefile.in
+new file mode 100644
+index 0000000..22d4da9
+--- /dev/null
++++ b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/Makefile.in
+@@ -0,0 +1,6 @@
++MODULE  = windows.system.diagnostics.telemetry.platformtelemetryclient.dll
++IMPORTS = combase
++
++SOURCES = \
++	classes.idl \
++	main.c
+diff --git a/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/classes.idl b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/classes.idl
+new file mode 100644
+index 0000000..fb58659
+--- /dev/null
++++ b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/classes.idl
+@@ -0,0 +1,23 @@
++/*
++ * Runtime classes for windows.system.diagnostics.telemetry.platformtelemetryclient.dll
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++#include "windows.system.diagnostics.telemetry.idl"
+diff --git a/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/main.c b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/main.c
+new file mode 100644
+index 0000000..9e7ec49
+--- /dev/null
++++ b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/main.c
+@@ -0,0 +1,475 @@
++/*
++ * PlatformTelemetryClient, as Windows 11 answers without a telemetry service
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "initguid.h"
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(telemetry);
++
++/* Windows' limits for a registration's storage size */
++#define MIN_STORAGE_SIZE 1
++#define MAX_STORAGE_SIZE (100 * 1024 * 1024)
++#define DEFAULT_STORAGE_SIZE (8 * 1024 * 1024)
++
++/* PlatformTelemetryRegistrationResult */
++
++struct result
++{
++    IPlatformTelemetryRegistrationResult IPlatformTelemetryRegistrationResult_iface;
++    LONG ref;
++    PlatformTelemetryRegistrationStatus status;
++};
++
++static inline struct result *impl_from_IPlatformTelemetryRegistrationResult( IPlatformTelemetryRegistrationResult *iface )
++{
++    return CONTAINING_RECORD( iface, struct result, IPlatformTelemetryRegistrationResult_iface );
++}
++
++static HRESULT WINAPI result_QueryInterface( IPlatformTelemetryRegistrationResult *iface, REFIID iid, void **out )
++{
++    struct result *impl = impl_from_IPlatformTelemetryRegistrationResult( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IPlatformTelemetryRegistrationResult ))
++    {
++        IInspectable_AddRef( (*out = &impl->IPlatformTelemetryRegistrationResult_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI result_AddRef( IPlatformTelemetryRegistrationResult *iface )
++{
++    struct result *impl = impl_from_IPlatformTelemetryRegistrationResult( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI result_Release( IPlatformTelemetryRegistrationResult *iface )
++{
++    struct result *impl = impl_from_IPlatformTelemetryRegistrationResult( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI result_GetIids( IPlatformTelemetryRegistrationResult *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI result_GetRuntimeClassName( IPlatformTelemetryRegistrationResult *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_System_Diagnostics_Telemetry_PlatformTelemetryRegistrationResult;
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI result_GetTrustLevel( IPlatformTelemetryRegistrationResult *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_get_Status( IPlatformTelemetryRegistrationResult *iface, PlatformTelemetryRegistrationStatus *value )
++{
++    struct result *impl = impl_from_IPlatformTelemetryRegistrationResult( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl->status;
++    return S_OK;
++}
++
++static const struct IPlatformTelemetryRegistrationResultVtbl result_vtbl =
++{
++    result_QueryInterface,
++    result_AddRef,
++    result_Release,
++    /* IInspectable methods */
++    result_GetIids,
++    result_GetRuntimeClassName,
++    result_GetTrustLevel,
++    /* IPlatformTelemetryRegistrationResult methods */
++    result_get_Status,
++};
++
++static HRESULT create_result( PlatformTelemetryRegistrationStatus status, IPlatformTelemetryRegistrationResult **out )
++{
++    struct result *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IPlatformTelemetryRegistrationResult_iface.lpVtbl = &result_vtbl;
++    impl->ref = 1;
++    impl->status = status;
++    *out = &impl->IPlatformTelemetryRegistrationResult_iface;
++    return S_OK;
++}
++
++/* PlatformTelemetryRegistrationSettings */
++
++struct settings
++{
++    IPlatformTelemetryRegistrationSettings IPlatformTelemetryRegistrationSettings_iface;
++    LONG ref;
++    UINT32 storage_size;
++    UINT32 upload_quota_size;
++};
++
++static inline struct settings *impl_from_IPlatformTelemetryRegistrationSettings( IPlatformTelemetryRegistrationSettings *iface )
++{
++    return CONTAINING_RECORD( iface, struct settings, IPlatformTelemetryRegistrationSettings_iface );
++}
++
++static HRESULT WINAPI settings_QueryInterface( IPlatformTelemetryRegistrationSettings *iface, REFIID iid, void **out )
++{
++    struct settings *impl = impl_from_IPlatformTelemetryRegistrationSettings( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IPlatformTelemetryRegistrationSettings ))
++    {
++        IInspectable_AddRef( (*out = &impl->IPlatformTelemetryRegistrationSettings_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI settings_AddRef( IPlatformTelemetryRegistrationSettings *iface )
++{
++    struct settings *impl = impl_from_IPlatformTelemetryRegistrationSettings( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI settings_Release( IPlatformTelemetryRegistrationSettings *iface )
++{
++    struct settings *impl = impl_from_IPlatformTelemetryRegistrationSettings( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI settings_GetIids( IPlatformTelemetryRegistrationSettings *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI settings_GetRuntimeClassName( IPlatformTelemetryRegistrationSettings *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_System_Diagnostics_Telemetry_PlatformTelemetryRegistrationSettings;
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI settings_GetTrustLevel( IPlatformTelemetryRegistrationSettings *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_get_StorageSize( IPlatformTelemetryRegistrationSettings *iface, UINT32 *value )
++{
++    struct settings *impl = impl_from_IPlatformTelemetryRegistrationSettings( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl->storage_size;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_put_StorageSize( IPlatformTelemetryRegistrationSettings *iface, UINT32 value )
++{
++    struct settings *impl = impl_from_IPlatformTelemetryRegistrationSettings( iface );
++    TRACE( "iface %p, value %u.\n", iface, value );
++    impl->storage_size = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_get_UploadQuotaSize( IPlatformTelemetryRegistrationSettings *iface, UINT32 *value )
++{
++    struct settings *impl = impl_from_IPlatformTelemetryRegistrationSettings( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl->upload_quota_size;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_put_UploadQuotaSize( IPlatformTelemetryRegistrationSettings *iface, UINT32 value )
++{
++    struct settings *impl = impl_from_IPlatformTelemetryRegistrationSettings( iface );
++    TRACE( "iface %p, value %u.\n", iface, value );
++    impl->upload_quota_size = value;
++    return S_OK;
++}
++
++static const struct IPlatformTelemetryRegistrationSettingsVtbl settings_vtbl =
++{
++    settings_QueryInterface,
++    settings_AddRef,
++    settings_Release,
++    /* IInspectable methods */
++    settings_GetIids,
++    settings_GetRuntimeClassName,
++    settings_GetTrustLevel,
++    /* IPlatformTelemetryRegistrationSettings methods */
++    settings_get_StorageSize,
++    settings_put_StorageSize,
++    settings_get_UploadQuotaSize,
++    settings_put_UploadQuotaSize,
++};
++
++/* activation factories */
++
++struct factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IPlatformTelemetryClientStatics IPlatformTelemetryClientStatics_iface;
++    const WCHAR *class_name;
++    LONG ref;
++};
++
++static inline struct factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        IInspectable_AddRef( (*out = &impl->IActivationFactory_iface) );
++        return S_OK;
++    }
++
++    if (impl->IPlatformTelemetryClientStatics_iface.lpVtbl && IsEqualGUID( iid, &IID_IPlatformTelemetryClientStatics ))
++    {
++        IInspectable_AddRef( (*out = &impl->IPlatformTelemetryClientStatics_iface) );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    IID *list;
++
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++
++    if (!(list = CoTaskMemAlloc( sizeof(*list) ))) return E_OUTOFMEMORY;
++    *list = impl->IPlatformTelemetryClientStatics_iface.lpVtbl ? IID_IPlatformTelemetryClientStatics : IID_IActivationFactory;
++    *iid_count = 1;
++    *iids = list;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( impl->class_name, wcslen( impl->class_name ), class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI client_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* PlatformTelemetryClient only has static members */
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI settings_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct settings *impl;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IPlatformTelemetryRegistrationSettings_iface.lpVtbl = &settings_vtbl;
++    impl->ref = 1;
++    impl->storage_size = DEFAULT_STORAGE_SIZE;
++    *instance = (IInspectable *)&impl->IPlatformTelemetryRegistrationSettings_iface;
++    return S_OK;
++}
++
++static const struct IActivationFactoryVtbl client_factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    client_ActivateInstance,
++};
++
++static const struct IActivationFactoryVtbl settings_factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    settings_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( client_statics, IPlatformTelemetryClientStatics, struct factory, IActivationFactory_iface )
++
++/* Registration never succeeds: Wine has no telemetry service and sends no
++ * diagnostic data (the prefix's diagnostic data level is 0, Security), and a
++ * Windows that can't register answers UnknownFailure too. Settings outside
++ * Windows' range give SettingsOutOfRange, as there. */
++static HRESULT WINAPI client_statics_Register( IPlatformTelemetryClientStatics *iface, HSTRING id,
++                                               IPlatformTelemetryRegistrationResult **result )
++{
++    TRACE( "iface %p, id %s, result %p.\n", iface, debugstr_hstring( id ), result );
++    return create_result( PlatformTelemetryRegistrationStatus_UnknownFailure, result );
++}
++
++static HRESULT WINAPI client_statics_RegisterWithSettings( IPlatformTelemetryClientStatics *iface, HSTRING id,
++                                                           IPlatformTelemetryRegistrationSettings *settings,
++                                                           IPlatformTelemetryRegistrationResult **result )
++{
++    PlatformTelemetryRegistrationStatus status = PlatformTelemetryRegistrationStatus_UnknownFailure;
++    UINT32 size;
++
++    TRACE( "iface %p, id %s, settings %p, result %p.\n", iface, debugstr_hstring( id ), settings, result );
++
++    if (settings && SUCCEEDED( IPlatformTelemetryRegistrationSettings_get_StorageSize( settings, &size ) )
++            && (size < MIN_STORAGE_SIZE || size > MAX_STORAGE_SIZE))
++        status = PlatformTelemetryRegistrationStatus_SettingsOutOfRange;
++    return create_result( status, result );
++}
++
++static const struct IPlatformTelemetryClientStaticsVtbl client_statics_vtbl =
++{
++    client_statics_QueryInterface,
++    client_statics_AddRef,
++    client_statics_Release,
++    /* IInspectable methods */
++    client_statics_GetIids,
++    client_statics_GetRuntimeClassName,
++    client_statics_GetTrustLevel,
++    /* IPlatformTelemetryClientStatics methods */
++    client_statics_Register,
++    client_statics_RegisterWithSettings,
++};
++
++static struct factory client_factory =
++{
++    {&client_factory_vtbl},
++    {&client_statics_vtbl},
++    RuntimeClass_Windows_System_Diagnostics_Telemetry_PlatformTelemetryClient,
++    1,
++};
++
++static struct factory settings_factory =
++{
++    {&settings_factory_vtbl},
++    {NULL},
++    RuntimeClass_Windows_System_Diagnostics_Telemetry_PlatformTelemetryRegistrationSettings,
++    1,
++};
++
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
++{
++    WARN( "clsid %s, riid %s, out %p: no class objects.\n", debugstr_guid(clsid), debugstr_guid(riid), out );
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( classid, NULL );
++
++    TRACE( "classid %s, factory %p.\n", debugstr_hstring(classid), factory );
++
++    *factory = NULL;
++
++    if (!wcscmp( name, RuntimeClass_Windows_System_Diagnostics_Telemetry_PlatformTelemetryClient ))
++        IActivationFactory_QueryInterface( &client_factory.IActivationFactory_iface, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( name, RuntimeClass_Windows_System_Diagnostics_Telemetry_PlatformTelemetryRegistrationSettings ))
++        IActivationFactory_QueryInterface( &settings_factory.IActivationFactory_iface, &IID_IActivationFactory, (void **)factory );
++
++    if (*factory) return S_OK;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/private.h b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/private.h
+new file mode 100644
+index 0000000..8c204f5
+--- /dev/null
++++ b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/private.h
+@@ -0,0 +1,70 @@
++/*
++ * WinRT platform telemetry registration
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#include <stdarg.h>
++#include <stddef.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "activation.h"
++
++#define WIDL_using_Windows_System_Diagnostics_Telemetry
++#include "windows.system.diagnostics.telemetry.h"
++
++
++#define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
++    static inline impl_type *impl_from( iface_type *iface )                                        \
++    {                                                                                              \
++        return CONTAINING_RECORD( iface, impl_type, iface_mem );                                   \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_QueryInterface( (IInspectable *)(expr), iid, out );                    \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                          \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_AddRef( (IInspectable *)(expr) );                                      \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_Release( iface_type *iface )                                         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_Release( (IInspectable *)(expr) );                                     \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *iid_count, IID **iids )         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetIids( (IInspectable *)(expr), iid_count, iids );                    \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *class_name )      \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetRuntimeClassName( (IInspectable *)(expr), class_name );             \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *trust_level )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetTrustLevel( (IInspectable *)(expr), trust_level );                  \
++    }
++#define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+diff --git a/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/windows.system.diagnostics.telemetry.platformtelemetryclient.spec b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/windows.system.diagnostics.telemetry.platformtelemetryclient.spec
+new file mode 100644
+index 0000000..31a5eaf
+--- /dev/null
++++ b/dlls/windows.system.diagnostics.telemetry.platformtelemetryclient/windows.system.diagnostics.telemetry.platformtelemetryclient.spec
+@@ -0,0 +1,3 @@
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 46ba459..4a0efb0 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -887,6 +887,7 @@ SOURCES = \
+ 	windows.graphics.imaging.idl \
+ 	windows.h \
+ 	windows.management.deployment.idl \
++	windows.management.policies.idl \
+ 	windows.media.capture.idl \
+ 	windows.media.closedcaptioning.idl \
+ 	windows.media.core.idl \
+@@ -918,6 +919,7 @@ SOURCES = \
+ 	windows.storage.provider.idl \
+ 	windows.storage.search.idl \
+ 	windows.storage.streams.idl \
++	windows.system.diagnostics.telemetry.idl \
+ 	windows.system.idl \
+ 	windows.system.power.idl \
+ 	windows.system.profile.idl \
+diff --git a/include/windows.management.policies.idl b/include/windows.management.policies.idl
+new file mode 100644
+index 0000000..203ba43
+--- /dev/null
++++ b/include/windows.management.policies.idl
+@@ -0,0 +1,109 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.storage.streams.idl";
++import "windows.system.idl";
++
++namespace Windows.Management.Policies
++{
++    typedef enum NamedPolicyKind NamedPolicyKind;
++    interface INamedPolicyData;
++    interface INamedPolicyStatics;
++    runtimeclass NamedPolicy;
++    runtimeclass NamedPolicyData;
++
++    declare
++    {
++        interface Windows.Foundation.TypedEventHandler<Windows.Management.Policies.NamedPolicyData *, IInspectable *>;
++    }
++
++    [contract(Windows.Foundation.UniversalApiContract, 6.0)]
++    enum NamedPolicyKind
++    {
++        Invalid = 0,
++        Binary  = 1,
++        Boolean = 2,
++        Int32   = 3,
++        Int64   = 4,
++        String  = 5,
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.Management.Policies.NamedPolicyData),
++        uuid(38dcb198-95ac-4077-a643-8078cae26400)
++    ]
++    interface INamedPolicyData : IInspectable
++    {
++        [propget] HRESULT Area([out, retval] HSTRING *value);
++        [propget] HRESULT Name([out, retval] HSTRING *value);
++        [propget] HRESULT Kind([out, retval] Windows.Management.Policies.NamedPolicyKind *value);
++        [propget] HRESULT IsManaged([out, retval] boolean *value);
++        [propget] HRESULT IsUserPolicy([out, retval] boolean *value);
++        [propget] HRESULT User([out, retval] Windows.System.User **value);
++        HRESULT GetBoolean([out, retval] boolean *result);
++        HRESULT GetBinary([out, retval] Windows.Storage.Streams.IBuffer **result);
++        HRESULT GetInt32([out, retval] INT32 *result);
++        HRESULT GetInt64([out, retval] INT64 *result);
++        HRESULT GetString([out, retval] HSTRING *result);
++        [eventadd] HRESULT Changed([in] Windows.Foundation.TypedEventHandler<Windows.Management.Policies.NamedPolicyData *, IInspectable *> *handler,
++                [out, retval] EventRegistrationToken *cookie);
++        [eventremove] HRESULT Changed([in] EventRegistrationToken cookie);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.Management.Policies.NamedPolicy),
++        uuid(7f793be7-76c4-4058-8cad-67662cd05f0d)
++    ]
++    interface INamedPolicyStatics : IInspectable
++    {
++        HRESULT GetPolicyFromPath([in] HSTRING area, [in] HSTRING name,
++                [out, retval] Windows.Management.Policies.NamedPolicyData **result);
++        HRESULT GetPolicyFromPathForUser([in] Windows.System.User *user, [in] HSTRING area, [in] HSTRING name,
++                [out, retval] Windows.Management.Policies.NamedPolicyData **result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        marshaling_behavior(agile),
++        static(Windows.Management.Policies.INamedPolicyStatics, Windows.Foundation.UniversalApiContract, 6.0),
++        threading(both)
++    ]
++    runtimeclass NamedPolicy
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass NamedPolicyData
++    {
++        [default] interface Windows.Management.Policies.INamedPolicyData;
++    }
++}
+diff --git a/include/windows.system.diagnostics.telemetry.idl b/include/windows.system.diagnostics.telemetry.idl
+new file mode 100644
+index 0000000..afb1001
+--- /dev/null
++++ b/include/windows.system.diagnostics.telemetry.idl
+@@ -0,0 +1,119 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++
++namespace Windows.System.Diagnostics.Telemetry
++{
++    apicontract PlatformTelemetryContract;
++    typedef enum PlatformTelemetryRegistrationStatus PlatformTelemetryRegistrationStatus;
++    interface IPlatformTelemetryClientStatics;
++    interface IPlatformTelemetryRegistrationResult;
++    interface IPlatformTelemetryRegistrationSettings;
++    runtimeclass PlatformTelemetryClient;
++    runtimeclass PlatformTelemetryRegistrationResult;
++    runtimeclass PlatformTelemetryRegistrationSettings;
++
++    [contractversion(1.0)]
++    apicontract PlatformTelemetryContract
++    {
++    }
++
++    [contract(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0)]
++    enum PlatformTelemetryRegistrationStatus
++    {
++        Success            = 0,
++        SettingsOutOfRange = 1,
++        UnknownFailure     = 2,
++    };
++
++    [
++        contract(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        exclusiveto(Windows.System.Diagnostics.Telemetry.PlatformTelemetryClient),
++        uuid(9bf3f25d-d5c3-4eea-8dbe-9c8dbb0d9d8f)
++    ]
++    interface IPlatformTelemetryClientStatics : IInspectable
++    {
++        [overload("Register")] HRESULT Register([in] HSTRING id,
++                [out, retval] Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationResult **result);
++        [overload("Register")] HRESULT RegisterWithSettings([in] HSTRING id,
++                [in] Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationSettings *settings,
++                [out, retval] Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationResult **result);
++    }
++
++    [
++        contract(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        exclusiveto(Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationResult),
++        uuid(4d8518ab-2292-49bd-a15a-3d71d2145112)
++    ]
++    interface IPlatformTelemetryRegistrationResult : IInspectable
++    {
++        [propget] HRESULT Status([out, retval] Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationStatus *value);
++    }
++
++    [
++        contract(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        exclusiveto(Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationSettings),
++        uuid(819a8582-ca19-415e-bb79-9c224bfa3a73)
++    ]
++    interface IPlatformTelemetryRegistrationSettings : IInspectable
++    {
++        [propget] HRESULT StorageSize([out, retval] UINT32 *value);
++        [propput] HRESULT StorageSize([in] UINT32 value);
++        [propget] HRESULT UploadQuotaSize([out, retval] UINT32 *value);
++        [propput] HRESULT UploadQuotaSize([in] UINT32 value);
++    }
++
++    [
++        contract(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.System.Diagnostics.Telemetry.IPlatformTelemetryClientStatics, Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass PlatformTelemetryClient
++    {
++    }
++
++    [
++        contract(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass PlatformTelemetryRegistrationResult
++    {
++        [default] interface Windows.System.Diagnostics.Telemetry.IPlatformTelemetryRegistrationResult;
++    }
++
++    [
++        activatable(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        contract(Windows.System.Diagnostics.Telemetry.PlatformTelemetryContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass PlatformTelemetryRegistrationSettings
++    {
++        [default] interface Windows.System.Diagnostics.Telemetry.IPlatformTelemetryRegistrationSettings;
++    }
++}
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 978000d..caa6ae5 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -848,6 +848,135 @@ HKLM,%MciExtStr%,"wmx",,"MPEGVideo"
+ HKLM,%MciExtStr%,"wvx",,"MPEGVideo"
+ 
+ [Misc]
++; diagnostic data at its most private level (0, Security: none sent), which apps read to decide what to send
++HKLM,"Software\Microsoft\Windows\CurrentVersion\Policies\DataCollection","AllowTelemetry",0x10001,0
++HKLM,"Software\Microsoft\Windows\CurrentVersion\Policies\DataCollection","MaxTelemetryAllowed",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\System\AllowTelemetry","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\System\AllowTelemetry","highrange",0x10001,3
++HKLM,"Software\Microsoft\PolicyManager\default\System\AllowTelemetry","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\System\AllowTelemetry","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\System\AllowTelemetry","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\System\AllowTelemetry","value",0x10001,0
++HKCU,"Software\Microsoft\Windows\CurrentVersion\Privacy","TailoredExperiencesWithDiagnosticDataEnabled",0x10001,0
++; the MDM policy descriptions of the Connectivity area, as on Windows 11 (Windows.Management.Policies.NamedPolicy)
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowBluetooth","allowedValues",,"0,2"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowBluetooth","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowBluetooth","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowBluetooth","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowBluetooth","value",0x10001,2
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularData","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularData","highrange",0x10001,2
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularData","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularData","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularData","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularData","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","Behavior",0x10001,73760
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","GPBlockingRegKeyPath",,"Software\Policies\Microsoft\Windows\WcmSvc\GroupPolicy"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","GPBlockingRegValueName",,"fBlockRoaming"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","highrange",0x10001,2
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowCellularDataRoaming","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowConnectedDevices","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowConnectedDevices","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowConnectedDevices","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowConnectedDevices","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowConnectedDevices","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowConnectedDevices","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowNFC","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowNFC","DoNotAllow",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowNFC","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowNFC","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowNFC","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowNFC","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowNFC","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","Behavior",0x10001,139296
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","grouppolicyname",,"EnableMmx"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","grouppolicypath",,"SOFTWARE\Policies\Microsoft\Windows\System"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowPhonePCLinking","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowUSBConnection","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowUSBConnection","DoNotAllow",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowUSBConnection","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowUSBConnection","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowUSBConnection","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowUSBConnection","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowUSBConnection","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNOverCellular","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNOverCellular","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNOverCellular","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNOverCellular","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNOverCellular","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNOverCellular","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNRoamingOverCellular","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNRoamingOverCellular","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNRoamingOverCellular","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNRoamingOverCellular","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNRoamingOverCellular","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\AllowVPNRoamingOverCellular","value",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DiablePrintingOverHTTP","Behavior",0x10001,96
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DiablePrintingOverHTTP","mergealgorithm",0x10001,3
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DiablePrintingOverHTTP","policytype",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DiablePrintingOverHTTP","RegKeyPathRedirect",,"Software\Policies\Microsoft\Windows NT\Printers"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DiablePrintingOverHTTP","RegValueNameRedirect",,"DisableHTTPPrinting"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularOperatorSettingsPage","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularOperatorSettingsPage","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularOperatorSettingsPage","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularOperatorSettingsPage","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularOperatorSettingsPage","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularOperatorSettingsPage","value",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularSettingsPage","Behavior",0x10001,32
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularSettingsPage","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularSettingsPage","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularSettingsPage","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularSettingsPage","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCellularSettingsPage","value",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCrossDeviceResume","Behavior",0x10001,16
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCrossDeviceResume","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCrossDeviceResume","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCrossDeviceResume","mergealgorithm",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCrossDeviceResume","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableCrossDeviceResume","value",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableDownloadingOfPrintDriversOverHTTP","Behavior",0x10001,96
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableDownloadingOfPrintDriversOverHTTP","mergealgorithm",0x10001,3
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableDownloadingOfPrintDriversOverHTTP","policytype",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableDownloadingOfPrintDriversOverHTTP","RegKeyPathRedirect",,"Software\Policies\Microsoft\Windows NT\Printers"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableDownloadingOfPrintDriversOverHTTP","RegValueNameRedirect",,"DisableWebPnPDownload"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableInternetDownloadForWebPublishingAndOnlineOrderingWizards","Behavior",0x10001,96
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableInternetDownloadForWebPublishingAndOnlineOrderingWizards","mergealgorithm",0x10001,3
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableInternetDownloadForWebPublishingAndOnlineOrderingWizards","policytype",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableInternetDownloadForWebPublishingAndOnlineOrderingWizards","RegKeyPathRedirect",,"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisableInternetDownloadForWebPublishingAndOnlineOrderingWizards","RegValueNameRedirect",,"NoWebServices"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","Behavior",0x10001,139296
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","grouppolicyname",,"NoActiveProbe"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","grouppolicypath",,"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","highrange",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","lowrange",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","mergealgorithm",0x10001,2
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","RegKeyPathRedirect",,"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","RegValueNameRedirect",,"NoActiveProbe"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\DisallowNetworkConnectivityActiveTests","value",0x10001,0
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\HardenedUNCPaths","Behavior",0x10001,96
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\HardenedUNCPaths","mergealgorithm",0x10001,3
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\HardenedUNCPaths","policytype",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\HardenedUNCPaths","RegKeyPathRedirect",,"Software\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\ProhibitInstallationAndConfigurationOfNetworkBridge","Behavior",0x10001,96
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\ProhibitInstallationAndConfigurationOfNetworkBridge","mergealgorithm",0x10001,3
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\ProhibitInstallationAndConfigurationOfNetworkBridge","policytype",0x10001,1
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\ProhibitInstallationAndConfigurationOfNetworkBridge","RegKeyPathRedirect",,"Software\Policies\Microsoft\Windows\Network Connections"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\ProhibitInstallationAndConfigurationOfNetworkBridge","RegValueNameRedirect",,"NC_AllowNetBridge_NLA"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\UseCellularWhenWiFiPoor","allowedValues",,"0,1"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\UseCellularWhenWiFiPoor","Behavior",0x10001,33
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\UseCellularWhenWiFiPoor","mergealgorithm",0x10001,2
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\UseCellularWhenWiFiPoor","policytype",0x10001,4
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\UseCellularWhenWiFiPoor","RegKeyPathRedirect",,"Software\Policies\Microsoft\Windows\WcmSvc\GroupPolicy"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\UseCellularWhenWiFiPoor","RegValueNameRedirect",,"fAllowFailoverToCellular"
++HKLM,"Software\Microsoft\PolicyManager\default\Connectivity\UseCellularWhenWiFiPoor","value",0x10001,1
+ ; Stained Glass OS 8326: the system gesture recognizer (dlls/mshwgst), where WPF's InkCanvas finds it
+ HKLM,"Software\Microsoft\TPG\System Recognizers\{BED9A940-7D48-48E3-9A68-F4887A5A1B2E}","Recognizer dll",,"%11%\mshwgst.dll"
+ HKLM,Software\Borland\Database Engine\Settings\SYSTEM\INIT,SHAREDMEMLOCATION,,9000
