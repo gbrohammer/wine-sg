@@ -1,0 +1,3832 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] biwinrt: Add background task registration.
+
+Teams' updater (ms-teamsupdate.exe) registers two timed tasks: an update
+check (TeamsTfwAsyncUpdaterTask, 4740 minutes) and its config refresh
+(TeamsTfwEcsTask, 60 minutes, internet available), each starting a COM
+server the package declares (SetTaskEntryPointClsid). Both registrations
+failed, as the classes did not exist.
+
+New biwinrt.dll, as on Windows, with BackgroundTaskBuilder (1-6 and its
+statics), BackgroundTaskRegistration (1-4, AllTasks), TimeTrigger and
+SystemCondition, following Windows' metadata and a probe on Windows 11:
+factories without class names, trigger and condition standard-marshaled
+with weak references, TimeTrigger at least 15 minutes, any condition type,
+TaskEntryPoint kept when a class is set, and outside an app AllTasks fails
+with ERROR_NOT_FOUND and Register with E_INVALIDARG.
+
+Registrations are kept per user and package family under
+HKCU\Software\Wine\BackgroundTasks, listed per app (AUMID). Task groups
+and running the tasks are not done yet.
+
+windows.applicationmodel registered every class of the background IDL it
+includes; the IDL now leaves their activation attributes out there, so
+biwinrt registers them.
+
+The test passes on Windows 11 (116) and Wine (119, and 74 more inside a
+package the test deploys).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index 584dc56..78de977 100755
+--- a/configure
++++ b/configure
+@@ -997,6 +997,7 @@ enable_avrt
+ enable_bcp47langs
+ enable_bcrypt
+ enable_bcryptprimitives
++enable_biwinrt
+ enable_bluetoothapis
+ enable_browseui
+ enable_bthprops_cpl
+@@ -22246,6 +22247,8 @@ wine_fn_config_makefile dlls/bcp47langs enable_bcp47langs
+ wine_fn_config_makefile dlls/bcrypt enable_bcrypt
+ wine_fn_config_makefile dlls/bcrypt/tests enable_tests
+ wine_fn_config_makefile dlls/bcryptprimitives enable_bcryptprimitives
++wine_fn_config_makefile dlls/biwinrt enable_biwinrt
++wine_fn_config_makefile dlls/biwinrt/tests enable_tests
+ wine_fn_config_makefile dlls/bluetoothapis enable_bluetoothapis
+ wine_fn_config_makefile dlls/bluetoothapis/tests enable_tests
+ wine_fn_config_makefile dlls/browseui enable_browseui
+diff --git a/configure.ac b/configure.ac
+index 8184205..6439729 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2434,6 +2434,8 @@ WINE_CONFIG_MAKEFILE(dlls/bcp47langs)
+ WINE_CONFIG_MAKEFILE(dlls/bcrypt)
+ WINE_CONFIG_MAKEFILE(dlls/bcrypt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bcryptprimitives)
++WINE_CONFIG_MAKEFILE(dlls/biwinrt)
++WINE_CONFIG_MAKEFILE(dlls/biwinrt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bluetoothapis)
+ WINE_CONFIG_MAKEFILE(dlls/bluetoothapis/tests)
+ WINE_CONFIG_MAKEFILE(dlls/browseui)
+diff --git a/dlls/biwinrt/Makefile.in b/dlls/biwinrt/Makefile.in
+new file mode 100644
+index 0000000..1d808e6
+--- /dev/null
++++ b/dlls/biwinrt/Makefile.in
+@@ -0,0 +1,12 @@
++MODULE  = biwinrt.dll
++IMPORTS = combase advapi32 kernelbase
++
++SOURCES = \
++	builder.c \
++	classes.idl \
++	events.c \
++	main.c \
++	registration.c \
++	store.c \
++	trigger.c \
++	weakref.c
+diff --git a/dlls/biwinrt/biwinrt.spec b/dlls/biwinrt/biwinrt.spec
+new file mode 100644
+index 0000000..aaee26a
+--- /dev/null
++++ b/dlls/biwinrt/biwinrt.spec
+@@ -0,0 +1,2 @@
++@ stdcall -private DllGetActivationFactory(ptr ptr)
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
+diff --git a/dlls/biwinrt/builder.c b/dlls/biwinrt/builder.c
+new file mode 100644
+index 0000000..1f9d5b8
+--- /dev/null
++++ b/dlls/biwinrt/builder.c
+@@ -0,0 +1,626 @@
++/*
++ * BackgroundTaskBuilder
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
++
++static const WCHAR default_entry_point[] = L"Windows.ApplicationModel.Core.DefaultInProcBackgroundTask";
++
++struct builder
++{
++    IBackgroundTaskBuilder IBackgroundTaskBuilder_iface;
++    IBackgroundTaskBuilder2 IBackgroundTaskBuilder2_iface;
++    IBackgroundTaskBuilder3 IBackgroundTaskBuilder3_iface;
++    IBackgroundTaskBuilder4 IBackgroundTaskBuilder4_iface;
++    IBackgroundTaskBuilder5 IBackgroundTaskBuilder5_iface;
++    IBackgroundTaskBuilder6 IBackgroundTaskBuilder6_iface;
++    struct weak_ref weak;
++
++    CRITICAL_SECTION cs;
++    HSTRING name;
++    HSTRING entry_point;
++    GUID clsid;
++    BOOL has_clsid;
++    IBackgroundTrigger *trigger;
++    IBackgroundCondition *conditions[MAX_TASK_CONDITIONS];
++    UINT32 condition_count;
++    BOOL cancel_on_condition_loss;
++    BOOL network_requested;
++    BOOL allow_standby;
++    IBackgroundTaskRegistrationGroup *group;
++};
++
++static inline struct builder *impl_from_IBackgroundTaskBuilder( IBackgroundTaskBuilder *iface )
++{
++    return CONTAINING_RECORD( iface, struct builder, IBackgroundTaskBuilder_iface );
++}
++
++static HRESULT WINAPI builder_QueryInterface( IBackgroundTaskBuilder *iface, REFIID iid, void **out )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IBackgroundTaskBuilder ))
++        *out = &impl->IBackgroundTaskBuilder_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskBuilder2 )) *out = &impl->IBackgroundTaskBuilder2_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskBuilder3 )) *out = &impl->IBackgroundTaskBuilder3_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskBuilder4 )) *out = &impl->IBackgroundTaskBuilder4_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskBuilder5 )) *out = &impl->IBackgroundTaskBuilder5_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskBuilder6 )) *out = &impl->IBackgroundTaskBuilder6_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource )) *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI builder_AddRef( IBackgroundTaskBuilder *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IBackgroundTaskBuilder( iface )->weak );
++}
++
++static void builder_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct builder, weak ) );
++}
++
++static ULONG WINAPI builder_Release( IBackgroundTaskBuilder *iface )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++    UINT32 i;
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->name );
++        WindowsDeleteString( impl->entry_point );
++        if (impl->trigger) IBackgroundTrigger_Release( impl->trigger );
++        for (i = 0; i < impl->condition_count; i++) IBackgroundCondition_Release( impl->conditions[i] );
++        if (impl->group) IBackgroundTaskRegistrationGroup_Release( impl->group );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI builder_GetIids( IBackgroundTaskBuilder *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IBackgroundTaskBuilder, &IID_IWeakReferenceSource,
++                        &IID_IBackgroundTaskBuilder2, &IID_IBackgroundTaskBuilder3, &IID_IBackgroundTaskBuilder4,
++                        &IID_IBackgroundTaskBuilder5, &IID_IBackgroundTaskBuilder6 );
++}
++
++static HRESULT WINAPI builder_GetRuntimeClassName( IBackgroundTaskBuilder *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskBuilder, name );
++}
++
++static HRESULT WINAPI builder_GetTrustLevel( IBackgroundTaskBuilder *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT replace_string( struct builder *impl, HSTRING *field, HSTRING value )
++{
++    HSTRING copy;
++    HRESULT hr;
++
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    WindowsDeleteString( *field );
++    *field = copy;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT get_string( struct builder *impl, HSTRING *field, HSTRING *value )
++{
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    hr = WindowsDuplicateString( *field, value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI builder_put_TaskEntryPoint( IBackgroundTaskBuilder *iface, HSTRING value )
++{
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    return replace_string( impl_from_IBackgroundTaskBuilder( iface ), &impl_from_IBackgroundTaskBuilder( iface )->entry_point, value );
++}
++
++static HRESULT WINAPI builder_get_TaskEntryPoint( IBackgroundTaskBuilder *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return get_string( impl_from_IBackgroundTaskBuilder( iface ), &impl_from_IBackgroundTaskBuilder( iface )->entry_point, value );
++}
++
++static HRESULT WINAPI builder_SetTrigger( IBackgroundTaskBuilder *iface, IBackgroundTrigger *trigger )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder( iface );
++    IBackgroundTrigger *old;
++
++    TRACE( "iface %p, trigger %p.\n", iface, trigger );
++
++    if (!trigger) return E_POINTER;
++    IBackgroundTrigger_AddRef( trigger );
++    EnterCriticalSection( &impl->cs );
++    old = impl->trigger;
++    impl->trigger = trigger;
++    LeaveCriticalSection( &impl->cs );
++    if (old) IBackgroundTrigger_Release( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI builder_AddCondition( IBackgroundTaskBuilder *iface, IBackgroundCondition *condition )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, condition %p.\n", iface, condition );
++
++    if (!condition) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (impl->condition_count < MAX_TASK_CONDITIONS)
++    {
++        IBackgroundCondition_AddRef( condition );
++        impl->conditions[impl->condition_count++] = condition;
++    }
++    else hr = E_OUTOFMEMORY;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI builder_put_Name( IBackgroundTaskBuilder *iface, HSTRING value )
++{
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    return replace_string( impl_from_IBackgroundTaskBuilder( iface ), &impl_from_IBackgroundTaskBuilder( iface )->name, value );
++}
++
++static HRESULT WINAPI builder_get_Name( IBackgroundTaskBuilder *iface, HSTRING *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return get_string( impl_from_IBackgroundTaskBuilder( iface ), &impl_from_IBackgroundTaskBuilder( iface )->name, value );
++}
++
++/* what Register needs: a package, a name and a trigger */
++static BOOL builder_valid( struct builder *impl, WCHAR **family, WCHAR **app_id )
++{
++    if (FAILED(task_caller_identity( family, app_id )))
++    {
++        WARN( "not in a package.\n" );
++        return FALSE;
++    }
++    if (!WindowsGetStringLen( impl->name ) || !impl->trigger)
++    {
++        WARN( "no name or no trigger.\n" );
++        free( *family );
++        free( *app_id );
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static HRESULT WINAPI builder_Register( IBackgroundTaskBuilder *iface, IBackgroundTaskRegistration **out )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder( iface );
++    struct task_info info = {0};
++    WCHAR *family, *app_id;
++    UINT32 i, count = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    EnterCriticalSection( &impl->cs );
++    if (!builder_valid( impl, &family, &app_id ))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_INVALIDARG;
++    }
++
++    info.app_id = app_id;
++    info.name = wcsdup( WindowsGetStringRawBuffer( impl->name, NULL ) );
++    info.entry_point = wcsdup( WindowsGetStringRawBuffer( impl->entry_point, NULL ) );
++    info.clsid = impl->clsid;
++    info.has_clsid = impl->has_clsid;
++    if (!(info.has_time_trigger = time_trigger_get( impl->trigger, &info.freshness, &info.one_shot )))
++        FIXME( "trigger %p is not a TimeTrigger; it will not fire.\n", impl->trigger );
++    for (i = 0; i < impl->condition_count; i++)
++    {
++        if (system_condition_get( impl->conditions[i], &info.conditions[count] )) count++;
++        else FIXME( "condition %p is not a SystemCondition, ignored.\n", impl->conditions[i] );
++    }
++    info.condition_count = count;
++    info.cancel_on_condition_loss = impl->cancel_on_condition_loss;
++    info.network_requested = impl->network_requested;
++    LeaveCriticalSection( &impl->cs );
++
++    CoCreateGuid( &info.id );
++    GetSystemTimeAsFileTime( &info.registered );
++    TRACE( "task %s %s, app %s, clsid %s, freshness %u, one shot %d, %u conditions.\n", debugstr_guid( &info.id ),
++           debugstr_w( info.name ), debugstr_w( app_id ), info.has_clsid ? debugstr_guid( &info.clsid ) : "none",
++           info.freshness, info.one_shot, info.condition_count );
++
++    if (SUCCEEDED(hr = task_store_save( family, &info )))
++        hr = registration_create( family, &info, out );
++    task_info_free( &info );
++    free( family );
++    return hr;
++}
++
++static const struct IBackgroundTaskBuilderVtbl builder_vtbl =
++{
++    builder_QueryInterface,
++    builder_AddRef,
++    builder_Release,
++    /* IInspectable methods */
++    builder_GetIids,
++    builder_GetRuntimeClassName,
++    builder_GetTrustLevel,
++    /* IBackgroundTaskBuilder methods */
++    builder_put_TaskEntryPoint,
++    builder_get_TaskEntryPoint,
++    builder_SetTrigger,
++    builder_AddCondition,
++    builder_put_Name,
++    builder_get_Name,
++    builder_Register,
++};
++
++DEFINE_IINSPECTABLE( builder2, IBackgroundTaskBuilder2, struct builder, IBackgroundTaskBuilder_iface )
++
++static HRESULT WINAPI builder2_put_CancelOnConditionLoss( IBackgroundTaskBuilder2 *iface, boolean value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IBackgroundTaskBuilder2( iface )->cancel_on_condition_loss = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI builder2_get_CancelOnConditionLoss( IBackgroundTaskBuilder2 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IBackgroundTaskBuilder2( iface )->cancel_on_condition_loss;
++    return S_OK;
++}
++
++static const struct IBackgroundTaskBuilder2Vtbl builder2_vtbl =
++{
++    builder2_QueryInterface,
++    builder2_AddRef,
++    builder2_Release,
++    /* IInspectable methods */
++    builder2_GetIids,
++    builder2_GetRuntimeClassName,
++    builder2_GetTrustLevel,
++    /* IBackgroundTaskBuilder2 methods */
++    builder2_put_CancelOnConditionLoss,
++    builder2_get_CancelOnConditionLoss,
++};
++
++DEFINE_IINSPECTABLE( builder3, IBackgroundTaskBuilder3, struct builder, IBackgroundTaskBuilder_iface )
++
++static HRESULT WINAPI builder3_put_IsNetworkRequested( IBackgroundTaskBuilder3 *iface, boolean value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IBackgroundTaskBuilder3( iface )->network_requested = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI builder3_get_IsNetworkRequested( IBackgroundTaskBuilder3 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IBackgroundTaskBuilder3( iface )->network_requested;
++    return S_OK;
++}
++
++static const struct IBackgroundTaskBuilder3Vtbl builder3_vtbl =
++{
++    builder3_QueryInterface,
++    builder3_AddRef,
++    builder3_Release,
++    /* IInspectable methods */
++    builder3_GetIids,
++    builder3_GetRuntimeClassName,
++    builder3_GetTrustLevel,
++    /* IBackgroundTaskBuilder3 methods */
++    builder3_put_IsNetworkRequested,
++    builder3_get_IsNetworkRequested,
++};
++
++DEFINE_IINSPECTABLE( builder4, IBackgroundTaskBuilder4, struct builder, IBackgroundTaskBuilder_iface )
++
++static HRESULT WINAPI builder4_get_TaskGroup( IBackgroundTaskBuilder4 *iface, IBackgroundTaskRegistrationGroup **value )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder4( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if ((*value = impl->group)) IBackgroundTaskRegistrationGroup_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI builder4_put_TaskGroup( IBackgroundTaskBuilder4 *iface, IBackgroundTaskRegistrationGroup *value )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder4( iface );
++    IBackgroundTaskRegistrationGroup *old;
++
++    FIXME( "iface %p, value %p: task groups are not kept.\n", iface, value );
++
++    if (value) IBackgroundTaskRegistrationGroup_AddRef( value );
++    EnterCriticalSection( &impl->cs );
++    old = impl->group;
++    impl->group = value;
++    LeaveCriticalSection( &impl->cs );
++    if (old) IBackgroundTaskRegistrationGroup_Release( old );
++    return S_OK;
++}
++
++static const struct IBackgroundTaskBuilder4Vtbl builder4_vtbl =
++{
++    builder4_QueryInterface,
++    builder4_AddRef,
++    builder4_Release,
++    /* IInspectable methods */
++    builder4_GetIids,
++    builder4_GetRuntimeClassName,
++    builder4_GetTrustLevel,
++    /* IBackgroundTaskBuilder4 methods */
++    builder4_get_TaskGroup,
++    builder4_put_TaskGroup,
++};
++
++DEFINE_IINSPECTABLE( builder5, IBackgroundTaskBuilder5, struct builder, IBackgroundTaskBuilder_iface )
++
++/* TaskEntryPoint stays as it is, as on Windows */
++static HRESULT WINAPI builder5_SetTaskEntryPointClsid( IBackgroundTaskBuilder5 *iface, GUID clsid )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder5( iface );
++
++    TRACE( "iface %p, clsid %s.\n", iface, debugstr_guid( &clsid ) );
++
++    EnterCriticalSection( &impl->cs );
++    impl->clsid = clsid;
++    impl->has_clsid = TRUE;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static const struct IBackgroundTaskBuilder5Vtbl builder5_vtbl =
++{
++    builder5_QueryInterface,
++    builder5_AddRef,
++    builder5_Release,
++    /* IInspectable methods */
++    builder5_GetIids,
++    builder5_GetRuntimeClassName,
++    builder5_GetTrustLevel,
++    /* IBackgroundTaskBuilder5 methods */
++    builder5_SetTaskEntryPointClsid,
++};
++
++DEFINE_IINSPECTABLE( builder6, IBackgroundTaskBuilder6, struct builder, IBackgroundTaskBuilder_iface )
++
++static HRESULT WINAPI builder6_get_AllowRunningTaskInStandby( IBackgroundTaskBuilder6 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IBackgroundTaskBuilder6( iface )->allow_standby;
++    return S_OK;
++}
++
++static HRESULT WINAPI builder6_put_AllowRunningTaskInStandby( IBackgroundTaskBuilder6 *iface, boolean value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IBackgroundTaskBuilder6( iface )->allow_standby = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI builder6_Validate( IBackgroundTaskBuilder6 *iface, boolean *result )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder6( iface );
++    WCHAR *family, *app_id;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if ((*result = builder_valid( impl, &family, &app_id )))
++    {
++        free( family );
++        free( app_id );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI builder6_Register2( IBackgroundTaskBuilder6 *iface, HSTRING name, IBackgroundTaskRegistration **out )
++{
++    struct builder *impl = impl_from_IBackgroundTaskBuilder6( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, name %s, out %p.\n", iface, debugstr_hstring( name ), out );
++
++    if (FAILED(hr = replace_string( impl, &impl->name, name ))) return hr;
++    return builder_Register( &impl->IBackgroundTaskBuilder_iface, out );
++}
++
++static const struct IBackgroundTaskBuilder6Vtbl builder6_vtbl =
++{
++    builder6_QueryInterface,
++    builder6_AddRef,
++    builder6_Release,
++    /* IInspectable methods */
++    builder6_GetIids,
++    builder6_GetRuntimeClassName,
++    builder6_GetTrustLevel,
++    /* IBackgroundTaskBuilder6 methods */
++    builder6_get_AllowRunningTaskInStandby,
++    builder6_put_AllowRunningTaskInStandby,
++    builder6_Validate,
++    builder6_Register2,
++};
++
++static HRESULT builder_create( IInspectable **out )
++{
++    struct builder *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IBackgroundTaskBuilder_iface.lpVtbl = &builder_vtbl;
++    impl->IBackgroundTaskBuilder2_iface.lpVtbl = &builder2_vtbl;
++    impl->IBackgroundTaskBuilder3_iface.lpVtbl = &builder3_vtbl;
++    impl->IBackgroundTaskBuilder4_iface.lpVtbl = &builder4_vtbl;
++    impl->IBackgroundTaskBuilder5_iface.lpVtbl = &builder5_vtbl;
++    impl->IBackgroundTaskBuilder6_iface.lpVtbl = &builder6_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IBackgroundTaskBuilder_iface, builder_free );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": builder.cs");
++    if (FAILED(hr = WindowsCreateString( default_entry_point, wcslen( default_entry_point ), &impl->entry_point )))
++    {
++        builder_Release( &impl->IBackgroundTaskBuilder_iface );
++        return hr;
++    }
++    *out = (IInspectable *)&impl->IBackgroundTaskBuilder_iface;
++    TRACE( "created %p.\n", *out );
++    return S_OK;
++}
++
++/* ---- the factory ---- */
++
++struct builder_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IBackgroundTaskBuilderStatics IBackgroundTaskBuilderStatics_iface;
++};
++
++static inline struct builder_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct builder_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct builder_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskBuilderStatics ))
++        *out = &impl->IBackgroundTaskBuilderStatics_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IActivationFactory, &IID_IBackgroundTaskBuilderStatics );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    if (!instance) return E_POINTER;
++    return builder_create( instance );
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IBackgroundTaskBuilderStatics, struct builder_statics, IActivationFactory_iface )
++
++/* no modern standby here */
++static HRESULT WINAPI statics_get_IsRunningTaskInStandbySupported( IBackgroundTaskBuilderStatics *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = FALSE;
++    return S_OK;
++}
++
++static const struct IBackgroundTaskBuilderStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IBackgroundTaskBuilderStatics methods */
++    statics_get_IsRunningTaskInStandbySupported,
++};
++
++static struct builder_statics builder_statics = { {&factory_vtbl}, {&statics_vtbl} };
++
++IActivationFactory *builder_factory = &builder_statics.IActivationFactory_iface;
+diff --git a/dlls/biwinrt/classes.idl b/dlls/biwinrt/classes.idl
+new file mode 100644
+index 0000000..0d14c62
+--- /dev/null
++++ b/dlls/biwinrt/classes.idl
+@@ -0,0 +1,36 @@
++/*
++ * Runtime classes of biwinrt.dll
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "windows.applicationmodel.background.idl";
++
++namespace Windows.ApplicationModel.Background
++{
++    runtimeclass BackgroundTaskBuilder;
++    runtimeclass BackgroundTaskRegistration;
++    runtimeclass SystemCondition;
++    runtimeclass TimeTrigger;
++}
+diff --git a/dlls/biwinrt/events.c b/dlls/biwinrt/events.c
+new file mode 100644
+index 0000000..8ea8a30
+--- /dev/null
++++ b/dlls/biwinrt/events.c
+@@ -0,0 +1,90 @@
++/*
++ * The handlers of an event
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++HRESULT event_list_add( struct event_list *list, IUnknown *handler, EventRegistrationToken *token )
++{
++    static LONG64 next_token;
++    struct event_entry *entries;
++
++    if (!token) return E_POINTER;
++    if (!handler) return E_INVALIDARG;
++    AcquireSRWLockExclusive( &list->lock );
++    if (!(entries = realloc( list->entries, (list->count + 1) * sizeof(*entries) )))
++    {
++        ReleaseSRWLockExclusive( &list->lock );
++        return E_OUTOFMEMORY;
++    }
++    list->entries = entries;
++    entries[list->count].token.value = InterlockedIncrement64( &next_token );
++    entries[list->count].handler = handler;
++    IUnknown_AddRef( handler );
++    *token = entries[list->count++].token;
++    ReleaseSRWLockExclusive( &list->lock );
++    return S_OK;
++}
++
++/* an unknown token is not an error, as on Windows */
++HRESULT event_list_remove( struct event_list *list, EventRegistrationToken token )
++{
++    IUnknown *handler = NULL;
++    UINT32 i;
++
++    AcquireSRWLockExclusive( &list->lock );
++    for (i = 0; i < list->count; i++)
++    {
++        if (list->entries[i].token.value != token.value) continue;
++        handler = list->entries[i].handler;
++        list->entries[i] = list->entries[--list->count];
++        break;
++    }
++    ReleaseSRWLockExclusive( &list->lock );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++UINT32 event_list_snapshot( struct event_list *list, IUnknown ***handlers )
++{
++    UINT32 count, i;
++
++    *handlers = NULL;
++    AcquireSRWLockShared( &list->lock );
++    if ((count = list->count) && (*handlers = malloc( count * sizeof(**handlers) )))
++        for (i = 0; i < count; i++)
++        {
++            (*handlers)[i] = list->entries[i].handler;
++            IUnknown_AddRef( (*handlers)[i] );
++        }
++    else count = 0;
++    ReleaseSRWLockShared( &list->lock );
++    return count;
++}
++
++void event_list_clear( struct event_list *list )
++{
++    UINT32 i;
++
++    for (i = 0; i < list->count; i++) IUnknown_Release( list->entries[i].handler );
++    free( list->entries );
++    list->entries = NULL;
++    list->count = 0;
++}
+diff --git a/dlls/biwinrt/main.c b/dlls/biwinrt/main.c
+new file mode 100644
+index 0000000..aa0c6cd
+--- /dev/null
++++ b/dlls/biwinrt/main.c
+@@ -0,0 +1,53 @@
++/*
++ * biwinrt: background tasks
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "initguid.h"
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
++
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
++{
++    FIXME( "clsid %s, riid %s, out %p stub!\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( classid, NULL );
++
++    TRACE( "class %s, factory %p.\n", debugstr_hstring( classid ), factory );
++
++    *factory = NULL;
++    if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Background_TimeTrigger ))
++        IActivationFactory_QueryInterface( time_trigger_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Background_SystemCondition ))
++        IActivationFactory_QueryInterface( system_condition_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskBuilder ))
++        IActivationFactory_QueryInterface( builder_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( name, RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskRegistration ))
++        IActivationFactory_QueryInterface( registration_factory, &IID_IActivationFactory, (void **)factory );
++
++    if (*factory) return S_OK;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/biwinrt/private.h b/dlls/biwinrt/private.h
+new file mode 100644
+index 0000000..10be233
+--- /dev/null
++++ b/dlls/biwinrt/private.h
+@@ -0,0 +1,182 @@
++/*
++ * Background tasks (Windows.ApplicationModel.Background)
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_BIWINRT_PRIVATE_H
++#define __WINE_BIWINRT_PRIVATE_H
++
++#include <stdarg.h>
++#include <stddef.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++#include "objbase.h"
++
++#include "activation.h"
++#include "weakreference.h"
++
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_ApplicationModel_Background
++#include "windows.applicationmodel.background.h"
++
++#define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
++    static inline impl_type *impl_from( iface_type *iface )                                        \
++    {                                                                                              \
++        return CONTAINING_RECORD( iface, impl_type, iface_mem );                                   \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_QueryInterface( (IInspectable *)(expr), iid, out );                    \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                          \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_AddRef( (IInspectable *)(expr) );                                      \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_Release( iface_type *iface )                                         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_Release( (IInspectable *)(expr) );                                     \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *iid_count, IID **iids )         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetIids( (IInspectable *)(expr), iid_count, iids );                    \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *class_name )      \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetRuntimeClassName( (IInspectable *)(expr), class_name );             \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *trust_level )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetTrustLevel( (IInspectable *)(expr), trust_level );                  \
++    }
++#define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
++
++static inline HRESULT sg_get_iids( ULONG *count, IID **iids, const GUID *const *list, ULONG n )
++{
++    IID *out;
++    ULONG i;
++
++    if (!count || !iids) return E_POINTER;
++    *count = 0;
++    *iids = NULL;
++    if (!(out = CoTaskMemAlloc( n * sizeof(*out) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < n; i++) out[i] = *list[i];
++    *iids = out;
++    *count = n;
++    return S_OK;
++}
++
++#define SG_GET_IIDS( count, iids, ... ) \
++    sg_get_iids( count, iids, (const GUID *const[]){ __VA_ARGS__ }, ARRAY_SIZE( ((const GUID *const[]){ __VA_ARGS__ }) ) )
++
++static inline HRESULT sg_get_trust_level( TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static inline HRESULT sg_class_name( const WCHAR *name, HSTRING *class_name )
++{
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++/* weakref.c: IWeakReferenceSource for an object */
++struct weak_ref
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IInspectable *outer;
++    void (*free_object)( struct weak_ref *weak );
++};
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) );
++ULONG weak_ref_strong_addref( struct weak_ref *weak );
++ULONG weak_ref_strong_release( struct weak_ref *weak );
++void weak_ref_drop( struct weak_ref *weak );
++
++/* events.c: the handlers of one event */
++struct event_list
++{
++    SRWLOCK lock;
++    struct event_entry { EventRegistrationToken token; IUnknown *handler; } *entries;
++    UINT32 count;
++};
++HRESULT event_list_add( struct event_list *list, IUnknown *handler, EventRegistrationToken *token );
++HRESULT event_list_remove( struct event_list *list, EventRegistrationToken token );
++/* references to the handlers at this moment, freed with free() after releasing each */
++UINT32 event_list_snapshot( struct event_list *list, IUnknown ***handlers );
++void event_list_clear( struct event_list *list );
++
++/* store.c: registrations, per user and package, in HKCU\Software\Wine\BackgroundTasks\<family> */
++#define MAX_TASK_CONDITIONS 16
++struct task_info
++{
++    GUID id;
++    WCHAR *name;
++    WCHAR *app_id;          /* the AUMID that registered it */
++    WCHAR *entry_point;     /* TaskEntryPoint */
++    GUID clsid;             /* SetTaskEntryPointClsid */
++    BOOL has_clsid;
++    BOOL has_time_trigger;
++    UINT32 freshness;       /* minutes */
++    BOOL one_shot;
++    SystemConditionType conditions[MAX_TASK_CONDITIONS];
++    UINT32 condition_count;
++    BOOL cancel_on_condition_loss;
++    BOOL network_requested;
++    FILETIME registered;
++};
++void task_info_free( struct task_info *info );
++HRESULT task_info_copy( const struct task_info *from, struct task_info *to );
++HRESULT task_store_save( const WCHAR *family, const struct task_info *info );
++HRESULT task_store_delete( const WCHAR *family, const GUID *id );
++BOOL task_store_exists( const WCHAR *family, const GUID *id );
++/* the tasks one app registered (app_id), or all of a family's (app_id NULL) */
++HRESULT task_store_list( const WCHAR *family, const WCHAR *app_id, struct task_info **infos, UINT32 *count );
++void task_store_list_free( struct task_info *infos, UINT32 count );
++/* the caller's package family and AUMID; fails outside a package */
++HRESULT task_caller_identity( WCHAR **family, WCHAR **app_id );
++
++/* trigger.c */
++HRESULT time_trigger_create( UINT32 freshness, BOOL one_shot, ITimeTrigger **out );
++BOOL time_trigger_get( IBackgroundTrigger *trigger, UINT32 *freshness, BOOL *one_shot );
++BOOL system_condition_get( IBackgroundCondition *condition, SystemConditionType *type );
++
++/* registration.c */
++HRESULT registration_create( const WCHAR *family, const struct task_info *info, IBackgroundTaskRegistration **out );
++
++extern IActivationFactory *time_trigger_factory;
++extern IActivationFactory *system_condition_factory;
++extern IActivationFactory *builder_factory;
++extern IActivationFactory *registration_factory;
++
++#endif /* __WINE_BIWINRT_PRIVATE_H */
+diff --git a/dlls/biwinrt/registration.c b/dlls/biwinrt/registration.c
+new file mode 100644
+index 0000000..9f28e3c
+--- /dev/null
++++ b/dlls/biwinrt/registration.c
+@@ -0,0 +1,881 @@
++/*
++ * BackgroundTaskRegistration and AllTasks
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
++
++/* ---- BackgroundTaskRegistration ---- */
++
++struct registration
++{
++    IBackgroundTaskRegistration IBackgroundTaskRegistration_iface;
++    IBackgroundTaskRegistration2 IBackgroundTaskRegistration2_iface;
++    IBackgroundTaskRegistration3 IBackgroundTaskRegistration3_iface;
++    IBackgroundTaskRegistration4 IBackgroundTaskRegistration4_iface;
++    struct weak_ref weak;
++    WCHAR *family;
++    struct task_info info;
++    struct event_list progress;
++    struct event_list completed;
++};
++
++static inline struct registration *impl_from_IBackgroundTaskRegistration( IBackgroundTaskRegistration *iface )
++{
++    return CONTAINING_RECORD( iface, struct registration, IBackgroundTaskRegistration_iface );
++}
++
++static HRESULT WINAPI registration_QueryInterface( IBackgroundTaskRegistration *iface, REFIID iid, void **out )
++{
++    struct registration *impl = impl_from_IBackgroundTaskRegistration( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBackgroundTaskRegistration ))
++        *out = &impl->IBackgroundTaskRegistration_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskRegistration2 )) *out = &impl->IBackgroundTaskRegistration2_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskRegistration3 )) *out = &impl->IBackgroundTaskRegistration3_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskRegistration4 )) *out = &impl->IBackgroundTaskRegistration4_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource )) *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI registration_AddRef( IBackgroundTaskRegistration *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IBackgroundTaskRegistration( iface )->weak );
++}
++
++static void registration_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct registration, weak ) );
++}
++
++static ULONG WINAPI registration_Release( IBackgroundTaskRegistration *iface )
++{
++    struct registration *impl = impl_from_IBackgroundTaskRegistration( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        event_list_clear( &impl->progress );
++        event_list_clear( &impl->completed );
++        task_info_free( &impl->info );
++        free( impl->family );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI registration_GetIids( IBackgroundTaskRegistration *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IBackgroundTaskRegistration, &IID_IWeakReferenceSource,
++                        &IID_IBackgroundTaskRegistration2, &IID_IBackgroundTaskRegistration3,
++                        &IID_IBackgroundTaskRegistration4 );
++}
++
++static HRESULT WINAPI registration_GetRuntimeClassName( IBackgroundTaskRegistration *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskRegistration, name );
++}
++
++static HRESULT WINAPI registration_GetTrustLevel( IBackgroundTaskRegistration *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI registration_get_TaskId( IBackgroundTaskRegistration *iface, GUID *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IBackgroundTaskRegistration( iface )->info.id;
++    return S_OK;
++}
++
++static HRESULT WINAPI registration_get_Name( IBackgroundTaskRegistration *iface, HSTRING *value )
++{
++    const WCHAR *name = impl_from_IBackgroundTaskRegistration( iface )->info.name;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++/* the broker runs tasks in another process; their progress and completion are not reported back */
++static HRESULT WINAPI registration_add_Progress( IBackgroundTaskRegistration *iface, IBackgroundTaskProgressEventHandler *handler,
++                                                 EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IBackgroundTaskRegistration( iface )->progress, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI registration_remove_Progress( IBackgroundTaskRegistration *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IBackgroundTaskRegistration( iface )->progress, token );
++}
++
++static HRESULT WINAPI registration_add_Completed( IBackgroundTaskRegistration *iface, IBackgroundTaskCompletedEventHandler *handler,
++                                                  EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_IBackgroundTaskRegistration( iface )->completed, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI registration_remove_Completed( IBackgroundTaskRegistration *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return event_list_remove( &impl_from_IBackgroundTaskRegistration( iface )->completed, token );
++}
++
++/* the broker sees the registration gone and cancels a running instance */
++static HRESULT WINAPI registration_Unregister( IBackgroundTaskRegistration *iface, boolean cancel )
++{
++    struct registration *impl = impl_from_IBackgroundTaskRegistration( iface );
++
++    TRACE( "iface %p, cancel %d: task %s %s.\n", iface, cancel, debugstr_guid( &impl->info.id ), debugstr_w( impl->info.name ) );
++
++    task_store_delete( impl->family, &impl->info.id );
++    return S_OK;
++}
++
++static const struct IBackgroundTaskRegistrationVtbl registration_vtbl =
++{
++    registration_QueryInterface,
++    registration_AddRef,
++    registration_Release,
++    /* IInspectable methods */
++    registration_GetIids,
++    registration_GetRuntimeClassName,
++    registration_GetTrustLevel,
++    /* IBackgroundTaskRegistration methods */
++    registration_get_TaskId,
++    registration_get_Name,
++    registration_add_Progress,
++    registration_remove_Progress,
++    registration_add_Completed,
++    registration_remove_Completed,
++    registration_Unregister,
++};
++
++DEFINE_IINSPECTABLE( registration2, IBackgroundTaskRegistration2, struct registration, IBackgroundTaskRegistration_iface )
++
++static HRESULT WINAPI registration2_get_Trigger( IBackgroundTaskRegistration2 *iface, IBackgroundTrigger **value )
++{
++    struct registration *impl = impl_from_IBackgroundTaskRegistration2( iface );
++    ITimeTrigger *trigger;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!impl->info.has_time_trigger) return S_OK;
++    if (FAILED(hr = time_trigger_create( impl->info.freshness, impl->info.one_shot, &trigger ))) return hr;
++    hr = ITimeTrigger_QueryInterface( trigger, &IID_IBackgroundTrigger, (void **)value );
++    ITimeTrigger_Release( trigger );
++    return hr;
++}
++
++static const struct IBackgroundTaskRegistration2Vtbl registration2_vtbl =
++{
++    registration2_QueryInterface,
++    registration2_AddRef,
++    registration2_Release,
++    /* IInspectable methods */
++    registration2_GetIids,
++    registration2_GetRuntimeClassName,
++    registration2_GetTrustLevel,
++    /* IBackgroundTaskRegistration2 methods */
++    registration2_get_Trigger,
++};
++
++DEFINE_IINSPECTABLE( registration3, IBackgroundTaskRegistration3, struct registration, IBackgroundTaskRegistration_iface )
++
++static HRESULT WINAPI registration3_get_TaskGroup( IBackgroundTaskRegistration3 *iface, IBackgroundTaskRegistrationGroup **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static const struct IBackgroundTaskRegistration3Vtbl registration3_vtbl =
++{
++    registration3_QueryInterface,
++    registration3_AddRef,
++    registration3_Release,
++    /* IInspectable methods */
++    registration3_GetIids,
++    registration3_GetRuntimeClassName,
++    registration3_GetTrustLevel,
++    /* IBackgroundTaskRegistration3 methods */
++    registration3_get_TaskGroup,
++};
++
++DEFINE_IINSPECTABLE( registration4, IBackgroundTaskRegistration4, struct registration, IBackgroundTaskRegistration_iface )
++
++/* never throttled in standby: there is none */
++static HRESULT WINAPI registration4_get_TaskLastThrottledInStandbyTimestamp( IBackgroundTaskRegistration4 *iface, DateTime *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    value->UniversalTime = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI registration4_get_AppEnergyUsePredictionContribution( IBackgroundTaskRegistration4 *iface, DOUBLE *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = 0.0;
++    return S_OK;
++}
++
++static const struct IBackgroundTaskRegistration4Vtbl registration4_vtbl =
++{
++    registration4_QueryInterface,
++    registration4_AddRef,
++    registration4_Release,
++    /* IInspectable methods */
++    registration4_GetIids,
++    registration4_GetRuntimeClassName,
++    registration4_GetTrustLevel,
++    /* IBackgroundTaskRegistration4 methods */
++    registration4_get_TaskLastThrottledInStandbyTimestamp,
++    registration4_get_AppEnergyUsePredictionContribution,
++};
++
++HRESULT registration_create( const WCHAR *family, const struct task_info *info, IBackgroundTaskRegistration **out )
++{
++    struct registration *impl;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(impl->family = wcsdup( family )) || FAILED(hr = task_info_copy( info, &impl->info )))
++    {
++        free( impl->family );
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->IBackgroundTaskRegistration_iface.lpVtbl = &registration_vtbl;
++    impl->IBackgroundTaskRegistration2_iface.lpVtbl = &registration2_vtbl;
++    impl->IBackgroundTaskRegistration3_iface.lpVtbl = &registration3_vtbl;
++    impl->IBackgroundTaskRegistration4_iface.lpVtbl = &registration4_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IBackgroundTaskRegistration_iface, registration_free );
++    *out = &impl->IBackgroundTaskRegistration_iface;
++    return S_OK;
++}
++
++/* ---- AllTasks: IMapView<GUID, IBackgroundTaskRegistration *>, a snapshot ---- */
++
++struct task_entry
++{
++    GUID id;
++    IBackgroundTaskRegistration *registration;
++};
++
++struct task_map
++{
++    IMapView_GUID_IBackgroundTaskRegistration IMapView_GUID_IBackgroundTaskRegistration_iface;
++    IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration_iface;
++    LONG ref;
++    UINT32 count;
++    struct task_entry entries[];
++};
++
++static inline struct task_map *impl_from_IMapView_GUID_IBackgroundTaskRegistration( IMapView_GUID_IBackgroundTaskRegistration *iface )
++{
++    return CONTAINING_RECORD( iface, struct task_map, IMapView_GUID_IBackgroundTaskRegistration_iface );
++}
++
++static HRESULT WINAPI map_QueryInterface( IMapView_GUID_IBackgroundTaskRegistration *iface, REFIID iid, void **out )
++{
++    struct task_map *impl = impl_from_IMapView_GUID_IBackgroundTaskRegistration( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMapView_GUID_IBackgroundTaskRegistration ))
++        *out = &impl->IMapView_GUID_IBackgroundTaskRegistration_iface;
++    else if (IsEqualGUID( iid, &IID_IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration ))
++        *out = &impl->IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI map_AddRef( IMapView_GUID_IBackgroundTaskRegistration *iface )
++{
++    return InterlockedIncrement( &impl_from_IMapView_GUID_IBackgroundTaskRegistration( iface )->ref );
++}
++
++static ULONG WINAPI map_Release( IMapView_GUID_IBackgroundTaskRegistration *iface )
++{
++    struct task_map *impl = impl_from_IMapView_GUID_IBackgroundTaskRegistration( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->count; i++) IBackgroundTaskRegistration_Release( impl->entries[i].registration );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI map_GetIids( IMapView_GUID_IBackgroundTaskRegistration *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IMapView_GUID_IBackgroundTaskRegistration,
++                        &IID_IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration );
++}
++
++static HRESULT WINAPI map_GetRuntimeClassName( IMapView_GUID_IBackgroundTaskRegistration *iface, HSTRING *name )
++{
++    return sg_class_name( L"Windows.Foundation.Collections.IMapView`2<Guid, Windows.ApplicationModel.Background.IBackgroundTaskRegistration>", name );
++}
++
++static HRESULT WINAPI map_GetTrustLevel( IMapView_GUID_IBackgroundTaskRegistration *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI map_Lookup( IMapView_GUID_IBackgroundTaskRegistration *iface, GUID key, IBackgroundTaskRegistration **value )
++{
++    struct task_map *impl = impl_from_IMapView_GUID_IBackgroundTaskRegistration( iface );
++    UINT32 i;
++
++    TRACE( "iface %p, key %s, value %p.\n", iface, debugstr_guid( &key ), value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    for (i = 0; i < impl->count; i++)
++    {
++        if (!IsEqualGUID( &impl->entries[i].id, &key )) continue;
++        IBackgroundTaskRegistration_AddRef( (*value = impl->entries[i].registration) );
++        return S_OK;
++    }
++    return E_BOUNDS;
++}
++
++static HRESULT WINAPI map_get_Size( IMapView_GUID_IBackgroundTaskRegistration *iface, UINT32 *size )
++{
++    TRACE( "iface %p, size %p.\n", iface, size );
++    if (!size) return E_POINTER;
++    *size = impl_from_IMapView_GUID_IBackgroundTaskRegistration( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_HasKey( IMapView_GUID_IBackgroundTaskRegistration *iface, GUID key, boolean *found )
++{
++    struct task_map *impl = impl_from_IMapView_GUID_IBackgroundTaskRegistration( iface );
++    UINT32 i;
++
++    TRACE( "iface %p, key %s, found %p.\n", iface, debugstr_guid( &key ), found );
++
++    if (!found) return E_POINTER;
++    *found = FALSE;
++    for (i = 0; i < impl->count; i++) if (IsEqualGUID( &impl->entries[i].id, &key )) *found = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_Split( IMapView_GUID_IBackgroundTaskRegistration *iface, IMapView_GUID_IBackgroundTaskRegistration **first,
++                                 IMapView_GUID_IBackgroundTaskRegistration **second )
++{
++    TRACE( "iface %p, first %p, second %p.\n", iface, first, second );
++    if (!first || !second) return E_POINTER;
++    *first = *second = NULL;
++    return S_OK;
++}
++
++static const struct IMapView_GUID_IBackgroundTaskRegistrationVtbl map_vtbl =
++{
++    map_QueryInterface,
++    map_AddRef,
++    map_Release,
++    /* IInspectable methods */
++    map_GetIids,
++    map_GetRuntimeClassName,
++    map_GetTrustLevel,
++    /* IMapView methods */
++    map_Lookup,
++    map_get_Size,
++    map_HasKey,
++    map_Split,
++};
++
++/* the iterator and its key-value pairs */
++
++struct task_iterator
++{
++    IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_iface;
++    LONG ref;
++    struct task_map *map;
++    UINT32 index;
++};
++
++struct task_pair
++{
++    IKeyValuePair_GUID_IBackgroundTaskRegistration IKeyValuePair_GUID_IBackgroundTaskRegistration_iface;
++    LONG ref;
++    GUID id;
++    IBackgroundTaskRegistration *registration;
++};
++
++static inline struct task_pair *impl_from_IKeyValuePair_GUID_IBackgroundTaskRegistration( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface )
++{
++    return CONTAINING_RECORD( iface, struct task_pair, IKeyValuePair_GUID_IBackgroundTaskRegistration_iface );
++}
++
++static HRESULT WINAPI pair_QueryInterface( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IKeyValuePair_GUID_IBackgroundTaskRegistration ))
++    {
++        IKeyValuePair_GUID_IBackgroundTaskRegistration_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI pair_AddRef( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface )
++{
++    return InterlockedIncrement( &impl_from_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface )->ref );
++}
++
++static ULONG WINAPI pair_Release( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface )
++{
++    struct task_pair *impl = impl_from_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IBackgroundTaskRegistration_Release( impl->registration );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI pair_GetIids( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IKeyValuePair_GUID_IBackgroundTaskRegistration );
++}
++
++static HRESULT WINAPI pair_GetRuntimeClassName( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, HSTRING *name )
++{
++    return sg_class_name( L"Windows.Foundation.Collections.IKeyValuePair`2<Guid, Windows.ApplicationModel.Background.IBackgroundTaskRegistration>", name );
++}
++
++static HRESULT WINAPI pair_GetTrustLevel( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI pair_get_Key( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, GUID *key )
++{
++    TRACE( "iface %p, key %p.\n", iface, key );
++    if (!key) return E_POINTER;
++    *key = impl_from_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface )->id;
++    return S_OK;
++}
++
++static HRESULT WINAPI pair_get_Value( IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, IBackgroundTaskRegistration **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    IBackgroundTaskRegistration_AddRef( (*value = impl_from_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface )->registration) );
++    return S_OK;
++}
++
++static const struct IKeyValuePair_GUID_IBackgroundTaskRegistrationVtbl pair_vtbl =
++{
++    pair_QueryInterface,
++    pair_AddRef,
++    pair_Release,
++    /* IInspectable methods */
++    pair_GetIids,
++    pair_GetRuntimeClassName,
++    pair_GetTrustLevel,
++    /* IKeyValuePair methods */
++    pair_get_Key,
++    pair_get_Value,
++};
++
++static inline struct task_iterator *impl_from_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface )
++{
++    return CONTAINING_RECORD( iface, struct task_iterator, IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_iface );
++}
++
++static HRESULT WINAPI iterator_QueryInterface( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration ))
++    {
++        IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_AddRef( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface )
++{
++    return InterlockedIncrement( &impl_from_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface )->ref );
++}
++
++static ULONG WINAPI iterator_Release( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface )
++{
++    struct task_iterator *impl = impl_from_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        map_Release( &impl->map->IMapView_GUID_IBackgroundTaskRegistration_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetIids( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration );
++}
++
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, HSTRING *name )
++{
++    return sg_class_name( L"Windows.Foundation.Collections.IIterator`1<Windows.Foundation.Collections.IKeyValuePair`2<Guid, Windows.ApplicationModel.Background.IBackgroundTaskRegistration>>", name );
++}
++
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT pair_create( const struct task_entry *entry, IKeyValuePair_GUID_IBackgroundTaskRegistration **out )
++{
++    struct task_pair *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IKeyValuePair_GUID_IBackgroundTaskRegistration_iface.lpVtbl = &pair_vtbl;
++    impl->ref = 1;
++    impl->id = entry->id;
++    IBackgroundTaskRegistration_AddRef( (impl->registration = entry->registration) );
++    *out = &impl->IKeyValuePair_GUID_IBackgroundTaskRegistration_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_Current( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface,
++                                            IKeyValuePair_GUID_IBackgroundTaskRegistration **value )
++{
++    struct task_iterator *impl = impl_from_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (impl->index >= impl->map->count) return E_BOUNDS;
++    return pair_create( &impl->map->entries[impl->index], value );
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, boolean *value )
++{
++    struct task_iterator *impl = impl_from_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl->index < impl->map->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, boolean *value )
++{
++    struct task_iterator *impl = impl_from_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if (impl->index < impl->map->count) impl->index++;
++    *value = impl->index < impl->map->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_GetMany( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface, UINT32 size,
++                                        IKeyValuePair_GUID_IBackgroundTaskRegistration **items, UINT32 *count )
++{
++    struct task_iterator *impl = impl_from_IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface );
++    UINT32 i = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, size %u, items %p, count %p.\n", iface, size, items, count );
++
++    if (!count || (size && !items)) return E_POINTER;
++    for (; i < size && impl->index < impl->map->count; i++, impl->index++)
++    {
++        if (FAILED(hr = pair_create( &impl->map->entries[impl->index], &items[i] )))
++        {
++            while (i) IKeyValuePair_GUID_IBackgroundTaskRegistration_Release( items[--i] );
++            return hr;
++        }
++    }
++    *count = i;
++    return S_OK;
++}
++
++static const struct IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistrationVtbl iterator_vtbl =
++{
++    iterator_QueryInterface,
++    iterator_AddRef,
++    iterator_Release,
++    /* IInspectable methods */
++    iterator_GetIids,
++    iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel,
++    /* IIterator methods */
++    iterator_get_Current,
++    iterator_get_HasCurrent,
++    iterator_MoveNext,
++    iterator_GetMany,
++};
++
++DEFINE_IINSPECTABLE( iterable, IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration, struct task_map,
++                     IMapView_GUID_IBackgroundTaskRegistration_iface )
++
++static HRESULT WINAPI iterable_First( IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration *iface,
++                                      IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration **value )
++{
++    struct task_map *map = impl_from_IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration( iface );
++    struct task_iterator *impl;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_iface.lpVtbl = &iterator_vtbl;
++    impl->ref = 1;
++    map_AddRef( &(impl->map = map)->IMapView_GUID_IBackgroundTaskRegistration_iface );
++    *value = &impl->IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_iface;
++    return S_OK;
++}
++
++static const struct IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistrationVtbl iterable_vtbl =
++{
++    iterable_QueryInterface,
++    iterable_AddRef,
++    iterable_Release,
++    /* IInspectable methods */
++    iterable_GetIids,
++    iterable_GetRuntimeClassName,
++    iterable_GetTrustLevel,
++    /* IIterable methods */
++    iterable_First,
++};
++
++static HRESULT task_map_create( const WCHAR *family, const WCHAR *app_id, IMapView_GUID_IBackgroundTaskRegistration **out )
++{
++    struct task_info *infos;
++    struct task_map *impl;
++    UINT32 count, i;
++    HRESULT hr;
++
++    if (FAILED(hr = task_store_list( family, app_id, &infos, &count ))) return hr;
++    if (!(impl = calloc( 1, offsetof( struct task_map, entries[count] ) )))
++    {
++        task_store_list_free( infos, count );
++        return E_OUTOFMEMORY;
++    }
++    impl->IMapView_GUID_IBackgroundTaskRegistration_iface.lpVtbl = &map_vtbl;
++    impl->IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration_iface.lpVtbl = &iterable_vtbl;
++    impl->ref = 1;
++    for (i = 0; i < count; i++)
++    {
++        if (FAILED(registration_create( family, &infos[i], &impl->entries[impl->count].registration ))) continue;
++        impl->entries[impl->count++].id = infos[i].id;
++    }
++    task_store_list_free( infos, count );
++    TRACE( "%u tasks.\n", impl->count );
++    *out = &impl->IMapView_GUID_IBackgroundTaskRegistration_iface;
++    return S_OK;
++}
++
++/* ---- the factory ---- */
++
++struct registration_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IBackgroundTaskRegistrationStatics IBackgroundTaskRegistrationStatics_iface;
++    IBackgroundTaskRegistrationStatics2 IBackgroundTaskRegistrationStatics2_iface;
++};
++
++static inline struct registration_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct registration_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct registration_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskRegistrationStatics ))
++        *out = &impl->IBackgroundTaskRegistrationStatics_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTaskRegistrationStatics2 ))
++        *out = &impl->IBackgroundTaskRegistrationStatics2_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IActivationFactory, &IID_IBackgroundTaskRegistrationStatics,
++                        &IID_IBackgroundTaskRegistrationStatics2 );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IBackgroundTaskRegistrationStatics, struct registration_statics, IActivationFactory_iface )
++
++/* the calling app's tasks; outside a package Windows finds none (ERROR_NOT_FOUND) */
++static HRESULT WINAPI statics_get_AllTasks( IBackgroundTaskRegistrationStatics *iface, IMapView_GUID_IBackgroundTaskRegistration **tasks )
++{
++    WCHAR *family, *app_id;
++    HRESULT hr;
++
++    TRACE( "iface %p, tasks %p.\n", iface, tasks );
++
++    if (!tasks) return E_POINTER;
++    *tasks = NULL;
++    if (FAILED(task_caller_identity( &family, &app_id ))) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++    hr = task_map_create( family, app_id, tasks );
++    free( family );
++    free( app_id );
++    return hr;
++}
++
++static const struct IBackgroundTaskRegistrationStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IBackgroundTaskRegistrationStatics methods */
++    statics_get_AllTasks,
++};
++
++DEFINE_IINSPECTABLE( statics2, IBackgroundTaskRegistrationStatics2, struct registration_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics2_get_AllTaskGroups( IBackgroundTaskRegistrationStatics2 *iface,
++                                                  IMapView_HSTRING_BackgroundTaskRegistrationGroup **value )
++{
++    FIXME( "iface %p, value %p: task groups are not supported.\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics2_GetTaskGroup( IBackgroundTaskRegistrationStatics2 *iface, HSTRING id,
++                                             IBackgroundTaskRegistrationGroup **value )
++{
++    FIXME( "iface %p, id %s, value %p: task groups are not supported.\n", iface, debugstr_hstring( id ), value );
++    return E_NOTIMPL;
++}
++
++static const struct IBackgroundTaskRegistrationStatics2Vtbl statics2_vtbl =
++{
++    statics2_QueryInterface,
++    statics2_AddRef,
++    statics2_Release,
++    /* IInspectable methods */
++    statics2_GetIids,
++    statics2_GetRuntimeClassName,
++    statics2_GetTrustLevel,
++    /* IBackgroundTaskRegistrationStatics2 methods */
++    statics2_get_AllTaskGroups,
++    statics2_GetTaskGroup,
++};
++
++static struct registration_statics registration_statics = { {&factory_vtbl}, {&statics_vtbl}, {&statics2_vtbl} };
++
++IActivationFactory *registration_factory = &registration_statics.IActivationFactory_iface;
+diff --git a/dlls/biwinrt/store.c b/dlls/biwinrt/store.c
+new file mode 100644
+index 0000000..9ff638d
+--- /dev/null
++++ b/dlls/biwinrt/store.c
+@@ -0,0 +1,265 @@
++/*
++ * Background task registrations, kept per user and package
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "appmodel.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
++
++/* Windows keeps them in the Background Infrastructure service; here they are values under
++ * HKCU\Software\Wine\BackgroundTasks\<package family>\<task id>, which the broker reads too. */
++static const WCHAR store_root[] = L"Software\\Wine\\BackgroundTasks";
++
++static WCHAR *strdupW( const WCHAR *str )
++{
++    WCHAR *ret;
++    if (!str) return NULL;
++    if ((ret = malloc( (wcslen( str ) + 1) * sizeof(WCHAR) ))) wcscpy( ret, str );
++    return ret;
++}
++
++void task_info_free( struct task_info *info )
++{
++    free( info->name );
++    free( info->app_id );
++    free( info->entry_point );
++    memset( info, 0, sizeof(*info) );
++}
++
++HRESULT task_info_copy( const struct task_info *from, struct task_info *to )
++{
++    *to = *from;
++    to->name = strdupW( from->name );
++    to->app_id = strdupW( from->app_id );
++    to->entry_point = strdupW( from->entry_point );
++    if ((from->name && !to->name) || (from->app_id && !to->app_id) || (from->entry_point && !to->entry_point))
++    {
++        task_info_free( to );
++        return E_OUTOFMEMORY;
++    }
++    return S_OK;
++}
++
++static void task_key_path( const WCHAR *family, const GUID *id, WCHAR *path, DWORD size )
++{
++    WCHAR guid[39];
++
++    if (id)
++    {
++        StringFromGUID2( id, guid, ARRAY_SIZE(guid) );
++        swprintf( path, size, L"%s\\%s\\%s", store_root, family, guid );
++    }
++    else swprintf( path, size, L"%s\\%s", store_root, family );
++}
++
++static void set_string( HKEY key, const WCHAR *name, const WCHAR *value )
++{
++    if (value) RegSetValueExW( key, name, 0, REG_SZ, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++}
++
++static void set_dword( HKEY key, const WCHAR *name, DWORD value )
++{
++    RegSetValueExW( key, name, 0, REG_DWORD, (const BYTE *)&value, sizeof(value) );
++}
++
++HRESULT task_store_save( const WCHAR *family, const struct task_info *info )
++{
++    WCHAR path[MAX_PATH], guid[39];
++    DWORD conditions[MAX_TASK_CONDITIONS];
++    LSTATUS status;
++    UINT32 i;
++    HKEY key;
++
++    task_key_path( family, &info->id, path, ARRAY_SIZE(path) );
++    if ((status = RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )))
++        return HRESULT_FROM_WIN32( status );
++    set_string( key, L"Name", info->name );
++    set_string( key, L"AppId", info->app_id );
++    set_string( key, L"EntryPoint", info->entry_point );
++    if (info->has_clsid)
++    {
++        StringFromGUID2( &info->clsid, guid, ARRAY_SIZE(guid) );
++        set_string( key, L"EntryPointClsid", guid );
++    }
++    if (info->has_time_trigger)
++    {
++        set_string( key, L"Trigger", L"Time" );
++        set_dword( key, L"FreshnessTime", info->freshness );
++        set_dword( key, L"OneShot", info->one_shot );
++    }
++    for (i = 0; i < info->condition_count; i++) conditions[i] = info->conditions[i];
++    RegSetValueExW( key, L"Conditions", 0, REG_BINARY, (const BYTE *)conditions, info->condition_count * sizeof(DWORD) );
++    set_dword( key, L"CancelOnConditionLoss", info->cancel_on_condition_loss );
++    set_dword( key, L"IsNetworkRequested", info->network_requested );
++    RegSetValueExW( key, L"Registered", 0, REG_QWORD, (const BYTE *)&info->registered, sizeof(info->registered) );
++    RegCloseKey( key );
++    return S_OK;
++}
++
++HRESULT task_store_delete( const WCHAR *family, const GUID *id )
++{
++    WCHAR path[MAX_PATH];
++    LSTATUS status;
++
++    task_key_path( family, id, path, ARRAY_SIZE(path) );
++    status = RegDeleteTreeW( HKEY_CURRENT_USER, path );
++    if (!status) RegDeleteKeyW( HKEY_CURRENT_USER, path );
++    return status ? HRESULT_FROM_WIN32( status ) : S_OK;
++}
++
++BOOL task_store_exists( const WCHAR *family, const GUID *id )
++{
++    WCHAR path[MAX_PATH];
++    HKEY key;
++
++    task_key_path( family, id, path, ARRAY_SIZE(path) );
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_READ, &key )) return FALSE;
++    RegCloseKey( key );
++    return TRUE;
++}
++
++static WCHAR *get_string( HKEY key, const WCHAR *name )
++{
++    DWORD size = 0, type;
++    WCHAR *ret;
++
++    if (RegQueryValueExW( key, name, NULL, &type, NULL, &size ) || type != REG_SZ) return NULL;
++    if (!(ret = calloc( 1, size + sizeof(WCHAR) ))) return NULL;
++    if (RegQueryValueExW( key, name, NULL, NULL, (BYTE *)ret, &size )) { free( ret ); return NULL; }
++    return ret;
++}
++
++static DWORD get_dword( HKEY key, const WCHAR *name )
++{
++    DWORD value = 0, size = sizeof(value);
++    RegQueryValueExW( key, name, NULL, NULL, (BYTE *)&value, &size );
++    return value;
++}
++
++static BOOL task_load( HKEY parent, const WCHAR *guid, struct task_info *info )
++{
++    DWORD conditions[MAX_TASK_CONDITIONS], size;
++    WCHAR *str;
++    UINT32 i;
++    HKEY key;
++
++    memset( info, 0, sizeof(*info) );
++    if (FAILED(IIDFromString( guid, &info->id ))) return FALSE;
++    if (RegOpenKeyExW( parent, guid, 0, KEY_READ, &key )) return FALSE;
++    info->name = get_string( key, L"Name" );
++    info->app_id = get_string( key, L"AppId" );
++    info->entry_point = get_string( key, L"EntryPoint" );
++    if ((str = get_string( key, L"EntryPointClsid" )))
++    {
++        info->has_clsid = SUCCEEDED(IIDFromString( str, &info->clsid ));
++        free( str );
++    }
++    if ((str = get_string( key, L"Trigger" )))
++    {
++        info->has_time_trigger = !wcscmp( str, L"Time" );
++        free( str );
++    }
++    info->freshness = get_dword( key, L"FreshnessTime" );
++    info->one_shot = !!get_dword( key, L"OneShot" );
++    size = sizeof(conditions);
++    if (!RegQueryValueExW( key, L"Conditions", NULL, NULL, (BYTE *)conditions, &size ))
++        for (i = 0; i < size / sizeof(DWORD); i++) info->conditions[info->condition_count++] = conditions[i];
++    info->cancel_on_condition_loss = !!get_dword( key, L"CancelOnConditionLoss" );
++    info->network_requested = !!get_dword( key, L"IsNetworkRequested" );
++    size = sizeof(info->registered);
++    RegQueryValueExW( key, L"Registered", NULL, NULL, (BYTE *)&info->registered, &size );
++    RegCloseKey( key );
++    if (!info->name)
++    {
++        task_info_free( info );
++        return FALSE;
++    }
++    return TRUE;
++}
++
++HRESULT task_store_list( const WCHAR *family, const WCHAR *app_id, struct task_info **infos, UINT32 *count )
++{
++    struct task_info *list = NULL, *grown, info;
++    WCHAR path[MAX_PATH], guid[64];
++    DWORD index = 0, len;
++    UINT32 n = 0;
++    HKEY key;
++
++    *infos = NULL;
++    *count = 0;
++    task_key_path( family, NULL, path, ARRAY_SIZE(path) );
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, path, 0, KEY_READ, &key )) return S_OK;
++    for (;;)
++    {
++        len = ARRAY_SIZE(guid);
++        if (RegEnumKeyExW( key, index++, guid, &len, NULL, NULL, NULL, NULL )) break;
++        if (!task_load( key, guid, &info )) continue;
++        if (app_id && (!info.app_id || wcsicmp( info.app_id, app_id )))
++        {
++            task_info_free( &info );
++            continue;
++        }
++        if (!(grown = realloc( list, (n + 1) * sizeof(*list) )))
++        {
++            task_info_free( &info );
++            break;
++        }
++        list = grown;
++        list[n++] = info;
++    }
++    RegCloseKey( key );
++    *infos = list;
++    *count = n;
++    return S_OK;
++}
++
++void task_store_list_free( struct task_info *infos, UINT32 count )
++{
++    UINT32 i;
++    for (i = 0; i < count; i++) task_info_free( &infos[i] );
++    free( infos );
++}
++
++HRESULT task_caller_identity( WCHAR **family, WCHAR **app_id )
++{
++    UINT32 len = 0;
++    LONG status;
++
++    *family = *app_id = NULL;
++    if ((status = GetCurrentPackageFamilyName( &len, NULL )) != ERROR_INSUFFICIENT_BUFFER)
++        return HRESULT_FROM_WIN32( status );
++    if (!(*family = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    if ((status = GetCurrentPackageFamilyName( &len, *family ))) goto failed;
++    len = 0;
++    if ((status = GetCurrentApplicationUserModelId( &len, NULL )) != ERROR_INSUFFICIENT_BUFFER) goto failed;
++    if (!(*app_id = malloc( len * sizeof(WCHAR) ))) { status = ERROR_OUTOFMEMORY; goto failed; }
++    if ((status = GetCurrentApplicationUserModelId( &len, *app_id ))) goto failed;
++    TRACE( "family %s, app %s.\n", debugstr_w( *family ), debugstr_w( *app_id ) );
++    return S_OK;
++
++failed:
++    free( *family );
++    free( *app_id );
++    *family = *app_id = NULL;
++    return HRESULT_FROM_WIN32( status );
++}
+diff --git a/dlls/biwinrt/tests/Makefile.in b/dlls/biwinrt/tests/Makefile.in
+new file mode 100644
+index 0000000..1067ac9
+--- /dev/null
++++ b/dlls/biwinrt/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL = biwinrt.dll
++IMPORTS = combase advapi32
++
++SOURCES = \
++	bgtask.c
+diff --git a/dlls/biwinrt/tests/bgtask.c b/dlls/biwinrt/tests/bgtask.c
+new file mode 100644
+index 0000000..528a8d5
+--- /dev/null
++++ b/dlls/biwinrt/tests/bgtask.c
+@@ -0,0 +1,604 @@
++/*
++ * Unit tests for Windows.ApplicationModel.Background
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <stdio.h>
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "initguid.h"
++#include "roapi.h"
++#include "winstring.h"
++#include "appmodel.h"
++#include "activation.h"
++#include "weakreference.h"
++
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_ApplicationModel_Background
++#include "windows.applicationmodel.background.h"
++
++#include "wine/test.h"
++
++static const WCHAR entry_point_default[] = L"Windows.ApplicationModel.Core.DefaultInProcBackgroundTask";
++DEFINE_GUID( test_clsid, 0x12345678, 0x1234, 0x1234, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34, 0x12, 0x34 );
++
++static HSTRING hs( const WCHAR *str )
++{
++    HSTRING ret = NULL;
++    WindowsCreateString( str, wcslen( str ), &ret );
++    return ret;
++}
++
++static void *get_factory( const WCHAR *name, const IID *iid )
++{
++    HSTRING str = hs( name );
++    void *factory = NULL;
++    HRESULT hr = RoGetActivationFactory( str, iid, &factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "%s: got hr %#lx.\n", debugstr_w( name ), hr );
++    return factory;
++}
++
++#define check_interface( a, b, c ) check_interface_( __LINE__, a, b, c )
++static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
++{
++    IUnknown *unk;
++    HRESULT hr = IUnknown_QueryInterface( (IUnknown *)obj, iid, (void **)&unk );
++    ok_(__FILE__, line)( hr == (supported ? S_OK : E_NOINTERFACE), "%s: got hr %#lx.\n", debugstr_guid( iid ), hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++}
++
++#define check_iids( a, ... ) check_iids_( __LINE__, a, (const IID *[]){ __VA_ARGS__, NULL } )
++static void check_iids_( unsigned int line, void *obj, const IID **expect )
++{
++    ULONG count = 0, i, n = 0;
++    IID *iids = NULL;
++    HRESULT hr;
++
++    while (expect[n]) n++;
++    hr = IInspectable_GetIids( (IInspectable *)obj, &count, &iids );
++    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
++    ok_(__FILE__, line)( count == n, "got %lu iids.\n", count );
++    for (i = 0; i < count && i < n; i++)
++        ok_(__FILE__, line)( IsEqualGUID( &iids[i], expect[i] ), "%lu: got %s.\n", i, debugstr_guid( &iids[i] ) );
++    CoTaskMemFree( iids );
++}
++
++#define check_class_name( a, b ) check_class_name_( __LINE__, a, b )
++static void check_class_name_( unsigned int line, void *obj, const WCHAR *expect )
++{
++    HSTRING name = NULL;
++    HRESULT hr = IInspectable_GetRuntimeClassName( (IInspectable *)obj, &name );
++    if (!expect) ok_(__FILE__, line)( hr == E_ILLEGAL_METHOD_CALL, "got hr %#lx.\n", hr );
++    else ok_(__FILE__, line)( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( name, NULL ), expect ),
++                              "got hr %#lx, %s.\n", hr, debugstr_hstring( name ) );
++    WindowsDeleteString( name );
++}
++
++static void test_time_trigger(void)
++{
++    static const struct { UINT32 freshness; boolean one_shot; HRESULT hr; } tests[] =
++    {
++        { 15, FALSE, S_OK }, { 14, FALSE, E_INVALIDARG }, { 0, TRUE, E_INVALIDARG }, { 15, TRUE, S_OK },
++        { 1440, FALSE, S_OK }, { ~0u, FALSE, S_OK },
++    };
++    ITimeTriggerFactory *factory;
++    ITimeTrigger *trigger;
++    boolean one_shot;
++    UINT32 freshness;
++    HRESULT hr;
++    int i;
++
++    if (!(factory = get_factory( RuntimeClass_Windows_ApplicationModel_Background_TimeTrigger, &IID_ITimeTriggerFactory ))) return;
++    check_iids( factory, &IID_IActivationFactory, &IID_ITimeTriggerFactory );
++    check_class_name( factory, NULL );
++    check_interface( factory, &IID_IAgileObject, FALSE );
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        trigger = (void *)0xdeadbeef;
++        hr = ITimeTriggerFactory_Create( factory, tests[i].freshness, tests[i].one_shot, &trigger );
++        ok( hr == tests[i].hr, "%u: got hr %#lx.\n", tests[i].freshness, hr );
++        if (FAILED(hr)) continue;
++        freshness = 0;
++        one_shot = 2;
++        hr = ITimeTrigger_get_FreshnessTime( trigger, &freshness );
++        ok( hr == S_OK && freshness == tests[i].freshness, "got hr %#lx, %u.\n", hr, freshness );
++        hr = ITimeTrigger_get_OneShot( trigger, &one_shot );
++        ok( hr == S_OK && one_shot == tests[i].one_shot, "got hr %#lx, %d.\n", hr, one_shot );
++        if (!i)
++        {
++            check_iids( trigger, &IID_ITimeTrigger, &IID_IWeakReferenceSource, &IID_IBackgroundTrigger );
++            check_class_name( trigger, RuntimeClass_Windows_ApplicationModel_Background_TimeTrigger );
++            check_interface( trigger, &IID_IBackgroundTrigger, TRUE );
++            check_interface( trigger, &IID_IWeakReferenceSource, TRUE );
++            check_interface( trigger, &IID_IAgileObject, FALSE );
++        }
++        ITimeTrigger_Release( trigger );
++    }
++    ITimeTriggerFactory_Release( factory );
++}
++
++static void test_system_condition(void)
++{
++    ISystemConditionFactory *factory;
++    ISystemCondition *condition;
++    SystemConditionType type;
++    HRESULT hr;
++    int i;
++
++    if (!(factory = get_factory( RuntimeClass_Windows_ApplicationModel_Background_SystemCondition, &IID_ISystemConditionFactory ))) return;
++    check_iids( factory, &IID_IActivationFactory, &IID_ISystemConditionFactory );
++    check_class_name( factory, NULL );
++
++    /* any value is taken */
++    for (i = 0; i <= 9; i++)
++    {
++        hr = ISystemConditionFactory_Create( factory, i, &condition );
++        ok( hr == S_OK, "%d: got hr %#lx.\n", i, hr );
++        type = -1;
++        hr = ISystemCondition_get_ConditionType( condition, &type );
++        ok( hr == S_OK && type == i, "got hr %#lx, %d.\n", hr, type );
++        if (i == SystemConditionType_InternetAvailable)
++        {
++            check_iids( condition, &IID_ISystemCondition, &IID_IWeakReferenceSource, &IID_IBackgroundCondition );
++            check_class_name( condition, RuntimeClass_Windows_ApplicationModel_Background_SystemCondition );
++            check_interface( condition, &IID_IBackgroundCondition, TRUE );
++            check_interface( condition, &IID_IWeakReferenceSource, TRUE );
++            check_interface( condition, &IID_IAgileObject, FALSE );
++        }
++        ISystemCondition_Release( condition );
++    }
++    ISystemConditionFactory_Release( factory );
++}
++
++static IBackgroundTrigger *create_trigger( UINT32 freshness, boolean one_shot )
++{
++    ITimeTriggerFactory *factory = get_factory( RuntimeClass_Windows_ApplicationModel_Background_TimeTrigger, &IID_ITimeTriggerFactory );
++    IBackgroundTrigger *ret = NULL;
++    ITimeTrigger *trigger;
++
++    if (SUCCEEDED(ITimeTriggerFactory_Create( factory, freshness, one_shot, &trigger )))
++    {
++        ITimeTrigger_QueryInterface( trigger, &IID_IBackgroundTrigger, (void **)&ret );
++        ITimeTrigger_Release( trigger );
++    }
++    ITimeTriggerFactory_Release( factory );
++    return ret;
++}
++
++static IBackgroundCondition *create_condition( SystemConditionType type )
++{
++    ISystemConditionFactory *factory = get_factory( RuntimeClass_Windows_ApplicationModel_Background_SystemCondition, &IID_ISystemConditionFactory );
++    IBackgroundCondition *ret = NULL;
++    ISystemCondition *condition;
++
++    if (SUCCEEDED(ISystemConditionFactory_Create( factory, type, &condition )))
++    {
++        ISystemCondition_QueryInterface( condition, &IID_IBackgroundCondition, (void **)&ret );
++        ISystemCondition_Release( condition );
++    }
++    ISystemConditionFactory_Release( factory );
++    return ret;
++}
++
++static IBackgroundTaskBuilder *create_builder(void)
++{
++    IActivationFactory *factory = get_factory( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskBuilder, &IID_IActivationFactory );
++    IBackgroundTaskBuilder *builder = NULL;
++    IInspectable *inspectable;
++    HRESULT hr;
++
++    if (!factory) return NULL;
++    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr))
++    {
++        IInspectable_QueryInterface( inspectable, &IID_IBackgroundTaskBuilder, (void **)&builder );
++        IInspectable_Release( inspectable );
++    }
++    IActivationFactory_Release( factory );
++    return builder;
++}
++
++/* outside a package: nothing can be registered or listed */
++static void test_unpackaged(void)
++{
++    IBackgroundTaskRegistrationStatics *statics;
++    IMapView_GUID_IBackgroundTaskRegistration *tasks;
++    IBackgroundTaskBuilderStatics *builder_statics;
++    IBackgroundTaskRegistration *registration;
++    IBackgroundCondition *condition;
++    IBackgroundTaskBuilder5 *builder5;
++    IBackgroundTaskBuilder6 *builder6;
++    IBackgroundTaskBuilder2 *builder2;
++    IBackgroundTaskBuilder3 *builder3;
++    IActivationFactory *factory;
++    IBackgroundTaskBuilder *builder;
++    IBackgroundTrigger *trigger;
++    IInspectable *inspectable;
++    boolean value;
++    HSTRING str;
++    HRESULT hr;
++
++    if ((statics = get_factory( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskRegistration,
++                                &IID_IBackgroundTaskRegistrationStatics )))
++    {
++        check_iids( statics, &IID_IActivationFactory, &IID_IBackgroundTaskRegistrationStatics,
++                    &IID_IBackgroundTaskRegistrationStatics2 );
++        check_class_name( statics, NULL );
++        check_interface( statics, &IID_IAgileObject, TRUE );
++        tasks = (void *)0xdeadbeef;
++        hr = IBackgroundTaskRegistrationStatics_get_AllTasks( statics, &tasks );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
++        ok( !tasks, "got %p.\n", tasks );
++        IBackgroundTaskRegistrationStatics_Release( statics );
++    }
++    str = hs( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskRegistration );
++    hr = RoActivateInstance( str, &inspectable );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++
++    if ((factory = get_factory( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskBuilder, &IID_IActivationFactory )))
++    {
++        check_iids( factory, &IID_IActivationFactory, &IID_IBackgroundTaskBuilderStatics );
++        check_class_name( factory, NULL );
++        hr = IActivationFactory_QueryInterface( factory, &IID_IBackgroundTaskBuilderStatics, (void **)&builder_statics );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        IBackgroundTaskBuilderStatics_Release( builder_statics );
++        IActivationFactory_Release( factory );
++    }
++    if (!(builder = create_builder())) return;
++    check_iids( builder, &IID_IBackgroundTaskBuilder, &IID_IWeakReferenceSource, &IID_IBackgroundTaskBuilder2,
++                &IID_IBackgroundTaskBuilder3, &IID_IBackgroundTaskBuilder4, &IID_IBackgroundTaskBuilder5,
++                &IID_IBackgroundTaskBuilder6 );
++    check_class_name( builder, RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskBuilder );
++    check_interface( builder, &IID_IAgileObject, FALSE );
++    check_interface( builder, &IID_IWeakReferenceSource, TRUE );
++
++    str = (HSTRING)0xdeadbeef;
++    hr = IBackgroundTaskBuilder_get_Name( builder, &str );
++    ok( hr == S_OK && !str, "got hr %#lx, %p.\n", hr, str );
++    hr = IBackgroundTaskBuilder_get_TaskEntryPoint( builder, &str );
++    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), entry_point_default ), "got hr %#lx, %s.\n", hr, debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    IBackgroundTaskBuilder_QueryInterface( builder, &IID_IBackgroundTaskBuilder2, (void **)&builder2 );
++    IBackgroundTaskBuilder_QueryInterface( builder, &IID_IBackgroundTaskBuilder3, (void **)&builder3 );
++    IBackgroundTaskBuilder_QueryInterface( builder, &IID_IBackgroundTaskBuilder5, (void **)&builder5 );
++    IBackgroundTaskBuilder_QueryInterface( builder, &IID_IBackgroundTaskBuilder6, (void **)&builder6 );
++    value = 2;
++    hr = IBackgroundTaskBuilder2_get_CancelOnConditionLoss( builder2, &value );
++    ok( hr == S_OK && !value, "got hr %#lx, %d.\n", hr, value );
++    value = 2;
++    hr = IBackgroundTaskBuilder3_get_IsNetworkRequested( builder3, &value );
++    ok( hr == S_OK && !value, "got hr %#lx, %d.\n", hr, value );
++    value = 2;
++    hr = IBackgroundTaskBuilder6_get_AllowRunningTaskInStandby( builder6, &value );
++    ok( hr == S_OK && !value, "got hr %#lx, %d.\n", hr, value );
++
++    registration = (void *)0xdeadbeef;
++    hr = IBackgroundTaskBuilder_Register( builder, &registration );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    ok( !registration, "got %p.\n", registration );
++    hr = IBackgroundTaskBuilder_SetTrigger( builder, NULL );
++    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
++    hr = IBackgroundTaskBuilder_AddCondition( builder, NULL );
++    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
++
++    str = hs( L"WineTestTask" );
++    hr = IBackgroundTaskBuilder_put_Name( builder, str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    trigger = create_trigger( 15, FALSE );
++    condition = create_condition( SystemConditionType_InternetAvailable );
++    hr = IBackgroundTaskBuilder_SetTrigger( builder, trigger );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IBackgroundTaskBuilder_AddCondition( builder, condition );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IBackgroundTaskBuilder5_SetTaskEntryPointClsid( builder5, test_clsid );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* the class leaves TaskEntryPoint as it was */
++    hr = IBackgroundTaskBuilder_get_TaskEntryPoint( builder, &str );
++    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), entry_point_default ), "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    value = 2;
++    hr = IBackgroundTaskBuilder6_Validate( builder6, &value );
++    ok( hr == S_OK && !value, "got hr %#lx, %d.\n", hr, value );
++    hr = IBackgroundTaskBuilder_Register( builder, &registration );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++
++    IBackgroundTrigger_Release( trigger );
++    IBackgroundCondition_Release( condition );
++    IBackgroundTaskBuilder2_Release( builder2 );
++    IBackgroundTaskBuilder3_Release( builder3 );
++    IBackgroundTaskBuilder5_Release( builder5 );
++    IBackgroundTaskBuilder6_Release( builder6 );
++    IBackgroundTaskBuilder_Release( builder );
++}
++
++/* the tasks named name in AllTasks */
++static UINT32 count_tasks( const WCHAR *name, GUID *id )
++{
++    IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iterator;
++    IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration *iterable;
++    IKeyValuePair_GUID_IBackgroundTaskRegistration *pair;
++    IMapView_GUID_IBackgroundTaskRegistration *tasks;
++    IBackgroundTaskRegistrationStatics *statics;
++    IBackgroundTaskRegistration *registration;
++    UINT32 count = 0, size, seen = 0;
++    boolean has;
++    HSTRING str;
++    GUID key;
++    HRESULT hr;
++
++    statics = get_factory( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskRegistration,
++                           &IID_IBackgroundTaskRegistrationStatics );
++    hr = IBackgroundTaskRegistrationStatics_get_AllTasks( statics, &tasks );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IBackgroundTaskRegistrationStatics_Release( statics );
++    if (FAILED(hr)) return 0;
++    hr = IMapView_GUID_IBackgroundTaskRegistration_get_Size( tasks, &size );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMapView_GUID_IBackgroundTaskRegistration_QueryInterface( tasks, &IID_IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration, (void **)&iterable );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration_First( iterable, &iterator );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    while (SUCCEEDED(IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_get_HasCurrent( iterator, &has )) && has)
++    {
++        IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_get_Current( iterator, &pair );
++        IKeyValuePair_GUID_IBackgroundTaskRegistration_get_Key( pair, &key );
++        IKeyValuePair_GUID_IBackgroundTaskRegistration_get_Value( pair, &registration );
++        IBackgroundTaskRegistration_get_Name( registration, &str );
++        if (!wcscmp( WindowsGetStringRawBuffer( str, NULL ), name ))
++        {
++            count++;
++            if (id) *id = key;
++        }
++        seen++;
++        WindowsDeleteString( str );
++        IBackgroundTaskRegistration_Release( registration );
++        IKeyValuePair_GUID_IBackgroundTaskRegistration_Release( pair );
++        IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_MoveNext( iterator, &has );
++    }
++    ok( seen == size, "saw %u of %u.\n", seen, size );
++    hr = IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_get_Current( iterator, &pair );
++    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
++    IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_Release( iterator );
++    IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration_Release( iterable );
++    IMapView_GUID_IBackgroundTaskRegistration_Release( tasks );
++    return count;
++}
++
++/* inside a package started as an app (Wine: the test's own package) */
++static void test_packaged(void)
++{
++    IMapView_GUID_IBackgroundTaskRegistration *tasks;
++    IBackgroundTaskRegistrationStatics *statics;
++    IBackgroundTaskRegistration *registration, *registration2, *found;
++    IBackgroundTaskRegistration2 *with_trigger;
++    IBackgroundTaskRegistration3 *with_group;
++    IBackgroundTaskRegistrationGroup *group;
++    IBackgroundCondition *condition;
++    IBackgroundTaskBuilder5 *builder5;
++    IBackgroundTaskBuilder6 *builder6;
++    IBackgroundTaskBuilder *builder;
++    IBackgroundTrigger *trigger, *got_trigger;
++    ITimeTrigger *time_trigger;
++    WCHAR aumid[256];
++    UINT32 len = ARRAY_SIZE(aumid), freshness;
++    boolean value, one_shot;
++    GUID id, listed;
++    HSTRING str;
++    HRESULT hr;
++
++    ok( !GetCurrentApplicationUserModelId( &len, aumid ), "not started as an app.\n" );
++    trace( "app %s\n", debugstr_w( aumid ) );
++    ok( count_tasks( L"WineTestTask", NULL ) == 0, "a WineTestTask is left over.\n" );
++
++    builder = create_builder();
++    IBackgroundTaskBuilder_QueryInterface( builder, &IID_IBackgroundTaskBuilder5, (void **)&builder5 );
++    IBackgroundTaskBuilder_QueryInterface( builder, &IID_IBackgroundTaskBuilder6, (void **)&builder6 );
++    trigger = create_trigger( 15, FALSE );
++    condition = create_condition( SystemConditionType_InternetAvailable );
++
++    /* a name and a trigger are needed */
++    hr = IBackgroundTaskBuilder_Register( builder, &registration );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    hr = IBackgroundTaskBuilder_SetTrigger( builder, trigger );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IBackgroundTaskBuilder_Register( builder, &registration );
++    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    value = 2;
++    hr = IBackgroundTaskBuilder6_Validate( builder6, &value );
++    ok( hr == S_OK && !value, "got hr %#lx, %d.\n", hr, value );
++    str = hs( L"WineTestTask" );
++    hr = IBackgroundTaskBuilder_put_Name( builder, str );
++    WindowsDeleteString( str );
++    hr = IBackgroundTaskBuilder_AddCondition( builder, condition );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IBackgroundTaskBuilder5_SetTaskEntryPointClsid( builder5, test_clsid );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    value = 2;
++    hr = IBackgroundTaskBuilder6_Validate( builder6, &value );
++    ok( hr == S_OK && value, "got hr %#lx, %d.\n", hr, value );
++
++    hr = IBackgroundTaskBuilder_Register( builder, &registration );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (FAILED(hr)) goto done;
++    check_class_name( registration, RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskRegistration );
++    check_interface( registration, &IID_IAgileObject, TRUE );
++    check_interface( registration, &IID_IBackgroundTaskRegistration2, TRUE );
++    check_interface( registration, &IID_IBackgroundTaskRegistration3, TRUE );
++    hr = IBackgroundTaskRegistration_get_Name( registration, &str );
++    ok( hr == S_OK && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"WineTestTask" ), "got %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    hr = IBackgroundTaskRegistration_get_TaskId( registration, &id );
++    ok( hr == S_OK && memcmp( &id, &(GUID){0}, sizeof(id) ), "got hr %#lx, %s.\n", hr, debugstr_guid( &id ) );
++
++    IBackgroundTaskRegistration_QueryInterface( registration, &IID_IBackgroundTaskRegistration2, (void **)&with_trigger );
++    got_trigger = NULL;
++    hr = IBackgroundTaskRegistration2_get_Trigger( with_trigger, &got_trigger );
++    ok( hr == S_OK && got_trigger, "got hr %#lx, %p.\n", hr, got_trigger );
++    if (got_trigger)
++    {
++        hr = IBackgroundTrigger_QueryInterface( got_trigger, &IID_ITimeTrigger, (void **)&time_trigger );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ITimeTrigger_get_FreshnessTime( time_trigger, &freshness );
++        ITimeTrigger_get_OneShot( time_trigger, &one_shot );
++        ok( freshness == 15 && !one_shot, "got %u, %d.\n", freshness, one_shot );
++        ITimeTrigger_Release( time_trigger );
++        IBackgroundTrigger_Release( got_trigger );
++    }
++    IBackgroundTaskRegistration2_Release( with_trigger );
++    IBackgroundTaskRegistration_QueryInterface( registration, &IID_IBackgroundTaskRegistration3, (void **)&with_group );
++    group = (void *)0xdeadbeef;
++    hr = IBackgroundTaskRegistration3_get_TaskGroup( with_group, &group );
++    ok( hr == S_OK && !group, "got hr %#lx, %p.\n", hr, group );
++    IBackgroundTaskRegistration3_Release( with_group );
++
++    /* listed; a second one with the same name is a task of its own */
++    ok( count_tasks( L"WineTestTask", &listed ) == 1, "not listed once.\n" );
++    ok( IsEqualGUID( &listed, &id ), "got %s.\n", debugstr_guid( &listed ) );
++    hr = IBackgroundTaskBuilder_Register( builder, &registration2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( count_tasks( L"WineTestTask", NULL ) == 2, "not listed twice.\n" );
++
++    statics = get_factory( RuntimeClass_Windows_ApplicationModel_Background_BackgroundTaskRegistration,
++                           &IID_IBackgroundTaskRegistrationStatics );
++    hr = IBackgroundTaskRegistrationStatics_get_AllTasks( statics, &tasks );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    value = FALSE;
++    hr = IMapView_GUID_IBackgroundTaskRegistration_HasKey( tasks, id, &value );
++    ok( hr == S_OK && value, "got hr %#lx, %d.\n", hr, value );
++    hr = IMapView_GUID_IBackgroundTaskRegistration_Lookup( tasks, id, &found );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IBackgroundTaskRegistration_Release( found );
++    found = (void *)0xdeadbeef;
++    hr = IMapView_GUID_IBackgroundTaskRegistration_Lookup( tasks, test_clsid, &found );
++    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
++    IMapView_GUID_IBackgroundTaskRegistration_Release( tasks );
++
++    hr = IBackgroundTaskRegistration_Unregister( registration, TRUE );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( count_tasks( L"WineTestTask", NULL ) == 1, "not removed.\n" );
++    hr = IBackgroundTaskRegistration_Unregister( registration2, TRUE );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( count_tasks( L"WineTestTask", NULL ) == 0, "not removed.\n" );
++    /* the object still answers */
++    hr = IBackgroundTaskRegistration_get_Name( registration, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    IBackgroundTaskRegistrationStatics_Release( statics );
++    IBackgroundTaskRegistration_Release( registration2 );
++    IBackgroundTaskRegistration_Release( registration );
++
++done:
++    IBackgroundTrigger_Release( trigger );
++    IBackgroundCondition_Release( condition );
++    IBackgroundTaskBuilder5_Release( builder5 );
++    IBackgroundTaskBuilder6_Release( builder6 );
++    IBackgroundTaskBuilder_Release( builder );
++}
++
++#define TEST_PACKAGE L"WineTest.BackgroundTasks_1.0.0.0_x64__8wekyb3d8bbwe"
++#define TEST_FAMILY L"WineTest.BackgroundTasks_8wekyb3d8bbwe"
++
++/* Wine: a package of the test's own, with an app whose program is a copy of the test */
++static void run_packaged(void)
++{
++    static const char manifest[] =
++        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n"
++        "<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\">\r\n"
++        "  <Identity Name=\"WineTest.BackgroundTasks\" Publisher=\"CN=Wine\" Version=\"1.0.0.0\" ProcessorArchitecture=\"x64\" />\r\n"
++        "  <Applications>\r\n"
++        "    <Application Id=\"App\" Executable=\"packaged.exe\" EntryPoint=\"Windows.FullTrustApplication\" />\r\n"
++        "  </Applications>\r\n"
++        "</Package>\r\n";
++    static const WCHAR key_path[] = L"Software\\Wine\\AppModel\\Packages\\" TEST_PACKAGE;
++    WCHAR folder[MAX_PATH], program[MAX_PATH], path[MAX_PATH], self[MAX_PATH], cmd[MAX_PATH * 2];
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    HANDLE file;
++    DWORD written;
++    char **argv;
++    HKEY key;
++
++    winetest_get_mainargs( &argv );
++    GetTempPathW( ARRAY_SIZE(folder), folder );
++    wcscat( folder, TEST_PACKAGE );
++    CreateDirectoryW( folder, NULL );
++    swprintf( program, ARRAY_SIZE(program), L"%s\\packaged.exe", folder );
++    swprintf( path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", folder );
++    MultiByteToWideChar( CP_ACP, 0, argv[0], -1, self, ARRAY_SIZE(self) );
++    ok( CopyFileW( self, program, FALSE ), "CopyFile failed, error %lu.\n", GetLastError() );
++    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
++    WriteFile( file, manifest, sizeof(manifest) - 1, &written, NULL );
++    CloseHandle( file );
++    RegCreateKeyExW( HKEY_CURRENT_USER, key_path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL );
++    RegSetValueExW( key, L"InstallLocation", 0, REG_SZ, (BYTE *)folder, (wcslen( folder ) + 1) * sizeof(WCHAR) );
++    RegCloseKey( key );
++
++    swprintf( cmd, ARRAY_SIZE(cmd), L"\"%s\" bgtask packaged", program );
++    ok( CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ), "CreateProcess failed, error %lu.\n", GetLastError() );
++    wait_child_process( pi.hProcess );
++    CloseHandle( pi.hProcess );
++    CloseHandle( pi.hThread );
++
++    RegDeleteTreeW( HKEY_CURRENT_USER, L"Software\\Wine\\BackgroundTasks\\" TEST_FAMILY );
++    RegDeleteKeyW( HKEY_CURRENT_USER, L"Software\\Wine\\BackgroundTasks\\" TEST_FAMILY );
++    RegDeleteKeyW( HKEY_CURRENT_USER, key_path );
++    DeleteFileW( program );
++    DeleteFileW( path );
++    RemoveDirectoryW( folder );
++}
++
++START_TEST(bgtask)
++{
++    UINT32 len = 0;
++    char **argv;
++    int argc;
++    HRESULT hr;
++
++    argc = winetest_get_mainargs( &argv );
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    if (argc > 2 && !strcmp( argv[2], "packaged" ))
++    {
++        test_packaged();
++        RoUninitialize();
++        return;
++    }
++
++    test_time_trigger();
++    test_system_condition();
++    if (GetCurrentApplicationUserModelId( &len, NULL ) == ERROR_INSUFFICIENT_BUFFER) test_packaged();
++    else
++    {
++        test_unpackaged();
++        if (!strcmp( winetest_platform, "wine" ) && sizeof(void *) == 8) run_packaged();
++        else skip( "not started as a packaged app, packaged part skipped.\n" );
++    }
++    RoUninitialize();
++}
+diff --git a/dlls/biwinrt/trigger.c b/dlls/biwinrt/trigger.c
+new file mode 100644
+index 0000000..b7d2f54
+--- /dev/null
++++ b/dlls/biwinrt/trigger.c
+@@ -0,0 +1,435 @@
++/*
++ * TimeTrigger and SystemCondition
++ *
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
++
++/* Both are standard-marshaled, not agile, and have weak references, as on Windows; their
++ * factories have no class name and create nothing without arguments. */
++
++/* ---- TimeTrigger ---- */
++
++struct time_trigger
++{
++    ITimeTrigger ITimeTrigger_iface;
++    IBackgroundTrigger IBackgroundTrigger_iface;
++    struct weak_ref weak;
++    UINT32 freshness;
++    BOOL one_shot;
++};
++
++static inline struct time_trigger *impl_from_ITimeTrigger( ITimeTrigger *iface )
++{
++    return CONTAINING_RECORD( iface, struct time_trigger, ITimeTrigger_iface );
++}
++
++static HRESULT WINAPI time_trigger_QueryInterface( ITimeTrigger *iface, REFIID iid, void **out )
++{
++    struct time_trigger *impl = impl_from_ITimeTrigger( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_ITimeTrigger ))
++        *out = &impl->ITimeTrigger_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTrigger ))
++        *out = &impl->IBackgroundTrigger_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI time_trigger_AddRef( ITimeTrigger *iface )
++{
++    return weak_ref_strong_addref( &impl_from_ITimeTrigger( iface )->weak );
++}
++
++static void time_trigger_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct time_trigger, weak ) );
++}
++
++static ULONG WINAPI time_trigger_Release( ITimeTrigger *iface )
++{
++    struct time_trigger *impl = impl_from_ITimeTrigger( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++    if (!ref) weak_ref_drop( &impl->weak );
++    return ref;
++}
++
++static HRESULT WINAPI time_trigger_GetIids( ITimeTrigger *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_ITimeTrigger, &IID_IWeakReferenceSource, &IID_IBackgroundTrigger );
++}
++
++static HRESULT WINAPI time_trigger_GetRuntimeClassName( ITimeTrigger *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Background_TimeTrigger, name );
++}
++
++static HRESULT WINAPI time_trigger_GetTrustLevel( ITimeTrigger *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI time_trigger_get_FreshnessTime( ITimeTrigger *iface, UINT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_ITimeTrigger( iface )->freshness;
++    return S_OK;
++}
++
++static HRESULT WINAPI time_trigger_get_OneShot( ITimeTrigger *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_ITimeTrigger( iface )->one_shot;
++    return S_OK;
++}
++
++static const struct ITimeTriggerVtbl time_trigger_vtbl =
++{
++    time_trigger_QueryInterface,
++    time_trigger_AddRef,
++    time_trigger_Release,
++    /* IInspectable methods */
++    time_trigger_GetIids,
++    time_trigger_GetRuntimeClassName,
++    time_trigger_GetTrustLevel,
++    /* ITimeTrigger methods */
++    time_trigger_get_FreshnessTime,
++    time_trigger_get_OneShot,
++};
++
++DEFINE_IINSPECTABLE( time_background_trigger, IBackgroundTrigger, struct time_trigger, ITimeTrigger_iface )
++
++static const struct IBackgroundTriggerVtbl time_background_trigger_vtbl =
++{
++    time_background_trigger_QueryInterface,
++    time_background_trigger_AddRef,
++    time_background_trigger_Release,
++    /* IInspectable methods */
++    time_background_trigger_GetIids,
++    time_background_trigger_GetRuntimeClassName,
++    time_background_trigger_GetTrustLevel,
++};
++
++HRESULT time_trigger_create( UINT32 freshness, BOOL one_shot, ITimeTrigger **out )
++{
++    struct time_trigger *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ITimeTrigger_iface.lpVtbl = &time_trigger_vtbl;
++    impl->IBackgroundTrigger_iface.lpVtbl = &time_background_trigger_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->ITimeTrigger_iface, time_trigger_free );
++    impl->freshness = freshness;
++    impl->one_shot = one_shot;
++    *out = &impl->ITimeTrigger_iface;
++    return S_OK;
++}
++
++BOOL time_trigger_get( IBackgroundTrigger *trigger, UINT32 *freshness, BOOL *one_shot )
++{
++    ITimeTrigger *time;
++    boolean value = FALSE;
++
++    if (FAILED(IBackgroundTrigger_QueryInterface( trigger, &IID_ITimeTrigger, (void **)&time ))) return FALSE;
++    ITimeTrigger_get_FreshnessTime( time, freshness );
++    ITimeTrigger_get_OneShot( time, &value );
++    *one_shot = value;
++    ITimeTrigger_Release( time );
++    return TRUE;
++}
++
++/* ---- SystemCondition ---- */
++
++struct system_condition
++{
++    ISystemCondition ISystemCondition_iface;
++    IBackgroundCondition IBackgroundCondition_iface;
++    struct weak_ref weak;
++    SystemConditionType type;
++};
++
++static inline struct system_condition *impl_from_ISystemCondition( ISystemCondition *iface )
++{
++    return CONTAINING_RECORD( iface, struct system_condition, ISystemCondition_iface );
++}
++
++static HRESULT WINAPI system_condition_QueryInterface( ISystemCondition *iface, REFIID iid, void **out )
++{
++    struct system_condition *impl = impl_from_ISystemCondition( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_ISystemCondition ))
++        *out = &impl->ISystemCondition_iface;
++    else if (IsEqualGUID( iid, &IID_IBackgroundCondition ))
++        *out = &impl->IBackgroundCondition_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI system_condition_AddRef( ISystemCondition *iface )
++{
++    return weak_ref_strong_addref( &impl_from_ISystemCondition( iface )->weak );
++}
++
++static void system_condition_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct system_condition, weak ) );
++}
++
++static ULONG WINAPI system_condition_Release( ISystemCondition *iface )
++{
++    struct system_condition *impl = impl_from_ISystemCondition( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++    if (!ref) weak_ref_drop( &impl->weak );
++    return ref;
++}
++
++static HRESULT WINAPI system_condition_GetIids( ISystemCondition *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_ISystemCondition, &IID_IWeakReferenceSource, &IID_IBackgroundCondition );
++}
++
++static HRESULT WINAPI system_condition_GetRuntimeClassName( ISystemCondition *iface, HSTRING *name )
++{
++    return sg_class_name( RuntimeClass_Windows_ApplicationModel_Background_SystemCondition, name );
++}
++
++static HRESULT WINAPI system_condition_GetTrustLevel( ISystemCondition *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI system_condition_get_ConditionType( ISystemCondition *iface, SystemConditionType *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_ISystemCondition( iface )->type;
++    return S_OK;
++}
++
++static const struct ISystemConditionVtbl system_condition_vtbl =
++{
++    system_condition_QueryInterface,
++    system_condition_AddRef,
++    system_condition_Release,
++    /* IInspectable methods */
++    system_condition_GetIids,
++    system_condition_GetRuntimeClassName,
++    system_condition_GetTrustLevel,
++    /* ISystemCondition methods */
++    system_condition_get_ConditionType,
++};
++
++DEFINE_IINSPECTABLE( background_condition, IBackgroundCondition, struct system_condition, ISystemCondition_iface )
++
++static const struct IBackgroundConditionVtbl background_condition_vtbl =
++{
++    background_condition_QueryInterface,
++    background_condition_AddRef,
++    background_condition_Release,
++    /* IInspectable methods */
++    background_condition_GetIids,
++    background_condition_GetRuntimeClassName,
++    background_condition_GetTrustLevel,
++};
++
++BOOL system_condition_get( IBackgroundCondition *condition, SystemConditionType *type )
++{
++    ISystemCondition *system;
++
++    if (FAILED(IBackgroundCondition_QueryInterface( condition, &IID_ISystemCondition, (void **)&system ))) return FALSE;
++    ISystemCondition_get_ConditionType( system, type );
++    ISystemCondition_Release( system );
++    return TRUE;
++}
++
++/* ---- the factories ---- */
++
++struct trigger_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    ITimeTriggerFactory ITimeTriggerFactory_iface;
++    ISystemConditionFactory ISystemConditionFactory_iface;
++    const IID *iid;
++};
++
++static inline struct trigger_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct trigger_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct trigger_factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, impl->iid ) && IsEqualGUID( iid, &IID_ITimeTriggerFactory ))
++        *out = &impl->ITimeTriggerFactory_iface;
++    else if (IsEqualGUID( iid, impl->iid ) && IsEqualGUID( iid, &IID_ISystemConditionFactory ))
++        *out = &impl->ISystemConditionFactory_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return SG_GET_IIDS( count, iids, &IID_IActivationFactory, impl_from_IActivationFactory( iface )->iid );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    return sg_get_trust_level( level );
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( time_factory, ITimeTriggerFactory, struct trigger_factory, IActivationFactory_iface )
++
++/* Windows' minimum is 15 minutes */
++static HRESULT WINAPI time_factory_Create( ITimeTriggerFactory *iface, UINT32 freshness, boolean one_shot, ITimeTrigger **out )
++{
++    TRACE( "iface %p, freshness %u, one_shot %d, out %p.\n", iface, freshness, one_shot, out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (freshness < 15) return E_INVALIDARG;
++    return time_trigger_create( freshness, one_shot, out );
++}
++
++static const struct ITimeTriggerFactoryVtbl time_factory_vtbl =
++{
++    time_factory_QueryInterface,
++    time_factory_AddRef,
++    time_factory_Release,
++    /* IInspectable methods */
++    time_factory_GetIids,
++    time_factory_GetRuntimeClassName,
++    time_factory_GetTrustLevel,
++    /* ITimeTriggerFactory methods */
++    time_factory_Create,
++};
++
++DEFINE_IINSPECTABLE( condition_factory, ISystemConditionFactory, struct trigger_factory, IActivationFactory_iface )
++
++/* any type is taken, as on Windows */
++static HRESULT WINAPI condition_factory_Create( ISystemConditionFactory *iface, SystemConditionType type, ISystemCondition **out )
++{
++    struct system_condition *impl;
++
++    TRACE( "iface %p, type %d, out %p.\n", iface, type, out );
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISystemCondition_iface.lpVtbl = &system_condition_vtbl;
++    impl->IBackgroundCondition_iface.lpVtbl = &background_condition_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->ISystemCondition_iface, system_condition_free );
++    impl->type = type;
++    *out = &impl->ISystemCondition_iface;
++    return S_OK;
++}
++
++static const struct ISystemConditionFactoryVtbl condition_factory_vtbl =
++{
++    condition_factory_QueryInterface,
++    condition_factory_AddRef,
++    condition_factory_Release,
++    /* IInspectable methods */
++    condition_factory_GetIids,
++    condition_factory_GetRuntimeClassName,
++    condition_factory_GetTrustLevel,
++    /* ISystemConditionFactory methods */
++    condition_factory_Create,
++};
++
++static struct trigger_factory time_trigger_statics =
++{
++    {&factory_vtbl}, {&time_factory_vtbl}, {&condition_factory_vtbl}, &IID_ITimeTriggerFactory,
++};
++
++static struct trigger_factory system_condition_statics =
++{
++    {&factory_vtbl}, {&time_factory_vtbl}, {&condition_factory_vtbl}, &IID_ISystemConditionFactory,
++};
++
++IActivationFactory *time_trigger_factory = &time_trigger_statics.IActivationFactory_iface;
++IActivationFactory *system_condition_factory = &system_condition_statics.IActivationFactory_iface;
+diff --git a/dlls/biwinrt/weakref.c b/dlls/biwinrt/weakref.c
+new file mode 100644
+index 0000000..084be92
+--- /dev/null
++++ b/dlls/biwinrt/weakref.c
+@@ -0,0 +1,159 @@
++/*
++ * Weak references for the runtime objects
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
++
++/* An object keeps a struct weak_ref: its strong count, and a weak count that
++ * the strong references hold one of. The memory goes when both reach zero. */
++
++static inline struct weak_ref *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_reference_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (*out = &impl->IWeakReference_iface) );
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_reference_AddRef( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    return InterlockedIncrement( &impl->weak );
++}
++
++static ULONG WINAPI weak_reference_Release( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) impl->free_object( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_reference_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    LONG ref;
++    HRESULT hr;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = IInspectable_QueryInterface( impl->outer, iid, (void **)out );
++    IInspectable_Release( impl->outer );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_reference_vtbl =
++{
++    weak_reference_QueryInterface,
++    weak_reference_AddRef,
++    weak_reference_Release,
++    /* IWeakReference methods */
++    weak_reference_Resolve,
++};
++
++static inline struct weak_ref *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_reference_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI weak_reference_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_AddRef( impl->outer );
++}
++
++static ULONG WINAPI weak_reference_source_Release( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_Release( impl->outer );
++}
++
++static HRESULT WINAPI weak_reference_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_reference_source_vtbl =
++{
++    weak_reference_source_QueryInterface,
++    weak_reference_source_AddRef,
++    weak_reference_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_reference_source_GetWeakReference,
++};
++
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) )
++{
++    weak->IWeakReferenceSource_iface.lpVtbl = &weak_reference_source_vtbl;
++    weak->IWeakReference_iface.lpVtbl = &weak_reference_vtbl;
++    weak->strong = 1;
++    weak->weak = 1;
++    weak->outer = outer;
++    weak->free_object = free_object;
++}
++
++ULONG weak_ref_strong_addref( struct weak_ref *weak )
++{
++    return InterlockedIncrement( &weak->strong );
++}
++
++/* returns the strong count; at zero the caller frees what the object holds, then calls weak_ref_drop */
++ULONG weak_ref_strong_release( struct weak_ref *weak )
++{
++    return InterlockedDecrement( &weak->strong );
++}
++
++void weak_ref_drop( struct weak_ref *weak )
++{
++    IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/include/windows.applicationmodel.background.idl b/include/windows.applicationmodel.background.idl
+index 12780e5..3427146 100644
+--- a/include/windows.applicationmodel.background.idl
++++ b/include/windows.applicationmodel.background.idl
+@@ -20,6 +20,21 @@
+ #pragma winrt ns_prefix
+ #endif
+ 
++/*
++ * biwinrt.dll registers the background task classes, as on Windows. windows.applicationmodel's
++ * classes.idl includes this file too; there the classes lose their activation attributes, so it
++ * does not register them. A macro expands to the attribute and its comma.
++ */
++#ifdef _WINDOWS_APPLICATIONMODEL
++# define BI_ACTIVATABLE(a, b)
++# define BI_ACTIVATABLE_FACTORY(a, b, c)
++# define BI_STATIC(a, b, c)
++#else
++# define BI_ACTIVATABLE(a, b) activatable(a, b),
++# define BI_ACTIVATABLE_FACTORY(a, b, c) activatable(a, b, c),
++# define BI_STATIC(a, b, c) static(a, b, c),
++#endif
++
+ #ifndef DO_NO_IMPORTS
+ import "inspectable.idl";
+ import "asyncinfo.idl";
+@@ -48,6 +63,29 @@ namespace Windows.ApplicationModel.Activation {
+ 
+ namespace Windows.ApplicationModel.Background {
+     typedef enum BackgroundTaskCancellationReason BackgroundTaskCancellationReason;
++    typedef enum BackgroundTaskThrottleCounter BackgroundTaskThrottleCounter;
++    typedef enum SystemConditionType SystemConditionType;
++
++    interface IBackgroundCondition;
++    interface IBackgroundTask;
++    interface IBackgroundTaskBuilder;
++    interface IBackgroundTaskBuilder2;
++    interface IBackgroundTaskBuilder3;
++    interface IBackgroundTaskBuilder4;
++    interface IBackgroundTaskBuilder5;
++    interface IBackgroundTaskBuilder6;
++    interface IBackgroundTaskBuilderStatics;
++    interface IBackgroundTaskInstance2;
++    interface IBackgroundTaskInstance4;
++    interface IBackgroundTaskRegistration4;
++    interface ISystemCondition;
++    interface ISystemConditionFactory;
++    interface ITimeTrigger;
++    interface ITimeTriggerFactory;
++
++    runtimeclass BackgroundTaskBuilder;
++    runtimeclass SystemCondition;
++    runtimeclass TimeTrigger;
+ 
+     interface IBackgroundTaskCompletedEventArgs;
+     interface IBackgroundTaskDeferral;
+@@ -71,6 +109,9 @@ namespace Windows.ApplicationModel.Background {
+     declare {
+         interface Windows.Foundation.Collections.IMapView<GUID, Windows.ApplicationModel.Background.BackgroundTaskRegistration *>;
+         interface Windows.Foundation.Collections.IMapView<GUID, Windows.ApplicationModel.Background.IBackgroundTaskRegistration *>;
++        interface Windows.Foundation.Collections.IKeyValuePair<GUID, Windows.ApplicationModel.Background.IBackgroundTaskRegistration *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<GUID, Windows.ApplicationModel.Background.IBackgroundTaskRegistration *> *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<GUID, Windows.ApplicationModel.Background.IBackgroundTaskRegistration *> *>;
+         interface Windows.Foundation.Collections.IMapView<HSTRING, Windows.ApplicationModel.Background.BackgroundTaskRegistrationGroup *>;
+     }
+ 
+@@ -93,6 +134,32 @@ namespace Windows.ApplicationModel.Background {
+         [contract(Windows.Foundation.UniversalApiContract, 1.0)] EnergySaver = 11
+     };
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum BackgroundTaskThrottleCounter
++    {
++        All = 0,
++        Cpu = 1,
++        Network = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum SystemConditionType
++    {
++        Invalid = 0,
++        UserPresent = 1,
++        UserNotPresent = 2,
++        InternetAvailable = 3,
++        InternetNotAvailable = 4,
++        SessionConnected = 5,
++        SessionDisconnected = 6,
++        FreeNetworkAvailable = 7,
++        BackgroundWorkCostNotHigh = 8
++    };
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         uuid(a6c4bac0-51f8-4c57-ac3f-156dd1680c4f)
+@@ -253,6 +320,219 @@ namespace Windows.ApplicationModel.Background {
+     {
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(ae48a1ee-8951-400a-8302-9c9c9a2a3a3b)
++    ]
++    interface IBackgroundCondition : IInspectable
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(7d13d534-fd12-43ce-8c22-ea1ff13c06df)
++    ]
++    interface IBackgroundTask : IInspectable
++    {
++        HRESULT Run([in] Windows.ApplicationModel.Background.IBackgroundTaskInstance *instance);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskBuilder),
++        uuid(0351550e-3e64-4572-a93a-84075a37c917)
++    ]
++    interface IBackgroundTaskBuilder : IInspectable
++    {
++        [propput] HRESULT TaskEntryPoint([in] HSTRING value);
++        [propget] HRESULT TaskEntryPoint([out, retval] HSTRING *value);
++        HRESULT SetTrigger([in] Windows.ApplicationModel.Background.IBackgroundTrigger *trigger);
++        HRESULT AddCondition([in] Windows.ApplicationModel.Background.IBackgroundCondition *condition);
++        [propput] HRESULT Name([in] HSTRING value);
++        [propget] HRESULT Name([out, retval] HSTRING *value);
++        HRESULT Register([out, retval] Windows.ApplicationModel.Background.BackgroundTaskRegistration **task);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskBuilder),
++        uuid(6ae7cfb1-104f-406d-8db6-844a570f42bb)
++    ]
++    interface IBackgroundTaskBuilder2 : IInspectable
++    {
++        [propput] HRESULT CancelOnConditionLoss([in] boolean value);
++        [propget] HRESULT CancelOnConditionLoss([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskBuilder),
++        uuid(28c74f4a-8ba9-4c09-a24f-19683e2c924c)
++    ]
++    interface IBackgroundTaskBuilder3 : IInspectable
++    {
++        [propput] HRESULT IsNetworkRequested([in] boolean value);
++        [propget] HRESULT IsNetworkRequested([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskBuilder),
++        uuid(4755e522-cba2-4e35-bd16-a6da7f1c19aa)
++    ]
++    interface IBackgroundTaskBuilder4 : IInspectable
++    {
++        [propget] HRESULT TaskGroup([out, retval] Windows.ApplicationModel.Background.BackgroundTaskRegistrationGroup **value);
++        [propput] HRESULT TaskGroup([in] Windows.ApplicationModel.Background.BackgroundTaskRegistrationGroup *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskBuilder),
++        uuid(077103f6-99f5-4af4-bcad-4731d0330d43)
++    ]
++    interface IBackgroundTaskBuilder5 : IInspectable
++    {
++        HRESULT SetTaskEntryPointClsid([in] GUID entry_point);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 15.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskBuilder),
++        uuid(80b47b17-ec8b-5653-850b-7508a01f52e7)
++    ]
++    interface IBackgroundTaskBuilder6 : IInspectable
++    {
++        [propget] HRESULT AllowRunningTaskInStandby([out, retval] boolean *value);
++        [propput] HRESULT AllowRunningTaskInStandby([in] boolean value);
++        HRESULT Validate([out, retval] boolean *result);
++        [overload("Register")] HRESULT Register2([in] HSTRING name, [out, retval] Windows.ApplicationModel.Background.BackgroundTaskRegistration **task);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 15.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskBuilder),
++        uuid(d1eb5046-06f2-55b4-9bb7-a6457ebf3300)
++    ]
++    interface IBackgroundTaskBuilderStatics : IInspectable
++    {
++        [propget] HRESULT IsRunningTaskInStandbySupported([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(4f7d0176-0c76-4fb4-896d-5de1864122f6)
++    ]
++    interface IBackgroundTaskInstance2 : IInspectable
++        requires Windows.ApplicationModel.Background.IBackgroundTaskInstance
++    {
++        HRESULT GetThrottleCount([in] Windows.ApplicationModel.Background.BackgroundTaskThrottleCounter counter, [out, retval] UINT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(7f29f23c-aa04-4b08-97b0-06d874cdabf5)
++    ]
++    interface IBackgroundTaskInstance4 : IInspectable
++        requires Windows.ApplicationModel.Background.IBackgroundTaskInstance
++    {
++        [propget] HRESULT User([out, retval] Windows.System.User **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 15.0),
++        exclusiveto(Windows.ApplicationModel.Background.BackgroundTaskRegistration),
++        uuid(169c09c9-b0de-5576-a05b-a02067989879)
++    ]
++    interface IBackgroundTaskRegistration4 : IInspectable
++        requires Windows.ApplicationModel.Background.IBackgroundTaskRegistration
++    {
++        [propget] HRESULT TaskLastThrottledInStandbyTimestamp([out, retval] Windows.Foundation.DateTime *value);
++        [propget] HRESULT AppEnergyUsePredictionContribution([out, retval] DOUBLE *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(c15fb476-89c5-420b-abd3-fb3030472128)
++    ]
++    interface ISystemCondition : IInspectable
++        requires Windows.ApplicationModel.Background.IBackgroundCondition
++    {
++        [propget] HRESULT ConditionType([out, retval] Windows.ApplicationModel.Background.SystemConditionType *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Background.SystemCondition),
++        uuid(d269d1f1-05a7-49ae-87d7-16b2b8b9a553)
++    ]
++    interface ISystemConditionFactory : IInspectable
++    {
++        HRESULT Create([in] Windows.ApplicationModel.Background.SystemConditionType condition_type, [out, retval] Windows.ApplicationModel.Background.SystemCondition **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(656e5556-0b2a-4377-ba70-3b45a935547f)
++    ]
++    interface ITimeTrigger : IInspectable
++        requires Windows.ApplicationModel.Background.IBackgroundTrigger
++    {
++        [propget] HRESULT FreshnessTime([out, retval] UINT32 *value);
++        [propget] HRESULT OneShot([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.ApplicationModel.Background.TimeTrigger),
++        uuid(38c682fe-9b54-45e6-b2f3-269b87a6f734)
++    ]
++    interface ITimeTriggerFactory : IInspectable
++    {
++        HRESULT Create([in] UINT32 freshness_time, [in] boolean one_shot, [out, retval] Windows.ApplicationModel.Background.TimeTrigger **trigger);
++    }
++
++    [
++        BI_ACTIVATABLE(Windows.Foundation.UniversalApiContract, 1.0)
++        BI_STATIC(Windows.ApplicationModel.Background.IBackgroundTaskBuilderStatics, Windows.Foundation.UniversalApiContract, 15.0)
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(standard),
++        threading(mta)
++    ]
++    runtimeclass BackgroundTaskBuilder
++    {
++        [default] interface Windows.ApplicationModel.Background.IBackgroundTaskBuilder;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskBuilder2;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskBuilder3;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskBuilder4;
++        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskBuilder5;
++        [contract(Windows.Foundation.UniversalApiContract, 15.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskBuilder6;
++    }
++
++    [
++        BI_ACTIVATABLE_FACTORY(Windows.ApplicationModel.Background.ISystemConditionFactory, Windows.Foundation.UniversalApiContract, 1.0)
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(standard),
++        threading(mta)
++    ]
++    runtimeclass SystemCondition
++    {
++        [default] interface Windows.ApplicationModel.Background.ISystemCondition;
++        interface Windows.ApplicationModel.Background.IBackgroundCondition;
++    }
++
++    [
++        BI_ACTIVATABLE_FACTORY(Windows.ApplicationModel.Background.ITimeTriggerFactory, Windows.Foundation.UniversalApiContract, 1.0)
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(standard),
++        threading(mta)
++    ]
++    runtimeclass TimeTrigger
++    {
++        [default] interface Windows.ApplicationModel.Background.ITimeTrigger;
++        interface Windows.ApplicationModel.Background.IBackgroundTrigger;
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         marshaling_behavior(agile),
+@@ -284,10 +564,10 @@ namespace Windows.ApplicationModel.Background {
+     }
+ 
+     [
++        BI_STATIC(Windows.ApplicationModel.Background.IBackgroundTaskRegistrationStatics, Windows.Foundation.UniversalApiContract, 1.0)
++        BI_STATIC(Windows.ApplicationModel.Background.IBackgroundTaskRegistrationStatics2, Windows.Foundation.UniversalApiContract, 4.0)
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         marshaling_behavior(agile),
+-        static(Windows.ApplicationModel.Background.IBackgroundTaskRegistrationStatics, Windows.Foundation.UniversalApiContract, 1.0),
+-        static(Windows.ApplicationModel.Background.IBackgroundTaskRegistrationStatics2, Windows.Foundation.UniversalApiContract, 4.0),
+         threading(both)
+     ]
+     runtimeclass BackgroundTaskRegistration
+@@ -295,6 +575,7 @@ namespace Windows.ApplicationModel.Background {
+         [default] interface Windows.ApplicationModel.Background.IBackgroundTaskRegistration;
+         [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskRegistration2;
+         [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskRegistration3;
++        [contract(Windows.Foundation.UniversalApiContract, 15.0)] interface Windows.ApplicationModel.Background.IBackgroundTaskRegistration4;
+     }
+ 
+     [
