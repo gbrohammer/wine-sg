@@ -1,0 +1,587 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] shell32: Write jump lists' desktop entries through winemenubuilder, with documents, and prune them.
+
+A committed jump list (and each new recent document) now runs
+winemenubuilder -j, which writes the freedesktop entry through
+SGJumpListToDesktop. A prefix that disables winemenubuilder therefore
+gets no entries, as it gets no menu entries. The Recent or Frequent
+documents of a known category, and documents in custom categories,
+become actions that open the document in the program, as the taskbar
+does (SGJumpListInvoke); a program with no list of its own gets its
+recent documents, as on Windows. Entries record X-Wine-Prefix and
+X-Wine-Program, and winemenubuilder -r (each prefix start) removes
+those whose program or prefix is gone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/shell32/jumplist.c b/dlls/shell32/jumplist.c
+index 1bdfaef..00c1f2d 100644
+--- a/dlls/shell32/jumplist.c
++++ b/dlls/shell32/jumplist.c
+@@ -543,6 +543,9 @@ static void save_auto( const WCHAR *appid, const struct auto_list *list )
+     IStream_Release( stream );
+ }
+ 
++HRESULT WINAPI SGJumpListLoadItems( const WCHAR *appid, IObjectArray **out, DWORD *known_category );
++static void desktop_refresh( const WCHAR *appid );
++
+ /* SHAddToRecentDocs: the document goes on the program's own list too */
+ void jumplist_add_recent( const WCHAR *appid, const WCHAR *doc )
+ {
+@@ -587,6 +590,20 @@ void jumplist_add_recent( const WCHAR *appid, const WCHAR *doc )
+     list.entries[i].last = now;
+     save_auto( appid, &list );
+     free_auto( &list );
++    /* the desktop shows the documents too: of a program with no list of its
++     * own, or one whose list has the Recent or Frequent category */
++    {
++        IObjectArray *items;
++        DWORD known;
++
++        if (SGJumpListLoadItems( appid, &items, &known ) == S_OK && !known)
++        {
++            IObjectArray_Release( items );
++            return;
++        }
++        if (items) IObjectArray_Release( items );
++    }
++    desktop_refresh( appid );
+ }
+ 
+ static int __cdecl cmp_recent( const void *a, const void *b )
+@@ -858,35 +875,24 @@ static HRESULT WINAPI CustomDestinationList_AddUserTasks( ICustomDestinationList
+     return add_category( This, CAT_TASKS, 0, NULL, tasks );
+ }
+ 
+-static void xdg_update( const WCHAR *appid, IObjectArray *links );
++static void xdg_update( const WCHAR *appid, const WCHAR *exe, IObjectArray *links );
+ 
+-/* the committed links for the Linux desktop: the categories' links, then the tasks */
+-static void export_list( struct destination_list *This )
++/* The list on the Linux desktop is written by winemenubuilder, from the files
++ * above, so a prefix that disables winemenubuilder (WINEDLLOVERRIDES or
++ * DllOverrides "winemenubuilder.exe" = "") gets no desktop entries from its
++ * lists either, as it gets no menu entries. */
++static void desktop_refresh( const WCHAR *appid )
+ {
+-    IObjectCollection *links;
+-    IUnknown *object;
+-    UINT pass, i, j, count;
+-
+-    if (FAILED(create_collection( &links ))) return;
+-    for (pass = 0; pass < 2; pass++)
+-    {
+-        for (i = 0; i < This->count; i++)
+-        {
+-            struct category *cat = &This->categories[i];
++    WCHAR exe[MAX_PATH], *args;
++    size_t len;
+ 
+-            if (cat->kind != (pass ? CAT_TASKS : CAT_CUSTOM) || !cat->items) continue;
+-            count = 0;
+-            IObjectCollection_GetCount( cat->items, &count );
+-            for (j = 0; j < count; j++)
+-            {
+-                if (FAILED(IObjectCollection_GetAt( cat->items, j, &IID_IUnknown, (void **)&object ))) continue;
+-                IObjectCollection_AddObject( links, object );
+-                IUnknown_Release( object );
+-            }
+-        }
+-    }
+-    xdg_update( list_app_id( This ), (IObjectArray *)links );
+-    IObjectCollection_Release( links );
++    if (!appid || !appid[0] || wcschr( appid, '"' )) return;
++    if (!GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) )) return;
++    len = wcslen( appid ) + wcslen( exe ) + 16;
++    if (!(args = malloc( len * sizeof(WCHAR) ))) return;
++    swprintf( args, len, L" -j \"%s\" \"%s\"", appid, exe );
++    run_winemenubuilder( args );
++    free( args );
+ }
+ 
+ static HRESULT WINAPI CustomDestinationList_CommitList( ICustomDestinationList *iface )
+@@ -938,7 +944,7 @@ static HRESULT WINAPI CustomDestinationList_CommitList( ICustomDestinationList *
+         DeleteFileW( temp );
+         return hr;
+     }
+-    export_list( This );
++    desktop_refresh( list_app_id( This ) );
+     clear_categories( This );
+     return S_OK;
+ }
+@@ -970,7 +976,7 @@ static HRESULT WINAPI CustomDestinationList_DeleteList( ICustomDestinationList *
+     if (!appid) appid = list_app_id( This );
+     if (!custom_path( appid, path )) return E_INVALIDARG;
+     DeleteFileW( path );
+-    xdg_update( appid, NULL );
++    xdg_update( appid, NULL, NULL );
+     return S_OK;
+ }
+ 
+@@ -1619,12 +1625,17 @@ HRESULT WINAPI SGJumpListInvoke( struct jump_view *view, UINT index, HWND hwnd )
+  * entry matched to its windows by StartupWMClass (Wine's WM_CLASS is the
+  * program's file name in lower case). The entry is
+  * $XDG_DATA_HOME/applications/wine-jumplist-<hash>.desktop, hidden from menus
+- * (NoDisplay). Links become actions; separators, headings and documents have
+- * no counterpart there. On KDE the entry has no icon, so the task keeps the
+- * window's own icon with its badges; elsewhere it has the program's icon. A
+- * list committed for the same WM_CLASS from another prefix replaces this one;
+- * an empty list removes it. Where the folder can't be written (a sandbox), the
+- * list stays Wine's own. */
++ * (NoDisplay), written by winemenubuilder -j after each commit and each new
++ * recent document, so a prefix that disables winemenubuilder gets none. Links
++ * become actions that run them; documents (custom categories, and the Recent
++ * or Frequent documents in place of the known category) become actions that
++ * open them in the program; separators and headings have no counterpart
++ * there. On KDE the entry has no icon, so the task keeps the window's own
++ * icon with its badges; elsewhere it has the program's icon. A list committed
++ * for the same WM_CLASS from another prefix replaces this one; an empty list
++ * removes it, and winemenubuilder -r (each prefix start) removes the entries
++ * whose program or prefix is gone (X-Wine-Program, X-Wine-Prefix). Where the
++ * folder can't be written (a sandbox), the list stays Wine's own. */
+ 
+ #include "gdiplus.h"
+ 
+@@ -1925,17 +1936,86 @@ static void xdg_program_name( const WCHAR *exe, WCHAR *name, DWORD size )
+     free( info );
+ }
+ 
+-/* links: the list's links in the order the desktop should show them; NULL or empty removes the entry */
+-static void xdg_update( const WCHAR *appid, IObjectArray *links )
++/* one [Desktop Action]: a link runs its target, a document opens in the
++ * program, as the taskbar opens them (SGJumpListInvoke); FALSE for
++ * separators and for what has no file to run */
++static BOOL xdg_put_action( struct xdg_buffer *buf, UINT index, IUnknown *object, const WCHAR *exe, WCHAR *args )
+ {
+-    WCHAR dir[MAX_PATH], icons[MAX_PATH], file[64], path[MAX_PATH], png[MAX_PATH], exe[MAX_PATH], prefix[MAX_PATH];
+-    WCHAR wmclass[MAX_PATH], name[MAX_PATH], title[MAX_PATH], target[MAX_PATH], *args;
+-    struct xdg_buffer buf = { 0 };
+-    UINT count = 0, i, n = 0;
++    WCHAR title[MAX_PATH], target[MAX_PATH], *doc = NULL;
+     IShellLinkW *link;
++    IShellItem *item;
++    BOOL separator;
++    char action[40], *utf8;
++
++    object_title( object, title, ARRAY_SIZE(title), &separator );
++    if (separator || !title[0]) return FALSE;
++    target[0] = args[0] = 0;
++    if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IShellLinkW, (void **)&link )))
++    {
++        IShellLinkW_GetPath( link, target, ARRAY_SIZE(target), NULL, SLGP_RAWPATH );
++        IShellLinkW_GetArguments( link, args, 32768 );
++        IShellLinkW_Release( link );
++    }
++    else if (SUCCEEDED(IUnknown_QueryInterface( object, &IID_IShellItem, (void **)&item )))
++    {
++        if (FAILED(IShellItem_GetDisplayName( item, SIGDN_FILESYSPATH, &doc ))) doc = NULL;
++        IShellItem_Release( item );
++        if (!doc) return FALSE;
++    }
++    else return FALSE;
++
++    sprintf( action, "\n[Desktop Action task%u]\nName=", index );
++    xdg_puts( buf, action );
++    if ((utf8 = to_utf8( title ))) { xdg_put_value( buf, utf8 ); free( utf8 ); }
++    xdg_puts( buf, "\nExec=" );
++    xdg_put_loader( buf );
++    xdg_puts( buf, " " );
++    xdg_put_program( buf, target[0] ? target : exe );
++    if (doc)
++    {
++        /* the program gets the document's Windows path, as on Windows */
++        xdg_puts( buf, " " );
++        xdg_put_arg( buf, doc );
++        CoTaskMemFree( doc );
++    }
++    else xdg_put_args( buf, args );
++    xdg_puts( buf, "\n" );
++    return TRUE;
++}
++
++static void xdg_put_utf8_key( struct xdg_buffer *buf, const char *key, const WCHAR *value )
++{
++    char *utf8;
++
++    if (!value || !(utf8 = to_utf8( value ))) return;
++    xdg_puts( buf, "\n" );
++    xdg_puts( buf, key );
++    xdg_puts( buf, "=" );
++    xdg_put_value( buf, utf8 );
++    free( utf8 );
++}
++
++/* the entry's icon beside it: $XDG_DATA_HOME/icons/wine-jumplist-<hash>.png */
++static void xdg_icon_path( const WCHAR *file, WCHAR *png, DWORD size )
++{
++    WCHAR icons[MAX_PATH];
++
++    png[0] = 0;
++    if (!xdg_data_path( L"icons", icons, ARRAY_SIZE(icons) )) return;
++    swprintf( png, size, L"%s\\%s", icons, file );
++    PathRenameExtensionW( png, L".png" );
++}
++
++/* links: the list's links and documents in the order the desktop should show
++ * them, for the program exe; NULL or empty removes the entry */
++static void xdg_update( const WCHAR *appid, const WCHAR *exe, IObjectArray *links )
++{
++    WCHAR dir[MAX_PATH], icons[MAX_PATH], file[64], path[MAX_PATH], png[MAX_PATH], prefix[MAX_PATH];
++    WCHAR wmclass[MAX_PATH], name[MAX_PATH], temp[MAX_PATH], *args, *unix_path;
++    struct xdg_buffer buf = { 0 }, actions = { 0 };
++    UINT count = 0, i, n = 0;
+     IUnknown *object;
+     ULONGLONG hash;
+-    BOOL separator;
+     char *utf8;
+     HANDLE handle;
+     DWORD written;
+@@ -1945,37 +2025,55 @@ static void xdg_update( const WCHAR *appid, IObjectArray *links )
+     hash = xdg_hash( prefix, appid );
+     swprintf( file, ARRAY_SIZE(file), L"wine-jumplist-%08lx%08lx.desktop", (DWORD)(hash >> 32), (DWORD)hash );
+     swprintf( path, ARRAY_SIZE(path), L"%s\\%s", dir, file );
+-    xdg_data_path( L"icons", icons, ARRAY_SIZE(icons) );
+-    swprintf( png, ARRAY_SIZE(png), L"%s\\wine-jumplist-%08lx%08lx.png", icons, (DWORD)(hash >> 32), (DWORD)hash );
++    xdg_icon_path( file, png, ARRAY_SIZE(png) );
+ 
+-    if (links) IObjectArray_GetCount( links, &count );
+-    if (!count)
++    if (links && exe && exe[0]) IObjectArray_GetCount( links, &count );
++    if (!(args = malloc( 32768 * sizeof(WCHAR) ))) count = 0;
++    for (i = 0; i < count; i++)
++    {
++        if (FAILED(IObjectArray_GetAt( links, i, &IID_IUnknown, (void **)&object ))) continue;
++        if (xdg_put_action( &actions, n, object, exe, args )) n++;
++        IUnknown_Release( object );
++    }
++    free( args );
++    if (!n)
+     {
+         DeleteFileW( path );
+         DeleteFileW( png );
++        free( actions.data );
+         return;
+     }
+ 
+-    GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
+     lstrcpynW( wmclass, PathFindFileNameW( exe ), ARRAY_SIZE(wmclass) );
+     CharLowerW( wmclass );
+     xdg_program_name( exe, name, ARRAY_SIZE(name) );
+ 
+-    xdg_puts( &buf, "[Desktop Entry]\nType=Application\nName=" );
+-    if ((utf8 = to_utf8( name ))) { xdg_put_value( &buf, utf8 ); free( utf8 ); }
+-    xdg_puts( &buf, "\nComment=Tasks of a Windows program in Wine, from its jump list\nNoDisplay=true\nStartupWMClass=" );
+-    if ((utf8 = to_utf8( wmclass ))) { xdg_put_value( &buf, utf8 ); free( utf8 ); }
+-    xdg_puts( &buf, "\nX-Wine-AppUserModelID=" );
+-    if ((utf8 = to_utf8( appid ))) { xdg_put_value( &buf, utf8 ); free( utf8 ); }
++    xdg_puts( &buf, "[Desktop Entry]\nType=Application" );
++    xdg_put_utf8_key( &buf, "Name", name );
++    xdg_puts( &buf, "\nComment=Tasks of a Windows program in Wine, from its jump list\nNoDisplay=true" );
++    xdg_put_utf8_key( &buf, "StartupWMClass", wmclass );
++    xdg_put_utf8_key( &buf, "X-Wine-AppUserModelID", appid );
++    /* where the program and its prefix are, so an entry whose program is gone can be removed */
++    if (prefix[0] && (unix_path = xdg_unix_path( prefix )))
++    {
++        xdg_put_utf8_key( &buf, "X-Wine-Prefix", unix_path );
++        free( unix_path );
++    }
++    if ((unix_path = xdg_unix_path( exe )))
++    {
++        xdg_put_utf8_key( &buf, "X-Wine-Program", unix_path );
++        free( unix_path );
++    }
+     xdg_puts( &buf, "\nExec=" );
+     if (!xdg_put_loader( &buf ))
+     {
+         free( buf.data );
++        free( actions.data );
+         return;
+     }
+     xdg_puts( &buf, " " );
+     xdg_put_program( &buf, exe );
+-    if (!xdg_desktop_is_kde())
++    if (!xdg_desktop_is_kde() && xdg_data_path( L"icons", icons, ARRAY_SIZE(icons) ))
+     {
+         CreateDirectoryW( icons, NULL );
+         if (xdg_save_icon( exe, png ) && (utf8 = wine_get_unix_file_name( png )))
+@@ -1987,68 +2085,23 @@ static void xdg_update( const WCHAR *appid, IObjectArray *links )
+     }
+     else DeleteFileW( png );
+ 
+-    if (!(args = malloc( 32768 * sizeof(WCHAR) )))
+-    {
+-        free( buf.data );
+-        return;
+-    }
+     xdg_puts( &buf, "\nActions=" );
+-    for (i = 0; i < count; i++)
+-    {
+-        if (FAILED(IObjectArray_GetAt( links, i, &IID_IUnknown, (void **)&object ))) continue;
+-        object_title( object, title, ARRAY_SIZE(title), &separator );
+-        if (!separator && title[0] && SUCCEEDED(IUnknown_QueryInterface( object, &IID_IShellLinkW, (void **)&link )))
+-        {
+-            char action[16];
+-            sprintf( action, "task%u;", i );
+-            xdg_puts( &buf, action );
+-            IShellLinkW_Release( link );
+-        }
+-        IUnknown_Release( object );
+-    }
+-    xdg_puts( &buf, "\n" );
+-    for (i = 0; i < count; i++)
++    for (i = 0; i < n; i++)
+     {
+-        char action[40];
+-
+-        if (FAILED(IObjectArray_GetAt( links, i, &IID_IUnknown, (void **)&object ))) continue;
+-        object_title( object, title, ARRAY_SIZE(title), &separator );
+-        if (separator || !title[0] || FAILED(IUnknown_QueryInterface( object, &IID_IShellLinkW, (void **)&link )))
+-        {
+-            IUnknown_Release( object );
+-            continue;
+-        }
+-        target[0] = args[0] = 0;
+-        IShellLinkW_GetPath( link, target, ARRAY_SIZE(target), NULL, SLGP_RAWPATH );
+-        IShellLinkW_GetArguments( link, args, 32768 );
+-        sprintf( action, "\n[Desktop Action task%u]\nName=", i );
++        char action[16];
++        sprintf( action, "task%u;", i );
+         xdg_puts( &buf, action );
+-        if ((utf8 = to_utf8( title ))) { xdg_put_value( &buf, utf8 ); free( utf8 ); }
+-        xdg_puts( &buf, "\nExec=" );
+-        xdg_put_loader( &buf );
+-        xdg_puts( &buf, " " );
+-        xdg_put_program( &buf, target[0] ? target : exe );
+-        xdg_put_args( &buf, args );
+-        xdg_puts( &buf, "\n" );
+-        n++;
+-        IShellLinkW_Release( link );
+-        IUnknown_Release( object );
+     }
+-    free( args );
++    xdg_puts( &buf, "\n" );
++    if (actions.data) xdg_puts( &buf, actions.data );
++    free( actions.data );
+ 
+-    if (!n)
+-    {
+-        DeleteFileW( path );
+-        DeleteFileW( png );
+-        free( buf.data );
+-        return;
+-    }
+     CreateDirectoryW( dir, NULL );
+     xdg_remove_others( dir, file, (utf8 = to_utf8( wmclass )) ? utf8 : "" );
+     free( utf8 );
+     /* written beside it and moved over it, so the desktop never reads half an entry */
+-    swprintf( target, ARRAY_SIZE(target), L"%s.new", path );
+-    handle = CreateFileW( target, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
++    swprintf( temp, ARRAY_SIZE(temp), L"%s.new", path );
++    handle = CreateFileW( temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+     if (handle == INVALID_HANDLE_VALUE)
+     {
+         WARN( "can't write %s, error %lu\n", debugstr_w( path ), GetLastError() );
+@@ -2057,7 +2110,144 @@ static void xdg_update( const WCHAR *appid, IObjectArray *links )
+     }
+     WriteFile( handle, buf.data, buf.len, &written, NULL );
+     CloseHandle( handle );
+-    if (!MoveFileExW( target, path, MOVEFILE_REPLACE_EXISTING )) DeleteFileW( target );
+-    TRACE( "wrote %s, %u tasks\n", debugstr_w( path ), n );
++    if (!MoveFileExW( temp, path, MOVEFILE_REPLACE_EXISTING )) DeleteFileW( temp );
++    TRACE( "wrote %s, %u actions\n", debugstr_w( path ), n );
+     free( buf.data );
+ }
++
++static void add_items( IObjectCollection *links, IObjectArray *items )
++{
++    IUnknown *object;
++    UINT count = 0, i;
++
++    IObjectArray_GetCount( items, &count );
++    for (i = 0; i < count; i++)
++    {
++        if (FAILED(IObjectArray_GetAt( items, i, &IID_IUnknown, (void **)&object ))) continue;
++        IObjectCollection_AddObject( links, object );
++        IUnknown_Release( object );
++    }
++}
++
++/* winemenubuilder -j: the program's committed list on the Linux desktop, as
++ * the taskbar shows it (SGJumpListLoad): its categories in their order, the
++ * Recent or Frequent documents in place of the known category, the tasks
++ * last; a program with no list of its own has its recent documents. */
++HRESULT WINAPI SGJumpListToDesktop( const WCHAR *appid, const WCHAR *exe )
++{
++    WCHAR path[MAX_PATH], *name, *saved_id = NULL;
++    IObjectCollection *links, *items, *tasks = NULL, *docs;
++    IUnknown *object;
++    IStream *stream;
++    DWORD magic, version, ncat, kind, known, count, i, j;
++    BOOL custom = FALSE;
++    UINT max = max_slots();
++
++    TRACE( "(%s, %s)\n", debugstr_w( appid ), debugstr_w( exe ) );
++
++    if (!appid || !appid[0] || !exe || !exe[0]) return E_INVALIDARG;
++    if (FAILED(create_collection( &links ))) return E_OUTOFMEMORY;
++    if (custom_path( appid, path ) &&
++        SUCCEEDED(SHCreateStreamOnFileEx( path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, NULL, &stream )))
++    {
++        if (SUCCEEDED(read_dword( stream, &magic )) && magic == JUMPLIST_MAGIC &&
++            SUCCEEDED(read_dword( stream, &version )) && version == FORMAT_VERSION &&
++            SUCCEEDED(read_string( stream, &saved_id )) && SUCCEEDED(read_dword( stream, &ncat )))
++        {
++            custom = TRUE;
++            for (i = 0; i < ncat; i++)
++            {
++                name = NULL;
++                if (FAILED(read_dword( stream, &kind )) || FAILED(read_dword( stream, &known )) ||
++                    FAILED(read_string( stream, &name )) || FAILED(read_dword( stream, &count )))
++                {
++                    free( name );
++                    break;
++                }
++                free( name );
++                if (FAILED(create_collection( &items ))) break;
++                for (j = 0; j < count && SUCCEEDED(read_item( stream, &object )); j++)
++                {
++                    IObjectCollection_AddObject( items, object );
++                    IUnknown_Release( object );
++                }
++                if (kind == CAT_KNOWN)
++                {
++                    if (SUCCEEDED(auto_items( appid, known == KDC_FREQUENT, max, &docs )))
++                    {
++                        add_items( links, (IObjectArray *)docs );
++                        IObjectCollection_Release( docs );
++                    }
++                }
++                else if (kind == CAT_TASKS)
++                {
++                    if (tasks) IObjectCollection_Release( tasks );
++                    tasks = items;
++                    IObjectCollection_AddRef( tasks );
++                }
++                else add_items( links, (IObjectArray *)items );
++                IObjectCollection_Release( items );
++                if (j < count) break;
++            }
++        }
++        free( saved_id );
++        IStream_Release( stream );
++    }
++    if (!custom && SUCCEEDED(auto_items( appid, FALSE, max, &docs )))
++    {
++        add_items( links, (IObjectArray *)docs );
++        IObjectCollection_Release( docs );
++    }
++    if (tasks)
++    {
++        add_items( links, (IObjectArray *)tasks );
++        IObjectCollection_Release( tasks );
++    }
++    xdg_update( appid, exe, (IObjectArray *)links );
++    IObjectCollection_Release( links );
++    return S_OK;
++}
++
++/* a Unix path from an entry exists */
++static BOOL xdg_unix_exists( const char *unix_path )
++{
++    WCHAR *dos = wine_get_dos_file_name( unix_path );
++    BOOL ret;
++
++    if (!dos) return TRUE;  /* can't tell */
++    ret = GetFileAttributesW( dos ) != INVALID_FILE_ATTRIBUTES;
++    HeapFree( GetProcessHeap(), 0, dos );
++    return ret;
++}
++
++/* winemenubuilder -r: the entries of every prefix whose program or prefix is
++ * gone (uninstalled, or the prefix deleted) are removed with their icons */
++void WINAPI SGJumpListPruneDesktop(void)
++{
++    WCHAR dir[MAX_PATH], pattern[MAX_PATH], path[MAX_PATH], png[MAX_PATH];
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++    char *content, *prefix, *program;
++
++    if (!xdg_data_path( L"applications", dir, ARRAY_SIZE(dir) )) return;
++    swprintf( pattern, ARRAY_SIZE(pattern), L"%s\\wine-jumplist-*.desktop", dir );
++    if ((find = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) return;
++    do
++    {
++        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", dir, data.cFileName );
++        if (!(content = xdg_read( path ))) continue;
++        prefix = xdg_key( content, "X-Wine-Prefix" );
++        program = xdg_key( content, "X-Wine-Program" );
++        if ((prefix && !xdg_unix_exists( prefix )) || (program && !xdg_unix_exists( program )))
++        {
++            TRACE( "removing %s, its program is gone\n", debugstr_w( path ) );
++            DeleteFileW( path );
++            xdg_icon_path( data.cFileName, png, ARRAY_SIZE(png) );
++            if (png[0]) DeleteFileW( png );
++        }
++        free( prefix );
++        free( program );
++        free( content );
++    } while (FindNextFileW( find, &data ));
++    FindClose( find );
++}
+diff --git a/dlls/shell32/shell32.spec b/dlls/shell32/shell32.spec
+index 15fbb11..19eb79d 100644
+--- a/dlls/shell32/shell32.spec
++++ b/dlls/shell32/shell32.spec
+@@ -515,6 +515,8 @@
+ @ stdcall -private SGJumpListInvoke(ptr long long)
+ @ stdcall -private SGJumpListFree(ptr)
+ @ stdcall -private SGJumpListLoadItems(wstr ptr ptr)
++@ stdcall -private SGJumpListToDesktop(wstr wstr)
++@ stdcall -private SGJumpListPruneDesktop()
+ @ stdcall -private SGShellExecuteFromShell(ptr long)
+ 
+ # Stained Glass OS 7705: Windows' ordinals that Wine left to winebuild's numbering of its named
+diff --git a/programs/winemenubuilder/winemenubuilder.c b/programs/winemenubuilder/winemenubuilder.c
+index 36569fa..55d81dd 100644
+--- a/programs/winemenubuilder/winemenubuilder.c
++++ b/programs/winemenubuilder/winemenubuilder.c
+@@ -2880,6 +2880,25 @@ static BOOL associations_enabled(void)
+     return ret;
+ }
+ 
++/* Stained Glass OS: programs' jump lists as desktop entries, written by
++ * shell32 (SGJumpListToDesktop) here, so a prefix without winemenubuilder
++ * gets none */
++static void jumplist_to_desktop( const WCHAR *appid, const WCHAR *exe )
++{
++    HRESULT (WINAPI *to_desktop)( const WCHAR *, const WCHAR * );
++
++    to_desktop = (void *)GetProcAddress( GetModuleHandleW( L"shell32.dll" ), "SGJumpListToDesktop" );
++    if (to_desktop) to_desktop( appid, exe );
++}
++
++static void jumplist_prune(void)
++{
++    void (WINAPI *prune)(void);
++
++    prune = (void *)GetProcAddress( GetModuleHandleW( L"shell32.dll" ), "SGJumpListPruneDesktop" );
++    if (prune) prune();
++}
++
+ /***********************************************************************
+  *
+  *           wWinMain
+@@ -2916,6 +2935,13 @@ int PASCAL wWinMain (HINSTANCE hInstance, HINSTANCE prev, LPWSTR cmdline, int sh
+         if( !wcscmp( token, L"-r" ) )
+         {
+             cleanup_menus();
++            jumplist_prune();
++            continue;
++        }
++        if( !wcscmp( token, L"-j" ) )
++        {
++            WCHAR *appid = next_token( &p ), *exe = appid ? next_token( &p ) : NULL;
++            if (exe) jumplist_to_desktop( appid, exe );
+             continue;
+         }
+         if( !wcscmp( token, L"-w" ) )
