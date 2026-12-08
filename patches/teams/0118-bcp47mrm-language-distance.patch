@@ -1,0 +1,972 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] bcp47mrm: Implement GetDistanceOfClosestLanguageInList.
+
+Resource lookups that rank an application's languages against the user's
+call it and aborted on the missing export.
+
+It follows Windows: a tag is valid only when its script is known (given,
+the language's Suppress-Script, implied by its region, or one of a few
+languages Windows accepts without one); a language's own region is left
+out (ja-JP is ja); same-language tags score 1, 0.97 or 0.9 by variants,
+0.8 when one region is missing or 001, 0.84-0.88 when one UN M.49 area
+contains the other, 0.76-0.77 for English's US and GB rules and for a
+region whose MUI fallback is the other tag, and 0.75 otherwise; und
+matches anything at 0.6. The first entry scoring 0.8 or more wins, a
+weaker one only if no later entry scores as well, and the list position
+scales the result (score / 10 + (9 - index) / 10 for the first seven).
+
+The region, script and MUI tables are the IANA, UN M.49 and Windows
+fallback data Windows uses. The test's expectations come from Windows 11,
+where it passes, as does a 5000-pair matrix and about 1000 further pairs
+compared with Wine's results.
+---
+diff --git a/dlls/bcp47mrm/bcp47data.h b/dlls/bcp47mrm/bcp47data.h
+new file mode 100644
+index 0000000..76eac15
+--- /dev/null
++++ b/dlls/bcp47mrm/bcp47data.h
+@@ -0,0 +1,245 @@
++/*
++ * Language tag data of the resource manager's BCP 47 helpers
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* region subtags in identifier order: ISO 3166 codes, then UN M.49 areas */
++static const char region_codes[][4] =
++{
++    "AA", "AC", "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AN", "AO", "AQ", "AR", "AS", "AT", "AU",
++    "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN", "BO",
++    "BQ", "BR", "BS", "BT", "BU", "BV", "BW", "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI",
++    "CK", "CL", "CM", "CN", "CO", "CP", "CR", "CS", "CU", "CV", "CW", "CX", "CY", "CZ", "DD", "DE",
++    "DG", "DJ", "DK", "DM", "DO", "DZ", "EA", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "EU", "EZ",
++    "FI", "FJ", "FK", "FM", "FO", "FR", "FX", "GA", "GB", "GD", "GE", "GF", "GG", "GH", "GI", "GL",
++    "GM", "GN", "GP", "GQ", "GR", "GS", "GT", "GU", "GW", "GY", "HK", "HM", "HN", "HR", "HT", "HU",
++    "IC", "ID", "IE", "IL", "IM", "IN", "IO", "IQ", "IR", "IS", "IT", "JE", "JM", "JO", "JP", "KE",
++    "KG", "KH", "KI", "KM", "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK", "LR",
++    "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH", "MK", "ML", "MM", "MN",
++    "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV", "MW", "MX", "MY", "MZ", "NA", "NC", "NE", "NF",
++    "NG", "NI", "NL", "NO", "NP", "NR", "NT", "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK",
++    "PL", "PM", "PN", "PR", "PS", "PT", "PW", "PY", "QA", "QM", "QN", "QO", "QP", "QQ", "QR", "QS",
++    "QT", "QU", "QV", "QW", "QX", "QY", "QZ", "RE", "RO", "RS", "RU", "RW", "SA", "SB", "SC", "SD",
++    "SE", "SG", "SH", "SI", "SJ", "SK", "SL", "SM", "SN", "SO", "SR", "SS", "ST", "SU", "SV", "SX",
++    "SY", "SZ", "TA", "TC", "TD", "TF", "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TP", "TR",
++    "TT", "TV", "TW", "TZ", "UA", "UG", "UM", "UN", "US", "UY", "UZ", "VA", "VC", "VE", "VG", "VI",
++    "VN", "VU", "WF", "WS", "XA", "XB", "XC", "XD", "XE", "XF", "XG", "XH", "XI", "XJ", "XK", "XL",
++    "XM", "XN", "XO", "XP", "XQ", "XR", "XS", "XT", "XU", "XV", "XW", "XX", "XY", "XZ", "YD", "YE",
++    "YT", "YU", "ZA", "ZM", "ZR", "ZW", "ZZ", "001", "002", "003", "005", "009", "011", "013", "014", "015",
++    "017", "018", "019", "021", "029", "030", "034", "035", "039", "053", "054", "057", "061", "142", "143", "145",
++    "150", "151", "154", "155", "419",
++};
++
++/* UN M.49 containment: region identifier, its numeric code and the code of the area containing it */
++static const struct region_area { unsigned short id, code, parent; } region_areas[] =
++{
++    {0,0,0}, {3,20,39}, {4,784,145}, {5,4,34}, {6,28,29}, {7,660,29},
++    {8,8,39}, {9,51,145}, {10,530,29}, {11,24,17}, {12,10,1}, {13,32,5},
++    {14,16,61}, {15,40,155}, {16,36,53}, {17,533,29}, {18,248,154}, {19,31,145},
++    {20,70,39}, {21,52,29}, {22,50,34}, {23,56,155}, {24,854,11}, {25,100,151},
++    {26,48,145}, {27,108,14}, {28,204,11}, {29,652,29}, {30,60,21}, {31,96,35},
++    {32,68,5}, {33,535,29}, {34,76,5}, {35,44,29}, {36,64,34}, {38,74,1},
++    {39,72,18}, {40,112,151}, {41,84,13}, {42,124,21}, {43,166,53}, {44,180,17},
++    {45,140,17}, {46,178,17}, {47,756,155}, {48,384,11}, {49,184,61}, {50,152,5},
++    {51,120,17}, {52,156,30}, {53,170,5}, {55,188,13}, {56,891,39}, {57,192,29},
++    {58,132,11}, {59,531,29}, {60,162,12}, {61,196,145}, {62,203,151}, {64,276,155},
++    {66,262,14}, {67,208,154}, {68,212,29}, {69,214,29}, {70,12,15}, {72,218,5},
++    {73,233,154}, {74,818,15}, {75,732,15}, {76,232,14}, {77,724,39}, {78,231,14},
++    {81,246,154}, {82,242,54}, {83,238,5}, {84,583,57}, {85,234,154}, {86,250,155},
++    {88,266,17}, {89,826,154}, {90,308,29}, {91,268,145}, {92,254,5}, {93,831,308},
++    {94,288,11}, {95,292,39}, {96,304,21}, {97,270,11}, {98,324,11}, {99,312,29},
++    {100,226,17}, {101,300,39}, {102,239,1}, {103,320,13}, {104,316,57}, {105,624,11},
++    {106,328,5}, {107,344,30}, {108,334,1}, {109,340,13}, {110,191,39}, {111,332,29},
++    {112,348,151}, {114,360,35}, {115,372,154}, {116,376,145}, {117,833,154}, {118,356,34},
++    {119,86,1}, {120,368,145}, {121,364,34}, {122,352,154}, {123,380,39}, {124,832,308},
++    {125,388,29}, {126,400,145}, {127,392,30}, {128,404,14}, {129,417,143}, {130,116,35},
++    {131,296,57}, {132,174,14}, {133,659,29}, {134,408,30}, {135,410,30}, {136,414,145},
++    {137,136,29}, {138,398,143}, {139,418,35}, {140,422,145}, {141,662,29}, {142,438,155},
++    {143,144,34}, {144,430,11}, {145,426,18}, {146,440,154}, {147,442,155}, {148,428,154},
++    {149,434,15}, {150,504,15}, {151,492,155}, {152,498,151}, {153,499,39}, {154,663,29},
++    {155,450,14}, {156,584,57}, {157,807,39}, {158,466,11}, {159,104,35}, {160,496,30},
++    {161,446,30}, {162,580,57}, {163,474,29}, {164,478,11}, {165,500,29}, {166,470,39},
++    {167,480,14}, {168,462,34}, {169,454,14}, {170,484,13}, {171,458,35}, {172,508,14},
++    {173,516,18}, {174,540,54}, {175,562,11}, {176,574,53}, {177,566,11}, {178,558,13},
++    {179,528,155}, {180,578,154}, {181,524,34}, {182,520,57}, {184,570,61}, {185,554,53},
++    {186,512,145}, {187,591,13}, {188,604,5}, {189,258,61}, {190,598,54}, {191,608,35},
++    {192,586,34}, {193,616,151}, {194,666,21}, {195,612,61}, {196,630,29}, {197,275,145},
++    {198,620,39}, {199,585,57}, {200,600,5}, {201,634,145}, {216,638,14}, {217,642,151},
++    {218,688,39}, {219,643,151}, {220,646,14}, {221,682,145}, {222,90,54}, {223,690,14},
++    {224,736,15}, {225,752,154}, {226,702,35}, {227,654,11}, {228,705,39}, {229,744,154},
++    {229,744,154}, {230,703,151}, {231,694,11}, {232,674,39}, {233,686,11}, {234,706,14},
++    {235,740,5}, {237,678,17}, {239,222,13}, {240,534,29}, {241,760,145}, {242,748,18},
++    {244,796,29}, {245,148,17}, {246,260,1}, {247,768,11}, {248,764,35}, {249,762,143},
++    {250,772,61}, {251,626,35}, {252,795,143}, {253,788,15}, {254,776,61}, {256,792,145},
++    {257,780,29}, {258,798,61}, {259,158,30}, {260,834,14}, {261,804,151}, {262,800,14},
++    {263,581,9}, {265,840,21}, {266,858,5}, {267,860,143}, {268,336,39}, {269,670,29},
++    {270,862,5}, {271,92,29}, {272,850,29}, {273,704,35}, {274,548,54}, {275,876,61},
++    {276,882,61}, {304,887,145}, {305,175,14}, {307,710,18}, {308,894,14}, {310,716,14},
++    {312,1,0}, {313,2,1}, {315,5,419}, {316,9,1}, {317,11,2}, {318,13,419},
++    {319,14,2}, {320,15,2}, {321,17,2}, {322,18,2}, {323,19,1}, {324,21,19},
++    {325,29,419}, {326,30,142}, {327,34,142}, {328,35,142}, {329,39,150}, {330,53,9},
++    {331,54,9}, {332,57,9}, {333,61,9}, {334,142,1}, {335,143,142}, {336,145,142},
++    {337,150,1}, {338,151,150}, {339,154,150}, {340,155,150}, {341,419,19},
++};
++
++/* IANA Suppress-Script values */
++static const struct { const char *lang, *script; } suppress_scripts[] =
++{
++    {"ab","Cyrl"}, {"af","Latn"}, {"am","Ethi"}, {"ar","Arab"}, {"as","Beng"}, {"ay","Latn"}, {"be","Cyrl"}, {"bg","Cyrl"},
++    {"bn","Beng"}, {"bs","Latn"}, {"ca","Latn"}, {"ch","Latn"}, {"cs","Latn"}, {"cy","Latn"}, {"da","Latn"}, {"de","Latn"},
++    {"dv","Thaa"}, {"dz","Tibt"}, {"el","Grek"}, {"en","Latn"}, {"eo","Latn"}, {"es","Latn"}, {"et","Latn"}, {"eu","Latn"},
++    {"fa","Arab"}, {"fi","Latn"}, {"fj","Latn"}, {"fo","Latn"}, {"fr","Latn"}, {"fy","Latn"}, {"ga","Latn"}, {"gl","Latn"},
++    {"gn","Latn"}, {"gu","Gujr"}, {"gv","Latn"}, {"he","Hebr"}, {"hi","Deva"}, {"hr","Latn"}, {"ht","Latn"}, {"hu","Latn"},
++    {"hy","Armn"}, {"id","Latn"}, {"is","Latn"}, {"it","Latn"}, {"ja","Jpan"}, {"ka","Geor"}, {"kk","Cyrl"}, {"kl","Latn"},
++    {"km","Khmr"}, {"kn","Knda"}, {"ko","Kore"}, {"la","Latn"}, {"lb","Latn"}, {"ln","Latn"}, {"lo","Laoo"}, {"lt","Latn"},
++    {"lv","Latn"}, {"mg","Latn"}, {"mh","Latn"}, {"mk","Cyrl"}, {"ml","Mlym"}, {"mr","Deva"}, {"ms","Latn"}, {"mt","Latn"},
++    {"my","Mymr"}, {"na","Latn"}, {"nb","Latn"}, {"nd","Latn"}, {"ne","Deva"}, {"nl","Latn"}, {"nn","Latn"}, {"no","Latn"},
++    {"nr","Latn"}, {"ny","Latn"}, {"om","Latn"}, {"or","Orya"}, {"pa","Guru"}, {"pl","Latn"}, {"ps","Arab"}, {"pt","Latn"},
++    {"qu","Latn"}, {"rm","Latn"}, {"rn","Latn"}, {"ro","Latn"}, {"ru","Cyrl"}, {"rw","Latn"}, {"sg","Latn"}, {"si","Sinh"},
++    {"sk","Latn"}, {"sl","Latn"}, {"sm","Latn"}, {"so","Latn"}, {"sq","Latn"}, {"ss","Latn"}, {"st","Latn"}, {"sv","Latn"},
++    {"sw","Latn"}, {"ta","Taml"}, {"te","Telu"}, {"th","Thai"}, {"ti","Ethi"}, {"tl","Latn"}, {"tn","Latn"}, {"to","Latn"},
++    {"tr","Latn"}, {"ts","Latn"}, {"uk","Cyrl"}, {"ur","Arab"}, {"ve","Latn"}, {"vi","Latn"}, {"xh","Latn"}, {"yi","Hebr"},
++    {"zu","Latn"}, {"dsb","Latn"}, {"frr","Latn"}, {"frs","Latn"}, {"gsw","Latn"}, {"hsb","Latn"}, {"kok","Deva"}, {"mai","Deva"},
++    {"men","Latn"}, {"nds","Latn"}, {"niu","Latn"}, {"nqo","Nkoo"}, {"nso","Latn"}, {"tem","Latn"}, {"tkl","Latn"}, {"tmh","Latn"},
++    {"tpi","Latn"}, {"tvl","Latn"}, {"und","Zyyy"}, {"zbl","Blis"},
++};
++
++/* deprecated language subtags and their preferred values */
++static const struct { const char *lang, *preferred; } language_aliases[] =
++{
++    {"in","id"}, {"iw","he"}, {"ji","yi"}, {"jw","jv"}, {"mo","ro"}, {"aam","aas"}, {"adp","dz"}, {"aue","ktz"},
++    {"ayx","nun"}, {"bgm","bcg"}, {"bjd","drl"}, {"ccq","rki"}, {"cjr","mom"}, {"cka","cmr"}, {"cmk","xch"}, {"coy","pij"},
++    {"cqu","quh"}, {"drh","khk"}, {"drw","prs"}, {"gav","dev"}, {"gfx","vaj"}, {"ggn","gvr"}, {"gti","nyc"}, {"guv","duz"},
++    {"hrr","jal"}, {"ibi","opa"}, {"ilw","gal"}, {"jeg","oyb"}, {"kgc","tdf"}, {"kgh","kml"}, {"koj","kwv"}, {"krm","bmf"},
++    {"ktr","dtp"}, {"kvs","gdj"}, {"kwq","yam"}, {"kxe","tvd"}, {"kzj","dtp"}, {"kzt","dtp"}, {"lii","raq"}, {"lmm","rmx"},
++    {"meg","cir"}, {"mst","mry"}, {"mwj","vaj"}, {"myt","mry"}, {"nad","xny"}, {"nnx","ngv"}, {"nts","pij"}, {"oun","vaj"},
++    {"pcr","adx"}, {"pmc","huw"}, {"pmu","phr"}, {"ppa","bfy"}, {"ppr","lcq"}, {"pry","prt"}, {"puz","pub"}, {"sca","hle"},
++    {"skk","oyb"}, {"tdu","dtp"}, {"thc","tpo"}, {"thx","oyb"}, {"tie","ras"}, {"tkk","twm"}, {"tlw","weo"}, {"tmp","tyj"},
++    {"tne","kak"}, {"tnf","prs"}, {"tsf","taj"}, {"uok","ema"}, {"xba","cax"}, {"xia","acn"}, {"xkh","waw"}, {"xsj","suj"},
++    {"ybd","rki"}, {"yma","lrr"}, {"ymt","mtm"}, {"yos","zom"}, {"yuu","yug"},
++};
++
++/* scripts implied by a language and region; set when the region is the language's own and is left out */
++static const struct implied_script { const char *lang, *script, *region; BOOL own_region; } implied_scripts[] =
++{
++    {"aa","Latn","DJ",0}, {"aa","Latn","ER",0}, {"aa","Latn","ET",0}, {"af","Latn","ZA",1}, {"ak","Latn","GH",0}, {"am","Ethi","ET",1},
++    {"as","Beng","IN",1}, {"az","Cyrl","AZ",1}, {"az","Latn","AZ",1}, {"ba","Cyrl","RU",1}, {"be","Cyrl","BY",1}, {"bg","Cyrl","BG",1},
++    {"bo","Tibt","CN",1}, {"br","Latn","FR",1}, {"bs","Cyrl","BA",1}, {"bs","Latn","BA",1}, {"ca","Latn","ES",1}, {"ce","Cyrl","RU",0},
++    {"co","Latn","FR",1}, {"cs","Latn","CZ",1}, {"cu","Cyrl","RU",0}, {"cy","Latn","GB",1}, {"da","Latn","DK",1}, {"dv","Thaa","MV",1},
++    {"dz","Tibt","BT",1}, {"ee","Latn","GH",0}, {"ee","Latn","TG",0}, {"el","Grek","GR",1}, {"et","Latn","EE",1}, {"eu","Latn","ES",1},
++    {"fa","Arab","IR",1}, {"ff","Latn","SN",0}, {"fi","Latn","FI",1}, {"fo","Latn","FO",1}, {"fy","Latn","NL",1}, {"ga","Latn","IE",1},
++    {"gd","Latn","GB",1}, {"gl","Latn","ES",1}, {"gn","Latn","PY",1}, {"gu","Gujr","IN",1}, {"ha","Latn","NG",1}, {"he","Hebr","IL",1},
++    {"hi","Deva","IN",1}, {"hr","Latn","HR",0}, {"hu","Latn","HU",1}, {"hy","Armn","AM",1}, {"id","Latn","ID",1}, {"ig","Latn","NG",1},
++    {"ii","Yiii","CN",1}, {"is","Latn","IS",1}, {"iu","Cans","CA",1}, {"iu","Latn","CA",1}, {"ja","Jpan","JP",1}, {"ka","Geor","GE",1},
++    {"ki","Latn","KE",0}, {"kk","Cyrl","KZ",1}, {"kl","Latn","GL",1}, {"km","Khmr","KH",1}, {"kn","Knda","IN",1}, {"ko","Kore","KR",1},
++    {"kr","Latn","NG",0}, {"ku","Arab","IQ",1}, {"kw","Latn","GB",0}, {"ky","Cyrl","KG",1}, {"lb","Latn","LU",1}, {"lg","Latn","UG",0},
++    {"lo","Laoo","LA",1}, {"lt","Latn","LT",1}, {"lu","Latn","CD",0}, {"lv","Latn","LV",1}, {"mi","Latn","NZ",1}, {"mk","Cyrl","MK",1},
++    {"ml","Mlym","IN",1}, {"mn","Cyrl","MN",1}, {"mn","Mong","CN",1}, {"mr","Deva","IN",1}, {"mt","Latn","MT",1}, {"my","Mymr","MM",1},
++    {"nb","Latn","NO",1}, {"ne","Deva","NP",0}, {"nn","Latn","NO",1}, {"oc","Latn","FR",1}, {"om","Latn","ET",1}, {"or","Orya","IN",1},
++    {"os","Cyrl","GE",0}, {"os","Cyrl","RU",0}, {"pa","Arab","PK",1}, {"pa","Guru","IN",1}, {"pl","Latn","PL",1}, {"ps","Arab","AF",1},
++    {"rm","Latn","CH",1}, {"ro","Latn","RO",0}, {"ru","Cyrl","RU",1}, {"rw","Latn","RW",1}, {"sa","Deva","IN",1}, {"sd","Arab","PK",1},
++    {"se","Latn","FI",0}, {"se","Latn","NO",0}, {"se","Latn","SE",0}, {"si","Sinh","LK",1}, {"sk","Latn","SK",1}, {"sl","Latn","SI",1},
++    {"so","Latn","SO",1}, {"sq","Latn","AL",1}, {"st","Latn","ZA",1}, {"sw","Latn","KE",1}, {"ta","Taml","IN",0}, {"te","Telu","IN",1},
++    {"tg","Cyrl","TJ",1}, {"th","Thai","TH",1}, {"ti","Ethi","ER",0}, {"ti","Ethi","ET",0}, {"tk","Latn","TM",1}, {"tn","Latn","ZA",0},
++    {"tr","Latn","TR",1}, {"ts","Latn","ZA",1}, {"tt","Cyrl","RU",1}, {"ug","Arab","CN",1}, {"uk","Cyrl","UA",1}, {"ur","Arab","PK",0},
++    {"uz","Cyrl","UZ",1}, {"uz","Latn","UZ",1}, {"vi","Latn","VN",1}, {"vo","Latn","001",0}, {"wo","Latn","SN",1}, {"xh","Latn","ZA",1},
++    {"yi","Hebr","001",1}, {"yo","Latn","NG",1}, {"zh","Hans","CN",0}, {"zh","Hans","SG",0}, {"zh","Hant","HK",0}, {"zh","Hant","MO",0},
++    {"zh","Hant","TW",0}, {"zu","Latn","ZA",1}, {"agq","Latn","CM",0}, {"arn","Latn","CL",1}, {"asa","Latn","TZ",0}, {"ast","Latn","ES",0},
++    {"bas","Latn","CM",0}, {"bem","Latn","ZM",0}, {"bez","Latn","TZ",0}, {"bin","Latn","NG",0}, {"brx","Deva","IN",0}, {"byn","Ethi","ER",0},
++    {"cgg","Latn","UG",0}, {"chr","Cher","US",1}, {"dav","Latn","KE",0}, {"dje","Latn","NE",0}, {"dsb","Latn","DE",1}, {"dua","Latn","CM",0},
++    {"dyo","Latn","SN",0}, {"ebu","Latn","KE",0}, {"ewo","Latn","CM",0}, {"fil","Latn","PH",1}, {"fur","Latn","IT",0}, {"gsw","Latn","CH",1},
++    {"guz","Latn","KE",0}, {"haw","Latn","US",1}, {"hsb","Latn","DE",1}, {"ibb","Latn","NG",0}, {"jgo","Latn","CM",0}, {"jmc","Latn","TZ",0},
++    {"kab","Latn","DZ",0}, {"kam","Latn","KE",0}, {"kde","Latn","TZ",0}, {"kea","Latn","CV",0}, {"khq","Latn","ML",0}, {"kkj","Latn","CM",0},
++    {"kln","Latn","KE",0}, {"kok","Deva","IN",1}, {"ksb","Latn","TZ",0}, {"ksf","Latn","CM",0}, {"ksh","Latn","DE",0}, {"lag","Latn","TZ",0},
++    {"lkt","Latn","US",0}, {"lrc","Arab","IQ",0}, {"lrc","Arab","IR",0}, {"luo","Latn","KE",0}, {"luy","Latn","KE",0}, {"mas","Latn","KE",0},
++    {"mas","Latn","TZ",0}, {"mer","Latn","KE",0}, {"mfe","Latn","MU",0}, {"mgh","Latn","MZ",0}, {"mgo","Latn","CM",0}, {"mni","Beng","IN",0},
++    {"moh","Latn","CA",1}, {"mua","Latn","CM",0}, {"mzn","Arab","IR",0}, {"naq","Latn","NA",0}, {"nmg","Latn","CM",0}, {"nnh","Latn","CM",0},
++    {"nso","Latn","ZA",1}, {"nus","Latn","SS",0}, {"nyn","Latn","UG",0}, {"pap","Latn","029",0}, {"prg","Latn","001",0}, {"prs","Arab","AF",1},
++    {"quc","Latn","GT",1}, {"quz","Latn","BO",0}, {"quz","Latn","EC",0}, {"quz","Latn","PE",0}, {"rof","Latn","TZ",0}, {"rwk","Latn","TZ",0},
++    {"sah","Cyrl","RU",1}, {"saq","Latn","KE",0}, {"sbp","Latn","TZ",0}, {"seh","Latn","MZ",0}, {"ses","Latn","ML",0}, {"sma","Latn","NO",0},
++    {"sma","Latn","SE",0}, {"smj","Latn","NO",0}, {"smj","Latn","SE",0}, {"smn","Latn","FI",1}, {"sms","Latn","FI",1}, {"ssy","Latn","ER",0},
++    {"syr","Syrc","SY",1}, {"teo","Latn","KE",0}, {"teo","Latn","UG",0}, {"tig","Ethi","ER",0}, {"twq","Latn","NE",0}, {"tzm","Latn","DZ",1},
++    {"tzm","Tfng","MA",1}, {"vun","Latn","TZ",0}, {"wae","Latn","CH",0}, {"wal","Ethi","ET",0}, {"xog","Latn","UG",0}, {"yav","Latn","CM",0},
++};
++
++/* IANA extended language subtags */
++static const char extlangs[][4] =
++{
++    "aao", "abh", "abv", "acm", "acq", "acw", "acx", "acy", "adf", "ads", "aeb", "aec", "aed", "aen", "afb", "afg",
++    "ajp", "apc", "apd", "arb", "arq", "ars", "ary", "arz", "ase", "asf", "asp", "asq", "asw", "auz", "avl", "ayh",
++    "ayl", "ayn", "ayp", "bbz", "bfi", "bfk", "bjn", "bog", "bqn", "bqy", "btj", "bve", "bvl", "bvu", "bzs", "cdo",
++    "cds", "cjy", "cmn", "coa", "cpx", "csc", "csd", "cse", "csf", "csg", "csl", "csn", "csq", "csr", "czh", "czo",
++    "doq", "dse", "dsl", "dup", "ecs", "esl", "esn", "eso", "eth", "fcs", "fse", "fsl", "fss", "gan", "gds", "gom",
++    "gse", "gsg", "gsm", "gss", "gus", "hab", "haf", "hak", "hds", "hji", "hks", "hos", "hps", "hsh", "hsl", "hsn",
++    "icl", "iks", "ils", "inl", "ins", "ise", "isg", "isr", "jak", "jax", "jcs", "jhs", "jls", "jos", "jsl", "jus",
++    "kgi", "knn", "kvb", "kvk", "kvr", "kxd", "lbs", "lce", "lcf", "liw", "lls", "lsg", "lsl", "lso", "lsp", "lst",
++    "lsy", "ltg", "lvs", "lzh", "max", "mdl", "meo", "mfa", "mfb", "mfs", "min", "mnp", "mqg", "mre", "msd", "msi",
++    "msr", "mui", "mzc", "mzg", "mzy", "nan", "nbs", "ncs", "nsi", "nsl", "nsp", "nsr", "nzs", "okl", "orn", "ors",
++    "pel", "pga", "pgz", "pks", "prl", "prz", "psc", "psd", "pse", "psg", "psl", "pso", "psp", "psr", "pys", "rms",
++    "rsi", "rsl", "rsm", "sdl", "sfb", "sfs", "sgg", "sgx", "shu", "slf", "sls", "sqk", "sqs", "ssh", "ssp", "ssr",
++    "svk", "swc", "swh", "swl", "syy", "szs", "tmw", "tse", "tsm", "tsq", "tss", "tsy", "tza", "ugn", "ugy", "ukl",
++    "uks", "urk", "uzn", "uzs", "vgt", "vkk", "vkt", "vsi", "vsl", "vsv", "wbs", "wuu", "xki", "xml", "xmm", "xms",
++    "yds", "ygs", "yhs", "ysl", "yue", "zib", "zlm", "zmi", "zsl", "zsm",
++};
++
++/* default MUI language of each language */
++static const char *mui_defaults[] =
++{
++    "af-Latn-ZA", "am-Ethi-ET", "ar-Arab-SA", "as-Beng-IN", "az-Latn-AZ", "be-Cyrl-BY", "bg-Cyrl-BG", "bn-Beng-IN", "bs-Latn-BA", "ca-Latn-ES",
++    "cs-Latn-CZ", "cy-Latn-GB", "da-Latn-DK", "de-Latn-DE", "el-Grek-GR", "en-Latn-GB", "es-Latn-MX", "et-Latn-EE", "eu-Latn-ES", "fa-Arab-IR",
++    "ff-Latn-SN", "fi-Latn-FI", "fr-Latn-FR", "ga-Latn-IE", "gd-Latn-GB", "gl-Latn-ES", "gu-Gujr-IN", "ha-Latn-NG", "he-Hebr-IL", "hi-Deva-IN",
++    "hr-Latn-HR", "hu-Latn-HU", "hy-Armn-AM", "id-Latn-ID", "ig-Latn-NG", "is-Latn-IS", "it-Latn-IT", "iu-Latn-CA", "ja-Jpan-JP", "ka-Geor-GE",
++    "kk-Cyrl-KZ", "km-Khmr-KH", "kn-Knda-IN", "ko-Kore-KR", "ku-Arab-IQ", "ky-Cyrl-KG", "lb-Latn-LU", "lo-Laoo-LA", "lt-Latn-LT", "lv-Latn-LV",
++    "mi-Latn-NZ", "mk-Cyrl-MK", "ml-Mlym-IN", "mn-Cyrl-MN", "mr-Deva-IN", "ms-Latn-MY", "mt-Latn-MT", "my-Mymr-MM", "nb-Latn-NO", "ne-Deva-NP",
++    "nl-Latn-NL", "nn-Latn-NO", "or-Orya-IN", "pa-Guru-IN", "pl-Latn-PL", "ps-Arab-AF", "pt-Latn-PT", "ro-Latn-RO", "ru-Cyrl-RU", "rw-Latn-RW",
++    "sd-Arab-PK", "si-Sinh-LK", "sk-Latn-SK", "sl-Latn-SI", "sq-Latn-AL", "sr-Latn-RS", "sv-Latn-SE", "sw-Latn-KE", "ta-Taml-IN", "te-Telu-IN",
++    "tg-Cyrl-TJ", "th-Thai-TH", "ti-Ethi-ET", "tk-Latn-TM", "tn-Latn-ZA", "tr-Latn-TR", "tt-Cyrl-RU", "ug-Arab-CN", "uk-Cyrl-UA", "ur-Arab-PK",
++    "uz-Latn-UZ", "vi-Latn-VN", "wo-Latn-SN", "xh-Latn-ZA", "yo-Latn-NG", "zh-Hans-CN", "zu-Latn-ZA", "chr-Cher-US", "fil-Latn-PH", "haw-Latn-US",
++    "kok-Deva-IN", "nso-Latn-ZA", "prs-Arab-AF", "quc-Latn-GT", "quz-Latn-PE",
++};
++
++/* default MUI language of a language written in a script */
++static const char *mui_script_defaults[] = { "bs-Cyrl-BA", "pa-Arab-PK", "sr-Cyrl-RS", "zh-Hant-TW" };
++
++/* MUI languages that are their own fallback */
++static const char *mui_own_defaults[] = { "bn-Beng-BD", "ca-Latn-ES-valencia", "en-Latn-US", "es-Latn-ES", "fr-Latn-CA", "pt-Latn-BR", "sr-Cyrl-BA", "ta-Taml-IN", "ti-Ethi-ER" };
++
++/* languages whose MUI fallback is compared by language and region only */
++static const char *mui_region_only[] = { "gd", "ig", "ky", "mi", "mn", "tk", "tt", "ug", "wo", "yo", "zh", "fil", "haw", "prs", "quz" };
++
++static const char script_codes[][5] =
++{
++    "Adlm", "Afak", "Aghb", "Ahom", "Arab", "Aran", "Armi", "Armn", "Avst", "Bali", "Bamu", "Bass", "Batk", "Beng", "Bhks", "Blis",
++    "Bopo", "Brah", "Brai", "Bugi", "Buhd", "Cakm", "Cans", "Cari", "Cham", "Cher", "Cirt", "Copt", "Cprt", "Cyrl", "Cyrs", "Deva",
++    "Dogr", "Dsrt", "Dupl", "Egyd", "Egyh", "Egyp", "Elba", "Ethi", "Geok", "Geor", "Glag", "Gong", "Gonm", "Goth", "Gran", "Grek",
++    "Gujr", "Guru", "Hanb", "Hang", "Hani", "Hano", "Hans", "Hant", "Hatr", "Hebr", "Hira", "Hluw", "Hmng", "Hrkt", "Hung", "Inds",
++    "Ital", "Jamo", "Java", "Jpan", "Jurc", "Kali", "Kana", "Khar", "Khmr", "Khoj", "Kitl", "Kits", "Knda", "Kore", "Kpel", "Kthi",
++    "Lana", "Laoo", "Latf", "Latg", "Latn", "Leke", "Lepc", "Limb", "Lina", "Linb", "Lisu", "Loma", "Lyci", "Lydi", "Mahj", "Maka",
++    "Mand", "Mani", "Marc", "Maya", "Medf", "Mend", "Merc", "Mero", "Mlym", "Modi", "Mong", "Moon", "Mroo", "Mtei", "Mult", "Mymr",
++    "Narb", "Nbat", "Newa", "Nkgb", "Nkoo", "Nshu", "Ogam", "Olck", "Orkh", "Orya", "Osge", "Osma", "Palm", "Pauc", "Perm", "Phag",
++    "Phli", "Phlp", "Phlv", "Phnx", "Piqd", "Plrd", "Prti", "Qaaa", "Qaab", "Qaac", "Qaad", "Qaae", "Qaaf", "Qaag", "Qaah", "Qaai",
++    "Qaaj", "Qaak", "Qaal", "Qaam", "Qaan", "Qaao", "Qaap", "Qaaq", "Qaar", "Qaas", "Qaat", "Qaau", "Qaav", "Qaaw", "Qaax", "Qaay",
++    "Qaaz", "Qaba", "Qabb", "Qabc", "Qabd", "Qabe", "Qabf", "Qabg", "Qabh", "Qabi", "Qabj", "Qabk", "Qabl", "Qabm", "Qabn", "Qabo",
++    "Qabp", "Qabq", "Qabr", "Qabs", "Qabt", "Qabu", "Qabv", "Qabw", "Qabx", "Rjng", "Roro", "Runr", "Samr", "Sara", "Sarb", "Saur",
++    "Sgnw", "Shaw", "Shrd", "Sidd", "Sind", "Sinh", "Sora", "Soyo", "Sund", "Sylo", "Syrc", "Syre", "Syrj", "Syrn", "Tagb", "Takr",
++    "Tale", "Talu", "Taml", "Tang", "Tavt", "Telu", "Teng", "Tfng", "Tglg", "Thaa", "Thai", "Tibt", "Tirh", "Ugar", "Vaii", "Visp",
++    "Wara", "Wole", "Xpeo", "Xsux", "Yiii", "Zanb", "Zinh", "Zmth", "Zsye", "Zsym", "Zxxx", "Zyyy", "Zzzz",
++};
++
++/* deprecated region subtags */
++static const struct { const char *region, *preferred; } region_aliases[] = { {"BU","MM"}, {"DD","DE"}, {"FX","FR"}, {"TP","TL"}, {"YD","YE"}, {"ZR","CD"} };
+diff --git a/dlls/bcp47mrm/bcp47mrm.spec b/dlls/bcp47mrm/bcp47mrm.spec
+index d9b1cbf..5614603 100644
+--- a/dlls/bcp47mrm/bcp47mrm.spec
++++ b/dlls/bcp47mrm/bcp47mrm.spec
+@@ -8,7 +8,7 @@
+ @ stub GetApplicationLayoutDirection
+ @ stub GetClosenessOfUnIsoRegionTags
+ @ stub GetCompositeRegionCode
+-@ stub GetDistanceOfClosestLanguageInList
++@ stdcall GetDistanceOfClosestLanguageInList(wstr wstr long ptr)
+ @ stub GetLanguageDirectionality
+ @ stub GetMrtDisplayLanguageList
+ @ stub GetParentCompositeRegionCode
+diff --git a/dlls/bcp47mrm/main.c b/dlls/bcp47mrm/main.c
+index a023554..16547ed 100644
+--- a/dlls/bcp47mrm/main.c
++++ b/dlls/bcp47mrm/main.c
+@@ -19,12 +19,19 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <ctype.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winnls.h"
++#include "winerror.h"
+ #include "wine/debug.h"
+ 
++#include "bcp47data.h"
++
+ WINE_DEFAULT_DEBUG_CHANNEL(locale);
+ 
+ /* RFC 5646's grandfathered tags, well-formed as they are */
+@@ -118,3 +125,468 @@ BOOLEAN WINAPI IsWellFormedTag( const WCHAR *tag )
+     TRACE( "tag %s.\n", debugstr_w( tag ) );
+     return tag && tag_well_formed( tag );
+ }
++
++/* grandfathered tags that have a preferred value; the others are not valid */
++static const struct { const char *tag, *preferred; } grandfathered_preferred[] =
++{
++    { "art-lojban", "jbo" }, { "en-gb-oed", "en-GB-oxendict" }, { "i-ami", "ami" }, { "i-bnn", "bnn" },
++    { "i-hak", "hak" }, { "i-klingon", "tlh" }, { "i-lux", "lb" }, { "i-navajo", "nv" }, { "i-pwn", "pwn" },
++    { "i-tao", "tao" }, { "i-tay", "tay" }, { "i-tsu", "tsu" }, { "no-bok", "nb" }, { "no-nyn", "nn" },
++    { "sgn-be-fr", "sfb" }, { "sgn-be-nl", "vgt" }, { "sgn-ch-de", "sgg" }, { "zh-guoyu", "cmn" },
++    { "zh-hakka", "hak" }, { "zh-min-nan", "nan" }, { "zh-xiang", "hsn" },
++};
++
++/* pseudo-locales, matched only by the same pseudo-locale */
++static const char *pseudo_locales[] = { "qps-ploc", "qps-ploca", "qps-plocm" };
++
++/* languages that Windows accepts without a script although they have no Suppress-Script */
++static const struct { const char *lang, *script; } default_scripts[] =
++{
++    { "fil", "Latn" }, { "haw", "Latn" }, { "mi", "Latn" }, { "prs", "Arab" }, { "quz", "Latn" }, { "wo", "Latn" },
++};
++
++#define MAX_TAG_LEN 84
++#define REGION_WORLD 0x138  /* identifier of 001; areas come after it */
++
++struct language
++{
++    BOOL valid;
++    BOOL pseudo;
++    BOOL valencia;      /* the one variant Windows registers as a subtag field */
++    BOOL has_variant;
++    char lang[4];
++    char script[5];
++    unsigned int region; /* index in region_codes plus one, 0 for none */
++    char tail[MAX_TAG_LEN + 1]; /* variants, extensions and private use */
++};
++
++static const char *suppress_script( const char *lang )
++{
++    unsigned int i;
++    for (i = 0; i < ARRAY_SIZE(suppress_scripts); i++)
++        if (!strcmp( suppress_scripts[i].lang, lang )) return suppress_scripts[i].script;
++    return NULL;
++}
++
++static unsigned int find_region( const char *code )
++{
++    unsigned int i;
++    for (i = 0; i < ARRAY_SIZE(region_codes); i++) if (!strcmp( region_codes[i], code )) return i + 1;
++    return 0;
++}
++
++static BOOL find_string( const char *const *list, unsigned int count, const char *str )
++{
++    while (count--) if (!strcmp( list[count], str )) return TRUE;
++    return FALSE;
++}
++
++static void parse_language( const WCHAR *tag, struct language *l )
++{
++    char buf[MAX_TAG_LEN + 1], *subtags[MAX_TAG_LEN], *p;
++    unsigned int i, count = 0, len = wcslen( tag ), pos;
++
++    memset( l, 0, sizeof(*l) );
++    if (!len || len > MAX_TAG_LEN || !tag_well_formed( tag )) return;
++    for (i = 0; i <= len; i++) buf[i] = (tag[i] >= 'A' && tag[i] <= 'Z') ? tag[i] + 32 : tag[i];
++
++    for (i = 0; i < ARRAY_SIZE(grandfathered); i++)
++    {
++        unsigned int j;
++        if (wcsicmp( tag, grandfathered[i] )) continue;
++        for (j = 0; j < ARRAY_SIZE(grandfathered_preferred); j++)
++            if (!strcmp( buf, grandfathered_preferred[j].tag )) break;
++        if (j == ARRAY_SIZE(grandfathered_preferred)) return;
++        strcpy( buf, grandfathered_preferred[j].preferred );
++        for (p = buf; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
++        break;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(pseudo_locales); i++)
++    {
++        if (strcmp( buf, pseudo_locales[i] )) continue;
++        l->valid = l->pseudo = TRUE;
++        strcpy( l->lang, "qps" );
++        strcpy( l->tail, buf + 4 );
++        return;
++    }
++
++    for (p = buf; p; p = strchr( p, '-' ))
++    {
++        if (*p == '-') *p++ = 0;
++        subtags[count++] = p;
++    }
++
++    if (strlen( subtags[0] ) > 3) return; /* private use alone */
++    strcpy( l->lang, subtags[0] );
++    for (i = 0; i < ARRAY_SIZE(language_aliases); i++)
++        if (!strcmp( language_aliases[i].lang, l->lang )) strcpy( l->lang, language_aliases[i].preferred );
++    pos = 1;
++
++    if (pos < count && strlen( subtags[pos] ) == 3 && !isdigit( subtags[pos][0] ))
++    {
++        for (i = 0; i < ARRAY_SIZE(extlangs); i++) if (!strcmp( extlangs[i], subtags[pos] )) return;
++        strcpy( l->tail, subtags[pos++] );
++    }
++    if (pos < count && strlen( subtags[pos] ) == 4 && !isdigit( subtags[pos][0] ))
++    {
++        p = subtags[pos++];
++        p[0] -= 32;
++        for (i = 0; i < ARRAY_SIZE(script_codes); i++) if (!strcmp( script_codes[i], p )) break;
++        if (i == ARRAY_SIZE(script_codes)) return;
++        strcpy( l->script, p );
++    }
++    if (pos < count && (strlen( subtags[pos] ) == 2 || (strlen( subtags[pos] ) == 3 && isdigit( subtags[pos][0] ))))
++    {
++        p = subtags[pos++];
++        for (i = 0; p[i]; i++) if (p[i] >= 'a') p[i] -= 32;
++        for (i = 0; i < ARRAY_SIZE(region_aliases); i++)
++            if (!strcmp( region_aliases[i].region, p )) p = (char *)region_aliases[i].preferred;
++        if (!(l->region = find_region( p ))) return;
++    }
++    for (; pos < count; pos++)
++    {
++        if (strlen( subtags[pos] ) == 1) break;
++        if (!strcmp( subtags[pos], "valencia" ) && !l->valencia)
++        {
++            l->valencia = TRUE;
++            continue;
++        }
++        l->has_variant = TRUE;
++        if (*l->tail) strcat( l->tail, "-" );
++        strcat( l->tail, subtags[pos] );
++    }
++    for (; pos < count; pos++)
++    {
++        if (*l->tail) strcat( l->tail, "-" );
++        strcat( l->tail, subtags[pos] );
++    }
++
++    if (!*l->script && l->region)
++    {
++        for (i = 0; i < ARRAY_SIZE(implied_scripts); i++)
++        {
++            if (strcmp( implied_scripts[i].lang, l->lang )) continue;
++            if (strcmp( implied_scripts[i].region, region_codes[l->region - 1] )) continue;
++            strcpy( l->script, implied_scripts[i].script );
++            break;
++        }
++    }
++    if (!*l->script && (p = (char *)suppress_script( l->lang ))) strcpy( l->script, p );
++    for (i = 0; !*l->script && i < ARRAY_SIZE(default_scripts); i++)
++        if (!strcmp( default_scripts[i].lang, l->lang )) strcpy( l->script, default_scripts[i].script );
++    if (!*l->script) return;
++
++    /* a language's own region is left out, as in "ja" for "ja-JP" */
++    if (l->region && !l->valencia)
++    {
++        for (i = 0; i < ARRAY_SIZE(implied_scripts); i++)
++        {
++            if (strcmp( implied_scripts[i].lang, l->lang ) || strcmp( implied_scripts[i].script, l->script )) continue;
++            if (strcmp( implied_scripts[i].region, region_codes[l->region - 1] )) continue;
++            if (implied_scripts[i].own_region) l->region = 0;
++            break;
++        }
++    }
++    l->valid = TRUE;
++}
++
++/* all fields of a tag, the script left out when it is the language's Suppress-Script */
++static void format_language( const char *lang, const char *script, const char *region, BOOL valencia,
++                             const char *tail, char *buf )
++{
++    const char *suppress = suppress_script( lang );
++
++    strcpy( buf, lang );
++    if (*script && (!suppress || strcmp( suppress, script ))) strcat( strcat( buf, "-" ), script );
++    if (*region) strcat( strcat( buf, "-" ), region );
++    if (valencia) strcat( buf, "-valencia" );
++    if (*tail) strcat( strcat( buf, "-" ), tail );
++}
++
++static void language_fields( const struct language *l, char *buf )
++{
++    format_language( l->lang, l->script, l->region ? region_codes[l->region - 1] : "", l->valencia, l->tail, buf );
++}
++
++/* the MUI language a language falls back to */
++static BOOL language_mui_fallback( const struct language *l, char *buf )
++{
++    char tag[MAX_TAG_LEN + 1], *lang, *script, *region, *p;
++    const char *found = NULL;
++    unsigned int i;
++
++    if (l->pseudo) return FALSE;
++    for (i = 0; !found && i < ARRAY_SIZE(mui_own_defaults); i++)
++    {
++        sprintf( tag, "%s-%s-%s%s", l->lang, l->script, l->region ? region_codes[l->region - 1] : "",
++                 l->valencia ? "-valencia" : "" );
++        if (!strcmp( mui_own_defaults[i], tag )) found = mui_own_defaults[i];
++    }
++    for (i = 0; !found && i < ARRAY_SIZE(mui_script_defaults); i++)
++    {
++        sprintf( tag, "%s-%s-", l->lang, l->script );
++        if (!strncmp( mui_script_defaults[i], tag, strlen( tag ) )) found = mui_script_defaults[i];
++    }
++    for (i = 0; !found && i < ARRAY_SIZE(mui_defaults); i++)
++    {
++        sprintf( tag, "%s-", l->lang );
++        if (!strncmp( mui_defaults[i], tag, strlen( tag ) )) found = mui_defaults[i];
++    }
++    if (!found) return FALSE;
++
++    strcpy( tag, found );
++    lang = tag;
++    *(script = strchr( lang, '-' )) = 0;
++    *(region = strchr( ++script, '-' )) = 0;
++    if ((p = strchr( ++region, '-' ))) *p = 0;
++    if (find_string( mui_region_only, ARRAY_SIZE(mui_region_only), lang )) sprintf( buf, "%s-%s", lang, region );
++    else format_language( lang, script, region, !!strstr( found, "-valencia" ), "", buf );
++    return TRUE;
++}
++
++static unsigned int region_area_index( unsigned int id )
++{
++    unsigned int i = min( id, ARRAY_SIZE(region_areas) - 1 );
++
++    if (i) while (region_areas[i].id > id && i) i--;
++    while (region_areas[i].id < id && i < ARRAY_SIZE(region_areas) - 1) i++;
++    return i;
++}
++
++static unsigned int composite_region_code( unsigned int code )
++{
++    unsigned int i;
++
++    if (code <= 1) return 0;
++    for (i = ARRAY_SIZE(region_areas) - 1; i; i--) if (region_areas[i].code == code) return region_areas[i].parent;
++    return 1;
++}
++
++/* how many steps up from the first region's area reach the second region, counted down from 3 */
++static unsigned int region_containment( unsigned int index, unsigned int other )
++{
++    unsigned int steps = 3, code = region_areas[index].parent;
++
++    while (code != region_areas[other].code)
++    {
++        code = composite_region_code( code );
++        if (!--steps) break;
++    }
++    return steps;
++}
++
++static BOOL is_region( unsigned int id, const char *code )
++{
++    return id && !strcmp( region_codes[id - 1], code );
++}
++
++/* score of two tags of the same language and script in different regions */
++static void region_affinity( const struct language *a, const struct language *b, unsigned int *score )
++{
++    unsigned int ra = a->region, rb = b->region;
++    char fields[MAX_TAG_LEN * 2], fallback[MAX_TAG_LEN * 2];
++
++    if (*score < 75) return;
++    if (!ra || !rb || ra == REGION_WORLD || rb == REGION_WORLD) *score = 80;
++
++    if (ra > REGION_WORLD || rb > REGION_WORLD)
++    {
++        if (ra && rb)
++        {
++            unsigned int steps, ia = region_area_index( ra ), ib = region_area_index( rb );
++
++            if (!(steps = region_containment( ia, ib ))) steps = region_containment( ib, ia );
++            if (steps)
++            {
++                *score = 82 + 2 * steps;
++                return;
++            }
++        }
++    }
++
++    if (*score < 80 && !strcmp( a->lang, "en" ))
++    {
++        BOOL a_ph_lr = is_region( ra, "PH" ) || is_region( ra, "LR" );
++        BOOL b_ph_lr = is_region( rb, "PH" ) || is_region( rb, "LR" );
++
++        if (is_region( ra, "US" )) *score = b_ph_lr ? 77 : 76;
++        else if (is_region( rb, "US" )) *score = a_ph_lr ? 77 : 76;
++        else if (is_region( ra, "GB" )) *score = b_ph_lr ? 76 : 77;
++        else if (is_region( rb, "GB" )) *score = a_ph_lr ? 76 : 77;
++        if (*score >= 76) return;
++    }
++
++    if (*score < 76)
++    {
++        language_fields( a, fields );
++        if (language_mui_fallback( b, fallback ) && !strcmp( fields, fallback )) *score = 76;
++        language_fields( b, fields );
++        if (language_mui_fallback( a, fallback ) && !strcmp( fields, fallback )) *score = 76;
++    }
++}
++
++static BOOL is_unknown_script( const struct language *l )
++{
++    return !*l->script || !strcmp( l->script, "Zyyy" );
++}
++
++static HRESULT compare_languages( const struct language *a, const struct language *b, double *distance )
++{
++    HRESULT hr = HRESULT_FROM_WIN32( ERROR_NO_MATCH );
++    unsigned int score;
++
++    *distance = 0.0;
++    if (!a->valid || !b->valid) return hr;
++
++    score = strcmp( a->lang, b->lang ) ? 0 : 50;
++    if (!strcmp( a->script, b->script )) score = score ? 75 : 40;
++    if (a->region != b->region)
++    {
++        if (score == 75) region_affinity( a, b, &score );
++    }
++    else if (score == 75)
++    {
++        score = 90;
++        if (a->valencia == b->valencia)
++        {
++            if (a->has_variant) score = 97;
++            if (!strcmp( a->tail, b->tail )) score = 100;
++        }
++    }
++    else if (!score) score = 10;
++
++    if (a->pseudo != b->pseudo || (a->pseudo && strcmp( a->tail, b->tail )))
++    {
++        if (score >= 75) score = 40;
++        else if (score) score = 10;
++    }
++
++    if (score)
++    {
++        *distance = score / 100.0;
++        hr = S_OK;
++        if (*distance > 0.65) return hr;
++    }
++    if (!strcmp( a->lang, "und" ) || !strcmp( b->lang, "und" ))
++    {
++        if (*distance == 0.4)
++        {
++            *distance = 0.65;
++            return S_OK;
++        }
++        if ((is_unknown_script( a ) || is_unknown_script( b )) && *distance < 0.6)
++        {
++            *distance = 0.6;
++            return S_OK;
++        }
++    }
++    return hr;
++}
++
++static HRESULT next_language( const WCHAR **list, struct language *l )
++{
++    unsigned int len = wcsnlen( *list, MAX_TAG_LEN + 1 );
++
++    if (len > MAX_TAG_LEN) return E_INVALIDARG;
++    parse_language( *list, l );
++    *list += len + 1;
++    return S_OK;
++}
++
++/* whether a later language in the list is at least as close */
++static HRESULT find_later_language( const struct language *lang, const WCHAR *list, double threshold, BOOL *found )
++{
++    struct language l;
++    double distance;
++    HRESULT hr;
++
++    *found = FALSE;
++    while (*list)
++    {
++        if (FAILED(hr = next_language( &list, &l ))) return hr;
++        if (SUCCEEDED(compare_languages( lang, &l, &distance )) && distance >= threshold)
++        {
++            *found = TRUE;
++            break;
++        }
++    }
++    return S_OK;
++}
++
++static HRESULT find_closest_language( const struct language *lang, const WCHAR *list, double *result )
++{
++    BOOL undetermined = !strcmp( lang->lang, "und" ), found;
++    double best = 0.0, distance;
++    unsigned int index = 0;
++    struct language l;
++    HRESULT hr;
++
++    *result = 0.0;
++    for (; *list; index++)
++    {
++        if (FAILED(hr = next_language( &list, &l ))) return hr;
++        hr = compare_languages( lang, &l, &distance );
++        if (FAILED(hr) && !undetermined) continue;
++        if (undetermined)
++        {
++            if (distance == 0.4) distance = 0.65;
++            else if (is_unknown_script( lang ) && distance < 0.6) distance = 0.6;
++        }
++        if (distance <= best) continue;
++        best = distance;
++        if (distance < 0.8 && !undetermined)
++        {
++            unsigned int threshold;
++
++            if (distance < 0.75) continue;
++            if (distance <= 0.75) threshold = 75;
++            else if (distance >= 0.78) threshold = 78;
++            else threshold = distance >= 0.77 ? 77 : 76;
++            if (FAILED(hr = find_later_language( lang, list, threshold / 100.0, &found ))) return hr;
++            if (found)
++            {
++                best = 0.0;
++                continue;
++            }
++        }
++
++        if (best >= 0.5)
++        {
++            if (index < 7) *result = best / 10 + (9 - index) * 0.1;
++            else if (index < 12) *result = best / 20 + (12 - index) * 0.05;
++            else *result = best / 20;
++        }
++        return S_OK;
++    }
++    return HRESULT_FROM_WIN32( ERROR_NO_MATCH );
++}
++
++/***********************************************************************
++ *      GetDistanceOfClosestLanguageInList (bcp47mrm.@)
++ */
++HRESULT WINAPI GetDistanceOfClosestLanguageInList( const WCHAR *language, const WCHAR *list, WCHAR delimiter,
++                                                   double *distance )
++{
++    struct language lang;
++    WCHAR *copy = NULL;
++    HRESULT hr;
++
++    TRACE( "language %s, list %s, delimiter %#x, distance %p.\n", debugstr_w( language ), debugstr_w( list ),
++           delimiter, distance );
++
++    if (!language || !list || !distance) return E_POINTER;
++    if (delimiter)
++    {
++        unsigned int i, len = wcslen( list );
++
++        if (!(copy = malloc( (len + 2) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        for (i = 0; i < len; i++) copy[i] = list[i] == delimiter ? 0 : list[i];
++        copy[len] = copy[len + 1] = 0;
++        list = copy;
++    }
++    parse_language( language, &lang );
++    hr = find_closest_language( &lang, list, distance );
++    free( copy );
++    return hr;
++}
+diff --git a/dlls/bcp47mrm/tests/bcp47mrm.c b/dlls/bcp47mrm/tests/bcp47mrm.c
+index 3608603..08e3179 100644
+--- a/dlls/bcp47mrm/tests/bcp47mrm.c
++++ b/dlls/bcp47mrm/tests/bcp47mrm.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <math.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -24,6 +25,7 @@
+ #include "wine/test.h"
+ 
+ static BOOLEAN (WINAPI *pIsWellFormedTag)( const WCHAR * );
++static HRESULT (WINAPI *pGetDistanceOfClosestLanguageInList)( const WCHAR *, const WCHAR *, WCHAR, double * );
+ 
+ static void test_IsWellFormedTag(void)
+ {
+@@ -131,6 +133,164 @@ static void test_IsWellFormedTag(void)
+             debugstr_w( tests[i].tag ), tests[i].expect );
+ }
+ 
++static void test_GetDistanceOfClosestLanguageInList(void)
++{
++    static const struct
++    {
++        const WCHAR *lang, *list;
++        WCHAR delim;
++        HRESULT hr;
++        double distance;
++    }
++    tests[] =
++    {
++        /* list handling: the closer, the earlier in the list */
++        { L"en-US", L"fr-FR;en-GB;en-US", ';', S_OK, 0.8 },
++        { L"en-US", L"fr-FR;en-GB", ';', S_OK, 0.876 },
++        { L"en-US", L"fr-FR;en", ';', S_OK, 0.88 },
++        { L"en-US", L"fr-FR,en-US", ',', S_OK, 0.9 },
++        { L"en-US", L"fr-FR,en-US", ';', 0x80070491, 0.0 },
++        { L"en-US", L"fr-FR en-US", ' ', S_OK, 0.9 },
++        { L"en-US", L"fr-FR; en-US", ';', 0x80070491, 0.0 },
++        { L"en-US", L"en-US ", ';', 0x80070491, 0.0 },
++        { L"en-US", L"en-US;", ';', S_OK, 1.0 },
++        { L"en-US", L";en-US", ';', 0x80070491, 0.0 },
++        { L"en-US", L"", ';', 0x80070491, 0.0 },
++        { L"en-US", L"bogus!!;en-GB", ';', S_OK, 0.876 },
++        { L"bogus!!", L"en-GB", ';', 0x80070491, 0.0 },
++        { L"", L"en-GB", ';', 0x80070491, 0.0 },
++        { L"en-US", L"en-US\0fr\0", 0, S_OK, 1.0 },
++        { L"en-US", L"fr;de;it;es;pt;nl;en", ';', S_OK, 0.38 },
++        { L"en-US", L"fr;de;it;es;pt;nl;sv;en", ';', S_OK, 0.29 },
++        { L"en-US", L"fr;de;it;es;pt;nl;sv;ja;ko;zh-CN;ru;en-GB", ';', S_OK, 0.088 },
++        { L"en-US", L"fr;de;it;es;pt;nl;sv;ja;ko;zh-CN;ru;pl;en-GB", ';', S_OK, 0.038 },
++        { L"en-US", L"en-GB;en-AU", ';', S_OK, 0.876 },
++        { L"en-GB", L"en-AU;en-US", ';', S_OK, 0.977 },
++        { L"en-GB", L"en-US;en-AU;en-150", ';', S_OK, 0.786 },
++        { L"en-GB", L"en-AU;en-150;en", ';', S_OK, 0.886 },
++        { L"en-US", L"en-a-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;en-US", ';', S_OK, 0.9 },
++        { L"en-US", L"en-a-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;en-US", ';', E_INVALIDARG, 0.0 },
++        /* languages and scripts */
++        { L"en", L"en", ';', S_OK, 1.0 },
++        { L"en", L"EN-us", ';', S_OK, 0.98 },
++        { L"en", L"en-Latn", ';', S_OK, 1.0 },
++        { L"en", L"fr", ';', 0x80070491, 0.0 },
++        { L"en", L"en_US", ';', 0x80070491, 0.0 },
++        { L"iw", L"he", ';', S_OK, 1.0 },
++        { L"in", L"id", ';', S_OK, 1.0 },
++        { L"tl", L"fil", ';', 0x80070491, 0.0 },
++        { L"zh", L"zh", ';', 0x80070491, 0.0 },
++        { L"sr", L"sr", ';', 0x80070491, 0.0 },
++        { L"yue", L"yue", ';', 0x80070491, 0.0 },
++        { L"zz", L"zz", ';', 0x80070491, 0.0 },
++        { L"fil", L"fil", ';', S_OK, 1.0 },
++        { L"gd", L"gd", ';', 0x80070491, 0.0 },
++        { L"gd-GB", L"gd-GB", ';', S_OK, 1.0 },
++        { L"zh-CN", L"zh-Hans-CN", ';', S_OK, 1.0 },
++        { L"zh-CN", L"zh-Hans", ';', S_OK, 0.98 },
++        { L"zh-Hans", L"zh-Hant", ';', 0x80070491, 0.0 },
++        { L"zh-MY", L"zh-MY", ';', 0x80070491, 0.0 },
++        { L"zh-Hans-MY", L"zh-Hans-MY", ';', S_OK, 1.0 },
++        { L"sr-Latn", L"sr-Latn-RS", ';', S_OK, 0.98 },
++        { L"pa-PK", L"pa-Arab-PK", ';', S_OK, 1.0 },
++        { L"az-Latn", L"az-Latn-AZ", ';', S_OK, 1.0 },
++        { L"en-Cyrl", L"en-Cyrl", ';', S_OK, 1.0 },
++        { L"zh-yue", L"yue", ';', 0x80070491, 0.0 },
++        { L"i-klingon", L"i-klingon", ';', 0x80070491, 0.0 },
++        /* a language's own region is left out */
++        { L"ja", L"ja-JP", ';', S_OK, 1.0 },
++        { L"nb", L"nb-NO", ';', S_OK, 1.0 },
++        { L"ko-KR", L"ko-KP", ';', S_OK, 0.98 },
++        { L"ta", L"ta-IN", ';', S_OK, 0.98 },
++        { L"ca", L"ca-ES", ';', S_OK, 1.0 },
++        { L"ca-ES", L"ca-ES-valencia", ';', S_OK, 0.98 },
++        { L"yi", L"yi-001", ';', S_OK, 1.0 },
++        { L"es", L"es-ES", ';', S_OK, 0.98 },
++        /* regions */
++        { L"en-US", L"en-GB", ';', S_OK, 0.976 },
++        { L"en-GB", L"en-AU", ';', S_OK, 0.977 },
++        { L"en-AU", L"en-IN", ';', S_OK, 0.975 },
++        { L"en-US", L"en-PH", ';', S_OK, 0.977 },
++        { L"en-GB", L"en-PH", ';', S_OK, 0.976 },
++        { L"en-PH", L"en-LR", ';', S_OK, 0.975 },
++        { L"en-US", L"en-001", ';', S_OK, 0.98 },
++        { L"en-001", L"en-150", ';', S_OK, 0.988 },
++        { L"en-GB", L"en-150", ';', S_OK, 0.986 },
++        { L"en-001", L"en-029", ';', S_OK, 0.984 },
++        { L"en-ZZ", L"en-150", ';', S_OK, 0.988 },
++        { L"en-ZZ", L"en-AU", ';', S_OK, 0.975 },
++        { L"en-AA", L"en-150", ';', S_OK, 0.986 },
++        { L"en-XK", L"en-150", ';', S_OK, 0.975 },
++        { L"en-002", L"en-150", ';', S_OK, 0.975 },
++        { L"es-419", L"es-MX", ';', S_OK, 0.986 },
++        { L"es-MX", L"es-US", ';', S_OK, 0.976 },
++        { L"es-ES", L"es-MX", ';', S_OK, 0.975 },
++        { L"de-DE", L"de-CH", ';', S_OK, 0.976 },
++        { L"de-CH", L"de-AT", ';', S_OK, 0.975 },
++        { L"fr-CA", L"fr-CH", ';', S_OK, 0.975 },
++        { L"ar-AE", L"ar-SA", ';', S_OK, 0.976 },
++        { L"pt-BR", L"pt-PT", ';', S_OK, 0.975 },
++        { L"zh-TW", L"zh-HK", ';', S_OK, 0.975 },
++        { L"zh-CN", L"zh-SG", ';', S_OK, 0.975 },
++        { L"sr-Cyrl-ME", L"sr-Cyrl-RS", ';', S_OK, 0.976 },
++        { L"sr-Cyrl-ME", L"sr-Cyrl-BA", ';', S_OK, 0.975 },
++        { L"ne-IN", L"ne-NP", ';', S_OK, 0.976 },
++        { L"en-BU", L"en-MM", ';', S_OK, 1.0 },
++        { L"en-840", L"en-US", ';', 0x80070491, 0.0 },
++        /* variants, extensions and private use */
++        { L"en-US-POSIX", L"en-US", ';', S_OK, 0.997 },
++        { L"en-US", L"en-US-POSIX", ';', S_OK, 0.99 },
++        { L"en-fonipa", L"en-fonipa", ';', S_OK, 1.0 },
++        { L"de-DE-1901", L"de-DE-1996", ';', S_OK, 0.997 },
++        { L"en-US-u-va-posix", L"en-US", ';', S_OK, 0.99 },
++        { L"en-x-priv", L"en", ';', S_OK, 0.99 },
++        { L"en-x-a", L"en-x-b", ';', S_OK, 0.99 },
++        { L"EN-us-POSIX", L"en-US-posix", ';', S_OK, 1.0 },
++        { L"en-GB-oed", L"en-GB", ';', S_OK, 0.997 },
++        { L"x-pseudo", L"x-pseudo", ';', 0x80070491, 0.0 },
++        { L"qps-ploc", L"qps-ploc", ';', S_OK, 1.0 },
++        { L"qps-ploc", L"qps-plocm", ';', 0x80070491, 0.0 },
++        { L"qps-mirr", L"qps-mirr", ';', 0x80070491, 0.0 },
++        /* undetermined */
++        { L"und", L"en", ';', S_OK, 0.96 },
++        { L"und", L"und", ';', S_OK, 1.0 },
++        { L"und", L"bogus!!;en", ';', S_OK, 0.96 },
++        { L"und", L"fr;und", ';', S_OK, 0.96 },
++        { L"en", L"und", ';', 0x80070491, 0.0 },
++        { L"und-Latn", L"fr;en", ';', S_OK, 0.965 },
++        { L"und-Latn", L"ja;en", ';', S_OK, 0.0 },
++        { L"und-Zzzz", L"ja;en", ';', S_OK, 0.0 },
++    };
++    unsigned int i;
++    double distance;
++    HRESULT hr;
++
++    if (!pGetDistanceOfClosestLanguageInList)
++    {
++        win_skip( "GetDistanceOfClosestLanguageInList not available.\n" );
++        return;
++    }
++
++    distance = -7.0;
++    hr = pGetDistanceOfClosestLanguageInList( NULL, L"en-US", ';', &distance );
++    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
++    ok( distance == -7.0, "got distance %.17g.\n", distance );
++    hr = pGetDistanceOfClosestLanguageInList( L"en-US", NULL, ';', &distance );
++    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
++    ok( distance == -7.0, "got distance %.17g.\n", distance );
++    hr = pGetDistanceOfClosestLanguageInList( L"en-US", L"en-US", ';', NULL );
++    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        distance = -7.0;
++        hr = pGetDistanceOfClosestLanguageInList( tests[i].lang, tests[i].list, tests[i].delim, &distance );
++        ok( hr == tests[i].hr, "%s %s: got hr %#lx.\n", debugstr_w( tests[i].lang ), debugstr_w( tests[i].list ), hr );
++        ok( fabs( distance - tests[i].distance ) < 1e-9, "%s %s: got distance %.17g.\n",
++            debugstr_w( tests[i].lang ), debugstr_w( tests[i].list ), distance );
++    }
++}
++
+ START_TEST(bcp47mrm)
+ {
+     HMODULE module = LoadLibraryW( L"bcp47mrm.dll" );
+@@ -141,5 +301,7 @@ START_TEST(bcp47mrm)
+         return;
+     }
+     pIsWellFormedTag = (void *)GetProcAddress( module, "IsWellFormedTag" );
++    pGetDistanceOfClosestLanguageInList = (void *)GetProcAddress( module, "GetDistanceOfClosestLanguageInList" );
+     test_IsWellFormedTag();
++    test_GetDistanceOfClosestLanguageInList();
+ }
