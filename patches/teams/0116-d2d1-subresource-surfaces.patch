@@ -1,0 +1,534 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Accept surfaces of one subresource in CreateBitmapFromDxgiSurface.
+
+IDXGIResource1::CreateSubresourceSurface gives a surface for one mip
+level or array slice of a texture; it answers none of the Direct3D
+interfaces, only IDXGISurface2::GetResource gives its texture and
+subresource index. d2d1 looked only for ID3D11Texture2D on the surface,
+so it found no bind flags for such a surface (bitmap options 0) and
+refused TARGET bitmaps with E_INVALIDARG, and CreateBitmapFromDxgiSurface
+without properties failed outright.
+
+On Windows such a surface makes a bitmap of that subresource: its size
+and options come from the parent texture, drawing changes only that
+subresource, and GetSurface gives the texture itself when it has one
+subresource, or else a surface for the same subresource. The bitmap now
+keeps the subresource index, views only that mip level and array
+slice, and copies, maps and updates that subresource; the GDI interop
+surface of such a target is its own surface.
+
+Covered by test_subresource_surface in dlls/d2d1/tests/d2d1.c (single
+textures, array slices, mip levels, render-target-only,
+shader-resource-only and GDI-compatible textures), which passes on
+Windows 11 and on Wine.
+---
+diff --git a/dlls/d2d1/bitmap.c b/dlls/d2d1/bitmap.c
+index c6101fe..47a5647 100644
+--- a/dlls/d2d1/bitmap.c
++++ b/dlls/d2d1/bitmap.c
+@@ -36,7 +36,7 @@ static HRESULT d2d_bitmap_unmap(struct d2d_bitmap *bitmap)
+ 
+     ID3D11Resource_GetDevice(bitmap->resource, &device);
+     ID3D11Device_GetImmediateContext(device, &context);
+-    ID3D11DeviceContext_Unmap(context, bitmap->resource, 0);
++    ID3D11DeviceContext_Unmap(context, bitmap->resource, bitmap->sub_resource_idx);
+     ID3D11DeviceContext_Release(context);
+     ID3D11Device_Release(device);
+ 
+@@ -174,9 +174,9 @@ static HRESULT STDMETHODCALLTYPE d2d_bitmap_CopyFromBitmap(ID2D1Bitmap1 *iface,
+ 
+     ID3D11Resource_GetDevice(dst_bitmap->resource, &device);
+     ID3D11Device_GetImmediateContext(device, &context);
+-    ID3D11DeviceContext_CopySubresourceRegion(context, dst_bitmap->resource, 0,
++    ID3D11DeviceContext_CopySubresourceRegion(context, dst_bitmap->resource, dst_bitmap->sub_resource_idx,
+             dst_point ? dst_point->x : 0, dst_point ? dst_point->y : 0, 0,
+-            src_bitmap->resource, 0, src_rect ? &box : NULL);
++            src_bitmap->resource, src_bitmap->sub_resource_idx, src_rect ? &box : NULL);
+     ID3D11DeviceContext_Release(context);
+     ID3D11Device_Release(device);
+ 
+@@ -224,13 +224,13 @@ static HRESULT STDMETHODCALLTYPE d2d_bitmap_CopyFromRenderTarget(ID2D1Bitmap1 *i
+ 
+     ID3D11Resource_GetDevice(dst_bitmap->resource, &device);
+     ID3D11Device_GetImmediateContext(device, &context);
+-    ID3D11DeviceContext_CopySubresourceRegion(context, dst_bitmap->resource, 0,
++    ID3D11DeviceContext_CopySubresourceRegion(context, dst_bitmap->resource, dst_bitmap->sub_resource_idx,
+ #ifdef SG_MUTANT_D2D_COPYRT_SWAPPED_POINT
+             dst_point ? dst_point->y : 0, dst_point ? dst_point->x : 0, 0,
+ #else
+             dst_point ? dst_point->x : 0, dst_point ? dst_point->y : 0, 0,
+ #endif
+-            src_bitmap->resource, 0, src_rect ? &box : NULL);
++            src_bitmap->resource, src_bitmap->sub_resource_idx, src_rect ? &box : NULL);
+     ID3D11DeviceContext_Release(context);
+     ID3D11Device_Release(device);
+ 
+@@ -259,7 +259,7 @@ static HRESULT STDMETHODCALLTYPE d2d_bitmap_CopyFromMemory(ID2D1Bitmap1 *iface,
+ 
+     ID3D11Resource_GetDevice(bitmap->resource, &device);
+     ID3D11Device_GetImmediateContext(device, &context);
+-    ID3D11DeviceContext_UpdateSubresource(context, bitmap->resource, 0, dst_rect ? &box : NULL, src_data, pitch, 0);
++    ID3D11DeviceContext_UpdateSubresource(context, bitmap->resource, bitmap->sub_resource_idx, dst_rect ? &box : NULL, src_data, pitch, 0);
+     ID3D11DeviceContext_Release(context);
+     ID3D11Device_Release(device);
+ 
+@@ -369,7 +369,7 @@ static HRESULT STDMETHODCALLTYPE d2d_bitmap_Map(ID2D1Bitmap1 *iface, D2D1_MAP_OP
+ 
+     ID3D11Resource_GetDevice(bitmap->resource, &device);
+     ID3D11Device_GetImmediateContext(device, &context);
+-    if (SUCCEEDED(hr = ID3D11DeviceContext_Map(context, bitmap->resource, 0, map_type,
++    if (SUCCEEDED(hr = ID3D11DeviceContext_Map(context, bitmap->resource, bitmap->sub_resource_idx, map_type,
+             0, &mapped_resource)))
+     {
+         bitmap->mapped_resource = mapped_resource;
+@@ -453,16 +453,87 @@ static BOOL format_supported(const D2D1_PIXEL_FORMAT *format)
+     return FALSE;
+ }
+ 
++/* The texture a DXGI surface shows: the surface's own texture, or for a surface
++ * made by IDXGIResource1::CreateSubresourceSurface() (which answers none of the
++ * Direct3D interfaces) the parent texture and the index of the subresource. */
++static HRESULT d2d_get_texture_for_surface(IDXGISurface *surface, ID3D11Texture2D **texture,
++        unsigned int *sub_resource_idx)
++{
++    IDXGISurface2 *surface2;
++    HRESULT hr;
++
++    *sub_resource_idx = 0;
++    if (SUCCEEDED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Texture2D, (void **)texture)))
++        return S_OK;
++
++    if (FAILED(hr = IDXGISurface_QueryInterface(surface, &IID_IDXGISurface2, (void **)&surface2)))
++        return hr;
++    hr = IDXGISurface2_GetResource(surface2, &IID_ID3D11Texture2D, (void **)texture, sub_resource_idx);
++    IDXGISurface2_Release(surface2);
++    return hr;
++}
++
++/* A bitmap on one subresource of a texture with several draws to and samples
++ * from that mip level of that array slice only. */
++static BOOL d2d_bitmap_get_sub_resource_views(ID3D11Resource *resource, unsigned int sub_resource_idx,
++        D3D11_RENDER_TARGET_VIEW_DESC *rtv_desc, D3D11_SHADER_RESOURCE_VIEW_DESC *srv_desc)
++{
++    D3D11_TEXTURE2D_DESC desc;
++    ID3D11Texture2D *texture;
++    unsigned int mip, slice;
++
++    if (FAILED(ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&texture)))
++        return FALSE;
++    ID3D11Texture2D_GetDesc(texture, &desc);
++    ID3D11Texture2D_Release(texture);
++
++    if (desc.MipLevels * desc.ArraySize == 1)
++        return FALSE;
++
++    mip = sub_resource_idx % desc.MipLevels;
++    slice = sub_resource_idx / desc.MipLevels;
++
++    memset(rtv_desc, 0, sizeof(*rtv_desc));
++    memset(srv_desc, 0, sizeof(*srv_desc));
++    rtv_desc->Format = srv_desc->Format = desc.Format;
++    if (desc.ArraySize == 1)
++    {
++        rtv_desc->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
++        rtv_desc->Texture2D.MipSlice = mip;
++        srv_desc->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
++        srv_desc->Texture2D.MostDetailedMip = mip;
++        srv_desc->Texture2D.MipLevels = 1;
++    }
++    else
++    {
++        rtv_desc->ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
++        rtv_desc->Texture2DArray.MipSlice = mip;
++        rtv_desc->Texture2DArray.FirstArraySlice = slice;
++        rtv_desc->Texture2DArray.ArraySize = 1;
++        srv_desc->ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
++        srv_desc->Texture2DArray.MostDetailedMip = mip;
++        srv_desc->Texture2DArray.MipLevels = 1;
++        srv_desc->Texture2DArray.FirstArraySlice = slice;
++        srv_desc->Texture2DArray.ArraySize = 1;
++    }
++    return TRUE;
++}
++
+ static void d2d_bitmap_init(struct d2d_bitmap *bitmap, struct d2d_device_context *context,
+-        ID3D11Resource *resource, D2D1_SIZE_U size, const D2D1_BITMAP_PROPERTIES1 *desc)
++        ID3D11Resource *resource, unsigned int sub_resource_idx, D2D1_SIZE_U size, const D2D1_BITMAP_PROPERTIES1 *desc)
+ {
++    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
++    D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+     ID3D11Device *d3d_device;
++    BOOL sub_resource;
++    IDXGIResource1 *dxgi_resource;
+     HRESULT hr;
+ 
+     bitmap->ID2D1Bitmap1_iface.lpVtbl = &d2d_bitmap_vtbl;
+     bitmap->refcount = 1;
+     ID2D1Factory_AddRef(bitmap->factory = context->factory);
+     ID3D11Resource_AddRef(bitmap->resource = resource);
++    bitmap->sub_resource_idx = sub_resource_idx;
+     bitmap->pixel_size = size;
+     bitmap->format = desc->pixelFormat;
+     bitmap->dpi_x = desc->dpiX;
+@@ -473,19 +544,33 @@ static void d2d_bitmap_init(struct d2d_bitmap *bitmap, struct d2d_device_context
+         ID2D1ColorContext_AddRef(bitmap->color_context);
+ #endif
+ 
++    sub_resource = d2d_bitmap_get_sub_resource_views(resource, sub_resource_idx, &rtv_desc, &srv_desc);
++
++    /* the surface of a bitmap on one subresource is a surface for that subresource */
+     if (d2d_device_context_is_dxgi_target(context))
+-        ID3D11Resource_QueryInterface(resource, &IID_IDXGISurface, (void **)&bitmap->surface);
++    {
++        if (!sub_resource)
++            ID3D11Resource_QueryInterface(resource, &IID_IDXGISurface, (void **)&bitmap->surface);
++        else if (SUCCEEDED(ID3D11Resource_QueryInterface(resource, &IID_IDXGIResource1, (void **)&dxgi_resource)))
++        {
++            IDXGIResource1_CreateSubresourceSurface(dxgi_resource, sub_resource_idx,
++                    (IDXGISurface2 **)&bitmap->surface);
++            IDXGIResource1_Release(dxgi_resource);
++        }
++    }
+ 
+     ID3D11Resource_GetDevice(resource, &d3d_device);
+     if (bitmap->options & D2D1_BITMAP_OPTIONS_TARGET)
+     {
+-        if (FAILED(hr = ID3D11Device_CreateRenderTargetView(d3d_device, resource, NULL, &bitmap->rtv)))
++        if (FAILED(hr = ID3D11Device_CreateRenderTargetView(d3d_device, resource,
++                sub_resource ? &rtv_desc : NULL, &bitmap->rtv)))
+             WARN("Failed to create RTV, hr %#lx.\n", hr);
+     }
+ 
+     if (!(bitmap->options & D2D1_BITMAP_OPTIONS_CANNOT_DRAW))
+     {
+-        if (FAILED(hr = ID3D11Device_CreateShaderResourceView(d3d_device, resource, NULL, &bitmap->srv)))
++        if (FAILED(hr = ID3D11Device_CreateShaderResourceView(d3d_device, resource,
++                sub_resource ? &srv_desc : NULL, &bitmap->srv)))
+             WARN("Failed to create SRV, hr %#lx.\n", hr);
+     }
+     ID3D11Device_Release(d3d_device);
+@@ -581,7 +666,7 @@ HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size,
+ 
+     if ((*bitmap = calloc(1, sizeof(**bitmap))))
+     {
+-        d2d_bitmap_init(*bitmap, context, (ID3D11Resource *)texture, size, desc);
++        d2d_bitmap_init(*bitmap, context, (ID3D11Resource *)texture, 0, size, desc);
+         TRACE("Created bitmap %p.\n", *bitmap);
+     }
+     ID3D11Texture2D_Release(texture);
+@@ -591,15 +676,20 @@ HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size,
+ 
+ unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface)
+ {
++    unsigned int options = 0, sub_resource_idx;
+     D3D11_TEXTURE2D_DESC desc;
+-    unsigned int options = 0;
+     ID3D11Texture2D *texture;
+ 
+-    if (FAILED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Texture2D, (void **)&texture)))
++    if (FAILED(d2d_get_texture_for_surface(surface, &texture, &sub_resource_idx)))
++    {
++        WARN("Surface %p is not a Direct3D 11 texture.\n", surface);
+         return 0;
++    }
+ 
+     ID3D11Texture2D_GetDesc(texture, &desc);
+     ID3D11Texture2D_Release(texture);
++    TRACE("Surface %p: %ux%u, format %#x, usage %#x, bind flags %#x, CPU access %#x, misc flags %#x.\n", surface,
++            desc.Width, desc.Height, desc.Format, desc.Usage, desc.BindFlags, desc.CPUAccessFlags, desc.MiscFlags);
+ 
+     if (desc.BindFlags & D3D11_BIND_RENDER_TARGET)
+         options |= D2D1_BITMAP_OPTIONS_TARGET;
+@@ -670,7 +760,7 @@ HRESULT d2d_bitmap_create_shared(struct d2d_device_context *context, REFIID iid,
+             goto failed;
+         }
+ 
+-        d2d_bitmap_init(*bitmap, context, src_impl->resource, src_impl->pixel_size, desc);
++        d2d_bitmap_init(*bitmap, context, src_impl->resource, src_impl->sub_resource_idx, src_impl->pixel_size, desc);
+         TRACE("Created bitmap %p.\n", *bitmap);
+ 
+     failed:
+@@ -681,16 +771,19 @@ HRESULT d2d_bitmap_create_shared(struct d2d_device_context *context, REFIID iid,
+     {
+         DXGI_SURFACE_DESC surface_desc;
+         IDXGISurface *surface = data;
++        unsigned int sub_resource_idx;
++        ID3D11Texture2D *texture;
+         ID3D11Resource *resource;
+         D2D1_SIZE_U pixel_size;
+         ID3D11Device *device;
+         HRESULT hr;
+ 
+-        if (FAILED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Resource, (void **)&resource)))
++        if (FAILED(d2d_get_texture_for_surface(surface, &texture, &sub_resource_idx)))
+         {
+             WARN("Failed to get d3d resource from dxgi surface.\n");
+             return E_FAIL;
+         }
++        resource = (ID3D11Resource *)texture;
+ 
+         ID3D11Resource_GetDevice(resource, &device);
+         ID3D11Device_Release(device);
+@@ -750,7 +843,7 @@ HRESULT d2d_bitmap_create_shared(struct d2d_device_context *context, REFIID iid,
+         pixel_size.width = surface_desc.Width;
+         pixel_size.height = surface_desc.Height;
+ 
+-        d2d_bitmap_init(*bitmap, context, resource, pixel_size, &d);
++        d2d_bitmap_init(*bitmap, context, resource, sub_resource_idx, pixel_size, &d);
+         (*bitmap)->surface_hidden = context->ops && context->ops->hides_target_surface;
+         ID3D11Resource_Release(resource);
+         TRACE("Created bitmap %p.\n", *bitmap);
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index baee038..221df2e 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -494,6 +494,7 @@ struct d2d_bitmap
+     ID3D11RenderTargetView *rtv;
+     IDXGISurface *surface;
+     ID3D11Resource *resource;
++    unsigned int sub_resource_idx;
+     D3D11_MAPPED_SUBRESOURCE mapped_resource;
+     D2D1_SIZE_U pixel_size;
+     D2D1_PIXEL_FORMAT format;
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index e0b6c54..8a6a408 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -5235,9 +5235,15 @@ static HRESULT d2d_gdi_interop_get_surface(struct d2d_device_context *context, I
+     if (!(context->target.bitmap->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE))
+         return D2DERR_TARGET_NOT_GDI_COMPATIBLE;
+ 
+-    ID3D11RenderTargetView_GetResource(context->target.bitmap->rtv, &resource);
+-    hr = ID3D11Resource_QueryInterface(resource, &IID_IDXGISurface1, (void **)surface);
+-    ID3D11Resource_Release(resource);
++    /* a bitmap on one subresource has its own surface for it */
++    if (context->target.bitmap->sub_resource_idx && context->target.bitmap->surface)
++        hr = IDXGISurface_QueryInterface(context->target.bitmap->surface, &IID_IDXGISurface1, (void **)surface);
++    else
++    {
++        ID3D11RenderTargetView_GetResource(context->target.bitmap->rtv, &resource);
++        hr = ID3D11Resource_QueryInterface(resource, &IID_IDXGISurface1, (void **)surface);
++        ID3D11Resource_Release(resource);
++    }
+     if (FAILED(hr))
+     {
+         *surface = NULL;
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 3a2f55f..933ae6a 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -25,6 +25,7 @@
+ #include "d2d1_3.h"
+ #include "d2d1effectauthor.h"
+ #include "d3d11.h"
++#include "dxgi1_2.h"
+ #include "wincrypt.h"
+ #include "wine/test.h"
+ #include "initguid.h"
+@@ -9297,6 +9298,198 @@ static void check_rt_bitmap_surface_(unsigned int line, ID2D1RenderTarget *rt, B
+         ID2D1DCRenderTarget_Release(dc_rt);
+ }
+ 
++static DWORD get_sub_resource_pixel(ID3D11Device *device, ID3D11Texture2D *texture, unsigned int sub_resource_idx)
++{
++    D3D11_MAPPED_SUBRESOURCE map;
++    ID3D11DeviceContext *context;
++    D3D11_TEXTURE2D_DESC desc;
++    ID3D11Texture2D *staging;
++    DWORD pixel = 0xdeadbeef;
++    HRESULT hr;
++
++    ID3D11Texture2D_GetDesc(texture, &desc);
++    desc.Usage = D3D11_USAGE_STAGING;
++    desc.BindFlags = 0;
++    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    desc.MiscFlags = 0;
++    hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &staging);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D11Device_GetImmediateContext(device, &context);
++    ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)texture);
++    hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, sub_resource_idx, D3D11_MAP_READ, 0, &map);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    if (SUCCEEDED(hr))
++    {
++        pixel = ((DWORD *)((BYTE *)map.pData + map.RowPitch))[1];
++        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, sub_resource_idx);
++    }
++    ID3D11DeviceContext_Release(context);
++    ID3D11Texture2D_Release(staging);
++    return pixel;
++}
++
++static void test_subresource_surface(BOOL d3d11)
++{
++    static const struct
++    {
++        unsigned int mip_levels, array_size, bind_flags, misc_flags, sub_resource_idx;
++        unsigned int width, height;
++        DWORD options;
++    }
++    tests[] =
++    {
++        {1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0, 64, 32, D2D1_BITMAP_OPTIONS_TARGET},
++        {1, 2, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0, 64, 32, D2D1_BITMAP_OPTIONS_TARGET},
++        {1, 2, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 1, 64, 32, D2D1_BITMAP_OPTIONS_TARGET},
++        {2, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 1, 32, 16, D2D1_BITMAP_OPTIONS_TARGET},
++        {1, 1, D3D11_BIND_RENDER_TARGET, 0, 0, 64, 32, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW},
++        {1, 1, D3D11_BIND_SHADER_RESOURCE, 0, 0, 64, 32, D2D1_BITMAP_OPTIONS_NONE},
++        {1, 1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_GDI_COMPATIBLE, 0, 64, 32,
++                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE},
++    };
++    static const D2D1_COLOR_F red = {1.0f, 0.0f, 0.0f, 1.0f};
++    D2D1_BITMAP_PROPERTIES1 bitmap_desc;
++    ID2D1DeviceContext *device_context;
++    IDXGISurface *surface, *surface2;
++    IDXGIResource1 *dxgi_resource;
++    D3D11_TEXTURE2D_DESC desc;
++    struct d2d1_test_context ctx;
++    ID3D11Texture2D *texture;
++    unsigned int i, j, index;
++    ID3D11Device *d3d_device;
++    ID2D1Device *device;
++    ID2D1Bitmap1 *bitmap;
++    D2D1_SIZE_U size;
++    IUnknown *unk;
++    HRESULT hr;
++
++    if (!d3d11)
++        return;
++    if (!init_test_context(&ctx, d3d11))
++        return;
++    if (!ctx.factory1)
++    {
++        win_skip("ID2D1Factory1 is not supported.\n");
++        release_test_context(&ctx);
++        return;
++    }
++
++    hr = IDXGIDevice_QueryInterface(ctx.device, &IID_ID3D11Device, (void **)&d3d_device);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Factory1_CreateDevice(ctx.factory1, ctx.device, &device);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Device_CreateDeviceContext(device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &device_context);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    for (i = 0; i < ARRAY_SIZE(tests); ++i)
++    {
++        winetest_push_context("Test %u", i);
++
++        desc.Width = 64;
++        desc.Height = 32;
++        desc.MipLevels = tests[i].mip_levels;
++        desc.ArraySize = tests[i].array_size;
++        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        desc.SampleDesc.Count = 1;
++        desc.SampleDesc.Quality = 0;
++        desc.Usage = D3D11_USAGE_DEFAULT;
++        desc.BindFlags = tests[i].bind_flags;
++        desc.CPUAccessFlags = 0;
++        desc.MiscFlags = tests[i].misc_flags;
++        hr = ID3D11Device_CreateTexture2D(d3d_device, &desc, NULL, &texture);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1, (void **)&dxgi_resource);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        hr = IDXGIResource1_CreateSubresourceSurface(dxgi_resource, tests[i].sub_resource_idx,
++                (IDXGISurface2 **)&surface);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        IDXGIResource1_Release(dxgi_resource);
++
++        /* the surface answers none of the Direct3D interfaces */
++        hr = IDXGISurface_QueryInterface(surface, &IID_ID3D11Resource, (void **)&unk);
++        ok(hr == E_NOINTERFACE, "Got unexpected hr %#lx.\n", hr);
++
++        hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(device_context, surface, NULL, &bitmap);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        ok(ID2D1Bitmap1_GetOptions(bitmap) == tests[i].options, "Got unexpected options %#x.\n",
++                ID2D1Bitmap1_GetOptions(bitmap));
++        size = ID2D1Bitmap1_GetPixelSize(bitmap);
++        ok(size.width == tests[i].width && size.height == tests[i].height, "Got unexpected size %ux%u.\n",
++                size.width, size.height);
++        ID2D1Bitmap1_Release(bitmap);
++
++        bitmap_desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++        bitmap_desc.dpiX = bitmap_desc.dpiY = 96.0f;
++        bitmap_desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
++        bitmap_desc.colorContext = NULL;
++        hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(device_context, surface, &bitmap_desc, &bitmap);
++        if (!(tests[i].options & D2D1_BITMAP_OPTIONS_TARGET))
++        {
++            ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
++            IDXGISurface_Release(surface);
++            ID3D11Texture2D_Release(texture);
++            winetest_pop_context();
++            continue;
++        }
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++        /* GetSurface() gives the texture itself when it has one subresource,
++         * otherwise a surface for the same subresource */
++        hr = ID2D1Bitmap1_GetSurface(bitmap, &surface2);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        ok(surface2 != surface, "Got the same surface.\n");
++        hr = IDXGISurface_QueryInterface(surface2, &IID_ID3D11Texture2D, (void **)&unk);
++        if (tests[i].mip_levels * tests[i].array_size == 1)
++        {
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            ok(unk == (IUnknown *)texture, "Got unexpected texture.\n");
++            IUnknown_Release(unk);
++        }
++        else
++        {
++            IDXGISurface2 *surface3;
++
++            ok(hr == E_NOINTERFACE, "Got unexpected hr %#lx.\n", hr);
++            hr = IDXGISurface_QueryInterface(surface2, &IID_IDXGISurface2, (void **)&surface3);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            hr = IDXGISurface2_GetResource(surface3, &IID_ID3D11Texture2D, (void **)&unk, &index);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            ok(unk == (IUnknown *)texture, "Got unexpected texture.\n");
++            ok(index == tests[i].sub_resource_idx, "Got unexpected index %u.\n", index);
++            IUnknown_Release(unk);
++            IDXGISurface2_Release(surface3);
++        }
++        IDXGISurface_Release(surface2);
++
++        /* drawing changes that subresource only */
++        ID2D1DeviceContext_SetTarget(device_context, (ID2D1Image *)bitmap);
++        ID2D1DeviceContext_BeginDraw(device_context);
++        ID2D1DeviceContext_Clear(device_context, &red);
++        hr = ID2D1DeviceContext_EndDraw(device_context, NULL, NULL);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        ID2D1DeviceContext_SetTarget(device_context, NULL);
++        ID2D1Bitmap1_Release(bitmap);
++
++        for (j = 0; j < tests[i].mip_levels * tests[i].array_size; ++j)
++        {
++            DWORD pixel = get_sub_resource_pixel(d3d_device, texture, j);
++            DWORD expected = j == tests[i].sub_resource_idx ? 0xffff0000 : 0;
++
++            ok(pixel == expected, "Sub-resource %u: got unexpected pixel %08lx.\n", j, pixel);
++        }
++
++        IDXGISurface_Release(surface);
++        ID3D11Texture2D_Release(texture);
++        winetest_pop_context();
++    }
++
++    ID2D1DeviceContext_Release(device_context);
++    ID2D1Device_Release(device);
++    ID3D11Device_Release(d3d_device);
++    release_test_context(&ctx);
++}
++
+ static void test_bitmap_surface(BOOL d3d11)
+ {
+     static const struct bitmap_format_test
+@@ -16371,6 +16564,7 @@ START_TEST(d2d1)
+     queue_test(test_bezier_intersect);
+     queue_test(test_create_device);
+     queue_test(test_bitmap_surface);
++    queue_test(test_subresource_surface);
+     queue_test(test_device_context);
+     queue_d3d10_test(test_invert_matrix);
+     queue_d3d10_test(test_skew_matrix);
