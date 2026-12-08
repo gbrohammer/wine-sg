@@ -1,0 +1,379 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Implement the compositor context's SetGuardRect.
+
+The private compositor context's SetGuardRect limits drawing to a bitmap
+used as a target to a rectangle, such as the slot of a shared atlas
+bitmap; a NULL rectangle removes the limit. Windows also leaves the
+texture guarded on the D3D11 device when the drawing is flushed (at
+EndDraw or Flush), through the runtime's private partner device, and
+the guard stays until something changes it; other writers to the
+texture, such as a composition component's own clears, are then
+clipped as well.
+
+Clip each draw's scissor rectangle to the target bitmap's guard, and at
+a flush set the guard of the texture drawn to on the partner device when
+the D3D11 device has one.
+
+The tests check, on Windows and Wine, that a guarded clear only changes
+the guard rectangle and that the texture is guarded on the partner
+device after EndDraw and still after the guard is removed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 6fa141a..0c2dcdc 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -229,6 +229,10 @@ struct d2d_device_context
+     ID3D11RasterizerState *rs;
+     /* the state a compositor renderer draws with */
+     ID3D11RasterizerState *compositor_rs;
++    /* the texture drawn to under a guard rectangle since the last flush,
++     * and that rectangle, for the D3D device's guard at the flush */
++    ID3D11Resource *guarded_resource;
++    RECT guarded_rect;
+     ID3D11BlendState *bs;
+     /* composite modes, then the primitive blends MIN and MAX */
+     ID3D11BlendState *blend_states[D2D1_COMPOSITE_MODE_MASK_INVERT + 3];
+@@ -505,6 +509,10 @@ struct d2d_bitmap
+     D2D1_BITMAP_OPTIONS options;
+     BOOL surface_hidden; /* made from a surface a render target keeps to itself */
+     ID2D1ColorContext *color_context;
++    /* the part of the bitmap drawing as a target may change, set by the
++     * compositor context's SetGuardRect() */
++    BOOL has_guard_rect;
++    RECT guard_rect;
+ };
+ 
+ HRESULT d2d_bitmap_create(struct d2d_device_context *context, D2D1_SIZE_U size, const void *src_data,
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index dd803c8..2846bf6 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -176,6 +176,70 @@ static ID3D11BlendState *d2d_device_context_get_blend_state(struct d2d_device_co
+     return context->blend_states[mode];
+ }
+ 
++/* Drawing to a bitmap with a guard rectangle stays inside it. */
++static void d2d_device_context_apply_guard_rect(struct d2d_device_context *context, D3D11_RECT *scissor)
++{
++    const struct d2d_bitmap *bitmap;
++
++    if (context->target.type != D2D_TARGET_BITMAP || !(bitmap = context->target.bitmap) || !bitmap->has_guard_rect)
++        return;
++
++    if (context->guarded_resource != bitmap->resource)
++    {
++        if (context->guarded_resource)
++            ID3D11Resource_Release(context->guarded_resource);
++        ID3D11Resource_AddRef(context->guarded_resource = bitmap->resource);
++    }
++    context->guarded_rect = bitmap->guard_rect;
++
++    scissor->left = max(scissor->left, bitmap->guard_rect.left);
++    scissor->top = max(scissor->top, bitmap->guard_rect.top);
++    scissor->right = max(min(scissor->right, bitmap->guard_rect.right), scissor->left);
++    scissor->bottom = max(min(scissor->bottom, bitmap->guard_rect.bottom), scissor->top);
++}
++
++/* The D3D11 runtime's private partner device: composition components guard
++ * the part of a texture they hand out with it. */
++static const GUID IID_d3d11_partner_device = {0x26c5dc23, 0xe49c, 0x4b0a, {0x8f, 0x79, 0xe7, 0xb1, 0xac, 0x80, 0x4d, 0x32}};
++
++struct d3d11_partner_device
++{
++    const struct
++    {
++        HRESULT (STDMETHODCALLTYPE *QueryInterface)(struct d3d11_partner_device *iface, REFIID iid, void **out);
++        ULONG (STDMETHODCALLTYPE *AddRef)(struct d3d11_partner_device *iface);
++        ULONG (STDMETHODCALLTYPE *Release)(struct d3d11_partner_device *iface);
++        void *BeginGuardRectangleSupport;
++        void *EndGuardRectangleSupport;
++        void *CreateGuardableTexture2D;
++        void (STDMETHODCALLTYPE *SetGuardRect)(struct d3d11_partner_device *iface, ID3D11Texture2D *texture, RECT rect);
++    } *lpVtbl;
++};
++
++/* At a flush, as on Windows, what was drawn under a guard rectangle leaves the
++ * texture guarded on the D3D device, so other writers to it are clipped too;
++ * the guard stays until someone changes it. */
++static void d2d_device_context_flush_guard(struct d2d_device_context *context)
++{
++    struct d3d11_partner_device *partner;
++    ID3D11Texture2D *texture;
++
++    if (!context->guarded_resource)
++        return;
++
++    if (SUCCEEDED(ID3D11Resource_QueryInterface(context->guarded_resource, &IID_ID3D11Texture2D, (void **)&texture)))
++    {
++        if (SUCCEEDED(ID3D11Device1_QueryInterface(context->d3d_device, &IID_d3d11_partner_device, (void **)&partner)))
++        {
++            partner->lpVtbl->SetGuardRect(partner, texture, context->guarded_rect);
++            partner->lpVtbl->Release(partner);
++        }
++        ID3D11Texture2D_Release(texture);
++    }
++    ID3D11Resource_Release(context->guarded_resource);
++    context->guarded_resource = NULL;
++}
++
+ static void d2d_device_context_draw(struct d2d_device_context *render_target, enum d2d_shape_type shape_type,
+         ID3D11Buffer *ib, unsigned int index_count, ID3D11Buffer *vb, unsigned int vb_stride,
+         struct d2d_brush *brush, struct d2d_brush *opacity_brush)
+@@ -239,6 +303,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+         scissor_rect.right = render_target->pixel_size.width;
+         scissor_rect.bottom = render_target->pixel_size.height;
+     }
++    d2d_device_context_apply_guard_rect(render_target, &scissor_rect);
+     ID3D11DeviceContext1_RSSetScissorRects(context, 1, &scissor_rect);
+     ID3D11DeviceContext1_RSSetState(context, render_target->rs);
+     ID3D11DeviceContext1_OMSetRenderTargets(context, 1, &render_target->target.bitmap->rtv, NULL);
+@@ -359,10 +424,19 @@ static void STDMETHODCALLTYPE d2d_compositor_GetDepthBuffer(struct d2d_composito
+     if (depth) *depth = NULL;
+ }
+ 
++/* The rectangle of the bitmap that drawing to it as a target is limited
++ * to, such as the slot of an atlas; no rectangle draws to all of it. */
+ static void STDMETHODCALLTYPE d2d_compositor_SetGuardRect(struct d2d_compositor_context *iface,
+         ID2D1Bitmap *bitmap, const RECT *rect)
+ {
+-    FIXME("iface %p, bitmap %p, rect %s stub!\n", iface, bitmap, wine_dbgstr_rect(rect));
++    struct d2d_bitmap *bitmap_impl;
++
++    TRACE("iface %p, bitmap %p, rect %s.\n", iface, bitmap, wine_dbgstr_rect(rect));
++
++    if (!bitmap || !(bitmap_impl = unsafe_impl_from_ID2D1Bitmap(bitmap)))
++        return;
++    if ((bitmap_impl->has_guard_rect = !!rect))
++        bitmap_impl->guard_rect = *rect;
+ }
+ 
+ /* The clip of the primitives the compositor draws itself; no clip draws to the
+@@ -505,6 +579,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+     scissor.top = max(ceilf(clip.top - 0.5f), 0.0f);
+     scissor.right = max(ceilf(clip.right - 0.5f), scissor.left);
+     scissor.bottom = max(ceilf(clip.bottom - 0.5f), scissor.top);
++    d2d_device_context_apply_guard_rect(context, &scissor);
+ 
+     vp.TopLeftX = 0.0f;
+     vp.TopLeftY = 0.0f;
+@@ -675,6 +750,8 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
+         ID3D11RasterizerState_Release(context->rs);
+         if (context->compositor_rs)
+             ID3D11RasterizerState_Release(context->compositor_rs);
++        if (context->guarded_resource)
++            ID3D11Resource_Release(context->guarded_resource);
+         ID3D11Buffer_Release(context->vb);
+         ID3D11Buffer_Release(context->ib);
+         ID3D11Buffer_Release(context->ps_cb);
+@@ -2710,6 +2787,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_Flush(ID2D1DeviceContext6 *i
+             && context->ops && context->ops->device_context_present
+             && FAILED(hr = context->ops->device_context_present(context->outer_unknown)))
+         context->error.code = hr;
++    d2d_device_context_flush_guard(context);
+ 
+     if (tag1)
+         *tag1 = context->error.tag1;
+@@ -2968,6 +3046,7 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_EndDraw(ID2D1DeviceContext6
+         if (FAILED(hr = context->ops->device_context_present(context->outer_unknown)))
+             context->error.code = hr;
+     }
++    d2d_device_context_flush_guard(context);
+ 
+     return context->error.code;
+ }
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 528e5fb..1315637 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -16375,7 +16375,8 @@ struct d2d_compositor_context_vtbl
+     void (STDMETHODCALLTYPE *SetTargetAndDepthBuffer)(struct d2d_compositor_context *iface, ID2D1Image *target,
+             IUnknown *depth);
+     void *GetDepthBuffer;
+-    void *SetGuardRect;
++    void (STDMETHODCALLTYPE *SetGuardRect)(struct d2d_compositor_context *iface, ID2D1Bitmap *bitmap,
++            const RECT *rect);
+     void (STDMETHODCALLTYPE *SetPrimitiveClip)(struct d2d_compositor_context *iface, const D2D1_RECT_F *clip,
+             D2D1_ANTIALIAS_MODE mode);
+     void *QueryBatchingState;
+@@ -16798,6 +16799,171 @@ static void test_compositor_primitives(BOOL d3d11)
+ }
+ 
+ 
++static void get_a8_pixels(ID2D1Bitmap1 *bitmap, BYTE pixels[16][32])
++{
++    D3D11_MAPPED_SUBRESOURCE map;
++    ID3D11DeviceContext *d3d_context;
++    D3D11_TEXTURE2D_DESC desc;
++    ID3D11Texture2D *staging;
++    ID3D11Resource *resource;
++    IDXGISurface *surface;
++    ID3D11Device *device;
++    unsigned int y;
++    HRESULT hr;
++
++    hr = ID2D1Bitmap1_GetSurface(bitmap, &surface);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    IDXGISurface_QueryInterface(surface, &IID_ID3D11Resource, (void **)&resource);
++    IDXGISurface_Release(surface);
++    ID3D11Resource_GetDevice(resource, &device);
++    ID3D11Device_GetImmediateContext(device, &d3d_context);
++    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)resource, &desc);
++    desc.Usage = D3D11_USAGE_STAGING;
++    desc.BindFlags = 0;
++    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    desc.MiscFlags = 0;
++    hr = ID3D11Device_CreateTexture2D(device, &desc, NULL, &staging);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D11DeviceContext_CopyResource(d3d_context, (ID3D11Resource *)staging, resource);
++    hr = ID3D11DeviceContext_Map(d3d_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    for (y = 0; y < 16; ++y)
++        memcpy(pixels[y], (BYTE *)map.pData + y * map.RowPitch, 32);
++    ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)staging, 0);
++    ID3D11Texture2D_Release(staging);
++    ID3D11DeviceContext_Release(d3d_context);
++    ID3D11Device_Release(device);
++    ID3D11Resource_Release(resource);
++}
++
++/* The guard of a texture on the D3D11 runtime's private partner device; FALSE
++ * without that device. */
++static BOOL get_partner_guard(ID3D11Device *device, ID3D11Texture2D *texture, BOOL *guarded, RECT *rect)
++{
++    static const GUID IID_partner_device = {0x26c5dc23, 0xe49c, 0x4b0a, {0x8f, 0x79, 0xe7, 0xb1, 0xac, 0x80, 0x4d, 0x32}};
++    IUnknown *partner;
++
++    if (FAILED(ID3D11Device_QueryInterface(device, &IID_partner_device, (void **)&partner)))
++        return FALSE;
++    /* GetGuardRect, the interface's 15th method */
++    ((void (STDMETHODCALLTYPE *)(IUnknown *, ID3D11Texture2D *, BOOL *, RECT *))
++            ((void **)*(void **)partner)[14])(partner, texture, guarded, rect);
++    IUnknown_Release(partner);
++    return TRUE;
++}
++
++static BOOL check_a8_guarded(ID2D1Bitmap1 *bitmap, const RECT *guard, BYTE inside, unsigned int *x, unsigned int *y)
++{
++    BYTE pixels[16][32];
++    POINT point;
++
++    get_a8_pixels(bitmap, pixels);
++    for (*y = 0; *y < 16; ++*y)
++    {
++        for (*x = 0; *x < 32; ++*x)
++        {
++            point.x = *x;
++            point.y = *y;
++            if (pixels[*y][*x] != (PtInRect(guard, point) ? inside : 0x00))
++                return FALSE;
++        }
++    }
++    return TRUE;
++}
++
++static void test_guard_rect(BOOL d3d11)
++{
++    D3D11_TEXTURE2D_DESC texture_desc = {32, 16, 1, 1, DXGI_FORMAT_A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
++            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
++    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f, 0, NULL};
++    static const D2D1_COLOR_F white = {1.0f, 1.0f, 1.0f, 1.0f};
++    static const RECT guard = {4, 2, 12, 10};
++    struct d2d_compositor_context *priv;
++    ID2D1Bitmap1 *bitmap, *atlas;
++    ID2D1DeviceContext *context;
++    IDXGIDevice *dxgi_device;
++    ID3D11Texture2D *texture;
++    ID2D1Factory1 *factory;
++    IDXGISurface *surface;
++    ID3D11Device *device;
++    BOOL partner, guarded;
++    unsigned int x, y;
++    HRESULT hr;
++    RECT rect;
++    BOOL ret;
++
++    if (!d3d11)
++        return;
++    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory1, NULL, (void **)&factory)))
++    {
++        win_skip("ID2D1Factory1 is not supported.\n");
++        return;
++    }
++    if (!(dxgi_device = create_device(d3d11)))
++    {
++        skip("Failed to create device, skipping tests.\n");
++        ID2D1Factory1_Release(factory);
++        return;
++    }
++    context = create_device_context(factory, dxgi_device, d3d11);
++    hr = ID2D1DeviceContext_QueryInterface(context, &IID_d2d_compositor_context, (void **)&priv);
++    if (FAILED(hr))
++    {
++        win_skip("The compositor context interface is not supported.\n");
++        ID2D1DeviceContext_Release(context);
++        IDXGIDevice_Release(dxgi_device);
++        ID2D1Factory1_Release(factory);
++        return;
++    }
++    IDXGIDevice_QueryInterface(dxgi_device, &IID_ID3D11Device, (void **)&device);
++    hr = ID3D11Device_CreateTexture2D(device, &texture_desc, NULL, &texture);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D11Texture2D_QueryInterface(texture, &IID_IDXGISurface, (void **)&surface);
++    hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(context, surface, NULL, &bitmap);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    desc.bitmapOptions = ID2D1Bitmap1_GetOptions(bitmap);
++    hr = priv->lpVtbl->CreateSharedAtlasBitmap(priv, bitmap, &desc, &atlas);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    /* Drawing to a bitmap with a guard rectangle only changes the rectangle;
++     * the flush leaves the texture guarded on the D3D device. */
++    guarded = 0xdead;
++    partner = get_partner_guard(device, texture, &guarded, &rect);
++    ok(!partner || !guarded, "Got unexpected guarded %d.\n", guarded);
++    priv->lpVtbl->SetGuardRect(priv, (ID2D1Bitmap *)atlas, &guard);
++    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)atlas);
++    ID2D1DeviceContext_BeginDraw(context);
++    ID2D1DeviceContext_Clear(context, &white);
++    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    if (partner)
++    {
++        get_partner_guard(device, texture, &guarded, &rect);
++        ok(guarded, "Expected the texture to be guarded.\n");
++        ok(EqualRect(&rect, &guard), "Got unexpected rect %s.\n", wine_dbgstr_rect(&rect));
++    }
++    priv->lpVtbl->SetGuardRect(priv, (ID2D1Bitmap *)atlas, NULL);
++    ID2D1DeviceContext_SetTarget(context, NULL);
++    if (partner)
++    {
++        get_partner_guard(device, texture, &guarded, &rect);
++        ok(guarded, "Expected the texture to stay guarded.\n");
++        ok(EqualRect(&rect, &guard), "Got unexpected rect %s.\n", wine_dbgstr_rect(&rect));
++    }
++    ret = check_a8_guarded(bitmap, &guard, 0xff, &x, &y);
++    ok(ret, "Got unexpected value at (%u, %u).\n", x, y);
++
++    ID2D1Bitmap1_Release(atlas);
++    ID2D1Bitmap1_Release(bitmap);
++    IDXGISurface_Release(surface);
++    ID3D11Texture2D_Release(texture);
++    ID3D11Device_Release(device);
++    priv->lpVtbl->Release(priv);
++    ID2D1DeviceContext_Release(context);
++    IDXGIDevice_Release(dxgi_device);
++    ID2D1Factory1_Release(factory);
++}
++
+ static void test_compositor_context(BOOL d3d11)
+ {
+     D2D1_BITMAP_PROPERTIES1 desc, src_desc = {{DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
+@@ -17073,6 +17239,7 @@ START_TEST(d2d1)
+ 
+     queue_test(test_private_factory);
+     queue_test(test_compositor_context);
++    queue_test(test_guard_rect);
+     queue_test(test_compositor_primitives);
+     queue_test(test_private_device);
+ 
