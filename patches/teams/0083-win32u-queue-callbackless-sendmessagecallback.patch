@@ -1,0 +1,224 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: Queue a callback-less SendMessageCallback with data 1 to the calling thread.
+
+SendMessageCallback without a callback and with data 1 sent to a window of the
+calling thread is not delivered at once on Windows: it is queued, and the
+window procedure gets it when the thread next checks its messages. A component
+that sends itself such a message and relies on it arriving later failed when
+Wine called the window procedure during the send. Other data values, and calls
+with a callback, are still delivered at once, as before.
+
+The receiver sees a notification: InSendMessageEx gives ISMEX_NOTIFY whenever
+there is no callback, also from another thread, where Wine gave
+ISMEX_CALLBACK. The parameters are passed as they are, so pointer messages
+such as WM_NOTIFY work as on Windows. For the receiver to tell, wineserver now
+copies the callback data to the result message instead of moving it.
+
+Checked with a probe on Windows 11 (same thread and other thread, data 0, 1
+and 2, with and without a callback, WM_NOTIFY). New user32:msg checks pass on
+Windows 11 and Wine.
+---
+diff --git a/dlls/user32/tests/msg.c b/dlls/user32/tests/msg.c
+index baad938..e2a51ad 100644
+--- a/dlls/user32/tests/msg.c
++++ b/dlls/user32/tests/msg.c
+@@ -14669,6 +14669,86 @@ static const struct message WmNotifySeq[] = {
+     { 0 }
+ };
+ 
++static void CALLBACK callback_notify_dummy( HWND hwnd, UINT msg, ULONG_PTR data, LRESULT result )
++{
++}
++
++static DWORD callback_notify_flags;
++static int callback_notify_calls;
++
++static LRESULT WINAPI callback_notify_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    if (msg == WM_USER + 1)
++    {
++        callback_notify_flags = InSendMessageEx( NULL );
++        callback_notify_calls++;
++        return 42;
++    }
++    return DefWindowProcA( hwnd, msg, wparam, lparam );
++}
++
++static DWORD WINAPI callback_notify_thread( void *arg )
++{
++    HWND hwnd = arg;
++    BOOL ret;
++
++    callback_notify_calls = 0;
++    ret = SendMessageCallbackA( hwnd, WM_USER + 1, 0, 0, NULL, 0 );
++    ok( ret, "SendMessageCallbackA failed, error %lu\n", GetLastError() );
++    return 0;
++}
++
++static void test_SendMessageCallback_notify(void)
++{
++    WNDCLASSA cls = { 0 };
++    HANDLE thread;
++    HWND hwnd;
++    BOOL ret;
++    MSG msg;
++
++    cls.lpfnWndProc = callback_notify_proc;
++    cls.hInstance = GetModuleHandleA( NULL );
++    cls.lpszClassName = "callback_notify_class";
++    RegisterClassA( &cls );
++    hwnd = CreateWindowA( "callback_notify_class", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, NULL );
++    ok( hwnd != NULL, "CreateWindowA failed, error %lu\n", GetLastError() );
++
++    /* data 1 queues the message to the calling thread as a notification */
++    callback_notify_calls = 0;
++    ret = SendMessageCallbackA( hwnd, WM_USER + 1, 0, 0, NULL, 1 );
++    ok( ret, "SendMessageCallbackA failed, error %lu\n", GetLastError() );
++    ok( !callback_notify_calls, "got %d calls\n", callback_notify_calls );
++    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
++    ok( callback_notify_calls == 1, "got %d calls\n", callback_notify_calls );
++    ok( callback_notify_flags == ISMEX_NOTIFY, "got flags %#lx\n", callback_notify_flags );
++
++    /* other data values are delivered at once */
++    callback_notify_calls = 0;
++    ret = SendMessageCallbackA( hwnd, WM_USER + 1, 0, 0, NULL, 0 );
++    ok( ret, "SendMessageCallbackA failed, error %lu\n", GetLastError() );
++    ok( callback_notify_calls == 1, "got %d calls\n", callback_notify_calls );
++    ok( callback_notify_flags == ISMEX_NOSEND, "got flags %#lx\n", callback_notify_flags );
++
++    /* with a callback, data 1 is delivered at once too */
++    callback_notify_calls = 0;
++    ret = SendMessageCallbackA( hwnd, WM_USER + 1, 0, 0, callback_notify_dummy, 1 );
++    ok( ret, "SendMessageCallbackA failed, error %lu\n", GetLastError() );
++    ok( callback_notify_calls == 1, "got %d calls\n", callback_notify_calls );
++    ok( callback_notify_flags == ISMEX_NOSEND, "got flags %#lx\n", callback_notify_flags );
++
++    /* from another thread, the receiver sees a notification whatever the data */
++    thread = CreateThread( NULL, 0, callback_notify_thread, hwnd, 0, NULL );
++    while (MsgWaitForMultipleObjects( 1, &thread, FALSE, 5000, QS_SENDMESSAGE ) == WAIT_OBJECT_0 + 1)
++        while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
++    CloseHandle( thread );
++    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
++    ok( callback_notify_calls == 1, "got %d calls\n", callback_notify_calls );
++    ok( callback_notify_flags == ISMEX_NOTIFY, "got flags %#lx\n", callback_notify_flags );
++
++    DestroyWindow( hwnd );
++    UnregisterClassA( "callback_notify_class", GetModuleHandleA( NULL ) );
++}
++
+ static void test_notify_message(void)
+ {
+     HWND hwnd;
+@@ -14697,6 +14777,23 @@ static void test_notify_message(void)
+     ok(ret == TRUE, "SendMessageCallbackW failed with error %lu\n", GetLastError());
+     ok_sequence(WmNotifySeq, "WmNotifySeq", FALSE);
+ 
++    /* without a callback, data 1 queues the message even to the calling thread */
++    ret = SendMessageCallbackA(hwnd, WM_NOTIFY, 0x1234, 0xdeadbeef, NULL, 1);
++    ok(ret == TRUE, "SendMessageCallbackA failed with error %lu\n", GetLastError());
++    ok_sequence(WmEmptySeq, "WmEmptySeq", FALSE);
++    flush_events();
++    ok_sequence(WmNotifySeq, "WmNotifySeq", FALSE);
++
++    ret = SendMessageCallbackW(hwnd, WM_NOTIFY, 0x1234, 0xdeadbeef, NULL, 1);
++    ok(ret == TRUE, "SendMessageCallbackW failed with error %lu\n", GetLastError());
++    ok_sequence(WmEmptySeq, "WmEmptySeq", FALSE);
++    flush_events();
++    ok_sequence(WmNotifySeq, "WmNotifySeq", FALSE);
++
++    ret = SendMessageCallbackW(hwnd, WM_NOTIFY, 0x1234, 0xdeadbeef, NULL, 2);
++    ok(ret == TRUE, "SendMessageCallbackW failed with error %lu\n", GetLastError());
++    ok_sequence(WmNotifySeq, "WmNotifySeq", FALSE);
++
+     ret = PostMessageA(hwnd, WM_NOTIFY, 0x1234, 0xdeadbeef);
+     ok(ret == TRUE, "PostMessageA failed with error %lu\n", GetLastError());
+     flush_events();
+@@ -20815,6 +20912,7 @@ START_TEST(msg)
+     test_edit_messages();
+     test_quit_message();
+     test_notify_message();
++    test_SendMessageCallback_notify();
+     test_SetActiveWindow();
+     test_restore_messages();
+     test_invalid_window();
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 84645c7..ae52bfe 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2009,7 +2009,7 @@ static void reply_message( struct received_message_info *info, LRESULT result, M
+     int i, replied = info->flags & ISMEX_REPLIED;
+     BOOL remove = msg != NULL;
+ 
+-    if (info->flags & ISMEX_NOTIFY) return;  /* notify messages don't get replies */
++    if (info->type == MSG_NOTIFY) return;  /* notify messages don't get replies */
+     if (!remove && replied) return;  /* replied already */
+ 
+     memset( &data, 0, sizeof(data) );
+@@ -3016,7 +3016,11 @@ int peek_message( MSG *msg, const struct peek_message_filter *filter )
+                 continue;
+             break;
+         case MSG_CALLBACK:
+-            info.flags = ISMEX_CALLBACK;
++            /* without a callback, the receiver sees a notification */
++            if (size >= sizeof(msg_data->callback) && !msg_data->callback.callback)
++                info.flags = ISMEX_NOTIFY;
++            else
++                info.flags = ISMEX_CALLBACK;
+             break;
+         case MSG_CALLBACK_RESULT:
+             if (size >= sizeof(msg_data->callback))
+@@ -4444,7 +4448,7 @@ static BOOL process_message( struct send_message_info *info, DWORD_PTR *res_ptr,
+     struct ntuser_thread_info *thread_info = NtUserGetThreadInfo();
+     INPUT_MESSAGE_SOURCE prev_source = thread_info->msg_source;
+     DWORD dest_pid;
+-    BOOL ret;
++    BOOL ret, queue = FALSE;
+     LRESULT result = 0;
+ 
+     if (is_broadcast( info->hwnd )) return broadcast_message( info, res_ptr );
+@@ -4452,6 +4456,11 @@ static BOOL process_message( struct send_message_info *info, DWORD_PTR *res_ptr,
+     if (!(info->dest_tid = get_window_thread( info->hwnd, &dest_pid ))) return FALSE;
+     if (is_exiting_thread( info->dest_tid )) return FALSE;
+ 
++    /* SendMessageCallback without a callback and with data 1 is queued even to a window
++     * of the calling thread: its window procedure gets it when the thread next checks
++     * its messages.  Other data values are delivered at once. */
++    if (info->type == MSG_CALLBACK && !info->callback && info->data == 1) queue = TRUE;
++
+     if (info->params && info->dest_tid == GetCurrentThreadId() &&
+         !is_hooked( WH_CALLWNDPROC ) && !is_hooked( WH_CALLWNDPROCRET ) &&
+         thread_info->recursion_count <= MAX_WINPROC_RECURSION)
+@@ -4465,7 +4474,7 @@ static BOOL process_message( struct send_message_info *info, DWORD_PTR *res_ptr,
+     thread_info->msg_source = msg_source_unavailable;
+     spy_enter_message( SPY_SENDMESSAGE, info->hwnd, info->msg, info->wparam, info->lparam );
+ 
+-    if (info->dest_tid != GetCurrentThreadId())
++    if (info->dest_tid != GetCurrentThreadId() || queue)
+     {
+         if (dest_pid != GetCurrentProcessId() && (info->type == MSG_ASCII || info->type == MSG_UNICODE))
+             info->type = MSG_OTHER_PROCESS;
+diff --git a/server/queue.c b/server/queue.c
+index ed37c40..1bcd7d7 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -1157,11 +1157,16 @@ static struct message_result *alloc_message_result( struct msg_queue *send_queue
+             callback_msg->lparam    = 0;
+             callback_msg->time      = get_tick_count();
+             callback_msg->result    = NULL;
+-            /* steal the data from the original message */
+-            callback_msg->data      = msg->data;
++            /* copy the data, so that the receiver can tell whether there is a callback */
++            callback_msg->data      = NULL;
++            callback_msg->data_size = 0;
++            if (msg->data_size && !(callback_msg->data = memdup( msg->data, msg->data_size )))
++            {
++                free( callback_msg );
++                free( result );
++                return NULL;
++            }
+             callback_msg->data_size = msg->data_size;
+-            msg->data = NULL;
+-            msg->data_size = 0;
+ 
+             result->callback_msg = callback_msg;
+             list_add_head( &send_queue->callback_result, &result->sender_entry );
