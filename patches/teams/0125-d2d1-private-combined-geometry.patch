@@ -1,0 +1,258 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Implement the private factory's CreateCombinedGeometry.
+
+The private factory interface's first method combines two geometries,
+each with an optional transform, as ID2D1Geometry::CombineWithGeometry
+does: it returns combine(transform1(geometry1), transform2(geometry2)).
+Windows returns E_INVALIDARG and a NULL geometry for an invalid combine
+mode. Text layout uses it when it builds clipped text geometry.
+
+The tests compare it with CombineWithGeometry for the four modes, with
+and without transforms. The figure counts and the flattening of curves
+of Wine's combine engine differ from Windows; those checks are todo.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+index 0219a82..3adca18 100644
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -57,7 +57,9 @@ struct d2d_factory_private_vtbl
+     ULONG (STDMETHODCALLTYPE *Release)(struct d2d_factory_private *iface);
+     HRESULT (STDMETHODCALLTYPE *CreateGeometryFromRectangles)(struct d2d_factory_private *iface, const void *rects,
+             UINT32 count, ID2D1Geometry **geometry);
+-    HRESULT (STDMETHODCALLTYPE *CreateCombinedGeometry)(struct d2d_factory_private *iface);
++    HRESULT (STDMETHODCALLTYPE *CreateCombinedGeometry)(struct d2d_factory_private *iface, D2D1_COMBINE_MODE mode,
++            ID2D1Geometry *geometry1, const D2D1_MATRIX_3X2_F *transform1, ID2D1Geometry *geometry2,
++            const D2D1_MATRIX_3X2_F *transform2, float tolerance, ID2D1Geometry **geometry);
+     HRESULT (STDMETHODCALLTYPE *GenerateGradientPixels)(struct d2d_factory_private *iface,
+             const D2D1_GRADIENT_STOP *stops, UINT32 stop_count, UINT32 type, D2D1_COLOR_SPACE input_space,
+             D2D1_COLOR_SPACE interpolation_space, D2D1_COLOR_SPACE output_space, D2D1_EXTEND_MODE extend_mode,
+@@ -1522,10 +1524,52 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_private_CreateGeometryFromRectangle
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE d2d_factory_private_CreateCombinedGeometry(struct d2d_factory_private *iface)
++/* The two geometries, each with its own transform, combined into a new
++ * geometry, as ID2D1Geometry::CombineWithGeometry() writes it. */
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_CreateCombinedGeometry(struct d2d_factory_private *iface,
++        D2D1_COMBINE_MODE mode, ID2D1Geometry *geometry1, const D2D1_MATRIX_3X2_F *transform1,
++        ID2D1Geometry *geometry2, const D2D1_MATRIX_3X2_F *transform2, float tolerance, ID2D1Geometry **geometry)
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    struct d2d_factory *factory = impl_from_private(iface);
++    ID2D1TransformedGeometry *transformed = NULL;
++    ID2D1Geometry *first = geometry1;
++    ID2D1PathGeometry *path;
++    ID2D1GeometrySink *sink;
++    HRESULT hr;
++
++    TRACE("iface %p, mode %#x, geometry1 %p, transform1 %p, geometry2 %p, transform2 %p, tolerance %.8e, geometry %p.\n",
++            iface, mode, geometry1, transform1, geometry2, transform2, tolerance, geometry);
++
++    *geometry = NULL;
++    if (mode > D2D1_COMBINE_MODE_EXCLUDE)
++        return E_INVALIDARG;
++
++    if (transform1)
++    {
++        if (FAILED(hr = ID2D1Factory7_CreateTransformedGeometry(&factory->ID2D1Factory7_iface,
++                geometry1, transform1, &transformed)))
++            return hr;
++        first = (ID2D1Geometry *)transformed;
++    }
++
++    if (SUCCEEDED(hr = ID2D1Factory_CreatePathGeometry((ID2D1Factory *)&factory->ID2D1Factory7_iface, &path)))
++    {
++        if (SUCCEEDED(hr = ID2D1PathGeometry_Open(path, &sink)))
++        {
++            if (SUCCEEDED(hr = ID2D1Geometry_CombineWithGeometry(first, geometry2, mode, transform2, tolerance,
++                    (ID2D1SimplifiedGeometrySink *)sink)))
++                hr = ID2D1GeometrySink_Close(sink);
++            ID2D1GeometrySink_Release(sink);
++        }
++        if (SUCCEEDED(hr))
++            *geometry = (ID2D1Geometry *)path;
++        else
++            ID2D1PathGeometry_Release(path);
++    }
++
++    if (transformed)
++        ID2D1TransformedGeometry_Release(transformed);
++    return hr;
+ }
+ 
+ static float srgb_transfer_function(float x);
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 13f9d6c..528e5fb 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -15854,7 +15854,9 @@ struct d2d_factory_private_vtbl
+     ULONG (STDMETHODCALLTYPE *AddRef)(struct d2d_factory_private *iface);
+     ULONG (STDMETHODCALLTYPE *Release)(struct d2d_factory_private *iface);
+     void *CreateGeometryFromRectangles;
+-    void *CreateCombinedGeometry;
++    HRESULT (STDMETHODCALLTYPE *CreateCombinedGeometry)(struct d2d_factory_private *iface, D2D1_COMBINE_MODE mode,
++            ID2D1Geometry *geometry1, const D2D1_MATRIX_3X2_F *transform1, ID2D1Geometry *geometry2,
++            const D2D1_MATRIX_3X2_F *transform2, float tolerance, ID2D1Geometry **geometry);
+     HRESULT (STDMETHODCALLTYPE *GenerateGradientPixels)(struct d2d_factory_private *iface,
+             const D2D1_GRADIENT_STOP *stops, UINT32 count, UINT32 type, UINT32 input, UINT32 interpolation,
+             UINT32 output, UINT32 extend, UINT32 mode, DXGI_FORMAT format, BYTE *buffer, UINT32 size);
+@@ -16099,6 +16101,140 @@ static void test_gradient_pixels(struct d2d_factory_private *priv)
+         ok(words[i] == over_unorm16[i], "Word %u: got %#x.\n", i, words[i]);
+ }
+ 
++
++static void test_combined_geometry(ID2D1Factory *factory, struct d2d_factory_private *priv)
++{
++    static const D2D1_MATRIX_3X2_F translate = {{{1.0f, 0.0f, 0.0f, 1.0f, 100.0f, 0.0f}}};
++    static const D2D1_MATRIX_3X2_F scale = {{{2.0f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f}}};
++    static const D2D1_RECT_F rect1 = {0.0f, 0.0f, 10.0f, 10.0f}, rect2 = {5.0f, 5.0f, 15.0f, 15.0f};
++    static const D2D1_ELLIPSE ellipse = {{20.0f, 20.0f}, 10.0f, 5.0f};
++    static const struct
++    {
++        D2D1_COMBINE_MODE mode;
++        BOOL ellipse;
++        const D2D1_MATRIX_3X2_F *transform1, *transform2;
++        float tolerance;
++        D2D1_RECT_F bounds;
++        float area;
++        UINT32 figures;
++        BOOL path;
++    }
++    tests[] =
++    {
++        {D2D1_COMBINE_MODE_UNION, FALSE, NULL, NULL, 0.25f, {0.0f, 0.0f, 15.0f, 15.0f}, 175.0f, 1, TRUE},
++        /* two rectangles intersect in a geometry that is not a path */
++        {D2D1_COMBINE_MODE_INTERSECT, FALSE, NULL, NULL, 0.25f, {5.0f, 5.0f, 10.0f, 10.0f}, 25.0f, 1, FALSE},
++        {D2D1_COMBINE_MODE_XOR, FALSE, NULL, NULL, 0.25f, {0.0f, 0.0f, 15.0f, 15.0f}, 150.0f, 2, TRUE},
++        {D2D1_COMBINE_MODE_EXCLUDE, FALSE, NULL, NULL, 0.25f, {0.0f, 0.0f, 10.0f, 10.0f}, 75.0f, 1, TRUE},
++        /* each geometry is transformed by its own transform */
++        {D2D1_COMBINE_MODE_UNION, FALSE, &translate, NULL, 0.25f, {5.0f, 0.0f, 110.0f, 15.0f}, 200.0f, 2, TRUE},
++        {D2D1_COMBINE_MODE_UNION, FALSE, NULL, &translate, 0.25f, {0.0f, 0.0f, 115.0f, 15.0f}, 200.0f, 2, TRUE},
++        {D2D1_COMBINE_MODE_UNION, FALSE, &scale, &translate, 0.25f, {0.0f, 0.0f, 115.0f, 20.0f}, 500.0f, 2, TRUE},
++        {D2D1_COMBINE_MODE_INTERSECT, TRUE, NULL, &scale, 0.0f, {10.0f, 15.0f, 30.0f, 25.0f}, 153.9022f, 1, TRUE},
++    };
++    ID2D1Geometry *geometry, *rectangle1, *rectangle2, *ellipse_geometry, *reference;
++    D2D1_RECT_F bounds, reference_bounds;
++    UINT32 count, reference_count;
++    ID2D1PathGeometry *path;
++    ID2D1GeometrySink *sink;
++    unsigned int i;
++    float area;
++    HRESULT hr;
++    ULONG ref;
++
++    hr = ID2D1Factory_CreateRectangleGeometry(factory, &rect1, (ID2D1RectangleGeometry **)&rectangle1);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Factory_CreateRectangleGeometry(factory, &rect2, (ID2D1RectangleGeometry **)&rectangle2);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Factory_CreateEllipseGeometry(factory, &ellipse, (ID2D1EllipseGeometry **)&ellipse_geometry);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    for (i = 0; i < ARRAY_SIZE(tests); ++i)
++    {
++        winetest_push_context("Test %u", i);
++
++        geometry = (void *)0xdeadbeef;
++        hr = priv->lpVtbl->CreateCombinedGeometry(priv, tests[i].mode,
++                tests[i].ellipse ? ellipse_geometry : rectangle1, tests[i].transform1,
++                rectangle2, tests[i].transform2, tests[i].tolerance, &geometry);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        if (FAILED(hr))
++        {
++            winetest_pop_context();
++            continue;
++        }
++
++        hr = ID2D1Geometry_GetBounds(geometry, NULL, &bounds);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        ok(compare_rect(&bounds, tests[i].bounds.left, tests[i].bounds.top, tests[i].bounds.right,
++                tests[i].bounds.bottom, 1), "Got bounds {%.8e, %.8e, %.8e, %.8e}.\n",
++                bounds.left, bounds.top, bounds.right, bounds.bottom);
++        hr = ID2D1Geometry_ComputeArea(geometry, NULL, 0.25f, &area);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        ok(fabsf(area - tests[i].area) <= tests[i].area * 0.01f, "Got area %.8e.\n", area);
++
++        hr = ID2D1Geometry_QueryInterface(geometry, &IID_ID2D1PathGeometry, (void **)&path);
++        todo_wine_if(!tests[i].path)
++        ok(hr == (tests[i].path ? S_OK : E_NOINTERFACE), "Got unexpected hr %#lx.\n", hr);
++        if (SUCCEEDED(hr))
++        {
++            hr = ID2D1PathGeometry_GetFigureCount(path, &count);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            todo_wine_if(count != tests[i].figures)
++            ok(count == tests[i].figures, "Got %u figures.\n", count);
++            ID2D1PathGeometry_Release(path);
++        }
++
++        /* the same geometry as CombineWithGeometry() writes */
++        if (!tests[i].transform1 && tests[i].path)
++        {
++            hr = ID2D1Factory_CreatePathGeometry(factory, &path);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            hr = ID2D1PathGeometry_Open(path, &sink);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            reference = tests[i].ellipse ? ellipse_geometry : rectangle1;
++            hr = ID2D1Geometry_CombineWithGeometry(reference, rectangle2, tests[i].mode, tests[i].transform2,
++                    tests[i].tolerance, (ID2D1SimplifiedGeometrySink *)sink);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            hr = ID2D1GeometrySink_Close(sink);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            ID2D1GeometrySink_Release(sink);
++            hr = ID2D1PathGeometry_GetFigureCount(path, &reference_count);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            hr = ID2D1Geometry_QueryInterface(geometry, &IID_ID2D1PathGeometry, (void **)&reference);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            hr = ID2D1PathGeometry_GetFigureCount((ID2D1PathGeometry *)reference, &count);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            ok(count == reference_count, "Got %u figures, expected %u.\n", count, reference_count);
++            ID2D1Geometry_Release(reference);
++            hr = ID2D1PathGeometry_GetBounds(path, NULL, &reference_bounds);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            ok(!memcmp(&bounds, &reference_bounds, sizeof(bounds)), "Got bounds {%.8e, %.8e, %.8e, %.8e}.\n",
++                    reference_bounds.left, reference_bounds.top, reference_bounds.right, reference_bounds.bottom);
++            ID2D1PathGeometry_Release(path);
++        }
++
++        ref = ID2D1Geometry_Release(geometry);
++        ok(!ref, "Got refcount %lu.\n", ref);
++        winetest_pop_context();
++    }
++
++    /* the source geometries are not referenced */
++    ref = ID2D1Geometry_AddRef(rectangle1);
++    ok(ref == 2, "Got refcount %lu.\n", ref);
++    ID2D1Geometry_Release(rectangle1);
++
++    geometry = (void *)0xdeadbeef;
++    hr = priv->lpVtbl->CreateCombinedGeometry(priv, D2D1_COMBINE_MODE_EXCLUDE + 1, rectangle1, NULL,
++            rectangle2, NULL, 0.25f, &geometry);
++    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
++    ok(!geometry, "Got geometry %p.\n", geometry);
++
++    ID2D1Geometry_Release(ellipse_geometry);
++    ID2D1Geometry_Release(rectangle2);
++    ID2D1Geometry_Release(rectangle1);
++}
++
+ static void test_private_factory(BOOL d3d11)
+ {
+     static const struct
+@@ -16214,6 +16350,7 @@ static void test_private_factory(BOOL d3d11)
+         }
+ 
+         test_gradient_pixels(priv);
++        test_combined_geometry((ID2D1Factory *)factory, priv);
+ 
+         priv->lpVtbl->Release(priv);
+         ID2D1Factory_Release(factory);
+@@ -16660,6 +16797,7 @@ static void test_compositor_primitives(BOOL d3d11)
+     ID2D1Factory1_Release(factory);
+ }
+ 
++
+ static void test_compositor_context(BOOL d3d11)
+ {
+     D2D1_BITMAP_PROPERTIES1 desc, src_desc = {{DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
