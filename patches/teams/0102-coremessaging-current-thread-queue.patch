@@ -1,0 +1,281 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] coremessaging: Add the current thread's dispatcher queue exports.
+
+Windows' CoreMessaging exports GetDispatcherQueueForCurrentThread, which
+returns the thread's queue with a reference, or NULL, and always
+succeeds, and CreateDispatcherQueueForCurrentThread, which returns the
+thread's queue and creates one if it has none. A later
+CreateDispatcherQueueController for the current thread then fails with
+RPC_E_WRONG_THREAD.
+
+CreateDispatcherQueueController also refuses a dedicated thread with
+DQTAT_COM_NONE with E_INVALIDARG, as on Windows. The new test passes on
+Windows 11 and Wine.
+---
+diff --git a/dlls/coremessaging/coremessaging.spec b/dlls/coremessaging/coremessaging.spec
+index 3bc2c0e..4ac42c2 100644
+--- a/dlls/coremessaging/coremessaging.spec
++++ b/dlls/coremessaging/coremessaging.spec
+@@ -16,11 +16,11 @@
+ @ stub CoreUIRouteToTestRegistrar
+ @ stub CoreUIUninitializeTestService
+ @ stdcall CreateDispatcherQueueController(long long long ptr)
+-@ stub CreateDispatcherQueueForCurrentThread
++@ stdcall CreateDispatcherQueueForCurrentThread(ptr)
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stub DllGetClassObject
+-@ stub GetDispatcherQueueForCurrentThread
++@ stdcall GetDispatcherQueueForCurrentThread(ptr)
+ @ stub MsgBlobCreateShared
+ @ stub MsgBlobCreateStack
+ @ stub MsgBufferShare
+diff --git a/dlls/coremessaging/main.c b/dlls/coremessaging/main.c
+index 65cccce..acb3f61 100644
+--- a/dlls/coremessaging/main.c
++++ b/dlls/coremessaging/main.c
+@@ -38,6 +38,7 @@
+ #include "winstring.h"
+ #include "objbase.h"
+ #include "activation.h"
++#include "roerrorapi.h"
+ 
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_System
+@@ -1640,9 +1641,44 @@ HRESULT WINAPI CreateDispatcherQueueController( DispatcherQueueOptions options,
+     if (options.threadType != DQTYPE_THREAD_DEDICATED && options.threadType != DQTYPE_THREAD_CURRENT)
+         return E_INVALIDARG;
+     if (options.apartmentType > DQTAT_COM_STA) return E_INVALIDARG;
++    /* a dedicated thread needs an apartment */
++    if (options.threadType == DQTYPE_THREAD_DEDICATED && options.apartmentType == DQTAT_COM_NONE) return E_INVALIDARG;
+     return create_controller( options.threadType, options.apartmentType, queue_controller );
+ }
+ 
++/* The calling thread's queue, with a reference, or NULL; always S_OK. */
++HRESULT WINAPI GetDispatcherQueueForCurrentThread( IDispatcherQueue **queue )
++{
++    struct dispatcher_queue *impl;
++
++    TRACE( "queue %p.\n", queue );
++
++    EnterCriticalSection( &queues_cs );
++    if ((impl = find_current_queue())) IDispatcherQueue_AddRef( &impl->IDispatcherQueue_iface );
++    LeaveCriticalSection( &queues_cs );
++    *queue = impl ? &impl->IDispatcherQueue_iface : NULL;
++    return S_OK;
++}
++
++/* The calling thread's queue, created without a controller if it has none;
++ * Windows fails fast on a NULL pointer or when the queue cannot be made.
++ * The thread keeps its reference to a queue made here, as it has no
++ * controller to shut it down. */
++HRESULT WINAPI CreateDispatcherQueueForCurrentThread( IDispatcherQueue **queue )
++{
++    struct dispatcher_queue *impl;
++    HRESULT hr;
++
++    TRACE( "queue %p.\n", queue );
++
++    if (!queue) RoFailFastWithErrorContext( E_POINTER );
++    GetDispatcherQueueForCurrentThread( queue );
++    if (*queue) return S_OK;
++    if (FAILED(hr = create_queue_for_current_thread( FALSE, &impl ))) RoFailFastWithErrorContext( hr );
++    *queue = &impl->IDispatcherQueue_iface;
++    return S_OK;
++}
++
+ /* activation factories: Windows.System.DispatcherQueue (GetForCurrentThread)
+  * and Windows.System.DispatcherQueueController (CreateOnDedicatedThread) */
+ 
+diff --git a/dlls/coremessaging/tests/Makefile.in b/dlls/coremessaging/tests/Makefile.in
+index 847d815..575efe4 100644
+--- a/dlls/coremessaging/tests/Makefile.in
++++ b/dlls/coremessaging/tests/Makefile.in
+@@ -1,5 +1,6 @@
+ TESTDLL   = coremessaging.dll
+-IMPORTS   = ole32 combase
++IMPORTS   = ole32 combase coremessaging
+ 
+ SOURCES = \
+-	coreui.c
++	coreui.c \
++	dispatcherqueue.c
+diff --git a/dlls/coremessaging/tests/dispatcherqueue.c b/dlls/coremessaging/tests/dispatcherqueue.c
+new file mode 100644
+index 0000000..585e4f5
+--- /dev/null
++++ b/dlls/coremessaging/tests/dispatcherqueue.c
+@@ -0,0 +1,173 @@
++/*
++ * Copyright 2026 the Wine project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "initguid.h"
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_System
++#include "windows.foundation.h"
++#include "windows.system.h"
++#include "dispatcherqueue.h"
++
++#include "wine/test.h"
++
++static HRESULT (WINAPI *pGetDispatcherQueueForCurrentThread)( IDispatcherQueue **queue );
++static HRESULT (WINAPI *pCreateDispatcherQueueForCurrentThread)( IDispatcherQueue **queue );
++
++static IDispatcherQueue *statics_current(void)
++{
++    static const WCHAR *name = RuntimeClass_Windows_System_DispatcherQueue;
++    IDispatcherQueueStatics *statics;
++    IDispatcherQueue *queue = (void *)0xdeadbeef;
++    HSTRING str;
++    HRESULT hr;
++
++    WindowsCreateString( name, wcslen( name ), &str );
++    hr = RoGetActivationFactory( str, &IID_IDispatcherQueueStatics, (void **)&statics );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IDispatcherQueueStatics_GetForCurrentThread( statics, &queue );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IDispatcherQueueStatics_Release( statics );
++    return queue;
++}
++
++static DWORD WINAPI current_thread_queue( void *arg )
++{
++    DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
++    IDispatcherQueue *queue, *queue2, *other;
++    IDispatcherQueueController *controller;
++    HRESULT hr;
++
++    RoInitialize( RO_INIT_SINGLETHREADED );
++
++    queue = (void *)0xdeadbeef;
++    hr = pGetDispatcherQueueForCurrentThread( &queue );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !queue, "got queue %p.\n", queue );
++    ok( !statics_current(), "got a queue.\n" );
++
++    queue = NULL;
++    hr = pCreateDispatcherQueueForCurrentThread( &queue );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !!queue, "got no queue.\n" );
++
++    hr = IDispatcherQueue_QueryInterface( queue, &IID_IDispatcherQueue, (void **)&other );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( other == queue, "got %p, expected %p.\n", other, queue );
++    IDispatcherQueue_Release( other );
++
++    other = NULL;
++    hr = pGetDispatcherQueueForCurrentThread( &other );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( other == queue, "got %p, expected %p.\n", other, queue );
++    IDispatcherQueue_Release( other );
++
++    other = statics_current();
++    ok( other == queue, "got %p, expected %p.\n", other, queue );
++    IDispatcherQueue_Release( other );
++
++    queue2 = NULL;
++    hr = pCreateDispatcherQueueForCurrentThread( &queue2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( queue2 == queue, "got %p, expected %p.\n", queue2, queue );
++    IDispatcherQueue_Release( queue2 );
++
++    /* one queue per thread */
++    controller = (void *)0xdeadbeef;
++    hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
++    ok( hr == RPC_E_WRONG_THREAD, "got hr %#lx.\n", hr );
++    ok( !controller, "got controller %p.\n", controller );
++
++    IDispatcherQueue_Release( queue );
++    RoUninitialize();
++    return 0;
++}
++
++static void test_current_thread_queue(void)
++{
++    HANDLE thread;
++
++    if (!pGetDispatcherQueueForCurrentThread || !pCreateDispatcherQueueForCurrentThread)
++    {
++        win_skip( "GetDispatcherQueueForCurrentThread is not available.\n" );
++        return;
++    }
++    thread = CreateThread( NULL, 0, current_thread_queue, NULL, 0, NULL );
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++}
++
++static void test_controller_options(void)
++{
++    static const struct
++    {
++        DWORD size;
++        int type, apartment;
++        HRESULT hr;
++    }
++    tests[] =
++    {
++        { sizeof(DispatcherQueueOptions), 0, DQTAT_COM_NONE, E_INVALIDARG },
++        { sizeof(DispatcherQueueOptions), 0, DQTAT_COM_STA, E_INVALIDARG },
++        { sizeof(DispatcherQueueOptions), DQTYPE_THREAD_DEDICATED, DQTAT_COM_NONE, E_INVALIDARG },
++        { sizeof(DispatcherQueueOptions), DQTYPE_THREAD_DEDICATED, DQTAT_COM_ASTA, S_OK },
++        { sizeof(DispatcherQueueOptions), DQTYPE_THREAD_DEDICATED, DQTAT_COM_STA, S_OK },
++        { sizeof(DispatcherQueueOptions), DQTYPE_THREAD_DEDICATED, DQTAT_COM_STA + 1, E_INVALIDARG },
++        { sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT + 1, DQTAT_COM_STA, E_INVALIDARG },
++        { sizeof(DispatcherQueueOptions) + 4, DQTYPE_THREAD_DEDICATED, DQTAT_COM_STA, E_INVALIDARG },
++    };
++    IDispatcherQueueController *controller;
++    DispatcherQueueOptions options;
++    unsigned int i;
++    HRESULT hr;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%u", i );
++        options.dwSize = tests[i].size;
++        options.threadType = tests[i].type;
++        options.apartmentType = tests[i].apartment;
++        controller = NULL;
++        hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
++        ok( hr == tests[i].hr, "got hr %#lx.\n", hr );
++        ok( !controller == FAILED(tests[i].hr), "got controller %p.\n", controller );
++        if (controller) IDispatcherQueueController_Release( controller );
++        winetest_pop_context();
++    }
++}
++
++START_TEST(dispatcherqueue)
++{
++    HMODULE module = GetModuleHandleW( L"coremessaging.dll" );
++
++    pGetDispatcherQueueForCurrentThread = (void *)GetProcAddress( module, "GetDispatcherQueueForCurrentThread" );
++    pCreateDispatcherQueueForCurrentThread = (void *)GetProcAddress( module, "CreateDispatcherQueueForCurrentThread" );
++
++    RoInitialize( RO_INIT_MULTITHREADED );
++    test_current_thread_queue();
++    test_controller_options();
++    RoUninitialize();
++}
