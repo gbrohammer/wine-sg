@@ -1,0 +1,188 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] coremessaging: Keep a calling thread's dispatcher queue only while it is referenced.
+
+A dispatcher queue made for the calling thread (by a controller or by
+CreateDispatcherQueueForCurrentThread) held a reference for its thread
+until shutdown, so releasing the controller and every other reference
+never freed it, and the thread could not make another queue.
+
+On Windows the calling thread's queue is the thread's as long as it is
+referenced: after the last release GetForCurrentThread returns none and
+the thread can create a new queue. Only a dedicated thread's queue
+keeps a reference until its thread ends. The released queue's window
+is destroyed on its thread, or closed from another one.
+
+Covered by dlls/coremessaging/tests/dispatcherqueue.c, which passes on
+Windows 11 and on Wine.
+---
+diff --git a/dlls/coremessaging/main.c b/dlls/coremessaging/main.c
+index acb3f61..a21e310 100644
+--- a/dlls/coremessaging/main.c
++++ b/dlls/coremessaging/main.c
+@@ -694,10 +694,19 @@ static ULONG WINAPI dispatcher_queue_Release( IDispatcherQueue *iface )
+     {
+         struct queue_weak *weak;
+ 
+-        /* weak references no longer resolve */
++        /* weak references no longer resolve; a calling thread's queue is no longer its thread's,
++         * which can make another (on Windows too), and its window goes on that thread */
+         EnterCriticalSection( &queues_cs );
+         if ((weak = impl->weak)) weak->queue = NULL;
++        list_remove( &impl->entry );
++        list_init( &impl->entry );
+         LeaveCriticalSection( &queues_cs );
++        if (!impl->dedicated && impl->hwnd)
++        {
++            SetWindowLongPtrW( impl->hwnd, GWLP_USERDATA, 0 );
++            if (impl->thread_id == GetCurrentThreadId()) DestroyWindow( impl->hwnd );
++            else PostMessageW( impl->hwnd, WM_CLOSE, 0, 0 );
++        }
+         if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
+         /* the window was destroyed at shutdown, or goes with its thread */
+         LIST_FOR_EACH_ENTRY_SAFE( item, next, &impl->items, struct queue_item, entry )
+@@ -1339,7 +1348,6 @@ static void shutdown_queue( struct dispatcher_queue *queue, struct async_action
+         queue->hwnd = NULL;
+         LeaveCriticalSection( &queues_cs );
+         DestroyWindow( hwnd );
+-        IDispatcherQueue_Release( &queue->IDispatcherQueue_iface );
+     }
+ }
+ 
+@@ -1411,7 +1419,9 @@ static HRESULT create_queue_for_current_thread( BOOL dedicated, struct dispatche
+     queue->IDispatcherQueue_iface.lpVtbl = &dispatcher_queue_vtbl;
+     queue->IDispatcherQueue2_iface.lpVtbl = &dispatcher_queue2_vtbl;
+     queue->IWeakReferenceSource_iface.lpVtbl = &queue_weak_source_vtbl;
+-    queue->ref = 2;   /* the caller's, and its thread's until shutdown */
++    /* the caller's; a dedicated thread also keeps one until it ends. A calling thread's queue
++     * is its thread's as long as it is referenced, as on Windows. */
++    queue->ref = dedicated ? 2 : 1;
+     queue->thread_id = GetCurrentThreadId();
+     queue->dedicated = dedicated;
+     list_init( &queue->items );
+@@ -1661,9 +1671,7 @@ HRESULT WINAPI GetDispatcherQueueForCurrentThread( IDispatcherQueue **queue )
+ }
+ 
+ /* The calling thread's queue, created without a controller if it has none;
+- * Windows fails fast on a NULL pointer or when the queue cannot be made.
+- * The thread keeps its reference to a queue made here, as it has no
+- * controller to shut it down. */
++ * Windows fails fast on a NULL pointer or when the queue cannot be made. */
+ HRESULT WINAPI CreateDispatcherQueueForCurrentThread( IDispatcherQueue **queue )
+ {
+     struct dispatcher_queue *impl;
+diff --git a/dlls/coremessaging/tests/dispatcherqueue.c b/dlls/coremessaging/tests/dispatcherqueue.c
+index 585e4f5..40f4621 100644
+--- a/dlls/coremessaging/tests/dispatcherqueue.c
++++ b/dlls/coremessaging/tests/dispatcherqueue.c
+@@ -120,6 +120,104 @@ static void test_current_thread_queue(void)
+     CloseHandle( thread );
+ }
+ 
++static HRESULT WINAPI handler_QueryInterface( IDispatcherQueueHandler *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDispatcherQueueHandler ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI handler_AddRef( IDispatcherQueueHandler *iface ) { return 2; }
++static ULONG WINAPI handler_Release( IDispatcherQueueHandler *iface ) { return 1; }
++static LONG handler_calls;
++static HRESULT WINAPI handler_Invoke( IDispatcherQueueHandler *iface ) { InterlockedIncrement( &handler_calls ); return S_OK; }
++static const IDispatcherQueueHandlerVtbl handler_vtbl = { handler_QueryInterface, handler_AddRef, handler_Release, handler_Invoke };
++static IDispatcherQueueHandler handler = { &handler_vtbl };
++
++static void pump(void)
++{
++    MSG msg;
++    while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++}
++
++static DWORD WINAPI controller_release_thread( void *arg )
++{
++    DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE };
++    IDispatcherQueueController *controller, *controller2;
++    IDispatcherQueue *queue, *queue2, *other;
++    boolean queued;
++    ULONG ref;
++    HRESULT hr;
++
++    RoInitialize( RO_INIT_SINGLETHREADED );
++
++    /* a calling thread's queue is its thread's while it is referenced, also without its controller */
++    hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    queue = statics_current();
++    ok( !!queue, "got no queue.\n" );
++    ref = IDispatcherQueueController_Release( controller );
++    ok( !ref, "got ref %lu.\n", ref );
++    other = statics_current();
++    ok( other == queue, "got %p, expected %p.\n", other, queue );
++    if (other) IDispatcherQueue_Release( other );
++    queued = FALSE;
++    handler_calls = 0;
++    hr = IDispatcherQueue_TryEnqueue( queue, &handler, &queued );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( queued, "not queued.\n" );
++    pump();
++    ok( handler_calls == 1, "got %ld calls.\n", handler_calls );
++    controller2 = (void *)0xdeadbeef;
++    hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller2 );
++    ok( hr == RPC_E_WRONG_THREAD, "got hr %#lx.\n", hr );
++    ok( !controller2, "got controller %p.\n", controller2 );
++
++    /* then the thread has none, and can make another */
++    ref = IDispatcherQueue_Release( queue );
++    ok( !ref, "got ref %lu.\n", ref );
++    other = statics_current();
++    ok( !other, "got queue %p.\n", other );
++    if (other) IDispatcherQueue_Release( other );
++    controller2 = NULL;
++    hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    queue2 = statics_current();
++    ok( !!queue2, "got no queue.\n" );
++    if (queue2) IDispatcherQueue_Release( queue2 );
++    if (controller2) IDispatcherQueueController_Release( controller2 );
++
++    /* the same for one made without a controller */
++    if (pCreateDispatcherQueueForCurrentThread)
++    {
++        queue = NULL;
++        hr = pCreateDispatcherQueueForCurrentThread( &queue );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ref = IDispatcherQueue_Release( queue );
++        ok( !ref, "got ref %lu.\n", ref );
++        other = statics_current();
++        ok( !other, "got queue %p.\n", other );
++        if (other) IDispatcherQueue_Release( other );
++        controller2 = NULL;
++        hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller2 );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        if (controller2) IDispatcherQueueController_Release( controller2 );
++    }
++
++    RoUninitialize();
++    return 0;
++}
++
++static void test_controller_release(void)
++{
++    HANDLE thread = CreateThread( NULL, 0, controller_release_thread, NULL, 0, NULL );
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++}
++
+ static void test_controller_options(void)
+ {
+     static const struct
+@@ -169,5 +267,6 @@ START_TEST(dispatcherqueue)
+     RoInitialize( RO_INIT_MULTITHREADED );
+     test_current_thread_queue();
+     test_controller_options();
++    test_controller_release();
+     RoUninitialize();
+ }
