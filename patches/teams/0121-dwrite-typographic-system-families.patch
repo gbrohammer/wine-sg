@@ -1,0 +1,107 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dwrite: Give the typographic system collection the same extra families.
+
+The system collection in the weight/stretch/style model gets the families
+from Wine's Replacements, the FontSubstitutes key and the core families
+(Arial, Times New Roman, Courier New, Segoe UI... as their metric-compatible
+open fonts); the typographic one, built from the system font set, did not.
+IDWriteFactory6::GetSystemFontCollection with
+DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC then had no "Segoe UI", and a text
+stack that looks it up there and treats its absence as a broken system
+failed fast with E_UNEXPECTED. On Windows both models have the families
+every system has.
+
+The dwrite font test now looks up Arial, Times New Roman, Courier New and
+Segoe UI in both models; it passes on Windows 11 (the test's other nine
+failures there are older and unrelated) and on Wine without failures.
+---
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+index 4fe7aa3..94031bb 100644
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -5057,6 +5057,16 @@ static void fontcollection_add_core_families(struct dwrite_fontcollection *colle
+     }
+ }
+ 
++/* The families a system collection has beyond its fonts: Replacements, FontSubstitutes and the core families. */
++static void fontcollection_add_system_families(struct dwrite_fontcollection *collection)
++{
++    fontcollection_add_replacements(collection);
++#ifndef SG_MUTANT_DWSUBST
++    fontcollection_add_substitutes(collection);
++#endif
++    fontcollection_add_core_families(collection);
++}
++
+ HRESULT create_font_collection(IDWriteFactory7 *factory, IDWriteFontFileEnumerator *enumerator, BOOL is_system,
+     IDWriteFontCollection3 **ret)
+ {
+@@ -5213,13 +5223,7 @@ HRESULT create_font_collection(IDWriteFactory7 *factory, IDWriteFontFileEnumerat
+     }
+ 
+     if (is_system)
+-    {
+-        fontcollection_add_replacements(collection);
+-#ifndef SG_MUTANT_DWSUBST
+-        fontcollection_add_substitutes(collection);
+-#endif
+-        fontcollection_add_core_families(collection);
+-    }
++        fontcollection_add_system_families(collection);
+ 
+     return hr;
+ }
+@@ -5569,6 +5573,10 @@ HRESULT get_system_fontcollection(IDWriteFactory7 *factory, DWRITE_FONT_FAMILY_M
+             hr = create_font_collection_from_set(factory, fontset, family_model,
+                     &IID_IDWriteFontCollection, (void **)collection);
+             IDWriteFontSet_Release(fontset);
++            /* Stained Glass OS: the typographic system collection has the same extra families as the
++             * other one; a family such as "Segoe UI" that exists only as a core family was missing in it. */
++            if (SUCCEEDED(hr))
++                fontcollection_add_system_families(impl_from_IDWriteFontCollection3((IDWriteFontCollection3 *)*collection));
+         }
+     }
+     else
+diff --git a/dlls/dwrite/tests/font.c b/dlls/dwrite/tests/font.c
+index b92bc7c..afb7c25 100644
+--- a/dlls/dwrite/tests/font.c
++++ b/dlls/dwrite/tests/font.c
+@@ -2474,7 +2474,8 @@ static void test_system_fontcollection(void)
+     IDWriteFont *font;
+     HRESULT hr;
+     ULONG ref;
+-    UINT32 i;
++    UINT32 i, index;
++    BOOL exists;
+     BOOL ret;
+ 
+     factory = create_factory();
+@@ -2670,6 +2671,28 @@ static void test_system_fontcollection(void)
+                 &collection2);
+         ok(hr == S_OK, "Failed to get collection, hr %#lx.\n", hr);
+         IDWriteFontCollection2_Release(collection2);
++
++        /* Both family models have the families every Windows system has. */
++        for (i = 0; i < 2; i++)
++        {
++            static const WCHAR *core_families[] = { L"Arial", L"Times New Roman", L"Courier New", L"Segoe UI" };
++            DWRITE_FONT_FAMILY_MODEL model = i ? DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE
++                    : DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC;
++            unsigned int j;
++
++            hr = IDWriteFactory6_GetSystemFontCollection(factory6, FALSE, model, &collection2);
++            ok(hr == S_OK, "Failed to get collection, hr %#lx.\n", hr);
++            for (j = 0; j < ARRAY_SIZE(core_families); j++)
++            {
++                exists = FALSE;
++                index = ~0u;
++                hr = IDWriteFontCollection2_FindFamilyName(collection2, core_families[j], &index, &exists);
++                ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++                ok(exists, "model %d: %s not found.\n", model, wine_dbgstr_w(core_families[j]));
++                ok(index != ~0u, "model %d: %s, unexpected index.\n", model, wine_dbgstr_w(core_families[j]));
++            }
++            IDWriteFontCollection2_Release(collection2);
++        }
+         IDWriteFactory6_Release(factory6);
+     }
+     else
