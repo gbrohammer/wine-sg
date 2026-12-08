@@ -1,0 +1,67 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Treat a thread pool timer's period as unsigned.
+
+SetThreadpoolTimer takes the period as a DWORD, and Windows keeps it
+unsigned: a period of 0x80000000 ms or more (a negative LONG in TpSetTimer)
+is just a long period, so the timer fires once and stays set. Wine stored it
+in a LONG and widened it signed, so every expiry moved the next one back
+into the past and such a timer fired about once a millisecond for good.
+Callers that pass a negative TimeSpan's milliseconds as the period hit this.
+
+Checked with a probe on Windows 11 (periods 0x7fffffff, 0x80000000,
+0xfffffffb and 0xffffffff each fire once in 150 ms) and a new check in
+ntdll:threadpool, which passes on Windows 11 and now on Wine.
+---
+diff --git a/dlls/ntdll/tests/threadpool.c b/dlls/ntdll/tests/threadpool.c
+index cea06fe..9ad7964 100644
+--- a/dlls/ntdll/tests/threadpool.c
++++ b/dlls/ntdll/tests/threadpool.c
+@@ -1506,6 +1506,26 @@ static void test_tp_timer(void)
+     ok(!success, "TpIsTimerSet returned TRUE\n");
+     pTpWaitForTimer(timer, TRUE);
+ 
++    /* the period is unsigned: periods of 2^31 ms and more are long, not negative */
++    for (i = 0; i < 2; i++)
++    {
++        static const LONG periods[] = { 0x80000000, 0xfffffffb };
++
++        winetest_push_context("period %#lx", periods[i]);
++        while (!WaitForSingleObject(semaphore, 0));
++        when.QuadPart = 0;
++        pTpSetTimer(timer, &when, periods[i], 0);
++        result = WaitForSingleObject(semaphore, 1000);
++        ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
++        result = WaitForSingleObject(semaphore, 100);
++        ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
++        success = pTpIsTimerSet(timer);
++        ok(success, "TpIsTimerSet returned FALSE\n");
++        pTpSetTimer(timer, NULL, 0, 0);
++        pTpWaitForTimer(timer, TRUE);
++        winetest_pop_context();
++    }
++
+     /* cleanup */
+     pTpReleaseTimer(timer);
+     pTpReleasePool(pool);
+diff --git a/dlls/ntdll/threadpool.c b/dlls/ntdll/threadpool.c
+index 5225de6..d7fd238 100644
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -182,7 +182,7 @@ struct threadpool_object
+             struct list     timer_entry;
+             BOOL            timer_set;
+             ULONGLONG       timeout;
+-            LONG            period;
++            ULONG           period;
+             LONG            window_length;
+         } timer;
+         struct
+@@ -3061,7 +3061,7 @@ VOID WINAPI TpSetTimer( TP_TIMER *timer, LARGE_INTEGER *timeout, LONG period, LO
+             {
+                 LARGE_INTEGER now;
+                 NtQuerySystemTime( &now );
+-                timestamp = now.QuadPart + (ULONGLONG)period * 10000;
++                timestamp = now.QuadPart + (ULONGLONG)(ULONG)period * 10000;
+             }
+             submit_timer = TRUE;
+         }
