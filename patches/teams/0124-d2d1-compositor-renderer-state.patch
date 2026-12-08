@@ -1,0 +1,273 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Call the compositor's renderer in Direct2D's own Direct3D state.
+
+The private compositor context's DrawCompositorPrimitives() hands the
+immediate context to a renderer that sets only its own input layout,
+shaders, buffers and resources. Windows calls it in Direct2D's device
+context state: no blend or depth stencil state (blend factor 1, sample
+mask ~0), a rasteriser that culls back faces with depth clipping and the
+scissor test enabled, no shaders, shader resources or samplers bound,
+and the device context's target, viewport and clip as scissor rectangle.
+The application's own Direct3D state is bound again afterwards.
+
+Wine called the renderer in whatever state the application had left,
+so a blend state with a zero write mask or a different rasteriser state
+made the renderer's draws write nothing.
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 221df2e..6fa141a 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -227,6 +227,8 @@ struct d2d_device_context
+     unsigned int vb_stride;
+     ID3D11Buffer *vb;
+     ID3D11RasterizerState *rs;
++    /* the state a compositor renderer draws with */
++    ID3D11RasterizerState *compositor_rs;
+     ID3D11BlendState *bs;
+     /* composite modes, then the primitive blends MIN and MAX */
+     ID3D11BlendState *blend_states[D2D1_COMPOSITE_MODE_MASK_INVERT + 3];
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 8a6a408..dd803c8 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -443,8 +443,10 @@ static HRESULT STDMETHODCALLTYPE d2d_compositor_PresentMultiplaneOverlay(struct
+ 
+ /* The compositor's renderer: after IUnknown, a method that draws its batched
+  * primitives with Direct3D on the device's immediate context. It sets its own
+- * shaders, buffers and states; the target, viewport and scissor rectangle are
+- * the device context's. */
++ * input layout, shaders, buffers and resources. Windows calls it in Direct2D's
++ * own Direct3D state, not the application's: the target, viewport and scissor
++ * rectangle are the device context's, there is no blend or depth state, the
++ * rasteriser culls back faces and scissors, and no shader is bound. */
+ struct d2d_compositor_renderer
+ {
+     const struct
+@@ -457,9 +459,13 @@ struct d2d_compositor_renderer
+ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d_compositor_context *iface,
+         IUnknown *renderer)
+ {
++    static ID3D11ShaderResourceView *const null_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
++    static ID3D11SamplerState *const null_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+     struct d2d_device_context *context = impl_from_compositor(iface);
+     struct d2d_compositor_renderer *r = (struct d2d_compositor_renderer *)renderer;
+     ID3D11DeviceContext1 *d3d_context;
++    ID3DDeviceContextState *prev_state;
++    D3D11_RASTERIZER_DESC rs_desc;
+     D2D1_RECT_F clip;
+     D3D11_RECT scissor;
+     D3D11_VIEWPORT vp;
+@@ -474,6 +480,20 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+         return;
+     }
+ 
++    if (!context->compositor_rs)
++    {
++        memset(&rs_desc, 0, sizeof(rs_desc));
++        rs_desc.FillMode = D3D11_FILL_SOLID;
++        rs_desc.CullMode = D3D11_CULL_BACK;
++        rs_desc.DepthClipEnable = TRUE;
++        rs_desc.ScissorEnable = TRUE;
++        if (FAILED(hr = ID3D11Device1_CreateRasterizerState(context->d3d_device, &rs_desc, &context->compositor_rs)))
++        {
++            WARN("Failed to create a rasteriser state, hr %#lx.\n", hr);
++            return;
++        }
++    }
++
+     clip.left = clip.top = 0.0f;
+     clip.right = context->pixel_size.width;
+     clip.bottom = context->pixel_size.height;
+@@ -496,11 +516,22 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+     if (context->cs)
+         EnterCriticalSection(context->cs);
+     ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
++    ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, context->d3d_state, &prev_state);
++    ID3D11DeviceContext1_IASetInputLayout(d3d_context, NULL);
++    ID3D11DeviceContext1_VSSetShader(d3d_context, NULL, NULL, 0);
++    ID3D11DeviceContext1_PSSetShader(d3d_context, NULL, NULL, 0);
++    ID3D11DeviceContext1_PSSetShaderResources(d3d_context, 0, ARRAY_SIZE(null_srvs), null_srvs);
++    ID3D11DeviceContext1_PSSetSamplers(d3d_context, 0, ARRAY_SIZE(null_samplers), null_samplers);
++    ID3D11DeviceContext1_OMSetBlendState(d3d_context, NULL, NULL, D3D11_DEFAULT_SAMPLE_MASK);
++    ID3D11DeviceContext1_OMSetDepthStencilState(d3d_context, NULL, 0);
++    ID3D11DeviceContext1_RSSetState(d3d_context, context->compositor_rs);
+     ID3D11DeviceContext1_OMSetRenderTargets(d3d_context, 1, &context->target.bitmap->rtv, NULL);
+     ID3D11DeviceContext1_RSSetViewports(d3d_context, 1, &vp);
+     ID3D11DeviceContext1_RSSetScissorRects(d3d_context, 1, &scissor);
+     if (FAILED(hr = r->lpVtbl->Render(r)))
+         WARN("Render failed, hr %#lx.\n", hr);
++    ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, prev_state, NULL);
++    ID3DDeviceContextState_Release(prev_state);
+     ID3D11DeviceContext1_Release(d3d_context);
+     if (context->cs)
+         LeaveCriticalSection(context->cs);
+@@ -642,6 +673,8 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
+                 ID3D11BlendState_Release(context->blend_states[i]);
+         }
+         ID3D11RasterizerState_Release(context->rs);
++        if (context->compositor_rs)
++            ID3D11RasterizerState_Release(context->compositor_rs);
+         ID3D11Buffer_Release(context->vb);
+         ID3D11Buffer_Release(context->ib);
+         ID3D11Buffer_Release(context->ps_cb);
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 69e2aa6..13f9d6c 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -16366,6 +16366,10 @@ struct test_renderer
+     unsigned int viewport_count, scissor_count;
+     D3D11_VIEWPORT viewport;
+     D3D11_RECT scissor;
++    BOOL has_blend_state, has_depth_state, has_rasterizer_state, has_shaders;
++    D3D11_RASTERIZER_DESC rasterizer;
++    float blend_factor[4];
++    UINT sample_mask;
+ };
+ 
+ static struct test_renderer *test_renderer_from_IUnknown(IUnknown *iface)
+@@ -16398,7 +16402,16 @@ static ULONG STDMETHODCALLTYPE test_renderer_Release(IUnknown *iface)
+ static HRESULT STDMETHODCALLTYPE test_renderer_Render(IUnknown *iface)
+ {
+     struct test_renderer *renderer = test_renderer_from_IUnknown(iface);
++    ID3D11RasterizerState *rasterizer_state;
++    ID3D11DepthStencilState *depth_state;
++    ID3D11ShaderResourceView *srv;
++    ID3D11InputLayout *input_layout;
++    ID3D11BlendState *blend_state;
++    ID3D11SamplerState *sampler;
+     ID3D11RenderTargetView *rtv;
++    ID3D11VertexShader *vs;
++    ID3D11PixelShader *ps;
++    UINT stencil_ref;
+ 
+     ++renderer->render_count;
+     ID3D11DeviceContext_OMGetRenderTargets(renderer->d3d_context, 1, &rtv, NULL);
+@@ -16416,6 +16429,37 @@ static HRESULT STDMETHODCALLTYPE test_renderer_Render(IUnknown *iface)
+     renderer->scissor_count = 1;
+     memset(&renderer->scissor, 0, sizeof(renderer->scissor));
+     ID3D11DeviceContext_RSGetScissorRects(renderer->d3d_context, &renderer->scissor_count, &renderer->scissor);
++
++    ID3D11DeviceContext_OMGetBlendState(renderer->d3d_context, &blend_state, renderer->blend_factor,
++            &renderer->sample_mask);
++    if ((renderer->has_blend_state = !!blend_state))
++        ID3D11BlendState_Release(blend_state);
++    ID3D11DeviceContext_OMGetDepthStencilState(renderer->d3d_context, &depth_state, &stencil_ref);
++    if ((renderer->has_depth_state = !!depth_state))
++        ID3D11DepthStencilState_Release(depth_state);
++    memset(&renderer->rasterizer, 0xcc, sizeof(renderer->rasterizer));
++    ID3D11DeviceContext_RSGetState(renderer->d3d_context, &rasterizer_state);
++    if ((renderer->has_rasterizer_state = !!rasterizer_state))
++    {
++        ID3D11RasterizerState_GetDesc(rasterizer_state, &renderer->rasterizer);
++        ID3D11RasterizerState_Release(rasterizer_state);
++    }
++    ID3D11DeviceContext_IAGetInputLayout(renderer->d3d_context, &input_layout);
++    ID3D11DeviceContext_VSGetShader(renderer->d3d_context, &vs, NULL, NULL);
++    ID3D11DeviceContext_PSGetShader(renderer->d3d_context, &ps, NULL, NULL);
++    ID3D11DeviceContext_PSGetShaderResources(renderer->d3d_context, 0, 1, &srv);
++    ID3D11DeviceContext_PSGetSamplers(renderer->d3d_context, 0, 1, &sampler);
++    renderer->has_shaders = input_layout || vs || ps || srv || sampler;
++    if (input_layout)
++        ID3D11InputLayout_Release(input_layout);
++    if (vs)
++        ID3D11VertexShader_Release(vs);
++    if (ps)
++        ID3D11PixelShader_Release(ps);
++    if (srv)
++        ID3D11ShaderResourceView_Release(srv);
++    if (sampler)
++        ID3D11SamplerState_Release(sampler);
+     return S_OK;
+ }
+ 
+@@ -16434,6 +16478,29 @@ test_renderer_vtbl =
+     test_renderer_Render,
+ };
+ 
++static void check_renderer_state_(unsigned int line, const struct test_renderer *renderer)
++{
++    const D3D11_RASTERIZER_DESC *rs = &renderer->rasterizer;
++
++    ok_(__FILE__, line)(!renderer->has_blend_state, "Got a blend state.\n");
++    ok_(__FILE__, line)(renderer->blend_factor[0] == 1.0f && renderer->blend_factor[1] == 1.0f
++            && renderer->blend_factor[2] == 1.0f && renderer->blend_factor[3] == 1.0f,
++            "Got blend factor %.8e, %.8e, %.8e, %.8e.\n", renderer->blend_factor[0], renderer->blend_factor[1],
++            renderer->blend_factor[2], renderer->blend_factor[3]);
++    ok_(__FILE__, line)(renderer->sample_mask == D3D11_DEFAULT_SAMPLE_MASK, "Got sample mask %#x.\n",
++            renderer->sample_mask);
++    ok_(__FILE__, line)(!renderer->has_depth_state, "Got a depth stencil state.\n");
++    ok_(__FILE__, line)(renderer->has_rasterizer_state, "Got no rasterizer state.\n");
++    ok_(__FILE__, line)(rs->FillMode == D3D11_FILL_SOLID && rs->CullMode == D3D11_CULL_BACK
++            && !rs->FrontCounterClockwise && rs->DepthClipEnable && rs->ScissorEnable
++            && !rs->MultisampleEnable && !rs->AntialiasedLineEnable,
++            "Got fill %#x, cull %#x, ccw %#x, depth clip %#x, scissor %#x, multisample %#x, lines %#x.\n",
++            rs->FillMode, rs->CullMode, rs->FrontCounterClockwise, rs->DepthClipEnable, rs->ScissorEnable,
++            rs->MultisampleEnable, rs->AntialiasedLineEnable);
++    ok_(__FILE__, line)(!renderer->has_shaders, "Got shaders or resources bound.\n");
++}
++#define check_renderer_state(a) check_renderer_state_(__LINE__, a)
++
+ static void test_compositor_primitives(BOOL d3d11)
+ {
+     static const D2D1_RECT_F clip = {8.0f, 4.0f, 40.0f, 20.0f};
+@@ -16441,7 +16508,12 @@ static void test_compositor_primitives(BOOL d3d11)
+     D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
+             D2D1_BITMAP_OPTIONS_TARGET, NULL};
+     struct test_renderer renderer = {{(IUnknownVtbl *)&test_renderer_vtbl}, 1};
++    ID3D11RasterizerState *app_rs, *rs;
++    ID3D11BlendState *app_blend, *blend;
++    D3D11_RASTERIZER_DESC rs_desc;
++    D3D11_BLEND_DESC blend_desc;
+     struct d2d_compositor_context *priv;
++    UINT mask;
+     ID2D1DeviceContext *context;
+     IDXGIDevice *dxgi_device;
+     ID3D11Device *d3d_device;
+@@ -16510,6 +16582,46 @@ static void test_compositor_primitives(BOOL d3d11)
+     ok(EqualRect((RECT *)&renderer.scissor, &(RECT){8, 4, 40, 20}), "Got scissor %s.\n",
+             wine_dbgstr_rect((RECT *)&renderer.scissor));
+     ok(renderer.refcount == 1, "Got refcount %lu.\n", renderer.refcount);
++    check_renderer_state(&renderer);
++
++    /* the renderer draws in Direct2D's state, not the application's, which
++     * is bound again afterwards */
++    memset(&blend_desc, 0, sizeof(blend_desc));
++    blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
++    blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
++    blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
++    blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
++    blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
++    blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
++    hr = ID3D11Device_CreateBlendState(d3d_device, &blend_desc, &app_blend);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    memset(&rs_desc, 0, sizeof(rs_desc));
++    rs_desc.FillMode = D3D11_FILL_WIREFRAME;
++    rs_desc.CullMode = D3D11_CULL_FRONT;
++    hr = ID3D11Device_CreateRasterizerState(d3d_device, &rs_desc, &app_rs);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D11DeviceContext_OMSetBlendState(renderer.d3d_context, app_blend, NULL, 0x5);
++    ID3D11DeviceContext_RSSetState(renderer.d3d_context, app_rs);
++    renderer.render_count = 0;
++    ID2D1DeviceContext_BeginDraw(context);
++    priv->lpVtbl->DrawCompositorPrimitives(priv, &renderer.IUnknown_iface);
++    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(renderer.render_count == 1, "Got %u calls.\n", renderer.render_count);
++    check_renderer_state(&renderer);
++    ID3D11DeviceContext_OMGetBlendState(renderer.d3d_context, &blend, NULL, &mask);
++    ok(blend == app_blend, "Got blend state %p, expected %p.\n", blend, app_blend);
++    ok(mask == 0x5, "Got sample mask %#x.\n", mask);
++    if (blend)
++        ID3D11BlendState_Release(blend);
++    ID3D11DeviceContext_RSGetState(renderer.d3d_context, &rs);
++    ok(rs == app_rs, "Got rasterizer state %p, expected %p.\n", rs, app_rs);
++    if (rs)
++        ID3D11RasterizerState_Release(rs);
++    ID3D11DeviceContext_OMSetBlendState(renderer.d3d_context, NULL, NULL, D3D11_DEFAULT_SAMPLE_MASK);
++    ID3D11DeviceContext_RSSetState(renderer.d3d_context, NULL);
++    ID3D11BlendState_Release(app_blend);
++    ID3D11RasterizerState_Release(app_rs);
+ 
+     /* without a primitive clip the scissor rectangle is the target */
+     renderer.render_count = 0;
