@@ -1,0 +1,413 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Add RtlSubscribeWnfStateChangeNotification and RtlIsMultiSessionSku.
+
+RtlSubscribeWnfStateChangeNotification(subscription, state name, change
+stamp, callback, context, type id, group, flags) calls the callback once on
+another thread when the state's stamp is newer than the given one, and again
+whenever the state is republished, as Windows does; subscribing at the
+current stamp gives no call. RtlUnsubscribeWnfStateChangeNotification works
+from inside the subscription's own callback as well. Wine's published WNF
+states are watched under HKCU\Software\Wine\Wnf.
+
+RtlIsMultiSessionSku answers bit 8 of KUSER_SHARED_DATA's SharedDataFlags,
+which is what Windows reads.
+
+The new ntdll wnf test passes on Windows 11 and Wine.
+---
+diff --git a/dlls/ntdll/misc.c b/dlls/ntdll/misc.c
+index 901eeeb..8130db1 100644
+--- a/dlls/ntdll/misc.c
++++ b/dlls/ntdll/misc.c
+@@ -25,6 +25,7 @@
+ #define WIN32_NO_STATUS
+ #include "wine/debug.h"
+ #include "ntdll_misc.h"
++#include "ddk/wdm.h"
+ #include "wmistr.h"
+ #include "evntrace.h"
+ #include "evntprov.h"
+@@ -357,6 +358,168 @@ NTSTATUS WINAPI NtQueryWnfStateData( const void *state_name, const void *type_id
+     return STATUS_SUCCESS;
+ }
+ 
++/*
++ * WNF subscriptions: as on Windows, a subscriber hears of the state once if it is newer than the
++ * change stamp it gives, then of every change, from a thread pool thread and one call at a time.
++ * Published states change by their registry keys changing.
++ */
++typedef NTSTATUS (WINAPI *wnf_callback)( ULONGLONG state_name, ULONG change_stamp, const void *type_id,
++                                         void *context, const void *buffer, ULONG size );
++
++struct wnf_subscription
++{
++    LONG refcount;
++    ULONGLONG name;
++    ULONG stamp;
++    wnf_callback callback;
++    void *context;
++    const void *type_id;
++    BOOL closing;
++    RTL_CRITICAL_SECTION cs;
++    HANDLE key;
++    HANDLE event;
++    HANDLE wait;
++    IO_STATUS_BLOCK io;
++};
++
++static void wnf_subscription_release( struct wnf_subscription *sub )
++{
++    if (InterlockedDecrement( &sub->refcount )) return;
++    if (sub->key) NtClose( sub->key );
++    if (sub->event) NtClose( sub->event );
++    RtlDeleteCriticalSection( &sub->cs );
++    RtlFreeHeap( GetProcessHeap(), 0, sub );
++}
++
++/* calls the subscriber if the state is newer than what it has heard */
++static void wnf_notify( struct wnf_subscription *sub )
++{
++    BYTE data[64];
++    ULONG stamp, size;
++
++    RtlEnterCriticalSection( &sub->cs );
++    if (!sub->closing && read_published_state( sub->name, &stamp, data, &size ) && stamp > sub->stamp)
++    {
++        sub->stamp = stamp;
++        TRACE( "%#I64x: stamp %lu, calling %p\n", sub->name, stamp, sub->callback );
++        sub->callback( sub->name, stamp, sub->type_id, sub->context, data, size );
++    }
++    RtlLeaveCriticalSection( &sub->cs );
++}
++
++static void wnf_watch( struct wnf_subscription *sub )
++{
++    NtNotifyChangeKey( sub->key, sub->event, NULL, NULL, &sub->io,
++                       REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, TRUE, NULL, 0, TRUE );
++}
++
++static void CALLBACK wnf_changed( void *param, BOOLEAN timeout )
++{
++    struct wnf_subscription *sub = param;
++
++    wnf_watch( sub );
++    wnf_notify( sub );
++}
++
++static DWORD CALLBACK wnf_initial( void *param )
++{
++    struct wnf_subscription *sub = param;
++
++    wnf_notify( sub );
++    wnf_subscription_release( sub );
++    return 0;
++}
++
++/***********************************************************************
++ *                  RtlSubscribeWnfStateChangeNotification   (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlSubscribeWnfStateChangeNotification( void **subscription, ULONGLONG state_name,
++                                                        ULONG change_stamp, void *callback, void *context,
++                                                        const void *type_id, ULONG serialization_group,
++                                                        ULONG flags )
++{
++    struct wnf_subscription *sub;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    HANDLE root;
++    NTSTATUS status;
++
++    TRACE( "%p %#I64x %lu %p %p %p %lu %#lx\n", subscription, state_name, change_stamp, callback, context,
++           type_id, serialization_group, flags );
++
++    if (!subscription || !callback) return STATUS_INVALID_PARAMETER;
++    *subscription = NULL;
++    if (!(sub = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*sub) ))) return STATUS_NO_MEMORY;
++    sub->refcount = 1;
++    sub->name = state_name;
++    sub->stamp = change_stamp;
++    sub->callback = callback;
++    sub->context = context;
++    sub->type_id = type_id;
++    RtlInitializeCriticalSection( &sub->cs );
++
++    /* the published states live below one key; a change below it may be ours */
++    if (!(status = RtlOpenCurrentUser( KEY_ALL_ACCESS, &root )))
++    {
++        RtlInitUnicodeString( &str, L"Software\\Wine\\Wnf" );
++        InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, root, NULL );
++        status = NtCreateKey( &sub->key, KEY_NOTIFY | KEY_READ, &attr, 0, NULL, 0, NULL );
++        NtClose( root );
++    }
++    if (!status) status = NtCreateEvent( &sub->event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE );
++    if (!status)
++    {
++        wnf_watch( sub );
++        status = RtlRegisterWait( &sub->wait, sub->event, wnf_changed, sub, INFINITE, WT_EXECUTEDEFAULT );
++    }
++    if (status)
++    {
++        wnf_subscription_release( sub );
++        return status;
++    }
++
++    InterlockedIncrement( &sub->refcount );
++    if (RtlQueueWorkItem( wnf_initial, sub, WT_EXECUTEDEFAULT )) wnf_subscription_release( sub );
++    *subscription = sub;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *                  RtlUnsubscribeWnfStateChangeNotification   (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlUnsubscribeWnfStateChangeNotification( void *subscription )
++{
++    struct wnf_subscription *sub = subscription;
++
++    TRACE( "%p\n", subscription );
++
++    if (!sub) return STATUS_INVALID_PARAMETER;
++    RtlEnterCriticalSection( &sub->cs );
++    sub->closing = TRUE;
++    RtlLeaveCriticalSection( &sub->cs );
++    /* from its own callback it cannot wait for that callback: it then stays allocated */
++    if (HandleToULong( sub->cs.OwningThread ) == GetCurrentThreadId())
++    {
++        RtlDeregisterWaitEx( sub->wait, NULL );
++        return STATUS_SUCCESS;
++    }
++    RtlDeregisterWaitEx( sub->wait, INVALID_HANDLE_VALUE );
++    wnf_subscription_release( sub );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *                  RtlIsMultiSessionSku   (NTDLL.@)
++ *
++ * Whether the edition is one with several interactive sessions at once, as the shared user data
++ * says (DbgMultiSessionSku).
++ */
++BOOLEAN WINAPI RtlIsMultiSessionSku(void)
++{
++    TRACE( "\n" );
++    return (user_shared_data->SharedDataFlags >> 8) & 1;
++}
++
+ /* (wine-sg 8282) Disk quotas: the volumes here track and enforce none (FileFsControlInformation says so), and
+  * a volume without quotas answers both calls with STATUS_INVALID_DEVICE_REQUEST, as Windows documents it for
+  * file systems that do not support them. The handle is checked first. */
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 750c9bb..ba85415 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -880,6 +880,7 @@
+ @ stdcall -arch=x86_64 -norelay RtlIsEcCode(ptr)
+ @ stdcall RtlIsGenericTableEmpty(ptr)
+ @ stdcall RtlIsGenericTableEmptyAvl(ptr)
++@ stdcall RtlIsMultiSessionSku()
+ @ stdcall RtlIsNameInExpression(ptr ptr long ptr)
+ @ stdcall RtlIsNameLegalDOS8Dot3(ptr ptr ptr)
+ @ stdcall RtlIsNormalizedString(long wstr long ptr)
+@@ -1076,6 +1077,7 @@
+ @ stdcall RtlStringFromGUID(ptr ptr)
+ @ stdcall RtlSubAuthorityCountSid(ptr)
+ @ stdcall RtlSubAuthoritySid(ptr long)
++@ stdcall RtlSubscribeWnfStateChangeNotification(ptr int64 long ptr ptr ptr long long)
+ @ stub RtlSubtreePredecessor
+ @ stub RtlSubtreeSuccessor
+ @ stdcall RtlSystemTimeToLocalTime(ptr ptr)
+@@ -1115,6 +1117,7 @@
+ # @ stub RtlUnlockBootStatusData
+ @ stdcall RtlUnlockHeap(long)
+ # @ stub RtlUnlockMemoryStreamRegion
++@ stdcall RtlUnsubscribeWnfStateChangeNotification(ptr)
+ @ stdcall -norelay RtlUnwind(ptr ptr ptr ptr)
+ @ stdcall -arch=!i386 RtlUnwindEx(ptr ptr ptr ptr ptr ptr)
+ @ stdcall RtlUpcaseUnicodeChar(long)
+diff --git a/dlls/ntdll/tests/Makefile.in b/dlls/ntdll/tests/Makefile.in
+index 64f2535..0b21f4e 100644
+--- a/dlls/ntdll/tests/Makefile.in
++++ b/dlls/ntdll/tests/Makefile.in
+@@ -28,4 +28,5 @@ SOURCES = \
+ 	transaction.c \
+ 	unwind.c \
+ 	virtual.c \
++	wnf.c \
+ 	wow64.c
+diff --git a/dlls/ntdll/tests/wnf.c b/dlls/ntdll/tests/wnf.c
+new file mode 100644
+index 0000000..63d4753
+--- /dev/null
++++ b/dlls/ntdll/tests/wnf.c
+@@ -0,0 +1,172 @@
++/*
++ * Windows Notification Facility tests
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winreg.h"
++
++#include "wine/test.h"
++
++static NTSTATUS (WINAPI *pNtQueryWnfStateData)( const ULONGLONG *, const void *, const void *, ULONG *, void *, ULONG * );
++static NTSTATUS (WINAPI *pRtlSubscribeWnfStateChangeNotification)( void **, ULONGLONG, ULONG, void *, void *,
++                                                                   const void *, ULONG, ULONG );
++static NTSTATUS (WINAPI *pRtlUnsubscribeWnfStateChangeNotification)( void * );
++static BOOLEAN (WINAPI *pRtlIsMultiSessionSku)(void);
++
++/* WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED */
++static const ULONGLONG quiet_hours = 0x0d83063ea3bf1c75;
++
++struct callback_data
++{
++    HANDLE event;
++    LONG calls;
++    ULONG stamp;
++    ULONG size;
++    DWORD thread;
++    ULONGLONG name;
++    void *context;
++};
++
++static NTSTATUS WINAPI wnf_callback( ULONGLONG name, ULONG stamp, const void *type_id, void *context,
++                                     const void *buffer, ULONG size )
++{
++    struct callback_data *data = context;
++
++    data->name = name;
++    data->stamp = stamp;
++    data->size = size;
++    data->thread = GetCurrentThreadId();
++    data->context = context;
++    InterlockedIncrement( &data->calls );
++    SetEvent( data->event );
++    return STATUS_SUCCESS;
++}
++
++static void test_subscription(void)
++{
++    struct callback_data data = { 0 };
++    ULONG stamp = 0xdead, size = 0;
++    BYTE buffer[256];
++    void *sub;
++    NTSTATUS status;
++    DWORD ret;
++
++    size = sizeof(buffer);
++    status = pNtQueryWnfStateData( &quiet_hours, NULL, NULL, &stamp, buffer, &size );
++    ok( !status, "got %#lx.\n", status );
++    trace( "quiet hours: stamp %lu, size %lu.\n", stamp, size );
++
++    /* a state newer than the stamp given is reported once, from another thread */
++    data.event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    sub = NULL;
++    status = pRtlSubscribeWnfStateChangeNotification( &sub, quiet_hours, 0, wnf_callback, &data, NULL, 0, 0 );
++    ok( !status, "got %#lx.\n", status );
++    ok( !!sub, "got no subscription.\n" );
++    ret = WaitForSingleObject( data.event, 2000 );
++    if (stamp)
++    {
++        ok( !ret, "got %lu.\n", ret );
++        ok( data.calls == 1, "got %ld calls.\n", data.calls );
++        ok( data.name == quiet_hours, "got %#I64x.\n", data.name );
++        ok( data.stamp == stamp, "got stamp %lu, expected %lu.\n", data.stamp, stamp );
++        ok( data.size == size, "got size %lu, expected %lu.\n", data.size, size );
++        ok( data.context == &data, "got %p.\n", data.context );
++        ok( data.thread != GetCurrentThreadId(), "called on the subscribing thread.\n" );
++    }
++    else ok( ret == WAIT_TIMEOUT && !data.calls, "got %lu, %ld calls.\n", ret, data.calls );
++    status = pRtlUnsubscribeWnfStateChangeNotification( sub );
++    ok( !status, "got %#lx.\n", status );
++
++    /* a subscriber that has heard of the current state hears nothing */
++    data.calls = 0;
++    status = pRtlSubscribeWnfStateChangeNotification( &sub, quiet_hours, stamp, wnf_callback, &data, NULL, 0, 0 );
++    ok( !status, "got %#lx.\n", status );
++    ret = WaitForSingleObject( data.event, 500 );
++    ok( ret == WAIT_TIMEOUT, "got %lu.\n", ret );
++    ok( !data.calls, "got %ld calls.\n", data.calls );
++    status = pRtlUnsubscribeWnfStateChangeNotification( sub );
++    ok( !status, "got %#lx.\n", status );
++
++    CloseHandle( data.event );
++}
++
++/* Wine publishes states in the registry: a change there reaches the subscribers */
++static void test_wine_published_state(void)
++{
++    static const ULONGLONG name = 0x0123456789abcdef;
++    static const WCHAR path[] = L"Software\\Wine\\Wnf\\0123456789ABCDEF";
++    struct callback_data data = { 0 };
++    DWORD value = 7, ret;
++    void *sub;
++    NTSTATUS status;
++    HKEY key;
++
++    data.event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    status = pRtlSubscribeWnfStateChangeNotification( &sub, name, 0, wnf_callback, &data, NULL, 0, 0 );
++    ok( !status, "got %#lx.\n", status );
++    ret = WaitForSingleObject( data.event, 300 );
++    ok( ret == WAIT_TIMEOUT, "got %lu.\n", ret );
++
++    RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL );
++    RegSetValueExW( key, L"Data", 0, REG_BINARY, (const BYTE *)&value, sizeof(value) );
++    value = 3;
++    RegSetValueExW( key, L"ChangeStamp", 0, REG_DWORD, (const BYTE *)&value, sizeof(value) );
++    ret = WaitForSingleObject( data.event, 2000 );
++    ok( !ret, "got %lu.\n", ret );
++    ok( data.stamp == 3 && data.size == sizeof(DWORD), "got stamp %lu, size %lu.\n", data.stamp, data.size );
++
++    status = pRtlUnsubscribeWnfStateChangeNotification( sub );
++    ok( !status, "got %#lx.\n", status );
++    data.calls = 0;
++    value = 4;
++    RegSetValueExW( key, L"ChangeStamp", 0, REG_DWORD, (const BYTE *)&value, sizeof(value) );
++    ret = WaitForSingleObject( data.event, 300 );
++    ok( ret == WAIT_TIMEOUT && !data.calls, "got %lu, %ld calls.\n", ret, data.calls );
++    RegCloseKey( key );
++    RegDeleteKeyW( HKEY_CURRENT_USER, path );
++    CloseHandle( data.event );
++}
++
++START_TEST(wnf)
++{
++    HMODULE ntdll = GetModuleHandleW( L"ntdll.dll" );
++
++    pNtQueryWnfStateData = (void *)GetProcAddress( ntdll, "NtQueryWnfStateData" );
++    pRtlSubscribeWnfStateChangeNotification = (void *)GetProcAddress( ntdll, "RtlSubscribeWnfStateChangeNotification" );
++    pRtlUnsubscribeWnfStateChangeNotification = (void *)GetProcAddress( ntdll, "RtlUnsubscribeWnfStateChangeNotification" );
++    pRtlIsMultiSessionSku = (void *)GetProcAddress( ntdll, "RtlIsMultiSessionSku" );
++
++    /* the shared user data's DbgMultiSessionSku */
++    if (pRtlIsMultiSessionSku)
++        ok( pRtlIsMultiSessionSku() == ((*(volatile ULONG *)0x7ffe02f0 >> 8) & 1), "got %d.\n", pRtlIsMultiSessionSku() );
++    else win_skip( "RtlIsMultiSessionSku not found.\n" );
++    if (!pRtlSubscribeWnfStateChangeNotification)
++    {
++        win_skip( "WNF subscriptions not found.\n" );
++        return;
++    }
++    test_subscription();
++    if (!strcmp( winetest_platform, "wine" )) test_wine_published_state();
++}
