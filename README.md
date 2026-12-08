@@ -25,6 +25,44 @@ PASS  no i386 Linux libraries mapped while running 32-bit code
 The last line is the one that matters, and it is measured from
 `/proc/<pid>/maps` of the live 32-bit process.
 
+## Install on Ubuntu or Fedora, and Microsoft Teams
+
+This fork's releases are built for Ubuntu 26.04 and Fedora 45. Each release
+combines this Wine with the fixes for Microsoft Teams (`patches/teams/`),
+DXVK, and a Microsoft account sign-in helper. Download the files from the
+[latest release](https://github.com/gbrohammer/wine-sg/releases/latest).
+
+```sh
+sudo apt install ./wine-sg_*_amd64.deb      # Ubuntu
+sudo dnf install ./wine-sg-*.x86_64.rpm     # Fedora
+```
+
+Everything goes into `/opt/wine-sg`, plus the commands `wine-sg` and
+`wine-sg-install` in `/usr/bin`. wine-sg keeps its own prefix in
+`~/.local/share/wine-sg/prefix`. It leaves a distribution's Wine and
+`~/.wine` alone, so both can be installed side by side. To use another prefix,
+set `WINEPREFIX`.
+
+To install Microsoft Teams, run:
+
+```sh
+wine-sg-install teams
+```
+
+It downloads WebView2 and Teams from Microsoft, installs them into the prefix,
+and starts Teams. After that, start Teams from the application menu. Teams
+updates itself, as it does on Windows.
+
+To run any other Windows program, use `wine-sg PROGRAM.exe`, as you would use
+`wine`. The first run sets up the prefix. After you upgrade the package, the
+next `wine-sg` or `wine-sg-install` command brings the prefix up to date.
+
+A tag `v*` pushed to this fork builds a release with
+[`packaging/build.sh`](packaging/build.sh) (workflow `release.yml`).
+[`packaging/sources`](packaging/sources) pins the DXVK and sign-in helper
+commits; `packaging/update-sources.sh` moves the pins to the forks' latest
+commits.
+
 ## Build
 
 ```sh
