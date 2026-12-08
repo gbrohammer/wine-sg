@@ -1,0 +1,1112 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.globalization: Add NumeralSystemTranslator and numeral systems for DecimalFormatter.
+
+Windows.Globalization.NumberFormatting.NumeralSystemTranslator had no
+activation factory, so RoGetActivationFactory failed with
+REGDB_E_CLASSNOTREG and C++/WinRT callers threw hresult_class_not_registered.
+
+The translator now answers as Windows 11 does (checked with a probe on the
+reference guest, numeral-probe.c, and the new tests):
+- default activation uses the user's language; Create(languages) takes the
+  first one that is a locale and falls back to the user's, rejects an empty
+  list or a malformed tag with E_INVALIDARG, and keeps the list as given;
+- the default numeral system is the locale's native digits when it
+  substitutes digits (LOCALE_IDIGITSUBSTITUTION 0 or 2), else Latn, which
+  matches Windows for all 912 of its locales; "-u-nu-" picks one;
+- names match case-insensitively and are reported canonically, the Zmth
+  names become the Math ones, unknown names give E_INVALIDARG;
+- TranslateNumerals maps Latin digits only (supplementary digits as surrogate
+  pairs, HaniDec by table); for Arab and ArabExt a full stop or comma before a
+  digit becomes U+066B/U+066C and the percent sign U+066A.
+
+DecimalFormatter shares this: NumeralSystem is validated and normalised, the
+formatted text uses its digits, the default is the locale's numeral system,
+and FractionDigits defaults to the locale's LOCALE_IDIGITS (2), as on Windows.
+
+Known differences: Windows shortens the resolved language like
+Language.LanguageTag (fa-IR -> fa), which Wine's Language does not do yet
+(todo_wine); 18 locales differ in Wine's digit substitution data.
+
+New tests in dlls/windows.globalization/tests/numberformatting.c pass on
+Windows 11 (162 tests) and Wine (162, 1 todo).
+---
+diff --git a/dlls/windows.globalization/main.c b/dlls/windows.globalization/main.c
+index 9c70525..ce995d9 100644
+--- a/dlls/windows.globalization/main.c
++++ b/dlls/windows.globalization/main.c
+@@ -1028,7 +1028,7 @@ static void input_language_tag(WCHAR *buffer, int size)
+         wcscpy(buffer, L"en-US");
+ }
+ 
+-static BOOL is_well_formed_tag(const WCHAR *tag)
++BOOL language_tag_well_formed(const WCHAR *tag)
+ {
+     const WCHAR *p = tag;
+     unsigned int len, index = 0;
+@@ -1114,7 +1114,7 @@ static HRESULT STDMETHODCALLTYPE language_statics_IsWellFormed(ILanguageStatics
+     TRACE("iface %p, tag %s, result %p.\n", iface, debugstr_hstring(tag), result);
+ 
+     if (!result) return E_POINTER;
+-    *result = is_well_formed_tag(WindowsGetStringRawBuffer(tag, NULL));
++    *result = language_tag_well_formed(WindowsGetStringRawBuffer(tag, NULL));
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.globalization/number_formatting.c b/dlls/windows.globalization/number_formatting.c
+index 462691f..97d25ef 100644
+--- a/dlls/windows.globalization/number_formatting.c
++++ b/dlls/windows.globalization/number_formatting.c
+@@ -300,6 +300,342 @@ static HRESULT rounder_create( BOOL increment, IInspectable **out )
+     return S_OK;
+ }
+ 
++/* ---- numeral systems ---- */
++
++/* Windows' numeral system names and their digits zero to nine (HaniDec's are not
++ * consecutive).  Names match case-insensitively; the Zmth names are kept as the Math
++ * ones, as Windows does. */
++struct numeral_system
++{
++    const WCHAR *name;
++    UINT32 zero;
++    const WCHAR *alias;
++};
++
++static const WCHAR hanidec_digits[] = L"\x3007\x4e00\x4e8c\x4e09\x56db\x4e94\x516d\x4e03\x516b\x4e5d";
++
++static const struct numeral_system numeral_systems[] =
++{
++    { L"Arab", 0x0660 }, { L"ArabExt", 0x06f0 }, { L"Bali", 0x1b50 }, { L"Beng", 0x09e6 },
++    { L"Brah", 0x11066 }, { L"Cham", 0xaa50 }, { L"Deva", 0x0966 }, { L"FullWide", 0xff10 },
++    { L"Gujr", 0x0ae6 }, { L"Guru", 0x0a66 }, { L"HaniDec", 0 }, { L"Java", 0xa9d0 },
++    { L"Kali", 0xa900 }, { L"Khmr", 0x17e0 }, { L"Knda", 0x0ce6 }, { L"Lana", 0x1a80 },
++    { L"LanaTham", 0x1a90 }, { L"Laoo", 0x0ed0 }, { L"Latn", '0' }, { L"Lepc", 0x1c40 },
++    { L"Limb", 0x1946 }, { L"MathBold", 0x1d7ce, L"ZmthBold" }, { L"MathDbl", 0x1d7d8, L"ZmthDbl" },
++    { L"MathMono", 0x1d7f6, L"ZmthMono" }, { L"MathSanb", 0x1d7ec, L"ZmthSanb" },
++    { L"MathSans", 0x1d7e2, L"ZmthSans" }, { L"Mlym", 0x0d66 }, { L"Mong", 0x1810 },
++    { L"Mtei", 0xabf0 }, { L"Mymr", 0x1040 }, { L"MymrShan", 0x1090 }, { L"Nkoo", 0x07c0 },
++    { L"Olck", 0x1c50 }, { L"Orya", 0x0b66 }, { L"Osma", 0x104a0 }, { L"Saur", 0xa8d0 },
++    { L"Sund", 0x1bb0 }, { L"Talu", 0x19d0 }, { L"TamlDec", 0x0be6 }, { L"Telu", 0x0c66 },
++    { L"Thai", 0x0e50 }, { L"Tibt", 0x0f20 }, { L"Vaii", 0xa620 },
++};
++
++static const struct numeral_system *latin_numerals = &numeral_systems[18];
++
++static const struct numeral_system *numeral_system_from_name( const WCHAR *name )
++{
++    unsigned int i;
++
++    if (!name) return NULL;
++    for (i = 0; i < ARRAY_SIZE(numeral_systems); i++)
++        if (!wcsicmp( name, numeral_systems[i].name ) ||
++            (numeral_systems[i].alias && !wcsicmp( name, numeral_systems[i].alias )))
++            return &numeral_systems[i];
++    return NULL;
++}
++
++/* a locale's own: its native digits where it substitutes them (by context or always) */
++static const struct numeral_system *locale_numeral_system( const WCHAR *locale )
++{
++    WCHAR digits[16];
++    DWORD substitution;
++    unsigned int i;
++
++    if (!GetLocaleInfoEx( locale, LOCALE_IDIGITSUBSTITUTION | LOCALE_RETURN_NUMBER,
++                          (WCHAR *)&substitution, sizeof(substitution) / sizeof(WCHAR) ))
++        return latin_numerals;
++    if (substitution == 1 /* none */) return latin_numerals;
++    if (!GetLocaleInfoEx( locale, LOCALE_SNATIVEDIGITS, digits, ARRAY_SIZE(digits) )) return latin_numerals;
++    for (i = 0; i < ARRAY_SIZE(numeral_systems); i++)
++        if (numeral_systems[i].zero == digits[0] && !numeral_systems[i].alias) return &numeral_systems[i];
++    return latin_numerals;
++}
++
++static BOOL is_latin_digit( WCHAR c ) { return c >= '0' && c <= '9'; }
++
++/* Latin digits to the system's; for Arabic digits also the separators and the percent
++ * sign: a full stop or comma before a digit becomes the Arabic decimal or thousands
++ * separator.  Everything else is kept. */
++static HRESULT translate_numerals( const struct numeral_system *system, const WCHAR *text, UINT32 len, HSTRING *result )
++{
++    BOOL arabic = system->zero == 0x0660 || system->zero == 0x06f0;
++    HSTRING_BUFFER buffer;
++    WCHAR *out;
++    UINT32 i, o = 0;
++    HRESULT hr;
++
++    if (system == latin_numerals) return WindowsCreateString( text, len, result );
++    if (FAILED(hr = WindowsPreallocateStringBuffer( len * 2, &out, &buffer ))) return hr;
++    for (i = 0; i < len; i++)
++    {
++        WCHAR c = text[i];
++        if (is_latin_digit( c ))
++        {
++            UINT32 digit = system->zero + c - '0';
++            if (!system->zero) out[o++] = hanidec_digits[c - '0'];
++            else if (digit >= 0x10000)
++            {
++                out[o++] = 0xd800 + ((digit - 0x10000) >> 10);
++                out[o++] = 0xdc00 + ((digit - 0x10000) & 0x3ff);
++            }
++            else out[o++] = digit;
++        }
++        else if (arabic && c == '.' && i + 1 < len && is_latin_digit( text[i + 1] )) out[o++] = 0x066b;
++        else if (arabic && c == ',' && i + 1 < len && is_latin_digit( text[i + 1] )) out[o++] = 0x066c;
++        else if (arabic && c == '%') out[o++] = 0x066a;
++        else out[o++] = c;
++    }
++    if (o < len * 2)
++    {
++        /* the buffer is shortened by copying what was written */
++        hr = WindowsCreateString( out, o, result );
++        WindowsDeleteStringBuffer( buffer );
++        return hr;
++    }
++    return WindowsPromoteStringBuffer( buffer, result );
++}
++
++/* ---- NumeralSystemTranslator ---- */
++
++struct translator
++{
++    INumeralSystemTranslator INumeralSystemTranslator_iface;
++    LONG ref;
++    HSTRING *languages;
++    UINT32 language_count;
++    HSTRING resolved;
++    const struct numeral_system *system;
++};
++
++static inline struct translator *impl_from_INumeralSystemTranslator( INumeralSystemTranslator *iface )
++{
++    return CONTAINING_RECORD( iface, struct translator, INumeralSystemTranslator_iface );
++}
++
++static HRESULT WINAPI translator_QueryInterface( INumeralSystemTranslator *iface, REFIID iid, void **out )
++{
++    struct translator *impl = impl_from_INumeralSystemTranslator( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_INumeralSystemTranslator ))
++    {
++        *out = &impl->INumeralSystemTranslator_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI translator_AddRef( INumeralSystemTranslator *iface )
++{
++    struct translator *impl = impl_from_INumeralSystemTranslator( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI translator_Release( INumeralSystemTranslator *iface )
++{
++    struct translator *impl = impl_from_INumeralSystemTranslator( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->language_count; i++) WindowsDeleteString( impl->languages[i] );
++        free( impl->languages );
++        WindowsDeleteString( impl->resolved );
++        free( impl );
++    }
++    return ref;
++}
++
++/* Windows lists two: the class's interface and IAgileObject's */
++static HRESULT WINAPI translator_GetIids( INumeralSystemTranslator *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *list[] = { &IID_INumeralSystemTranslator, &IID_IAgileObject };
++    unsigned int i;
++
++    if (!iid_count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(list) / sizeof(*list) * sizeof(IID) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < ARRAY_SIZE(list); i++) (*iids)[i] = *list[i];
++    *iid_count = ARRAY_SIZE(list);
++    return S_OK;
++}
++
++static HRESULT WINAPI translator_GetRuntimeClassName( INumeralSystemTranslator *iface, HSTRING *class_name )
++{
++    const WCHAR *name = RuntimeClass_Windows_Globalization_NumberFormatting_NumeralSystemTranslator;
++    return WindowsCreateString( name, wcslen( name ), class_name );
++}
++
++static HRESULT WINAPI translator_GetTrustLevel( INumeralSystemTranslator *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++/* the languages as given */
++static HRESULT WINAPI translator_get_Languages( INumeralSystemTranslator *iface, IVectorView_HSTRING **value )
++{
++    struct translator *impl = impl_from_INumeralSystemTranslator( iface );
++    HSTRING *copies;
++    UINT32 i;
++    HRESULT hr = S_OK;
++
++    if (!value) return E_POINTER;
++    if (!(copies = calloc( impl->language_count, sizeof(*copies) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < impl->language_count && SUCCEEDED(hr); i++)
++        hr = WindowsDuplicateString( impl->languages[i], &copies[i] );
++    if (SUCCEEDED(hr)) hr = hstring_vector_create( copies, impl->language_count, value );
++    if (FAILED(hr)) for (i = 0; i < impl->language_count; i++) WindowsDeleteString( copies[i] );
++    free( copies );
++    return hr;
++}
++
++static HRESULT WINAPI translator_get_ResolvedLanguage( INumeralSystemTranslator *iface, HSTRING *value )
++{
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString( impl_from_INumeralSystemTranslator( iface )->resolved, value );
++}
++
++static HRESULT WINAPI translator_get_NumeralSystem( INumeralSystemTranslator *iface, HSTRING *value )
++{
++    const WCHAR *name = impl_from_INumeralSystemTranslator( iface )->system->name;
++    if (!value) return E_POINTER;
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++static HRESULT WINAPI translator_put_NumeralSystem( INumeralSystemTranslator *iface, HSTRING value )
++{
++    struct translator *impl = impl_from_INumeralSystemTranslator( iface );
++    const struct numeral_system *system;
++
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    if (!(system = numeral_system_from_name( WindowsGetStringRawBuffer( value, NULL ) ))) return E_INVALIDARG;
++    impl->system = system;
++    return S_OK;
++}
++
++static HRESULT WINAPI translator_TranslateNumerals( INumeralSystemTranslator *iface, HSTRING value, HSTRING *result )
++{
++    struct translator *impl = impl_from_INumeralSystemTranslator( iface );
++    UINT32 len;
++    const WCHAR *text = WindowsGetStringRawBuffer( value, &len );
++
++    TRACE( "iface %p, value %s, result %p.\n", iface, debugstr_hstring( value ), result );
++    if (!result) return E_POINTER;
++    return translate_numerals( impl->system, text, len, result );
++}
++
++static const struct INumeralSystemTranslatorVtbl translator_vtbl =
++{
++    translator_QueryInterface, translator_AddRef, translator_Release,
++    translator_GetIids, translator_GetRuntimeClassName, translator_GetTrustLevel,
++    translator_get_Languages, translator_get_ResolvedLanguage,
++    translator_get_NumeralSystem, translator_put_NumeralSystem, translator_TranslateNumerals,
++};
++
++/* A tag's locale and its numeral system: "-u-nu-xxx" chooses one; the rest of a
++ * Unicode extension is kept in the resolved tag. */
++static BOOL resolve_language( const WCHAR *tag, WCHAR *resolved, unsigned int size,
++                              const struct numeral_system **system )
++{
++    WCHAR locale[LOCALE_NAME_MAX_LENGTH], name[LOCALE_NAME_MAX_LENGTH];
++    const WCHAR *extension = NULL, *p;
++
++    *system = NULL;
++    for (p = tag; (p = wcschr( p, '-' )); p++)
++        if ((p[1] == 'u' || p[1] == 'U') && p[2] == '-') { extension = p; break; }
++    lstrcpynW( locale, tag, extension ? min( (unsigned int)(extension - tag) + 1, ARRAY_SIZE(locale) ) : ARRAY_SIZE(locale) );
++    if (!IsValidLocaleName( locale ) || !GetLocaleInfoEx( locale, LOCALE_SNAME, name, ARRAY_SIZE(name) )) return FALSE;
++    if (extension)
++    {
++        const WCHAR *nu;
++        for (nu = extension; (nu = wcschr( nu, '-' )); nu++)
++        {
++            if ((nu[1] == 'n' || nu[1] == 'N') && (nu[2] == 'u' || nu[2] == 'U') && nu[3] == '-')
++            {
++                WCHAR value[16];
++                unsigned int i;
++                for (i = 0; i < ARRAY_SIZE(value) - 1 && nu[4 + i] && nu[4 + i] != '-'; i++) value[i] = nu[4 + i];
++                value[i] = 0;
++                *system = numeral_system_from_name( value );
++                break;
++            }
++        }
++    }
++    if (!*system) *system = locale_numeral_system( name );
++    if (extension) _snwprintf( resolved, size, L"%s%s", name, extension );
++    else lstrcpynW( resolved, name, size );
++    resolved[size - 1] = 0;
++    return TRUE;
++}
++
++/* the first language that is a locale, else the user's */
++static HRESULT translator_create( HSTRING *languages, UINT32 count, INumeralSystemTranslator **out )
++{
++    WCHAR resolved[LOCALE_NAME_MAX_LENGTH * 2];
++    const struct numeral_system *system = NULL;
++    struct translator *impl;
++    UINT32 i;
++    HRESULT hr;
++
++    for (i = 0; i < count; i++)
++        if (resolve_language( WindowsGetStringRawBuffer( languages[i], NULL ), resolved, ARRAY_SIZE(resolved), &system ))
++            break;
++    if (i == count)
++    {
++        if (!GetUserDefaultLocaleName( resolved, LOCALE_NAME_MAX_LENGTH )) wcscpy( resolved, L"en-US" );
++        system = locale_numeral_system( resolved );
++    }
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->INumeralSystemTranslator_iface.lpVtbl = &translator_vtbl;
++    impl->ref = 1;
++    impl->languages = languages;
++    impl->language_count = count;
++    impl->system = system;
++    if (FAILED(hr = WindowsCreateString( resolved, wcslen( resolved ), &impl->resolved )))
++    {
++        impl->languages = NULL;
++        impl->language_count = 0;
++        INumeralSystemTranslator_Release( &impl->INumeralSystemTranslator_iface );
++        return hr;
++    }
++    *out = &impl->INumeralSystemTranslator_iface;
++    return S_OK;
++}
++
++/* without languages: the user's language */
++static HRESULT translator_create_default( INumeralSystemTranslator **out )
++{
++    WCHAR name[LOCALE_NAME_MAX_LENGTH];
++    HSTRING *languages;
++    HRESULT hr;
++
++    if (!GetUserDefaultLocaleName( name, ARRAY_SIZE(name) )) wcscpy( name, L"en-US" );
++    if (!(languages = calloc( 1, sizeof(*languages) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = WindowsCreateString( name, wcslen( name ), &languages[0] ))) { free( languages ); return hr; }
++    if (FAILED(hr = translator_create( languages, 1, out )))
++    {
++        WindowsDeleteString( languages[0] );
++        free( languages );
++    }
++    return hr;
++}
++
+ /* ---- DecimalFormatter ---- */
+ 
+ struct formatter
+@@ -316,7 +652,7 @@ struct formatter
+     HSTRING region;
+     INT32 integer_digits, fraction_digits, significant_digits;
+     boolean grouped, point_always, zero_signed;
+-    HSTRING numeral_system;
++    const struct numeral_system *numerals;
+     INumberRounder *rounder;
+     WCHAR decimal[8], group[8];
+ };
+@@ -395,7 +731,7 @@ static HRESULT format_number( struct formatter *impl, DOUBLE value, BOOL integer
+         for (i = 0; (int)i < fraction && o < 500; i++) out[o++] = i < frac_len ? point[1 + i] : '0';
+     }
+     if (!o || (o == 1 && negative)) out[o++] = '0';
+-    return WindowsCreateString( out, o, result );
++    return translate_numerals( impl->numerals, out, o, result );
+ }
+ 
+ /* a number in text: optional sign, digits with the grouping separator, the decimal separator */
+@@ -467,7 +803,6 @@ static ULONG WINAPI formatter_Release( INumberFormatter *iface )
+     if (!ref)
+     {
+         WindowsDeleteString( impl->region );
+-        WindowsDeleteString( impl->numeral_system );
+         if (impl->rounder) INumberRounder_Release( impl->rounder );
+         free( impl );
+     }
+@@ -579,21 +914,19 @@ OPTION_BOOL(IsDecimalPointAlwaysDisplayed, point_always)
+ 
+ static HRESULT WINAPI options_get_NumeralSystem( INumberFormatterOptions *iface, HSTRING *value )
+ {
++    const WCHAR *name = impl_from_INumberFormatterOptions( iface )->numerals->name;
+     if (!value) return E_POINTER;
+-    return WindowsDuplicateString( impl_from_INumberFormatterOptions( iface )->numeral_system, value );
++    return WindowsCreateString( name, wcslen( name ), value );
+ }
+ 
+-/* Latin digits only: other numeral systems are kept, not used */
++/* a name Windows knows (any case), else E_INVALIDARG and the old one kept */
+ static HRESULT WINAPI options_put_NumeralSystem( INumberFormatterOptions *iface, HSTRING value )
+ {
+     struct formatter *impl = impl_from_INumberFormatterOptions( iface );
+-    HSTRING copy;
+-    HRESULT hr;
++    const struct numeral_system *system;
+ 
+-    if (wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"Latn" )) FIXME( "numeral system %s: Latin digits used\n", debugstr_hstring( value ) );
+-    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
+-    WindowsDeleteString( impl->numeral_system );
+-    impl->numeral_system = copy;
++    if (!(system = numeral_system_from_name( WindowsGetStringRawBuffer( value, NULL ) ))) return E_INVALIDARG;
++    impl->numerals = system;
+     return S_OK;
+ }
+ 
+@@ -773,6 +1106,7 @@ static HRESULT formatter_create( const WCHAR *language, HSTRING region, INumberF
+     impl->ISignificantDigitsOption_iface.lpVtbl = &significant_option_vtbl;
+     impl->ref = 1;
+     impl->integer_digits = 1;
++    impl->fraction_digits = 2;
+     if (language && *language) lstrcpynW( impl->language, language, ARRAY_SIZE(impl->language) );
+     else if (!GetUserDefaultLocaleName( impl->language, ARRAY_SIZE(impl->language) )) wcscpy( impl->language, L"en-US" );
+     if (WindowsGetStringLen( region )) hr = WindowsDuplicateString( region, &impl->region );
+@@ -781,7 +1115,14 @@ static HRESULT formatter_create( const WCHAR *language, HSTRING region, INumberF
+         if (!GetLocaleInfoEx( impl->language, LOCALE_SISO3166CTRYNAME, geo, ARRAY_SIZE(geo) )) wcscpy( geo, L"US" );
+         hr = WindowsCreateString( geo, wcslen( geo ), &impl->region );
+     }
+-    if (SUCCEEDED(hr)) hr = WindowsCreateString( L"Latn", 4, &impl->numeral_system );
++    impl->numerals = locale_numeral_system( impl->language );
++    {
++        DWORD digits;
++        /* the locale's number of fraction digits (2 for every Windows locale) */
++        if (GetLocaleInfoEx( impl->language, LOCALE_IDIGITS | LOCALE_RETURN_NUMBER,
++                             (WCHAR *)&digits, sizeof(digits) / sizeof(WCHAR) ))
++            impl->fraction_digits = digits;
++    }
+     if (FAILED(hr))
+     {
+         INumberFormatter_Release( &impl->INumberFormatter_iface );
+@@ -799,6 +1140,7 @@ struct number_factory
+     IActivationFactory IActivationFactory_iface;
+     IDecimalFormatterFactory IDecimalFormatterFactory_iface;
+     const WCHAR *name;
++    INumeralSystemTranslatorFactory INumeralSystemTranslatorFactory_iface;
+ };
+ 
+ static inline struct number_factory *impl_from_IActivationFactory( IActivationFactory *iface )
+@@ -818,6 +1160,9 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID
+     else if (IsEqualGUID( iid, &IID_IDecimalFormatterFactory ) &&
+              !wcscmp( impl->name, RuntimeClass_Windows_Globalization_NumberFormatting_DecimalFormatter ))
+         *out = &impl->IDecimalFormatterFactory_iface;
++    else if (IsEqualGUID( iid, &IID_INumeralSystemTranslatorFactory ) &&
++             !wcscmp( impl->name, RuntimeClass_Windows_Globalization_NumberFormatting_NumeralSystemTranslator ))
++        *out = &impl->INumeralSystemTranslatorFactory_iface;
+     else
+     {
+         WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -856,6 +1201,8 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
+     if (!instance) return E_POINTER;
+     if (!wcscmp( impl->name, RuntimeClass_Windows_Globalization_NumberFormatting_DecimalFormatter ))
+         return formatter_create( NULL, NULL, (INumberFormatter **)instance );
++    if (!wcscmp( impl->name, RuntimeClass_Windows_Globalization_NumberFormatting_NumeralSystemTranslator ))
++        return translator_create_default( (INumeralSystemTranslator **)instance );
+     return rounder_create( !wcscmp( impl->name, RuntimeClass_Windows_Globalization_NumberFormatting_IncrementNumberRounder ),
+                            instance );
+ }
+@@ -896,6 +1243,54 @@ static const struct IDecimalFormatterFactoryVtbl decimal_factory_vtbl =
+     decimal_factory_CreateDecimalFormatter,
+ };
+ 
++DEFINE_IINSPECTABLE_( translator_factory, INumeralSystemTranslatorFactory, struct number_factory,
++                      impl_from_INumeralSystemTranslatorFactory, INumeralSystemTranslatorFactory_iface,
++                      &impl->IActivationFactory_iface )
++
++/* E_INVALIDARG for no languages or one that is no well-formed tag */
++static HRESULT WINAPI translator_factory_Create( INumeralSystemTranslatorFactory *iface, IIterable_HSTRING *languages,
++                                                 INumeralSystemTranslator **result )
++{
++    IIterator_HSTRING *it = NULL;
++    HSTRING *list = NULL, *grown;
++    UINT32 count = 0, size = 0, i;
++    boolean has = FALSE;
++    HRESULT hr;
++
++    TRACE( "iface %p, languages %p, result %p.\n", iface, languages, result );
++    if (!languages || !result) return E_POINTER;
++    if (FAILED(hr = IIterable_HSTRING_First( languages, &it ))) return hr;
++    hr = IIterator_HSTRING_get_HasCurrent( it, &has );
++    while (SUCCEEDED(hr) && has)
++    {
++        if (count == size)
++        {
++            size = size ? size * 2 : 4;
++            if (!(grown = realloc( list, size * sizeof(*list) ))) { hr = E_OUTOFMEMORY; break; }
++            list = grown;
++        }
++        if (FAILED(hr = IIterator_HSTRING_get_Current( it, &list[count] ))) break;
++        if (!language_tag_well_formed( WindowsGetStringRawBuffer( list[count++], NULL ) )) { hr = E_INVALIDARG; break; }
++        hr = IIterator_HSTRING_MoveNext( it, &has );
++    }
++    IIterator_HSTRING_Release( it );
++    if (SUCCEEDED(hr) && !count) hr = E_INVALIDARG;
++    if (SUCCEEDED(hr)) hr = translator_create( list, count, result );
++    if (FAILED(hr))
++    {
++        for (i = 0; i < count; i++) WindowsDeleteString( list[i] );
++        free( list );
++    }
++    return hr;
++}
++
++static const struct INumeralSystemTranslatorFactoryVtbl translator_factory_vtbl =
++{
++    translator_factory_QueryInterface, translator_factory_AddRef, translator_factory_Release,
++    translator_factory_GetIids, translator_factory_GetRuntimeClassName, translator_factory_GetTrustLevel,
++    translator_factory_Create,
++};
++
+ static struct number_factory decimal_formatter_statics =
+ {
+     {&factory_vtbl}, {&decimal_factory_vtbl}, RuntimeClass_Windows_Globalization_NumberFormatting_DecimalFormatter,
+@@ -904,6 +1299,11 @@ static struct number_factory significant_rounder_statics =
+ {
+     {&factory_vtbl}, {&decimal_factory_vtbl}, RuntimeClass_Windows_Globalization_NumberFormatting_SignificantDigitsNumberRounder,
+ };
++static struct number_factory numeral_translator_statics =
++{
++    {&factory_vtbl}, {&decimal_factory_vtbl}, RuntimeClass_Windows_Globalization_NumberFormatting_NumeralSystemTranslator,
++    {&translator_factory_vtbl},
++};
+ static struct number_factory increment_rounder_statics =
+ {
+     {&factory_vtbl}, {&decimal_factory_vtbl}, RuntimeClass_Windows_Globalization_NumberFormatting_IncrementNumberRounder,
+@@ -914,5 +1314,6 @@ IActivationFactory *number_formatting_factory( const WCHAR *name )
+     if (!wcscmp( name, decimal_formatter_statics.name )) return &decimal_formatter_statics.IActivationFactory_iface;
+     if (!wcscmp( name, significant_rounder_statics.name )) return &significant_rounder_statics.IActivationFactory_iface;
+     if (!wcscmp( name, increment_rounder_statics.name )) return &increment_rounder_statics.IActivationFactory_iface;
++    if (!wcscmp( name, numeral_translator_statics.name )) return &numeral_translator_statics.IActivationFactory_iface;
+     return NULL;
+ }
+diff --git a/dlls/windows.globalization/private.h b/dlls/windows.globalization/private.h
+index e24dc88..22b6e41 100644
+--- a/dlls/windows.globalization/private.h
++++ b/dlls/windows.globalization/private.h
+@@ -41,6 +41,7 @@ extern IActivationFactory *geographic_region_factory;
+ extern IActivationFactory *app_languages_factory;
+ HRESULT hstring_vector_create( HSTRING *values, SIZE_T count, IVectorView_HSTRING **out );
+ IActivationFactory *number_formatting_factory( const WCHAR *name );
++BOOL language_tag_well_formed( const WCHAR *tag );
+ 
+ #include "wine/debug.h"
+ #include "wine/list.h"
+diff --git a/dlls/windows.globalization/tests/Makefile.in b/dlls/windows.globalization/tests/Makefile.in
+index 3b5c90d..f1d4799 100644
+--- a/dlls/windows.globalization/tests/Makefile.in
++++ b/dlls/windows.globalization/tests/Makefile.in
+@@ -2,4 +2,5 @@ TESTDLL = windows.globalization.dll
+ IMPORTS = combase uuid
+ 
+ SOURCES = \
+-	globalization.c
++	globalization.c \
++	numberformatting.c
+diff --git a/dlls/windows.globalization/tests/numberformatting.c b/dlls/windows.globalization/tests/numberformatting.c
+new file mode 100644
+index 0000000..ce45c7b
+--- /dev/null
++++ b/dlls/windows.globalization/tests/numberformatting.c
+@@ -0,0 +1,433 @@
++/*
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "winstring.h"
++
++#include "initguid.h"
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Globalization_NumberFormatting
++#include "windows.globalization.numberformatting.h"
++
++#include "wine/test.h"
++
++struct strings
++{
++    IIterable_HSTRING IIterable_HSTRING_iface;
++    IIterator_HSTRING IIterator_HSTRING_iface;
++    const WCHAR **names;
++    UINT count, pos;
++};
++
++static HRESULT WINAPI iterable_QueryInterface( IIterable_HSTRING *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterable_HSTRING ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iterable_AddRef( IIterable_HSTRING *iface ) { return 2; }
++static ULONG WINAPI iterable_Release( IIterable_HSTRING *iface ) { return 1; }
++static HRESULT WINAPI iterable_GetIids( IIterable_HSTRING *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_GetRuntimeClassName( IIterable_HSTRING *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_GetTrustLevel( IIterable_HSTRING *iface, TrustLevel *level ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_First( IIterable_HSTRING *iface, IIterator_HSTRING **out )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterable_HSTRING_iface );
++    impl->pos = 0;
++    *out = &impl->IIterator_HSTRING_iface;
++    return S_OK;
++}
++static const IIterable_HSTRINGVtbl iterable_vtbl =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, iterable_GetIids,
++    iterable_GetRuntimeClassName, iterable_GetTrustLevel, iterable_First,
++};
++
++static HRESULT WINAPI iterator_QueryInterface( IIterator_HSTRING *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_HSTRING ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iterator_AddRef( IIterator_HSTRING *iface ) { return 2; }
++static ULONG WINAPI iterator_Release( IIterator_HSTRING *iface ) { return 1; }
++static HRESULT WINAPI iterator_GetIids( IIterator_HSTRING *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_HSTRING *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_HSTRING *iface, TrustLevel *level ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_get_Current( IIterator_HSTRING *iface, HSTRING *value )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterator_HSTRING_iface );
++    if (impl->pos >= impl->count) return E_BOUNDS;
++    return WindowsCreateString( impl->names[impl->pos], wcslen( impl->names[impl->pos] ), value );
++}
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_HSTRING *iface, boolean *value )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterator_HSTRING_iface );
++    *value = impl->pos < impl->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_MoveNext( IIterator_HSTRING *iface, boolean *value )
++{
++    struct strings *impl = CONTAINING_RECORD( iface, struct strings, IIterator_HSTRING_iface );
++    if (impl->pos < impl->count) impl->pos++;
++    *value = impl->pos < impl->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_GetMany( IIterator_HSTRING *iface, UINT32 size, HSTRING *items, UINT32 *count ) { return E_NOTIMPL; }
++static const IIterator_HSTRINGVtbl iterator_vtbl =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, iterator_GetIids, iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++
++static HSTRING hs( const WCHAR *str )
++{
++    HSTRING ret;
++    WindowsCreateString( str, wcslen( str ), &ret );
++    return ret;
++}
++
++#define check_hstring( str, expect ) check_hstring_( __LINE__, str, expect )
++static void check_hstring_( unsigned int line, HSTRING str, const WCHAR *expect )
++{
++    UINT32 len;
++    const WCHAR *buffer = WindowsGetStringRawBuffer( str, &len );
++    ok_(__FILE__, line)( len == wcslen( expect ) && !wcsncmp( buffer, expect, len ), "got %s, expected %s.\n",
++                         debugstr_wn( buffer, len ), debugstr_w( expect ) );
++}
++
++static INumeralSystemTranslator *create_translator( INumeralSystemTranslatorFactory *factory, const WCHAR **names,
++                                                    UINT count, HRESULT *hr )
++{
++    struct strings list = { {&iterable_vtbl}, {&iterator_vtbl}, names, count };
++    INumeralSystemTranslator *translator = NULL;
++
++    *hr = INumeralSystemTranslatorFactory_Create( factory, &list.IIterable_HSTRING_iface, &translator );
++    return translator;
++}
++
++static void check_translate_( unsigned int line, INumeralSystemTranslator *translator, const WCHAR *text,
++                              const WCHAR *expect )
++{
++    HSTRING str = hs( text ), out = NULL;
++    HRESULT hr;
++
++    hr = INumeralSystemTranslator_TranslateNumerals( translator, str, &out );
++    ok_(__FILE__, line)( hr == S_OK, "TranslateNumerals returned %#lx.\n", hr );
++    check_hstring_( line, out, expect );
++    WindowsDeleteString( out );
++    WindowsDeleteString( str );
++}
++#define check_translate( t, text, expect ) check_translate_( __LINE__, t, text, expect )
++
++static void check_system_( unsigned int line, INumeralSystemTranslator *translator, const WCHAR *expect )
++{
++    HSTRING str = NULL;
++    HRESULT hr = INumeralSystemTranslator_get_NumeralSystem( translator, &str );
++    ok_(__FILE__, line)( hr == S_OK, "get_NumeralSystem returned %#lx.\n", hr );
++    check_hstring_( line, str, expect );
++    WindowsDeleteString( str );
++}
++#define check_system( t, expect ) check_system_( __LINE__, t, expect )
++
++static void test_NumeralSystemTranslator(void)
++{
++    static const struct
++    {
++        const WCHAR *name, *canonical, *digits;
++    }
++    systems[] =
++    {
++        { L"Arab", L"Arab", L"\x0660\x0669" },
++        { L"arab", L"Arab", L"\x0660\x0669" },
++        { L"ArabExt", L"ArabExt", L"\x06f0\x06f9" },
++        { L"Deva", L"Deva", L"\x0966\x096f" },
++        { L"FullWide", L"FullWide", L"\xff10\xff19" },
++        { L"HaniDec", L"HaniDec", L"\x3007\x4e5d" },
++        { L"Hanidec", L"HaniDec", L"\x3007\x4e5d" },
++        { L"LATN", L"Latn", L"09" },
++        { L"Thai", L"Thai", L"\x0e50\x0e59" },
++        { L"Brah", L"Brah", L"\xd804\xdc66\xd804\xdc6f" },
++        { L"Osma", L"Osma", L"\xd801\xdca0\xd801\xdca9" },
++        { L"MathBold", L"MathBold", L"\xd835\xdfce\xd835\xdfd7" },
++        { L"ZmthBold", L"MathBold", L"\xd835\xdfce\xd835\xdfd7" },
++        { L"ZmthSans", L"MathSans", L"\xd835\xdfe2\xd835\xdfeb" },
++        { L"Vaii", L"Vaii", L"\xa620\xa629" },
++    };
++    static const WCHAR *invalid[] = { L"Foo", L"", L" Latn", L"Taml", L"Adlm", L"Hans" };
++    static const WCHAR *ar_sa[] = { L"ar-SA" }, *fa_ir[] = { L"fa-IR" }, *unknown_first[] = { L"zz", L"ar-SA" };
++    static const WCHAR *extension[] = { L"en-US-u-nu-arab" }, *latn_extension[] = { L"ar-SA-u-nu-latn" };
++    static const WCHAR *unknown[] = { L"x-foo" }, *bad[] = { L"en_US" }, *empty[] = { L"" };
++    static const WCHAR *en_us[] = { L"EN-us" };
++    INumeralSystemTranslatorFactory *factory;
++    INumeralSystemTranslator *translator;
++    IActivationFactory *activation;
++    IVectorView_HSTRING *languages;
++    IInspectable *inspectable;
++    HSTRING str, name;
++    UINT32 size;
++    HRESULT hr;
++    UINT i;
++
++    name = hs( RuntimeClass_Windows_Globalization_NumberFormatting_NumeralSystemTranslator );
++    hr = RoGetActivationFactory( name, &IID_IActivationFactory, (void **)&activation );
++    WindowsDeleteString( name );
++    ok( hr == S_OK, "RoGetActivationFactory returned %#lx.\n", hr );
++    if (FAILED(hr)) return;
++    hr = IActivationFactory_QueryInterface( activation, &IID_INumeralSystemTranslatorFactory, (void **)&factory );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    hr = IActivationFactory_QueryInterface( activation, &IID_IAgileObject, (void **)&inspectable );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    IInspectable_Release( inspectable );
++
++    hr = IActivationFactory_ActivateInstance( activation, &inspectable );
++    ok( hr == S_OK, "ActivateInstance returned %#lx.\n", hr );
++    hr = IInspectable_QueryInterface( inspectable, &IID_INumeralSystemTranslator, (void **)&translator );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    IInspectable_Release( inspectable );
++    hr = INumeralSystemTranslator_QueryInterface( translator, &IID_IAgileObject, (void **)&inspectable );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    IInspectable_Release( inspectable );
++    hr = INumeralSystemTranslator_GetRuntimeClassName( translator, &str );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    check_hstring( str, L"Windows.Globalization.NumberFormatting.NumeralSystemTranslator" );
++    WindowsDeleteString( str );
++    hr = INumeralSystemTranslator_get_Languages( translator, &languages );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    hr = IVectorView_HSTRING_get_Size( languages, &size );
++    ok( hr == S_OK && size >= 1, "got hr %#lx, size %u.\n", hr, size );
++    IVectorView_HSTRING_Release( languages );
++
++    /* names in any case, the Zmth ones kept as Math; Latin digits only are translated */
++    for (i = 0; i < ARRAY_SIZE(systems); i++)
++    {
++        WCHAR expect[32];
++        winetest_push_context( "%s", debugstr_w( systems[i].name ) );
++        str = hs( systems[i].name );
++        hr = INumeralSystemTranslator_put_NumeralSystem( translator, str );
++        WindowsDeleteString( str );
++        ok( hr == S_OK, "put_NumeralSystem returned %#lx.\n", hr );
++        check_system( translator, systems[i].canonical );
++        swprintf( expect, ARRAY_SIZE(expect), L"%s x\x0663", systems[i].digits );
++        check_translate( translator, L"09 x\x0663", expect );
++        winetest_pop_context();
++    }
++    for (i = 0; i < ARRAY_SIZE(invalid); i++)
++    {
++        str = hs( invalid[i] );
++        hr = INumeralSystemTranslator_put_NumeralSystem( translator, str );
++        WindowsDeleteString( str );
++        ok( hr == E_INVALIDARG, "%s: got %#lx.\n", debugstr_w( invalid[i] ), hr );
++        check_system( translator, L"Vaii" );
++    }
++    hr = INumeralSystemTranslator_put_NumeralSystem( translator, NULL );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++
++    /* Arabic digits also take the Arabic separators before a digit, and the percent sign */
++    str = hs( L"Arab" );
++    INumeralSystemTranslator_put_NumeralSystem( translator, str );
++    WindowsDeleteString( str );
++    check_translate( translator, L"-1,234.5", L"-\x0661\x066c\x0662\x0663\x0664\x066b\x0665" );
++    check_translate( translator, L".5 5. 1..2 a.1 1.a", L"\x066b\x0665 \x0665. \x0661.\x066b\x0662 a\x066b\x0661 \x0661.a" );
++    check_translate( translator, L"1%", L"\x0661\x066a" );
++    check_translate( translator, L"\x0661.2", L"\x0661\x066b\x0662" );
++    str = hs( L"Deva" );
++    INumeralSystemTranslator_put_NumeralSystem( translator, str );
++    WindowsDeleteString( str );
++    check_translate( translator, L"1,2.3%", L"\x0967,\x0968.\x0969%" );
++    str = hs( L"Latn" );
++    INumeralSystemTranslator_put_NumeralSystem( translator, str );
++    WindowsDeleteString( str );
++    check_translate( translator, L"\xd835\xdfce\x0661", L"\xd835\xdfce\x0661" );
++    hr = INumeralSystemTranslator_TranslateNumerals( translator, NULL, &str );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    check_hstring( str, L"" );
++    INumeralSystemTranslator_Release( translator );
++
++    /* languages: the first that is a locale; its numeral system unless -u-nu- names one */
++    translator = create_translator( factory, ar_sa, 1, &hr );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    check_system( translator, L"Arab" );
++    INumeralSystemTranslator_get_ResolvedLanguage( translator, &str );
++    check_hstring( str, L"ar-SA" );
++    WindowsDeleteString( str );
++    INumeralSystemTranslator_Release( translator );
++
++    translator = create_translator( factory, fa_ir, 1, &hr );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    check_system( translator, L"ArabExt" );
++    INumeralSystemTranslator_get_ResolvedLanguage( translator, &str );
++    todo_wine check_hstring( str, L"fa" );
++    WindowsDeleteString( str );
++    INumeralSystemTranslator_Release( translator );
++
++    translator = create_translator( factory, unknown_first, 2, &hr );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    check_system( translator, L"Arab" );
++    INumeralSystemTranslator_get_ResolvedLanguage( translator, &str );
++    check_hstring( str, L"ar-SA" );
++    WindowsDeleteString( str );
++    hr = INumeralSystemTranslator_get_Languages( translator, &languages );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    IVectorView_HSTRING_get_Size( languages, &size );
++    ok( size == 2, "got %u.\n", size );
++    IVectorView_HSTRING_GetAt( languages, 0, &str );
++    check_hstring( str, L"zz" );
++    WindowsDeleteString( str );
++    IVectorView_HSTRING_Release( languages );
++    INumeralSystemTranslator_Release( translator );
++
++    translator = create_translator( factory, extension, 1, &hr );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    check_system( translator, L"Arab" );
++    INumeralSystemTranslator_get_ResolvedLanguage( translator, &str );
++    check_hstring( str, L"en-US-u-nu-arab" );
++    WindowsDeleteString( str );
++    INumeralSystemTranslator_Release( translator );
++
++    translator = create_translator( factory, latn_extension, 1, &hr );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    check_system( translator, L"Latn" );
++    INumeralSystemTranslator_Release( translator );
++
++    translator = create_translator( factory, en_us, 1, &hr );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    INumeralSystemTranslator_get_ResolvedLanguage( translator, &str );
++    check_hstring( str, L"en-US" );
++    WindowsDeleteString( str );
++    INumeralSystemTranslator_get_Languages( translator, &languages );
++    IVectorView_HSTRING_GetAt( languages, 0, &str );
++    check_hstring( str, L"EN-us" );
++    WindowsDeleteString( str );
++    IVectorView_HSTRING_Release( languages );
++    INumeralSystemTranslator_Release( translator );
++
++    /* no locale at all: the user's */
++    translator = create_translator( factory, unknown, 1, &hr );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    INumeralSystemTranslator_get_ResolvedLanguage( translator, &str );
++    ok( wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"x-foo" ), "got the tag itself.\n" );
++    WindowsDeleteString( str );
++    INumeralSystemTranslator_Release( translator );
++
++    translator = create_translator( factory, bad, 1, &hr );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    translator = create_translator( factory, empty, 1, &hr );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    translator = create_translator( factory, NULL, 0, &hr );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    hr = INumeralSystemTranslatorFactory_Create( factory, NULL, &translator );
++    ok( hr == E_POINTER, "got %#lx.\n", hr );
++
++    INumeralSystemTranslatorFactory_Release( factory );
++    IActivationFactory_Release( activation );
++}
++
++/* DecimalFormatter takes the same names and formats in its numeral system */
++static void test_DecimalFormatter_numerals(void)
++{
++    static const WCHAR *en_us[] = { L"en-US" };
++    struct strings list = { {&iterable_vtbl}, {&iterator_vtbl}, en_us, 1 };
++    IDecimalFormatterFactory *factory;
++    INumberFormatterOptions *options;
++    IActivationFactory *activation;
++    INumberFormatter *formatter;
++    HSTRING str, name;
++    INT32 digits;
++    HRESULT hr;
++
++    name = hs( RuntimeClass_Windows_Globalization_NumberFormatting_DecimalFormatter );
++    hr = RoGetActivationFactory( name, &IID_IActivationFactory, (void **)&activation );
++    WindowsDeleteString( name );
++    ok( hr == S_OK, "RoGetActivationFactory returned %#lx.\n", hr );
++    if (FAILED(hr)) return;
++    hr = IActivationFactory_QueryInterface( activation, &IID_IDecimalFormatterFactory, (void **)&factory );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    str = hs( L"US" );
++    hr = IDecimalFormatterFactory_CreateDecimalFormatter( factory, &list.IIterable_HSTRING_iface, str, &formatter );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    hr = INumberFormatter_QueryInterface( formatter, &IID_INumberFormatterOptions, (void **)&options );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++
++    hr = INumberFormatterOptions_get_FractionDigits( options, &digits );
++    ok( hr == S_OK && digits == 2, "got hr %#lx, %d.\n", hr, digits );
++    INumberFormatterOptions_get_NumeralSystem( options, &str );
++    check_hstring( str, L"Latn" );
++    WindowsDeleteString( str );
++    INumberFormatter_FormatDouble( formatter, -1234.5, &str );
++    check_hstring( str, L"-1234.50" );
++    WindowsDeleteString( str );
++
++    str = hs( L"arab" );
++    hr = INumberFormatterOptions_put_NumeralSystem( options, str );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    INumberFormatterOptions_get_NumeralSystem( options, &str );
++    check_hstring( str, L"Arab" );
++    WindowsDeleteString( str );
++    INumberFormatter_FormatDouble( formatter, -1234.5, &str );
++    check_hstring( str, L"-\x0661\x0662\x0663\x0664\x066b\x0665\x0660" );
++    WindowsDeleteString( str );
++
++    str = hs( L"HaniDec" );
++    INumberFormatterOptions_put_NumeralSystem( options, str );
++    WindowsDeleteString( str );
++    str = hs( L"Foo" );
++    hr = INumberFormatterOptions_put_NumeralSystem( options, str );
++    WindowsDeleteString( str );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    INumberFormatter_FormatDouble( formatter, -1234.5, &str );
++    check_hstring( str, L"-\x4e00\x4e8c\x4e09\x56db.\x4e94\x3007" );
++    WindowsDeleteString( str );
++
++    INumberFormatterOptions_Release( options );
++    INumberFormatter_Release( formatter );
++    IDecimalFormatterFactory_Release( factory );
++    IActivationFactory_Release( activation );
++}
++
++START_TEST(numberformatting)
++{
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
++    test_NumeralSystemTranslator();
++    test_DecimalFormatter_numerals();
++    RoUninitialize();
++}
+diff --git a/include/windows.globalization.numberformatting.idl b/include/windows.globalization.numberformatting.idl
+index a522e73..d97917e 100644
+--- a/include/windows.globalization.numberformatting.idl
++++ b/include/windows.globalization.numberformatting.idl
+@@ -42,12 +42,15 @@ namespace Windows.Globalization.NumberFormatting {
+     interface INumberParser;
+     interface INumberRounder;
+     interface INumberRounderOption;
++    interface INumeralSystemTranslator;
++    interface INumeralSystemTranslatorFactory;
+     interface ISignedZeroOption;
+     interface ISignificantDigitsNumberRounder;
+     interface ISignificantDigitsOption;
+ 
+     runtimeclass DecimalFormatter;
+     runtimeclass IncrementNumberRounder;
++    runtimeclass NumeralSystemTranslator;
+     runtimeclass SignificantDigitsNumberRounder;
+ 
+     [contract(Windows.Foundation.UniversalApiContract, 1.0)]
+@@ -91,6 +94,31 @@ namespace Windows.Globalization.NumberFormatting {
+         [propput] HRESULT Increment([in] DOUBLE value);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Globalization.NumberFormatting.NumeralSystemTranslator),
++        uuid(28f5bc2c-8c23-4234-ad2e-fa5a3a426e9b)
++    ]
++    interface INumeralSystemTranslator : IInspectable
++    {
++        [propget] HRESULT Languages([out, retval] Windows.Foundation.Collections.IVectorView<HSTRING> **value);
++        [propget] HRESULT ResolvedLanguage([out, retval] HSTRING *value);
++        [propget] HRESULT NumeralSystem([out, retval] HSTRING *value);
++        [propput] HRESULT NumeralSystem([in] HSTRING value);
++        HRESULT TranslateNumerals([in] HSTRING value, [out, retval] HSTRING *result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Globalization.NumberFormatting.NumeralSystemTranslator),
++        uuid(9630c8da-36ef-4d88-a85c-6f0d98d620a6)
++    ]
++    interface INumeralSystemTranslatorFactory : IInspectable
++    {
++        HRESULT Create([in] Windows.Foundation.Collections.IIterable<HSTRING> *languages,
++                       [out, retval] Windows.Globalization.NumberFormatting.NumeralSystemTranslator **result);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         uuid(a5007c49-7676-4db7-8631-1b6ff265caa9)
+@@ -231,6 +259,17 @@ namespace Windows.Globalization.NumberFormatting {
+         interface Windows.Globalization.NumberFormatting.IIncrementNumberRounder;
+     }
+ 
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        activatable(Windows.Globalization.NumberFormatting.INumeralSystemTranslatorFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass NumeralSystemTranslator
++    {
++        [default] interface Windows.Globalization.NumberFormatting.INumeralSystemTranslator;
++    }
++
+     [
+         activatable(Windows.Foundation.UniversalApiContract, 1.0),
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
