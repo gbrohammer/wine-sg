@@ -1,0 +1,53 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Restart a late periodic thread pool timer's period from now.
+
+When a periodic timer's next expiry was still in the past after adding the
+period (it was set with a due time in the past, or the timer thread was held
+up), Wine made it due 100 ns later, so it fired twice in a row. Windows skips
+the missed expirations and starts the period again: a timer due one second
+ago with a 100 ms period fires at once, then about every 100 ms (checked with
+a probe on Windows 11: due in 1601, 1 s, 350 ms, 340 ms and 260 ms ago).
+
+A new check in ntdll:threadpool passes on Windows 11 and now on Wine.
+---
+diff --git a/dlls/ntdll/tests/threadpool.c b/dlls/ntdll/tests/threadpool.c
+index 9ad7964..362eb2e 100644
+--- a/dlls/ntdll/tests/threadpool.c
++++ b/dlls/ntdll/tests/threadpool.c
+@@ -1526,6 +1526,20 @@ static void test_tp_timer(void)
+         winetest_pop_context();
+     }
+ 
++    /* a periodic timer due in the past fires once, then a period later */
++    while (!WaitForSingleObject(semaphore, 0));
++    NtQuerySystemTime(&when);
++    when.QuadPart -= (ULONGLONG)1000 * 10000;
++    pTpSetTimer(timer, &when, 200, 0);
++    result = WaitForSingleObject(semaphore, 1000);
++    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
++    result = WaitForSingleObject(semaphore, 100);
++    ok(result == WAIT_TIMEOUT, "WaitForSingleObject returned %lu\n", result);
++    result = WaitForSingleObject(semaphore, 1000);
++    ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
++    pTpSetTimer(timer, NULL, 0, 0);
++    pTpWaitForTimer(timer, TRUE);
++
+     /* cleanup */
+     pTpReleaseTimer(timer);
+     pTpReleasePool(pool);
+diff --git a/dlls/ntdll/threadpool.c b/dlls/ntdll/threadpool.c
+index d7fd238..572e2f9 100644
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -1099,9 +1099,10 @@ static void CALLBACK timerqueue_thread_proc( void *param )
+             /* Insert the timer back into the queue, except it's marked for shutdown. */
+             if (timer->u.timer.period && !timer->shutdown)
+             {
++                /* missed expirations are skipped: the period starts again now, as on Windows */
+                 timer->u.timer.timeout += (ULONGLONG)timer->u.timer.period * 10000;
+                 if (timer->u.timer.timeout <= now.QuadPart)
+-                    timer->u.timer.timeout = now.QuadPart + 1;
++                    timer->u.timer.timeout = now.QuadPart + (ULONGLONG)timer->u.timer.period * 10000;
+ 
+                 LIST_FOR_EACH_ENTRY( other_timer, &timerqueue.pending_timers,
+                                      struct threadpool_object, u.timer.timer_entry )
