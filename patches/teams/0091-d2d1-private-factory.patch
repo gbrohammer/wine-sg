@@ -1,0 +1,511 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Add the factory's private interface {6f72c0a2-6db7-46e9-9b62-b58a23f4928b}.
+
+Windows' D2D1 factory answers QueryInterface for a private interface that the
+system's composition engine (dwmcorei.dll, also shipped with the Windows App
+SDK) uses to create its devices; without it the engine fails to initialise.
+The method order and names come from d2d1's public symbols on Windows 11.
+
+CreatePrivateDevice creates an ID2D1Device3 on the given DXGI device; the
+creation flags, ETW bits and option setters are kept; EnterLock and LeaveLock
+take the factory lock, and IsOwnedByCurrentThreadInternal reports whether
+the calling thread holds it (always TRUE for a single-threaded factory).
+GetDXGIFormatSize answers the per-pixel size of the formats Windows answers,
+0 for others. Geometry, gradient, effect and text helpers are stubs.
+
+The new test_private_factory passes on Windows 11 and Wine.
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 7f0c101..905ce47 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -757,12 +757,25 @@ struct d2d_effect_registration
+     struct d2d_effect_properties *properties;
+ };
+ 
++struct d2d_factory_private
++{
++    const struct d2d_factory_private_vtbl *lpVtbl;
++};
++
+ struct d2d_factory
+ {
+     ID2D1Factory7 ID2D1Factory7_iface;
+     ID2D1Multithread ID2D1Multithread_iface;
++    struct d2d_factory_private private_iface;
+     LONG refcount;
+ 
++    BOOL offer_reclaim;
++    BOOL fast_stroke_tessellator;
++    BOOL dpi_dependent_optimizations;
++    DWORD visual_verification_features;
++    DWORD internal_device_creation_flags;
++    DWORD etw_enable_bits;
++
+     ID3D10Device1 *device;
+ 
+     float dpi_x;
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+index b1c3031..65e8457 100644
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -46,6 +46,38 @@ static inline struct d2d_factory *impl_from_ID2D1Multithread(ID2D1Multithread *i
+     return CONTAINING_RECORD(iface, struct d2d_factory, ID2D1Multithread_iface);
+ }
+ 
++/* The factory's private interface, which composition engines use: its methods and their order are
++ * those of Windows' d2d1.dll (from its public symbols). */
++static const GUID d2d_factory_private_iid = {0x6f72c0a2, 0x6db7, 0x46e9, {0x9b, 0x62, 0xb5, 0x8a, 0x23, 0xf4, 0x92, 0x8b}};
++
++struct d2d_factory_private_vtbl
++{
++    HRESULT (STDMETHODCALLTYPE *QueryInterface)(struct d2d_factory_private *iface, REFIID iid, void **out);
++    ULONG (STDMETHODCALLTYPE *AddRef)(struct d2d_factory_private *iface);
++    ULONG (STDMETHODCALLTYPE *Release)(struct d2d_factory_private *iface);
++    HRESULT (STDMETHODCALLTYPE *CreateGeometryFromRectangles)(struct d2d_factory_private *iface, const void *rects,
++            UINT32 count, ID2D1Geometry **geometry);
++    HRESULT (STDMETHODCALLTYPE *CreateCombinedGeometry)(struct d2d_factory_private *iface);
++    HRESULT (STDMETHODCALLTYPE *GenerateGradientPixels)(struct d2d_factory_private *iface);
++    void (STDMETHODCALLTYPE *ControlOfferReclaim)(struct d2d_factory_private *iface, BOOL enable);
++    void (STDMETHODCALLTYPE *SetFastStrokeTessellatorEnabled)(struct d2d_factory_private *iface, BOOL enable);
++    void (STDMETHODCALLTYPE *SetDpiDependentOptimizationsEnabled)(struct d2d_factory_private *iface, BOOL enable);
++    void (STDMETHODCALLTYPE *SetVisualVerificationTestFeatures)(struct d2d_factory_private *iface, DWORD features);
++    HRESULT (STDMETHODCALLTYPE *RegisterParameterizedEffect)(struct d2d_factory_private *iface);
++    void (STDMETHODCALLTYPE *SetInternalDeviceCreationFlags)(struct d2d_factory_private *iface, DWORD flags);
++    DWORD (STDMETHODCALLTYPE *GetInternalDeviceCreationFlags)(struct d2d_factory_private *iface);
++    void (STDMETHODCALLTYPE *SetEtwEnableBits)(struct d2d_factory_private *iface, DWORD bits);
++    DWORD (STDMETHODCALLTYPE *GetEtwEnableBits)(struct d2d_factory_private *iface);
++    HRESULT (STDMETHODCALLTYPE *CreatePrivateDevice)(struct d2d_factory_private *iface, DWORD flags,
++            IDXGIDevice *dxgi_device, IUnknown **device);
++    UINT32 (STDMETHODCALLTYPE *GetDXGIFormatSize)(struct d2d_factory_private *iface, DXGI_FORMAT format);
++    HRESULT (STDMETHODCALLTYPE *DrawText)(struct d2d_factory_private *iface);
++    HRESULT (STDMETHODCALLTYPE *DrawTextLayout)(struct d2d_factory_private *iface);
++    void (STDMETHODCALLTYPE *EnterLock)(struct d2d_factory_private *iface);
++    void (STDMETHODCALLTYPE *LeaveLock)(struct d2d_factory_private *iface);
++    BOOL (STDMETHODCALLTYPE *IsOwnedByCurrentThreadInternal)(struct d2d_factory_private *iface);
++};
++
+ static BOOL WINAPI d2d_factory_builtins_initonce(INIT_ONCE *once, void *param, void **context)
+ {
+     d2d_effects_init_builtins(param);
+@@ -123,6 +155,12 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_QueryInterface(ID2D1Factory7 *iface
+         *out = &factory->ID2D1Multithread_iface;
+         return S_OK;
+     }
++    else if (IsEqualGUID(iid, &d2d_factory_private_iid))
++    {
++        ID2D1Factory7_AddRef(iface);
++        *out = &factory->private_iface;
++        return S_OK;
++    }
+ 
+     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+ 
+@@ -1450,6 +1488,220 @@ static const struct ID2D1MultithreadVtbl d2d_factory_multithread_noop_vtbl =
+     d2d_factory_st_Leave,
+ };
+ 
++static inline struct d2d_factory *impl_from_private(struct d2d_factory_private *iface)
++{
++    return CONTAINING_RECORD(iface, struct d2d_factory, private_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_QueryInterface(struct d2d_factory_private *iface,
++        REFIID iid, void **out)
++{
++    struct d2d_factory *factory = impl_from_private(iface);
++    return ID2D1Factory7_QueryInterface(&factory->ID2D1Factory7_iface, iid, out);
++}
++
++static ULONG STDMETHODCALLTYPE d2d_factory_private_AddRef(struct d2d_factory_private *iface)
++{
++    struct d2d_factory *factory = impl_from_private(iface);
++    return ID2D1Factory7_AddRef(&factory->ID2D1Factory7_iface);
++}
++
++static ULONG STDMETHODCALLTYPE d2d_factory_private_Release(struct d2d_factory_private *iface)
++{
++    struct d2d_factory *factory = impl_from_private(iface);
++    return ID2D1Factory7_Release(&factory->ID2D1Factory7_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_CreateGeometryFromRectangles(struct d2d_factory_private *iface,
++        const void *rects, UINT32 count, ID2D1Geometry **geometry)
++{
++    FIXME("iface %p, rects %p, count %u, geometry %p stub!\n", iface, rects, count, geometry);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_CreateCombinedGeometry(struct d2d_factory_private *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_GenerateGradientPixels(struct d2d_factory_private *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_ControlOfferReclaim(struct d2d_factory_private *iface, BOOL enable)
++{
++    TRACE("iface %p, enable %d.\n", iface, enable);
++    impl_from_private(iface)->offer_reclaim = !!enable;
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_SetFastStrokeTessellatorEnabled(struct d2d_factory_private *iface,
++        BOOL enable)
++{
++    TRACE("iface %p, enable %d.\n", iface, enable);
++    impl_from_private(iface)->fast_stroke_tessellator = !!enable;
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_SetDpiDependentOptimizationsEnabled(struct d2d_factory_private *iface,
++        BOOL enable)
++{
++    TRACE("iface %p, enable %d.\n", iface, enable);
++    impl_from_private(iface)->dpi_dependent_optimizations = !!enable;
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_SetVisualVerificationTestFeatures(struct d2d_factory_private *iface,
++        DWORD features)
++{
++    TRACE("iface %p, features %#lx.\n", iface, features);
++    impl_from_private(iface)->visual_verification_features = features;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_RegisterParameterizedEffect(struct d2d_factory_private *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_SetInternalDeviceCreationFlags(struct d2d_factory_private *iface,
++        DWORD flags)
++{
++    TRACE("iface %p, flags %#lx.\n", iface, flags);
++    impl_from_private(iface)->internal_device_creation_flags = flags;
++}
++
++static DWORD STDMETHODCALLTYPE d2d_factory_private_GetInternalDeviceCreationFlags(struct d2d_factory_private *iface)
++{
++    TRACE("iface %p.\n", iface);
++    return impl_from_private(iface)->internal_device_creation_flags;
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_SetEtwEnableBits(struct d2d_factory_private *iface, DWORD bits)
++{
++    TRACE("iface %p, bits %#lx.\n", iface, bits);
++    impl_from_private(iface)->etw_enable_bits = bits;
++}
++
++static DWORD STDMETHODCALLTYPE d2d_factory_private_GetEtwEnableBits(struct d2d_factory_private *iface)
++{
++    TRACE("iface %p.\n", iface);
++    return impl_from_private(iface)->etw_enable_bits;
++}
++
++/* a device of the newest kind Windows makes here (ID2D1Device3); the flags are Windows' internal ones */
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_CreatePrivateDevice(struct d2d_factory_private *iface,
++        DWORD flags, IDXGIDevice *dxgi_device, IUnknown **device)
++{
++    struct d2d_factory *factory = impl_from_private(iface);
++
++    TRACE("iface %p, flags %#lx, dxgi_device %p, device %p.\n", iface, flags, dxgi_device, device);
++
++    if (!device) return E_POINTER;
++    *device = NULL;
++    if (flags) FIXME("Ignoring flags %#lx.\n", flags);
++    return d2d_factory_create_device(factory, dxgi_device, &IID_ID2D1Device3, (void **)device);
++}
++
++static UINT32 STDMETHODCALLTYPE d2d_factory_private_GetDXGIFormatSize(struct d2d_factory_private *iface,
++        DXGI_FORMAT format)
++{
++    TRACE("iface %p, format %#x.\n", iface, format);
++
++    /* Windows answers only for these formats, 0 for any other */
++    switch (format)
++    {
++        case DXGI_FORMAT_R32G32B32A32_FLOAT:
++            return 16;
++        case DXGI_FORMAT_R16G16B16A16_FLOAT:
++        case DXGI_FORMAT_R16G16B16A16_UNORM:
++            return 8;
++        case DXGI_FORMAT_R10G10B10A2_UNORM:
++        case DXGI_FORMAT_R8G8B8A8_UNORM:
++        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++        case DXGI_FORMAT_R32_FLOAT:
++        case DXGI_FORMAT_D16_UNORM:
++        case DXGI_FORMAT_B8G8R8A8_UNORM:
++        case DXGI_FORMAT_B8G8R8X8_UNORM:
++        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++        case DXGI_FORMAT_AYUV:
++            return 4;
++        case DXGI_FORMAT_R8G8_UNORM:
++        case DXGI_FORMAT_R16_FLOAT:
++        case DXGI_FORMAT_R16_UNORM:
++        case DXGI_FORMAT_R16_UINT:
++        case DXGI_FORMAT_YUY2:
++            return 2;
++        case DXGI_FORMAT_R8_TYPELESS:
++        case DXGI_FORMAT_R8_UNORM:
++        case DXGI_FORMAT_R8_UINT:
++        case DXGI_FORMAT_A8_UNORM:
++            return 1;
++        default:
++            return 0;
++    }
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_DrawText(struct d2d_factory_private *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_DrawTextLayout(struct d2d_factory_private *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_EnterLock(struct d2d_factory_private *iface)
++{
++    struct d2d_factory *factory = impl_from_private(iface);
++    TRACE("iface %p.\n", iface);
++    ID2D1Multithread_Enter(&factory->ID2D1Multithread_iface);
++}
++
++static void STDMETHODCALLTYPE d2d_factory_private_LeaveLock(struct d2d_factory_private *iface)
++{
++    struct d2d_factory *factory = impl_from_private(iface);
++    TRACE("iface %p.\n", iface);
++    ID2D1Multithread_Leave(&factory->ID2D1Multithread_iface);
++}
++
++static BOOL STDMETHODCALLTYPE d2d_factory_private_IsOwnedByCurrentThreadInternal(struct d2d_factory_private *iface)
++{
++    struct d2d_factory *factory = impl_from_private(iface);
++    TRACE("iface %p.\n", iface);
++    return factory->factory_type == D2D1_FACTORY_TYPE_SINGLE_THREADED ||
++            HandleToULong(factory->cs.OwningThread) == GetCurrentThreadId();
++}
++
++static const struct d2d_factory_private_vtbl d2d_factory_private_vtbl =
++{
++    d2d_factory_private_QueryInterface,
++    d2d_factory_private_AddRef,
++    d2d_factory_private_Release,
++    d2d_factory_private_CreateGeometryFromRectangles,
++    d2d_factory_private_CreateCombinedGeometry,
++    d2d_factory_private_GenerateGradientPixels,
++    d2d_factory_private_ControlOfferReclaim,
++    d2d_factory_private_SetFastStrokeTessellatorEnabled,
++    d2d_factory_private_SetDpiDependentOptimizationsEnabled,
++    d2d_factory_private_SetVisualVerificationTestFeatures,
++    d2d_factory_private_RegisterParameterizedEffect,
++    d2d_factory_private_SetInternalDeviceCreationFlags,
++    d2d_factory_private_GetInternalDeviceCreationFlags,
++    d2d_factory_private_SetEtwEnableBits,
++    d2d_factory_private_GetEtwEnableBits,
++    d2d_factory_private_CreatePrivateDevice,
++    d2d_factory_private_GetDXGIFormatSize,
++    d2d_factory_private_DrawText,
++    d2d_factory_private_DrawTextLayout,
++    d2d_factory_private_EnterLock,
++    d2d_factory_private_LeaveLock,
++    d2d_factory_private_IsOwnedByCurrentThreadInternal,
++};
++
+ static void d2d_factory_init(struct d2d_factory *factory, D2D1_FACTORY_TYPE factory_type,
+         const D2D1_FACTORY_OPTIONS *factory_options)
+ {
+@@ -1459,6 +1711,7 @@ static void d2d_factory_init(struct d2d_factory *factory, D2D1_FACTORY_TYPE fact
+     factory->ID2D1Factory7_iface.lpVtbl = &d2d_factory_vtbl;
+     factory->ID2D1Multithread_iface.lpVtbl = factory_type == D2D1_FACTORY_TYPE_SINGLE_THREADED ?
+             &d2d_factory_multithread_noop_vtbl : &d2d_factory_multithread_vtbl;
++    factory->private_iface.lpVtbl = &d2d_factory_private_vtbl;
+     factory->factory_type = factory_type;
+     factory->refcount = 1;
+     d2d_factory_reload_sysmetrics(factory);
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 03bb293..5337db8 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -15651,6 +15651,166 @@ static void test_sg_dc2_objects(BOOL d3d11)
+     release_test_context(&ctx);
+ }
+ 
++/* the private factory interface d2d1 shares with the system's composition engine */
++DEFINE_GUID(IID_d2d_factory_private, 0x6f72c0a2, 0x6db7, 0x46e9, 0x9b, 0x62, 0xb5, 0x8a, 0x23, 0xf4, 0x92, 0x8b);
++
++struct d2d_factory_private;
++struct d2d_factory_private_vtbl
++{
++    HRESULT (STDMETHODCALLTYPE *QueryInterface)(struct d2d_factory_private *iface, REFIID iid, void **out);
++    ULONG (STDMETHODCALLTYPE *AddRef)(struct d2d_factory_private *iface);
++    ULONG (STDMETHODCALLTYPE *Release)(struct d2d_factory_private *iface);
++    void *CreateGeometryFromRectangles;
++    void *CreateCombinedGeometry;
++    void *GenerateGradientPixels;
++    void (STDMETHODCALLTYPE *ControlOfferReclaim)(struct d2d_factory_private *iface, BOOL enable);
++    void (STDMETHODCALLTYPE *SetFastStrokeTessellatorEnabled)(struct d2d_factory_private *iface, BOOL enable);
++    void (STDMETHODCALLTYPE *SetDpiDependentOptimizationsEnabled)(struct d2d_factory_private *iface, BOOL enable);
++    void (STDMETHODCALLTYPE *SetVisualVerificationTestFeatures)(struct d2d_factory_private *iface, DWORD features);
++    void *RegisterParameterizedEffect;
++    void (STDMETHODCALLTYPE *SetInternalDeviceCreationFlags)(struct d2d_factory_private *iface, DWORD flags);
++    DWORD (STDMETHODCALLTYPE *GetInternalDeviceCreationFlags)(struct d2d_factory_private *iface);
++    void (STDMETHODCALLTYPE *SetEtwEnableBits)(struct d2d_factory_private *iface, DWORD bits);
++    DWORD (STDMETHODCALLTYPE *GetEtwEnableBits)(struct d2d_factory_private *iface);
++    HRESULT (STDMETHODCALLTYPE *CreatePrivateDevice)(struct d2d_factory_private *iface, DWORD flags,
++            IDXGIDevice *dxgi_device, IUnknown **device);
++    UINT32 (STDMETHODCALLTYPE *GetDXGIFormatSize)(struct d2d_factory_private *iface, DXGI_FORMAT format);
++    void *DrawText;
++    void *DrawTextLayout;
++    void (STDMETHODCALLTYPE *EnterLock)(struct d2d_factory_private *iface);
++    void (STDMETHODCALLTYPE *LeaveLock)(struct d2d_factory_private *iface);
++    BOOL (STDMETHODCALLTYPE *IsOwnedByCurrentThreadInternal)(struct d2d_factory_private *iface);
++};
++struct d2d_factory_private { const struct d2d_factory_private_vtbl *lpVtbl; };
++
++static DWORD WINAPI private_factory_owner_thread(void *arg)
++{
++    struct d2d_factory_private *priv = arg;
++    return priv->lpVtbl->IsOwnedByCurrentThreadInternal(priv);
++}
++
++static void test_private_factory(BOOL d3d11)
++{
++    static const struct
++    {
++        DXGI_FORMAT format;
++        UINT32 size;
++    }
++    formats[] =
++    {
++        {DXGI_FORMAT_R32G32B32A32_FLOAT, 16},
++        {DXGI_FORMAT_R32G32B32A32_UINT, 0},
++        {DXGI_FORMAT_R16G16B16A16_FLOAT, 8},
++        {DXGI_FORMAT_R8G8B8A8_UNORM, 4},
++        {DXGI_FORMAT_R8G8B8A8_UINT, 0},
++        {DXGI_FORMAT_B8G8R8A8_UNORM, 4},
++        {DXGI_FORMAT_B8G8R8A8_TYPELESS, 0},
++        {DXGI_FORMAT_R16_FLOAT, 2},
++        {DXGI_FORMAT_A8_UNORM, 1},
++        {DXGI_FORMAT_R8_SNORM, 0},
++        {DXGI_FORMAT_AYUV, 4},
++        {DXGI_FORMAT_YUY2, 2},
++        {DXGI_FORMAT_NV12, 0},
++        {DXGI_FORMAT_BC1_UNORM, 0},
++        {DXGI_FORMAT_UNKNOWN, 0},
++    };
++    struct d2d_factory_private *priv;
++    IDXGIDevice *dxgi_device;
++    IUnknown *unk, *unk2, *device;
++    ID2D1Device *d2d_device;
++    D2D1_FACTORY_TYPE type;
++    ID2D1Factory *factory;
++    HANDLE thread;
++    DWORD ret;
++    HRESULT hr;
++    unsigned int i;
++
++    if (!(dxgi_device = create_device(d3d11)))
++    {
++        skip("Failed to create device, skipping tests.\n");
++        return;
++    }
++
++    for (type = D2D1_FACTORY_TYPE_SINGLE_THREADED; type <= D2D1_FACTORY_TYPE_MULTI_THREADED; ++type)
++    {
++        winetest_push_context("type %u", type);
++        hr = D2D1CreateFactory(type, &IID_ID2D1Factory, NULL, (void **)&factory);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        hr = ID2D1Factory_QueryInterface(factory, &IID_d2d_factory_private, (void **)&priv);
++        if (hr == E_NOINTERFACE)
++        {
++            win_skip("The private factory interface is not supported.\n");
++            ID2D1Factory_Release(factory);
++            winetest_pop_context();
++            break;
++        }
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        ok((void *)priv != (void *)factory, "Got the factory interface.\n");
++        hr = ID2D1Factory_QueryInterface(factory, &IID_IUnknown, (void **)&unk);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        hr = priv->lpVtbl->QueryInterface(priv, &IID_IUnknown, (void **)&unk2);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        ok(unk == unk2, "Got different IUnknown %p, %p.\n", unk, unk2);
++        IUnknown_Release(unk2);
++        IUnknown_Release(unk);
++
++        ret = priv->lpVtbl->GetInternalDeviceCreationFlags(priv);
++        ok(!ret, "Got flags %#lx.\n", ret);
++        priv->lpVtbl->SetInternalDeviceCreationFlags(priv, 0x5);
++        ret = priv->lpVtbl->GetInternalDeviceCreationFlags(priv);
++        ok(ret == 0x5, "Got flags %#lx.\n", ret);
++        priv->lpVtbl->SetInternalDeviceCreationFlags(priv, 0);
++        ret = priv->lpVtbl->GetEtwEnableBits(priv);
++        ok(!ret, "Got bits %#lx.\n", ret);
++        priv->lpVtbl->SetEtwEnableBits(priv, 0x3);
++        ret = priv->lpVtbl->GetEtwEnableBits(priv);
++        ok(ret == 0x3, "Got bits %#lx.\n", ret);
++        priv->lpVtbl->SetEtwEnableBits(priv, 0);
++        priv->lpVtbl->ControlOfferReclaim(priv, FALSE);
++        priv->lpVtbl->SetFastStrokeTessellatorEnabled(priv, TRUE);
++        priv->lpVtbl->SetDpiDependentOptimizationsEnabled(priv, TRUE);
++        priv->lpVtbl->SetVisualVerificationTestFeatures(priv, 0);
++
++        for (i = 0; i < ARRAY_SIZE(formats); ++i)
++        {
++            ret = priv->lpVtbl->GetDXGIFormatSize(priv, formats[i].format);
++            ok(ret == formats[i].size, "Format %#x: got size %lu.\n", formats[i].format, ret);
++        }
++
++        ret = priv->lpVtbl->IsOwnedByCurrentThreadInternal(priv);
++        ok(ret == (type == D2D1_FACTORY_TYPE_SINGLE_THREADED), "Got %lu.\n", ret);
++        priv->lpVtbl->EnterLock(priv);
++        ret = priv->lpVtbl->IsOwnedByCurrentThreadInternal(priv);
++        ok(ret, "Got %lu.\n", ret);
++        thread = CreateThread(NULL, 0, private_factory_owner_thread, priv, 0, NULL);
++        WaitForSingleObject(thread, INFINITE);
++        GetExitCodeThread(thread, &ret);
++        CloseHandle(thread);
++        ok(ret == (type == D2D1_FACTORY_TYPE_SINGLE_THREADED), "Got %lu.\n", ret);
++        priv->lpVtbl->LeaveLock(priv);
++
++        device = (IUnknown *)0xdeadbeef;
++        hr = priv->lpVtbl->CreatePrivateDevice(priv, 0, dxgi_device, &device);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        if (SUCCEEDED(hr))
++        {
++            hr = IUnknown_QueryInterface(device, &IID_ID2D1Device, (void **)&d2d_device);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            ID2D1Device_GetFactory(d2d_device, (ID2D1Factory **)&unk);
++            ok(unk == (IUnknown *)factory, "Got factory %p, expected %p.\n", unk, factory);
++            IUnknown_Release(unk);
++            ID2D1Device_Release(d2d_device);
++            IUnknown_Release(device);
++        }
++
++        priv->lpVtbl->Release(priv);
++        ID2D1Factory_Release(factory);
++        winetest_pop_context();
++    }
++
++    IDXGIDevice_Release(dxgi_device);
++}
++
+ START_TEST(d2d1)
+ {
+     HMODULE d2d1_dll = GetModuleHandleA("d2d1.dll");
+@@ -15749,5 +15909,7 @@ START_TEST(d2d1)
+     queue_test(test_effect_blob_property);
+     queue_test(test_sg_dc2_objects);
+ 
++    queue_test(test_private_factory);
++
+     run_queued_tests();
+ }
