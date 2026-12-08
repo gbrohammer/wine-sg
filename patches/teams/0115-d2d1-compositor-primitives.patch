@@ -1,0 +1,365 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Draw a compositor's own primitives (SetPrimitiveClip, DrawCompositorPrimitives).
+
+A composition engine that draws its batched primitives with its own
+Direct3D shaders hands them to the device context through the private
+compositor interface ({2ea67ed7-d42e-4c07-9dd5-a91ea23e01d2}):
+SetPrimitiveClip sets their clip and DrawCompositorPrimitives gives a
+renderer object whose fourth method (after IUnknown) draws them. Both
+were stubs, so nothing such an engine drew reached its target.
+
+As on Windows, the renderer draws on the device's immediate context
+with the context's target bound, a viewport of the target's size, and
+the primitive clip (or the whole target without one), narrowed by the
+context's axis-aligned clip, as the scissor rectangle; it sets its own
+shaders, buffers and states. Windows calls the renderer when it
+flushes its queued drawing; Wine's d2d1 draws at once, which keeps the
+same order. The renderer is not kept after drawing.
+
+Covered by test_compositor_primitives in dlls/d2d1/tests/d2d1.c, which
+passes on Windows 11 and on Wine.
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 1fbeb45..baee038 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -196,6 +196,8 @@ struct d2d_device_context
+     IUnknown IUnknown_iface;
+     struct d2d_compositor_context { const struct d2d_compositor_context_vtbl *lpVtbl; } compositor_iface;
+     D2D1_INK_RENDERING_HINT_SG ink_rendering_hint;
++    BOOL has_primitive_clip;
++    D2D1_RECT_F primitive_clip;
+     LONG refcount;
+ 
+     IUnknown *outer_unknown;
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 950e57f..e0b6c54 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -365,10 +365,20 @@ static void STDMETHODCALLTYPE d2d_compositor_SetGuardRect(struct d2d_compositor_
+     FIXME("iface %p, bitmap %p, rect %s stub!\n", iface, bitmap, wine_dbgstr_rect(rect));
+ }
+ 
++/* The clip of the primitives the compositor draws itself; no clip draws to the
++ * whole target. */
+ static void STDMETHODCALLTYPE d2d_compositor_SetPrimitiveClip(struct d2d_compositor_context *iface,
+         const D2D1_RECT_F *clip, D2D1_ANTIALIAS_MODE mode)
+ {
+-    FIXME("iface %p, clip %s, mode %#x stub!\n", iface, debug_d2d_rect_f(clip), mode);
++    struct d2d_device_context *context = impl_from_compositor(iface);
++
++    TRACE("iface %p, clip %s, mode %#x.\n", iface, debug_d2d_rect_f(clip), mode);
++
++    if (mode == D2D1_ANTIALIAS_MODE_PER_PRIMITIVE && clip)
++        FIXME("Ignoring antialiasing of the clip.\n");
++
++    if ((context->has_primitive_clip = !!clip))
++        context->primitive_clip = *clip;
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_compositor_QueryBatchingState(struct d2d_compositor_context *iface, void *state)
+@@ -431,10 +441,69 @@ static HRESULT STDMETHODCALLTYPE d2d_compositor_PresentMultiplaneOverlay(struct
+     return E_NOTIMPL;
+ }
+ 
++/* The compositor's renderer: after IUnknown, a method that draws its batched
++ * primitives with Direct3D on the device's immediate context. It sets its own
++ * shaders, buffers and states; the target, viewport and scissor rectangle are
++ * the device context's. */
++struct d2d_compositor_renderer
++{
++    const struct
++    {
++        void *QueryInterface, *AddRef, *Release;
++        HRESULT (STDMETHODCALLTYPE *Render)(struct d2d_compositor_renderer *renderer);
++    } *lpVtbl;
++};
++
+ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d_compositor_context *iface,
+         IUnknown *renderer)
+ {
+-    FIXME("iface %p, renderer %p stub!\n", iface, renderer);
++    struct d2d_device_context *context = impl_from_compositor(iface);
++    struct d2d_compositor_renderer *r = (struct d2d_compositor_renderer *)renderer;
++    ID3D11DeviceContext1 *d3d_context;
++    D2D1_RECT_F clip;
++    D3D11_RECT scissor;
++    D3D11_VIEWPORT vp;
++    HRESULT hr;
++
++    TRACE("iface %p, renderer %p.\n", iface, renderer);
++
++    if (!renderer || context->target.type != D2D_TARGET_BITMAP || !context->target.bitmap
++            || !context->target.bitmap->rtv)
++    {
++        WARN("No bitmap target.\n");
++        return;
++    }
++
++    clip.left = clip.top = 0.0f;
++    clip.right = context->pixel_size.width;
++    clip.bottom = context->pixel_size.height;
++    if (context->has_primitive_clip)
++        d2d_rect_intersect(&clip, &context->primitive_clip);
++    if (context->clip_stack.count)
++        d2d_rect_intersect(&clip, &context->clip_stack.stack[context->clip_stack.count - 1]);
++    scissor.left = max(ceilf(clip.left - 0.5f), 0.0f);
++    scissor.top = max(ceilf(clip.top - 0.5f), 0.0f);
++    scissor.right = max(ceilf(clip.right - 0.5f), scissor.left);
++    scissor.bottom = max(ceilf(clip.bottom - 0.5f), scissor.top);
++
++    vp.TopLeftX = 0.0f;
++    vp.TopLeftY = 0.0f;
++    vp.Width = context->pixel_size.width;
++    vp.Height = context->pixel_size.height;
++    vp.MinDepth = 0.0f;
++    vp.MaxDepth = 1.0f;
++
++    if (context->cs)
++        EnterCriticalSection(context->cs);
++    ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
++    ID3D11DeviceContext1_OMSetRenderTargets(d3d_context, 1, &context->target.bitmap->rtv, NULL);
++    ID3D11DeviceContext1_RSSetViewports(d3d_context, 1, &vp);
++    ID3D11DeviceContext1_RSSetScissorRects(d3d_context, 1, &scissor);
++    if (FAILED(hr = r->lpVtbl->Render(r)))
++        WARN("Render failed, hr %#lx.\n", hr);
++    ID3D11DeviceContext1_Release(d3d_context);
++    if (context->cs)
++        LeaveCriticalSection(context->cs);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_compositor_CreateCompositorCommandListWithBounds(
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 02aa471..3a2f55f 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -15823,16 +15823,18 @@ struct d2d_compositor_context_vtbl
+     void *DrawCompositorCommandList;
+     void *CreatePrimitiveProperties;
+     void *SetPrimitiveColor;
+-    void *SetTargetAndDepthBuffer;
++    void (STDMETHODCALLTYPE *SetTargetAndDepthBuffer)(struct d2d_compositor_context *iface, ID2D1Image *target,
++            IUnknown *depth);
+     void *GetDepthBuffer;
+     void *SetGuardRect;
+-    void *SetPrimitiveClip;
++    void (STDMETHODCALLTYPE *SetPrimitiveClip)(struct d2d_compositor_context *iface, const D2D1_RECT_F *clip,
++            D2D1_ANTIALIAS_MODE mode);
+     void *QueryBatchingState;
+     HRESULT (STDMETHODCALLTYPE *CreateSharedAtlasBitmap)(struct d2d_compositor_context *iface, ID2D1Bitmap1 *bitmap,
+             const D2D1_BITMAP_PROPERTIES1 *desc, ID2D1Bitmap1 **out);
+     void *PresentDWM;
+     void *PresentMultiplaneOverlay;
+-    void *DrawCompositorPrimitives;
++    void (STDMETHODCALLTYPE *DrawCompositorPrimitives)(struct d2d_compositor_context *iface, IUnknown *renderer);
+     void *CreateCompositorCommandListWithBounds;
+     void (STDMETHODCALLTYPE *SetInkRenderingHint)(struct d2d_compositor_context *iface, UINT hint);
+     UINT (STDMETHODCALLTYPE *GetInkRenderingHint)(struct d2d_compositor_context *iface);
+@@ -15941,6 +15943,199 @@ static void test_private_device(BOOL d3d11)
+     ID2D1Factory1_Release(factory);
+ }
+ 
++/* What the compositor's renderer finds bound when the device context calls it back. */
++struct test_renderer
++{
++    IUnknown IUnknown_iface;
++    LONG refcount;
++    ID3D11DeviceContext *d3d_context;
++    unsigned int render_count;
++    ID3D11Resource *target;
++    unsigned int viewport_count, scissor_count;
++    D3D11_VIEWPORT viewport;
++    D3D11_RECT scissor;
++};
++
++static struct test_renderer *test_renderer_from_IUnknown(IUnknown *iface)
++{
++    return CONTAINING_RECORD(iface, struct test_renderer, IUnknown_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE test_renderer_QueryInterface(IUnknown *iface, REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_IUnknown))
++    {
++        IUnknown_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE test_renderer_AddRef(IUnknown *iface)
++{
++    return InterlockedIncrement(&test_renderer_from_IUnknown(iface)->refcount);
++}
++
++static ULONG STDMETHODCALLTYPE test_renderer_Release(IUnknown *iface)
++{
++    return InterlockedDecrement(&test_renderer_from_IUnknown(iface)->refcount);
++}
++
++static HRESULT STDMETHODCALLTYPE test_renderer_Render(IUnknown *iface)
++{
++    struct test_renderer *renderer = test_renderer_from_IUnknown(iface);
++    ID3D11RenderTargetView *rtv;
++
++    ++renderer->render_count;
++    ID3D11DeviceContext_OMGetRenderTargets(renderer->d3d_context, 1, &rtv, NULL);
++    if (renderer->target)
++        ID3D11Resource_Release(renderer->target);
++    renderer->target = NULL;
++    if (rtv)
++    {
++        ID3D11RenderTargetView_GetResource(rtv, &renderer->target);
++        ID3D11RenderTargetView_Release(rtv);
++    }
++    renderer->viewport_count = 1;
++    memset(&renderer->viewport, 0, sizeof(renderer->viewport));
++    ID3D11DeviceContext_RSGetViewports(renderer->d3d_context, &renderer->viewport_count, &renderer->viewport);
++    renderer->scissor_count = 1;
++    memset(&renderer->scissor, 0, sizeof(renderer->scissor));
++    ID3D11DeviceContext_RSGetScissorRects(renderer->d3d_context, &renderer->scissor_count, &renderer->scissor);
++    return S_OK;
++}
++
++static const struct
++{
++    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IUnknown *iface, REFIID iid, void **out);
++    ULONG (STDMETHODCALLTYPE *AddRef)(IUnknown *iface);
++    ULONG (STDMETHODCALLTYPE *Release)(IUnknown *iface);
++    HRESULT (STDMETHODCALLTYPE *Render)(IUnknown *iface);
++}
++test_renderer_vtbl =
++{
++    test_renderer_QueryInterface,
++    test_renderer_AddRef,
++    test_renderer_Release,
++    test_renderer_Render,
++};
++
++static void test_compositor_primitives(BOOL d3d11)
++{
++    static const D2D1_RECT_F clip = {8.0f, 4.0f, 40.0f, 20.0f};
++    static const D2D1_RECT_F clip2 = {16.0f, 2.0f, 60.0f, 12.0f};
++    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
++            D2D1_BITMAP_OPTIONS_TARGET, NULL};
++    struct test_renderer renderer = {{(IUnknownVtbl *)&test_renderer_vtbl}, 1};
++    struct d2d_compositor_context *priv;
++    ID2D1DeviceContext *context;
++    IDXGIDevice *dxgi_device;
++    ID3D11Device *d3d_device;
++    D2D1_SIZE_U size = {64, 32};
++    ID2D1Factory1 *factory;
++    IDXGISurface *surface;
++    ID3D11Resource *texture;
++    ID2D1Bitmap1 *target;
++    HRESULT hr;
++
++    if (!d3d11)
++        return;
++    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory1, NULL, (void **)&factory)))
++    {
++        win_skip("ID2D1Factory1 is not supported.\n");
++        return;
++    }
++    if (!(dxgi_device = create_device(d3d11)))
++    {
++        skip("Failed to create device, skipping tests.\n");
++        ID2D1Factory1_Release(factory);
++        return;
++    }
++    context = create_device_context(factory, dxgi_device, d3d11);
++    hr = ID2D1DeviceContext_QueryInterface(context, &IID_d2d_compositor_context, (void **)&priv);
++    if (hr == E_NOINTERFACE)
++    {
++        win_skip("The private compositor interface is not supported.\n");
++        ID2D1DeviceContext_Release(context);
++        IDXGIDevice_Release(dxgi_device);
++        ID2D1Factory1_Release(factory);
++        return;
++    }
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    hr = IDXGIDevice_QueryInterface(dxgi_device, &IID_ID3D11Device, (void **)&d3d_device);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID3D11Device_GetImmediateContext(d3d_device, &renderer.d3d_context);
++
++    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &target);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Bitmap1_GetSurface(target, &surface);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = IDXGISurface_QueryInterface(surface, &IID_ID3D11Resource, (void **)&texture);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    IDXGISurface_Release(surface);
++
++    priv->lpVtbl->SetTargetAndDepthBuffer(priv, (ID2D1Image *)target, NULL);
++
++    /* the renderer is called when the context draws, with the target, a viewport
++     * of the target's size and the primitive clip as scissor rectangle bound */
++    ID2D1DeviceContext_BeginDraw(context);
++    priv->lpVtbl->SetPrimitiveClip(priv, &clip, D2D1_ANTIALIAS_MODE_ALIASED);
++    priv->lpVtbl->DrawCompositorPrimitives(priv, &renderer.IUnknown_iface);
++    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(renderer.render_count == 1, "Got %u calls.\n", renderer.render_count);
++    ok(renderer.target == texture, "Got target %p, expected %p.\n", renderer.target, texture);
++    ok(renderer.viewport_count == 1, "Got %u viewports.\n", renderer.viewport_count);
++    ok(renderer.viewport.TopLeftX == 0.0f && renderer.viewport.TopLeftY == 0.0f
++            && renderer.viewport.Width == 64.0f && renderer.viewport.Height == 32.0f
++            && renderer.viewport.MinDepth == 0.0f && renderer.viewport.MaxDepth == 1.0f,
++            "Got viewport %.8e, %.8e, %.8e, %.8e, %.8e, %.8e.\n", renderer.viewport.TopLeftX, renderer.viewport.TopLeftY,
++            renderer.viewport.Width, renderer.viewport.Height, renderer.viewport.MinDepth, renderer.viewport.MaxDepth);
++    ok(renderer.scissor_count == 1, "Got %u scissor rectangles.\n", renderer.scissor_count);
++    ok(EqualRect((RECT *)&renderer.scissor, &(RECT){8, 4, 40, 20}), "Got scissor %s.\n",
++            wine_dbgstr_rect((RECT *)&renderer.scissor));
++    ok(renderer.refcount == 1, "Got refcount %lu.\n", renderer.refcount);
++
++    /* without a primitive clip the scissor rectangle is the target */
++    renderer.render_count = 0;
++    ID2D1DeviceContext_BeginDraw(context);
++    priv->lpVtbl->SetPrimitiveClip(priv, NULL, D2D1_ANTIALIAS_MODE_ALIASED);
++    priv->lpVtbl->DrawCompositorPrimitives(priv, &renderer.IUnknown_iface);
++    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(renderer.render_count == 1, "Got %u calls.\n", renderer.render_count);
++    ok(EqualRect((RECT *)&renderer.scissor, &(RECT){0, 0, 64, 32}), "Got scissor %s.\n",
++            wine_dbgstr_rect((RECT *)&renderer.scissor));
++
++    /* an axis-aligned clip of the context narrows it */
++    renderer.render_count = 0;
++    ID2D1DeviceContext_BeginDraw(context);
++    ID2D1DeviceContext_PushAxisAlignedClip(context, &clip2, D2D1_ANTIALIAS_MODE_ALIASED);
++    priv->lpVtbl->SetPrimitiveClip(priv, &clip, D2D1_ANTIALIAS_MODE_ALIASED);
++    priv->lpVtbl->DrawCompositorPrimitives(priv, &renderer.IUnknown_iface);
++    ID2D1DeviceContext_PopAxisAlignedClip(context);
++    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(renderer.render_count == 1, "Got %u calls.\n", renderer.render_count);
++    ok(EqualRect((RECT *)&renderer.scissor, &(RECT){16, 4, 40, 12}), "Got scissor %s.\n",
++            wine_dbgstr_rect((RECT *)&renderer.scissor));
++    priv->lpVtbl->SetPrimitiveClip(priv, NULL, D2D1_ANTIALIAS_MODE_ALIASED);
++
++    if (renderer.target)
++        ID3D11Resource_Release(renderer.target);
++    ID3D11Resource_Release(texture);
++    ID2D1Bitmap1_Release(target);
++    ID3D11DeviceContext_Release(renderer.d3d_context);
++    ID3D11Device_Release(d3d_device);
++    priv->lpVtbl->Release(priv);
++    ID2D1DeviceContext_Release(context);
++    IDXGIDevice_Release(dxgi_device);
++    ID2D1Factory1_Release(factory);
++}
++
+ static void test_compositor_context(BOOL d3d11)
+ {
+     D2D1_BITMAP_PROPERTIES1 desc, src_desc = {{DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
+@@ -16215,6 +16410,7 @@ START_TEST(d2d1)
+ 
+     queue_test(test_private_factory);
+     queue_test(test_compositor_context);
++    queue_test(test_compositor_primitives);
+     queue_test(test_private_device);
+ 
+     run_queued_tests();
