@@ -1,0 +1,2726 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d3dcompiler_47: Implement shader linking (D3DLoadModule, D3DCreateLinker, D3DCreateFunctionLinkingGraph).
+
+Programs that build pixel shaders at run time from a shader library
+(lib_4_0/lib_5_0 blobs) and a function linking graph failed, because
+these functions were stubs.
+
+D3DLoadModule reads the library's LIBH, LIBF and LFS0 chunks. Module
+instances bind constant buffers, resources and samplers to slots. The
+function linking graph validates as Windows does: the input signature
+must be the first node and calls must come before the output
+signature; the first error sticks, so every later call fails with
+E_FAIL and keeps the first message; CreateModuleInstance closes the
+graph and warns about uninitialized components (X9015/X9301); a pass
+must go from an earlier node to a later one, with enough source
+components, the same element type, each destination component written
+once and a non-empty swizzle. Errors and warnings use Windows' text
+("error X9xxx: ID3D11FunctionLinkingGraph::Method: ...").
+
+The linker links ps_4_0, ps_4_0_level_9_1/9_3, ps_4_1 and ps_5_0 pixel
+shaders from a graph by inlining the called functions, remapping their
+registers and resource slots, and writing ISGN, OSGN and SHDR chunks.
+level_9 targets get no Aon9 chunk yet; no RDEF or STAT chunk is written.
+
+Checked with a probe against Windows' d3dcompiler_47: the validation
+results and messages are identical for every case, and all 67 shaders
+Wine links from Windows-compiled libraries pass Windows'
+CreatePixelShader and disassemble to equivalent code.
+---
+diff --git a/dlls/d3dcompiler_43/compiler.c b/dlls/d3dcompiler_43/compiler.c
+index 6fffcfb..101b294 100644
+--- a/dlls/d3dcompiler_43/compiler.c
++++ b/dlls/d3dcompiler_43/compiler.c
+@@ -787,14 +787,3 @@ end:
+     return hr;
+ }
+ 
+-HRESULT WINAPI D3DCreateLinker(ID3D11Linker **linker)
+-{
+-    FIXME("linker %p stub!\n", linker);
+-    return E_NOTIMPL;
+-}
+-
+-HRESULT WINAPI D3DLoadModule(const void *data, SIZE_T size, ID3D11Module **module)
+-{
+-    FIXME("data %p, size %Iu, module %p stub!\n", data, size, module);
+-    return E_NOTIMPL;
+-}
+diff --git a/dlls/d3dcompiler_43/linker.c b/dlls/d3dcompiler_43/linker.c
+new file mode 100644
+index 0000000..0a37643
+--- /dev/null
++++ b/dlls/d3dcompiler_43/linker.c
+@@ -0,0 +1,2538 @@
++/*
++ * Direct3D shader linking: library modules, function linking graphs and the linker
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * A shader library (a "lib_4_0" or "lib_5_0" target) holds functions compiled each into their
++ * own Shader Model 4/5 body: a function reads its parameters from input registers (v#) and
++ * writes its out parameters and return value to output registers (o#), as its function
++ * signature (LFS0) places them. A function linking graph calls such functions and connects
++ * their parameters with each other and with the shader's input and output signatures; the
++ * linker then makes a shader of it by placing the bodies one after the other, their
++ * parameters held in temporary registers and their resources moved to the slots their
++ * module instance binds them to.
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++
++#include "d3dcompiler_private.h"
++#include "d3d11shader.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(d3dcompiler);
++
++#define TAG_LIBF MAKE_TAG('L', 'I', 'B', 'F')
++#define TAG_LIBH MAKE_TAG('L', 'I', 'B', 'H')
++#define TAG_LFS0 MAKE_TAG('L', 'F', 'S', '0')
++
++/* Direct3D 11 slot counts */
++#define LINK_CB_SLOT_COUNT              14
++#define LINK_SRV_SLOT_COUNT             128
++#define LINK_SAMPLER_SLOT_COUNT         16
++
++/* Shader Model 4 tokens */
++#define SM4_OPCODE_MASK                 0x7ff
++#define SM4_INSTRUCTION_LENGTH_SHIFT    24
++#define SM4_INSTRUCTION_LENGTH_MASK     (0x7fu << SM4_INSTRUCTION_LENGTH_SHIFT)
++#define SM4_EXTENDED                    0x80000000u
++
++#define SM4_OP_CUSTOMDATA               0x35
++#define SM4_OP_MOV                      0x36
++#define SM4_OP_RET                      0x3e
++#define SM4_OP_RETC                     0x3f
++#define SM4_OP_DCL_RESOURCE             0x58
++#define SM4_OP_DCL_CONSTANT_BUFFER      0x59
++#define SM4_OP_DCL_SAMPLER              0x5a
++#define SM4_OP_DCL_INPUT                0x5f
++#define SM4_OP_DCL_INPUT_PS             0x62
++#define SM4_OP_DCL_INPUT_PS_SIV         0x64
++#define SM4_OP_DCL_OUTPUT               0x65
++#define SM4_OP_DCL_TEMPS                0x68
++#define SM4_OP_DCL_GLOBAL_FLAGS         0x6a
++
++#define SM4_OPERAND_NUM_COMPONENTS_4    2
++#define SM4_OPERAND_TYPE_SHIFT          12
++#define SM4_OPERAND_TYPE_MASK           (0xffu << SM4_OPERAND_TYPE_SHIFT)
++#define SM4_OPERAND_INDEX_DIM_SHIFT     20
++#define SM4_OPERAND_INDEX_REP_SHIFT     22
++
++#define SM4_TYPE_TEMP                   0x00
++#define SM4_TYPE_INPUT                  0x01
++#define SM4_TYPE_OUTPUT                 0x02
++#define SM4_TYPE_INDEXABLE_TEMP         0x03
++#define SM4_TYPE_IMMEDIATE32            0x04
++#define SM4_TYPE_IMMEDIATE64            0x05
++#define SM4_TYPE_SAMPLER                0x06
++#define SM4_TYPE_RESOURCE               0x07
++#define SM4_TYPE_CONSTANT_BUFFER        0x08
++#define SM4_TYPE_IMMEDIATE_CONSTANT_BUFFER 0x09
++#define SM4_TYPE_OUTPUT_DEPTH           0x0c
++
++#define SM4_INDEX_IMM32                 0
++#define SM4_INDEX_IMM64                 1
++#define SM4_INDEX_RELATIVE              2
++#define SM4_INDEX_IMM32_RELATIVE        3
++#define SM4_INDEX_IMM64_RELATIVE        4
++
++#define SM4_SWIZZLE_MODE_MASK           0
++#define SM4_SWIZZLE_MODE_SWIZZLE        1
++
++#define SM4_INTERPOLATION_LINEAR        2
++
++#define SM4_PROGRAM_PIXEL               0
++#define SM4_PROGRAM_LIBRARY             0xfff0
++
++/* D3D_NAME values in signatures */
++#define SIG_NAME_POSITION               1
++
++enum resource_kind
++{
++    RESOURCE_CB,
++    RESOURCE_SRV,
++    RESOURCE_SAMPLER,
++    RESOURCE_UAV,
++    RESOURCE_KIND_COUNT,
++};
++
++struct module_function
++{
++    char *name;
++    const DWORD *code;          /* the body's SHDR/SHEX tokens */
++    unsigned int code_count;
++    D3D11_PARAMETER_DESC *params;
++    unsigned int param_count;
++    BOOL has_return;
++    D3D11_PARAMETER_DESC ret;
++};
++
++struct d3d11_module
++{
++    ID3D11Module ID3D11Module_iface;
++    LONG refcount;
++
++    void *data;
++    struct module_function *functions;
++    unsigned int function_count;
++};
++
++struct slot_binding
++{
++    struct list entry;
++    enum resource_kind kind;
++    UINT src, dst, count, offset;
++};
++
++struct flg_param
++{
++    D3D11_PARAMETER_DESC desc;
++    char *name, *semantic;
++};
++
++enum flg_node_kind
++{
++    FLG_NODE_INPUT,
++    FLG_NODE_OUTPUT,
++    FLG_NODE_CALL,
++};
++
++struct flg_node
++{
++    ID3D11LinkingNode ID3D11LinkingNode_iface;
++    LONG refcount;
++    struct list entry;
++    struct d3d11_flg *graph;    /* not referenced */
++    unsigned int index;
++    enum flg_node_kind kind;
++
++    /* input and output signatures */
++    struct flg_param *params;
++    unsigned int param_count;
++
++    /* the components of each parameter a value was passed to */
++    unsigned int *written;
++    unsigned int call_index;
++
++    /* calls */
++    char *namespace, *function;
++    D3D11_PARAMETER_DESC *proto_params;  /* the prototype's, copied */
++    unsigned int proto_param_count;
++    BOOL proto_has_return;
++    D3D11_PARAMETER_DESC proto_ret;
++};
++
++struct flg_edge
++{
++    struct list entry;
++    struct flg_node *src, *dst;
++    INT src_index, dst_index;
++    char src_swizzle[5], dst_swizzle[5];
++};
++
++struct d3d11_flg
++{
++    ID3D11FunctionLinkingGraph ID3D11FunctionLinkingGraph_iface;
++    LONG refcount;
++
++    struct list nodes, edges;
++    unsigned int node_count;
++    struct flg_node *input, *output;
++    unsigned int call_count;
++    BOOL failed;    /* an error stops the graph from changing */
++    BOOL closed;    /* so does creating its module instance */
++    char *last_error;
++};
++
++struct d3d11_module_instance
++{
++    ID3D11ModuleInstance ID3D11ModuleInstance_iface;
++    LONG refcount;
++
++    char *namespace;
++    struct d3d11_module *module;    /* a library's instance */
++    struct d3d11_flg *graph;        /* a linking graph's instance, a copy of its graph */
++    struct list bindings;
++};
++
++struct d3d11_linker
++{
++    ID3D11Linker ID3D11Linker_iface;
++    LONG refcount;
++
++    struct d3d11_module_instance **libraries;
++    unsigned int library_count;
++};
++
++static char *strdup_or_null(const char *s)
++{
++    return s ? strdup(s) : NULL;
++}
++
++static HRESULT make_error_blob(const char *message, ID3DBlob **errors)
++{
++    SIZE_T size = strlen(message) + 1;
++    HRESULT hr;
++
++    if (!errors)
++        return S_OK;
++    if (FAILED(hr = D3DCreateBlob(size, errors)))
++        return hr;
++    memcpy(ID3D10Blob_GetBufferPointer(*errors), message, size);
++    return S_OK;
++}
++
++/* Modules */
++
++static inline struct d3d11_module *impl_from_ID3D11Module(ID3D11Module *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d11_module, ID3D11Module_iface);
++}
++
++static const struct ID3D11ModuleVtbl d3d11_module_vtbl;
++
++static struct d3d11_module *unsafe_impl_from_ID3D11Module(ID3D11Module *iface)
++{
++    if (!iface || iface->lpVtbl != &d3d11_module_vtbl)
++        return NULL;
++    return impl_from_ID3D11Module(iface);
++}
++
++static HRESULT WINAPI d3d11_module_QueryInterface(ID3D11Module *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_ID3D11Module) || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID3D11Module_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI d3d11_module_AddRef(ID3D11Module *iface)
++{
++    struct d3d11_module *module = impl_from_ID3D11Module(iface);
++    ULONG refcount = InterlockedIncrement(&module->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++    return refcount;
++}
++
++static void free_function(struct module_function *function)
++{
++    unsigned int i;
++
++    free(function->name);
++    for (i = 0; i < function->param_count; ++i)
++    {
++        free((char *)function->params[i].Name);
++        free((char *)function->params[i].SemanticName);
++    }
++    free(function->params);
++    free((char *)function->ret.Name);
++    free((char *)function->ret.SemanticName);
++}
++
++static ULONG WINAPI d3d11_module_Release(ID3D11Module *iface)
++{
++    struct d3d11_module *module = impl_from_ID3D11Module(iface);
++    ULONG refcount = InterlockedDecrement(&module->refcount);
++    unsigned int i;
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++    {
++        for (i = 0; i < module->function_count; ++i)
++            free_function(&module->functions[i]);
++        free(module->functions);
++        free(module->data);
++        free(module);
++    }
++    return refcount;
++}
++
++static HRESULT create_module_instance(const char *namespace, struct d3d11_module *module,
++        struct d3d11_flg *graph, ID3D11ModuleInstance **instance);
++
++static HRESULT WINAPI d3d11_module_CreateInstance(ID3D11Module *iface, const char *namespace,
++        ID3D11ModuleInstance **instance)
++{
++    struct d3d11_module *module = impl_from_ID3D11Module(iface);
++
++    TRACE("iface %p, namespace %s, instance %p.\n", iface, debugstr_a(namespace), instance);
++
++    if (!instance)
++        return E_INVALIDARG;
++    return create_module_instance(namespace, module, NULL, instance);
++}
++
++static const struct ID3D11ModuleVtbl d3d11_module_vtbl =
++{
++    d3d11_module_QueryInterface,
++    d3d11_module_AddRef,
++    d3d11_module_Release,
++    d3d11_module_CreateInstance,
++};
++
++static const char *get_string(const char *data, SIZE_T size, DWORD offset)
++{
++    SIZE_T i;
++
++    if (!offset || offset >= size)
++        return NULL;
++    for (i = offset; i < size; ++i)
++    {
++        if (!data[i])
++            return data + offset;
++    }
++    return NULL;
++}
++
++/* LFS0: the function's parameters, as D3D11_PARAMETER_DESC with string offsets */
++static HRESULT parse_lfs0(struct module_function *function, const char *data, SIZE_T size)
++{
++    DWORD count, offset, i, j;
++    const DWORD *entry;
++
++    if (size < 8)
++        return E_FAIL;
++    count = ((const DWORD *)data)[0];
++    offset = ((const DWORD *)data)[1];
++    if (offset > size || count > (size - offset) / (12 * sizeof(DWORD)))
++        return E_FAIL;
++
++    if (!(function->params = calloc(count, sizeof(*function->params))))
++        return E_OUTOFMEMORY;
++    for (i = 0; i < count; ++i)
++    {
++        D3D11_PARAMETER_DESC desc;
++        const char *name, *semantic;
++
++        entry = (const DWORD *)(data + offset) + 12 * i;
++        name = get_string(data, size, entry[0]);
++        semantic = get_string(data, size, entry[1]);
++        desc.Type = entry[2];
++        desc.Class = entry[3];
++        desc.Rows = entry[4];
++        desc.Columns = entry[5];
++        desc.InterpolationMode = entry[6];
++        desc.Flags = entry[7];
++        desc.FirstInRegister = entry[8];
++        desc.FirstInComponent = entry[9];
++        desc.FirstOutRegister = entry[10];
++        desc.FirstOutComponent = entry[11];
++        desc.Name = strdup_or_null(name);
++        desc.SemanticName = strdup_or_null(semantic);
++
++        /* the return value comes first, named after the function */
++        if (!i && !function->has_return && desc.Flags == D3D_PF_OUT && name && !strcmp(name, function->name))
++        {
++            function->ret = desc;
++            function->has_return = TRUE;
++            continue;
++        }
++        j = function->param_count++;
++        function->params[j] = desc;
++    }
++    return S_OK;
++}
++
++static HRESULT parse_library_function(struct module_function *function, const char *name,
++        const struct vkd3d_shader_code *code)
++{
++    struct vkd3d_shader_dxbc_desc desc;
++    BOOL have_signature = FALSE;
++    unsigned int i;
++    HRESULT hr = S_OK;
++
++    if (vkd3d_shader_parse_dxbc(code, 0, &desc, NULL) < 0)
++        return E_FAIL;
++
++    if (!(function->name = strdup(name)))
++        hr = E_OUTOFMEMORY;
++    for (i = 0; SUCCEEDED(hr) && i < desc.section_count; ++i)
++    {
++        const struct vkd3d_shader_dxbc_section_desc *section = &desc.sections[i];
++
++        if (section->tag == TAG_SHDR || section->tag == TAG_SHEX)
++        {
++            function->code = section->data.code;
++            function->code_count = section->data.size / sizeof(DWORD);
++            if (function->code_count < 2 || function->code[1] > function->code_count)
++                hr = E_FAIL;
++            else
++                function->code_count = function->code[1];
++        }
++        else if (section->tag == TAG_LFS0)
++        {
++            hr = parse_lfs0(function, section->data.code, section->data.size);
++            have_signature = TRUE;
++        }
++    }
++    vkd3d_shader_free_dxbc(&desc);
++
++    if (SUCCEEDED(hr) && (!function->code || !have_signature))
++        hr = E_FAIL;
++    return hr;
++}
++
++static HRESULT parse_library(struct d3d11_module *module, SIZE_T size)
++{
++    const struct vkd3d_shader_code code = {.code = module->data, .size = size};
++    const struct vkd3d_shader_dxbc_section_desc *header = NULL;
++    struct vkd3d_shader_dxbc_desc desc;
++    unsigned int i, function = 0;
++    DWORD count, offset;
++    HRESULT hr = S_OK;
++
++    if (vkd3d_shader_parse_dxbc(&code, 0, &desc, NULL) < 0)
++        return E_FAIL;
++
++    for (i = 0; i < desc.section_count; ++i)
++    {
++        if (desc.sections[i].tag == TAG_LIBH)
++            header = &desc.sections[i];
++    }
++    if (!header || header->data.size < 20)
++    {
++        WARN("Not a shader library.\n");
++        vkd3d_shader_free_dxbc(&desc);
++        return E_FAIL;
++    }
++
++    /* LIBH: (version?, creator, flags, function count, offset to the functions' (type, name) pairs) */
++    count = ((const DWORD *)header->data.code)[3];
++    offset = ((const DWORD *)header->data.code)[4];
++    if (offset > header->data.size || count > (header->data.size - offset) / (2 * sizeof(DWORD))
++            || !(module->functions = calloc(count, sizeof(*module->functions))))
++    {
++        vkd3d_shader_free_dxbc(&desc);
++        return E_FAIL;
++    }
++
++    /* the functions' bodies, in the same order */
++    for (i = 0; SUCCEEDED(hr) && i < desc.section_count; ++i)
++    {
++        const DWORD *entry;
++        const char *name;
++
++        if (desc.sections[i].tag != TAG_LIBF)
++            continue;
++        if (function >= count)
++        {
++            hr = E_FAIL;
++            break;
++        }
++        entry = (const DWORD *)((const char *)header->data.code + offset) + 2 * function;
++        if (!(name = get_string(header->data.code, header->data.size, entry[1])))
++        {
++            hr = E_FAIL;
++            break;
++        }
++        hr = parse_library_function(&module->functions[function], name, &desc.sections[i].data);
++        ++function;
++        module->function_count = function;
++    }
++    if (SUCCEEDED(hr) && function != count)
++        hr = E_FAIL;
++
++    vkd3d_shader_free_dxbc(&desc);
++    return hr;
++}
++
++static const struct module_function *find_function(const struct d3d11_module *module, const char *name)
++{
++    unsigned int i;
++
++    for (i = 0; i < module->function_count; ++i)
++    {
++        if (!strcmp(module->functions[i].name, name))
++            return &module->functions[i];
++    }
++    return NULL;
++}
++
++HRESULT WINAPI D3DLoadModule(const void *data, SIZE_T size, ID3D11Module **module)
++{
++    struct d3d11_module *object;
++    HRESULT hr;
++
++    TRACE("data %p, size %Iu, module %p.\n", data, size, module);
++
++    if (!data || !module)
++        return E_INVALIDARG;
++    *module = NULL;
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++    object->ID3D11Module_iface.lpVtbl = &d3d11_module_vtbl;
++    object->refcount = 1;
++    if (!(object->data = malloc(size)))
++    {
++        free(object);
++        return E_OUTOFMEMORY;
++    }
++    memcpy(object->data, data, size);
++
++    if (FAILED(hr = parse_library(object, size)))
++    {
++        WARN("Failed to parse the library, hr %#lx.\n", hr);
++        ID3D11Module_Release(&object->ID3D11Module_iface);
++        return hr;
++    }
++
++    TRACE("Created module %p with %u functions.\n", object, object->function_count);
++    *module = &object->ID3D11Module_iface;
++    return S_OK;
++}
++
++/* Module instances */
++
++static inline struct d3d11_module_instance *impl_from_ID3D11ModuleInstance(ID3D11ModuleInstance *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d11_module_instance, ID3D11ModuleInstance_iface);
++}
++
++static const struct ID3D11ModuleInstanceVtbl d3d11_module_instance_vtbl;
++
++static struct d3d11_module_instance *unsafe_impl_from_ID3D11ModuleInstance(ID3D11ModuleInstance *iface)
++{
++    if (!iface || iface->lpVtbl != &d3d11_module_instance_vtbl)
++        return NULL;
++    return impl_from_ID3D11ModuleInstance(iface);
++}
++
++static HRESULT WINAPI d3d11_module_instance_QueryInterface(ID3D11ModuleInstance *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_ID3D11ModuleInstance) || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID3D11ModuleInstance_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI d3d11_module_instance_AddRef(ID3D11ModuleInstance *iface)
++{
++    struct d3d11_module_instance *instance = impl_from_ID3D11ModuleInstance(iface);
++    ULONG refcount = InterlockedIncrement(&instance->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++    return refcount;
++}
++
++static void flg_destroy(struct d3d11_flg *graph);
++
++static ULONG WINAPI d3d11_module_instance_Release(ID3D11ModuleInstance *iface)
++{
++    struct d3d11_module_instance *instance = impl_from_ID3D11ModuleInstance(iface);
++    ULONG refcount = InterlockedDecrement(&instance->refcount);
++    struct slot_binding *binding, *next;
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE(binding, next, &instance->bindings, struct slot_binding, entry)
++        {
++            list_remove(&binding->entry);
++            free(binding);
++        }
++        if (instance->module)
++            ID3D11Module_Release(&instance->module->ID3D11Module_iface);
++        if (instance->graph)
++            flg_destroy(instance->graph);
++        free(instance->namespace);
++        free(instance);
++    }
++    return refcount;
++}
++
++static HRESULT add_binding(struct d3d11_module_instance *instance, enum resource_kind kind,
++        UINT src, UINT dst, UINT count, UINT offset)
++{
++    struct slot_binding *binding;
++
++    if (instance->graph)
++    {
++        /* a linking graph's instance has no resources of its own */
++        return E_FAIL;
++    }
++
++    if (!(binding = calloc(1, sizeof(*binding))))
++        return E_OUTOFMEMORY;
++    binding->kind = kind;
++    binding->src = src;
++    binding->dst = dst;
++    binding->count = count;
++    binding->offset = offset;
++    list_add_tail(&instance->bindings, &binding->entry);
++    return S_OK;
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindConstantBuffer(ID3D11ModuleInstance *iface,
++        UINT src, UINT dst, UINT offset)
++{
++    TRACE("iface %p, src %u, dst %u, offset %u.\n", iface, src, dst, offset);
++
++    if (offset)
++        FIXME("Ignoring constant buffer offset %u.\n", offset);
++    return add_binding(impl_from_ID3D11ModuleInstance(iface), RESOURCE_CB, src, dst, 1, offset);
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindConstantBufferByName(ID3D11ModuleInstance *iface,
++        const char *name, UINT dst, UINT offset)
++{
++    FIXME("iface %p, name %s, dst %u, offset %u stub!\n", iface, debugstr_a(name), dst, offset);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindResource(ID3D11ModuleInstance *iface,
++        UINT src, UINT dst, UINT count)
++{
++    TRACE("iface %p, src %u, dst %u, count %u.\n", iface, src, dst, count);
++
++    return add_binding(impl_from_ID3D11ModuleInstance(iface), RESOURCE_SRV, src, dst, count, 0);
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindResourceByName(ID3D11ModuleInstance *iface,
++        const char *name, UINT dst, UINT count)
++{
++    FIXME("iface %p, name %s, dst %u, count %u stub!\n", iface, debugstr_a(name), dst, count);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindSampler(ID3D11ModuleInstance *iface,
++        UINT src, UINT dst, UINT count)
++{
++    TRACE("iface %p, src %u, dst %u, count %u.\n", iface, src, dst, count);
++
++    return add_binding(impl_from_ID3D11ModuleInstance(iface), RESOURCE_SAMPLER, src, dst, count, 0);
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindSamplerByName(ID3D11ModuleInstance *iface,
++        const char *name, UINT dst, UINT count)
++{
++    FIXME("iface %p, name %s, dst %u, count %u stub!\n", iface, debugstr_a(name), dst, count);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindUnorderedAccessView(ID3D11ModuleInstance *iface,
++        UINT src, UINT dst, UINT count)
++{
++    TRACE("iface %p, src %u, dst %u, count %u.\n", iface, src, dst, count);
++
++    return add_binding(impl_from_ID3D11ModuleInstance(iface), RESOURCE_UAV, src, dst, count, 0);
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindUnorderedAccessViewByName(ID3D11ModuleInstance *iface,
++        const char *name, UINT dst, UINT count)
++{
++    FIXME("iface %p, name %s, dst %u, count %u stub!\n", iface, debugstr_a(name), dst, count);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindResourceAsUnorderedAccessView(ID3D11ModuleInstance *iface,
++        UINT src, UINT dst, UINT count)
++{
++    FIXME("iface %p, src %u, dst %u, count %u stub!\n", iface, src, dst, count);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI d3d11_module_instance_BindResourceAsUnorderedAccessViewByName(ID3D11ModuleInstance *iface,
++        const char *name, UINT dst, UINT count)
++{
++    FIXME("iface %p, name %s, dst %u, count %u stub!\n", iface, debugstr_a(name), dst, count);
++    return E_NOTIMPL;
++}
++
++static const struct ID3D11ModuleInstanceVtbl d3d11_module_instance_vtbl =
++{
++    d3d11_module_instance_QueryInterface,
++    d3d11_module_instance_AddRef,
++    d3d11_module_instance_Release,
++    d3d11_module_instance_BindConstantBuffer,
++    d3d11_module_instance_BindConstantBufferByName,
++    d3d11_module_instance_BindResource,
++    d3d11_module_instance_BindResourceByName,
++    d3d11_module_instance_BindSampler,
++    d3d11_module_instance_BindSamplerByName,
++    d3d11_module_instance_BindUnorderedAccessView,
++    d3d11_module_instance_BindUnorderedAccessViewByName,
++    d3d11_module_instance_BindResourceAsUnorderedAccessView,
++    d3d11_module_instance_BindResourceAsUnorderedAccessViewByName,
++};
++
++static HRESULT create_module_instance(const char *namespace, struct d3d11_module *module,
++        struct d3d11_flg *graph, ID3D11ModuleInstance **out)
++{
++    struct d3d11_module_instance *instance;
++
++    if (!(instance = calloc(1, sizeof(*instance))))
++        return E_OUTOFMEMORY;
++    instance->ID3D11ModuleInstance_iface.lpVtbl = &d3d11_module_instance_vtbl;
++    instance->refcount = 1;
++    instance->namespace = strdup(namespace ? namespace : "");
++    list_init(&instance->bindings);
++    if ((instance->module = module))
++        ID3D11Module_AddRef(&module->ID3D11Module_iface);
++    instance->graph = graph;
++
++    TRACE("Created module instance %p.\n", instance);
++    *out = &instance->ID3D11ModuleInstance_iface;
++    return S_OK;
++}
++
++/* Function linking graphs */
++
++static inline struct flg_node *impl_from_ID3D11LinkingNode(ID3D11LinkingNode *iface)
++{
++    return CONTAINING_RECORD(iface, struct flg_node, ID3D11LinkingNode_iface);
++}
++
++static HRESULT WINAPI flg_node_QueryInterface(ID3D11LinkingNode *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_ID3D11LinkingNode) || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID3D11LinkingNode_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI flg_node_AddRef(ID3D11LinkingNode *iface)
++{
++    struct flg_node *node = impl_from_ID3D11LinkingNode(iface);
++    ULONG refcount = InterlockedIncrement(&node->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++    return refcount;
++}
++
++static void free_params(D3D11_PARAMETER_DESC *params, unsigned int count)
++{
++    unsigned int i;
++
++    for (i = 0; i < count; ++i)
++    {
++        free((char *)params[i].Name);
++        free((char *)params[i].SemanticName);
++    }
++    free(params);
++}
++
++static void flg_node_destroy(struct flg_node *node)
++{
++    unsigned int i;
++
++    for (i = 0; i < node->param_count; ++i)
++    {
++        free(node->params[i].name);
++        free(node->params[i].semantic);
++    }
++    free(node->params);
++    free(node->written);
++    free(node->namespace);
++    free(node->function);
++    free_params(node->proto_params, node->proto_param_count);
++    free((char *)node->proto_ret.Name);
++    free((char *)node->proto_ret.SemanticName);
++    free(node);
++}
++
++/* The graph holds its nodes; a node released by the application stays in it. */
++static ULONG WINAPI flg_node_Release(ID3D11LinkingNode *iface)
++{
++    struct flg_node *node = impl_from_ID3D11LinkingNode(iface);
++    ULONG refcount = InterlockedDecrement(&node->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++        flg_node_destroy(node);
++    return refcount;
++}
++
++static const struct ID3D11LinkingNodeVtbl flg_node_vtbl =
++{
++    flg_node_QueryInterface,
++    flg_node_AddRef,
++    flg_node_Release,
++};
++
++static inline struct d3d11_flg *impl_from_ID3D11FunctionLinkingGraph(ID3D11FunctionLinkingGraph *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d11_flg, ID3D11FunctionLinkingGraph_iface);
++}
++
++static struct flg_node *flg_find_node(struct d3d11_flg *graph, ID3D11LinkingNode *iface)
++{
++    struct flg_node *node;
++
++    if (!iface || iface->lpVtbl != &flg_node_vtbl)
++        return NULL;
++    LIST_FOR_EACH_ENTRY(node, &graph->nodes, struct flg_node, entry)
++    {
++        if (&node->ID3D11LinkingNode_iface == iface)
++            return node;
++    }
++    return NULL;
++}
++
++/* Windows keeps the graph's first error, and refuses any change after it. */
++static void WINAPIV flg_error(struct d3d11_flg *graph, const char *method, unsigned int code, const char *format, ...)
++{
++    char message[512];
++    int len;
++    va_list args;
++
++    graph->failed = TRUE;
++    len = snprintf(message, sizeof(message), "error X%u: ID3D11FunctionLinkingGraph::%s: ", code, method);
++    va_start(args, format);
++    vsnprintf(message + len, sizeof(message) - len, format, args);
++    va_end(args);
++    WARN("%s", debugstr_a(message));
++    if (graph->last_error)
++        return;
++    strncat(message, "\n", sizeof(message) - strlen(message) - 1);
++    graph->last_error = strdup(message);
++}
++
++static void WINAPIV flg_warning(struct d3d11_flg *graph, const char *format, ...)
++{
++    char message[512], *text;
++    size_t len = graph->last_error ? strlen(graph->last_error) : 0;
++    va_list args;
++
++    va_start(args, format);
++    vsnprintf(message, sizeof(message), format, args);
++    va_end(args);
++    if (!(text = realloc(graph->last_error, len + strlen(message) + 2)))
++        return;
++    strcpy(text + len, message);
++    strcat(text, "\n");
++    graph->last_error = text;
++}
++
++static HRESULT WINAPI d3d11_flg_QueryInterface(ID3D11FunctionLinkingGraph *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_ID3D11FunctionLinkingGraph) || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID3D11FunctionLinkingGraph_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI d3d11_flg_AddRef(ID3D11FunctionLinkingGraph *iface)
++{
++    struct d3d11_flg *graph = impl_from_ID3D11FunctionLinkingGraph(iface);
++    ULONG refcount = InterlockedIncrement(&graph->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++    return refcount;
++}
++
++static void flg_destroy(struct d3d11_flg *graph)
++{
++    struct flg_node *node, *next_node;
++    struct flg_edge *edge, *next_edge;
++
++    LIST_FOR_EACH_ENTRY_SAFE(edge, next_edge, &graph->edges, struct flg_edge, entry)
++    {
++        list_remove(&edge->entry);
++        free(edge);
++    }
++    LIST_FOR_EACH_ENTRY_SAFE(node, next_node, &graph->nodes, struct flg_node, entry)
++    {
++        list_remove(&node->entry);
++        list_init(&node->entry);
++        node->graph = NULL;
++        ID3D11LinkingNode_Release(&node->ID3D11LinkingNode_iface);
++    }
++    free(graph->last_error);
++    free(graph);
++}
++
++static ULONG WINAPI d3d11_flg_Release(ID3D11FunctionLinkingGraph *iface)
++{
++    struct d3d11_flg *graph = impl_from_ID3D11FunctionLinkingGraph(iface);
++    ULONG refcount = InterlockedDecrement(&graph->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++        flg_destroy(graph);
++    return refcount;
++}
++
++static const struct ID3D11FunctionLinkingGraphVtbl d3d11_flg_vtbl;
++
++static struct d3d11_flg *flg_alloc(void)
++{
++    struct d3d11_flg *graph;
++
++    if (!(graph = calloc(1, sizeof(*graph))))
++        return NULL;
++    graph->ID3D11FunctionLinkingGraph_iface.lpVtbl = &d3d11_flg_vtbl;
++    graph->refcount = 1;
++    list_init(&graph->nodes);
++    list_init(&graph->edges);
++    return graph;
++}
++
++static BOOL copy_params(D3D11_PARAMETER_DESC **dst, const D3D11_PARAMETER_DESC *src, unsigned int count)
++{
++    unsigned int i;
++
++    if (!count)
++    {
++        *dst = NULL;
++        return TRUE;
++    }
++    if (!(*dst = calloc(count, sizeof(**dst))))
++        return FALSE;
++    for (i = 0; i < count; ++i)
++    {
++        (*dst)[i] = src[i];
++        (*dst)[i].Name = strdup_or_null(src[i].Name);
++        (*dst)[i].SemanticName = strdup_or_null(src[i].SemanticName);
++    }
++    return TRUE;
++}
++
++static struct flg_node *flg_new_node(struct d3d11_flg *graph, enum flg_node_kind kind)
++{
++    struct flg_node *node;
++
++    if (!(node = calloc(1, sizeof(*node))))
++        return NULL;
++    node->ID3D11LinkingNode_iface.lpVtbl = &flg_node_vtbl;
++    node->refcount = 1;
++    node->graph = graph;
++    node->kind = kind;
++    node->index = graph->node_count++;
++    list_add_tail(&graph->nodes, &node->entry);
++    return node;
++}
++
++/* A linking graph's module instance keeps a copy of the graph as it is now. */
++static struct d3d11_flg *flg_copy(const struct d3d11_flg *graph)
++{
++    struct flg_node *node, *copy, **map;
++    struct flg_edge *edge, *edge_copy;
++    struct d3d11_flg *object;
++    unsigned int i;
++
++    if (!(object = flg_alloc()))
++        return NULL;
++    if (!(map = calloc(graph->node_count ? graph->node_count : 1, sizeof(*map))))
++    {
++        flg_destroy(object);
++        return NULL;
++    }
++
++    LIST_FOR_EACH_ENTRY(node, &graph->nodes, struct flg_node, entry)
++    {
++        if (!(copy = flg_new_node(object, node->kind)))
++            goto fail;
++        map[node->index] = copy;
++        if (node->param_count)
++        {
++            if (!(copy->params = calloc(node->param_count, sizeof(*copy->params))))
++                goto fail;
++            copy->param_count = node->param_count;
++            for (i = 0; i < node->param_count; ++i)
++            {
++                copy->params[i] = node->params[i];
++                copy->params[i].name = strdup_or_null(node->params[i].name);
++                copy->params[i].semantic = strdup_or_null(node->params[i].semantic);
++                copy->params[i].desc.Name = copy->params[i].name;
++                copy->params[i].desc.SemanticName = copy->params[i].semantic;
++            }
++        }
++        copy->namespace = strdup_or_null(node->namespace);
++        copy->function = strdup_or_null(node->function);
++        if (!copy_params(&copy->proto_params, node->proto_params, node->proto_param_count))
++            goto fail;
++        copy->proto_param_count = node->proto_param_count;
++        copy->proto_has_return = node->proto_has_return;
++        copy->proto_ret = node->proto_ret;
++        copy->proto_ret.Name = strdup_or_null(node->proto_ret.Name);
++        copy->proto_ret.SemanticName = strdup_or_null(node->proto_ret.SemanticName);
++        if (node == graph->input)
++            object->input = copy;
++        if (node == graph->output)
++            object->output = copy;
++    }
++
++    LIST_FOR_EACH_ENTRY(edge, &graph->edges, struct flg_edge, entry)
++    {
++        if (!(edge_copy = malloc(sizeof(*edge_copy))))
++            goto fail;
++        *edge_copy = *edge;
++        edge_copy->src = map[edge->src->index];
++        edge_copy->dst = map[edge->dst->index];
++        list_add_tail(&object->edges, &edge_copy->entry);
++    }
++    free(map);
++    return object;
++
++fail:
++    free(map);
++    flg_destroy(object);
++    return NULL;
++}
++
++static const D3D11_PARAMETER_DESC *flg_node_param(const struct flg_node *node, INT index)
++{
++    switch (node->kind)
++    {
++        case FLG_NODE_INPUT:
++        case FLG_NODE_OUTPUT:
++            if (index < 0 || index >= node->param_count)
++                return NULL;
++            return &node->params[index].desc;
++
++        case FLG_NODE_CALL:
++            if (index == D3D_RETURN_PARAMETER_INDEX)
++                return node->proto_has_return ? &node->proto_ret : NULL;
++            if (index < 0 || index >= node->proto_param_count)
++                return NULL;
++            return &node->proto_params[index];
++    }
++    return NULL;
++}
++
++static unsigned int param_components(const D3D11_PARAMETER_DESC *desc)
++{
++    return max(min(desc->Columns, 4), 1);
++}
++
++static const char component_names[] = "xyzw";
++
++/* Warns, as Windows does, of each component of a call's input or of the output signature that
++ * no value is passed to. */
++static void flg_check_initialized(struct d3d11_flg *graph)
++{
++    struct flg_node *node;
++    unsigned int i, c;
++
++    LIST_FOR_EACH_ENTRY(node, &graph->nodes, struct flg_node, entry)
++    {
++        if (node->kind == FLG_NODE_CALL)
++        {
++            for (i = 0; i < node->proto_param_count; ++i)
++            {
++                if (!(node->proto_params[i].Flags & D3D_PF_IN))
++                    continue;
++                for (c = 0; c < param_components(&node->proto_params[i]); ++c)
++                {
++                    if (node->written && (node->written[i] & (1u << c)))
++                        continue;
++                    flg_warning(graph, "warning X9015: ID3D11FunctionLinkingGraph::CreateModuleInstance: "
++                            "uninitialized parameter #%u component '%c' passed to function '%s::%s' at call site #%u",
++                            i + 1, component_names[c], node->namespace, node->function, node->call_index);
++                }
++            }
++        }
++        else if (node->kind == FLG_NODE_OUTPUT)
++        {
++            for (i = 0; i < node->param_count; ++i)
++            {
++                for (c = 0; c < param_components(&node->params[i].desc); ++c)
++                {
++                    if (node->written && (node->written[i] & (1u << c)))
++                        continue;
++                    flg_warning(graph, "warning X9301: ID3D11FunctionLinkingGraph::CreateModuleInstance: "
++                            "uninitialized shader output signature parameter #%u, component '%c'", i + 1, component_names[c]);
++                }
++            }
++        }
++    }
++}
++
++static HRESULT WINAPI d3d11_flg_CreateModuleInstance(ID3D11FunctionLinkingGraph *iface,
++        ID3D11ModuleInstance **instance, ID3DBlob **errors)
++{
++    struct d3d11_flg *graph = impl_from_ID3D11FunctionLinkingGraph(iface);
++    struct d3d11_flg *copy;
++    HRESULT hr;
++
++    TRACE("iface %p, instance %p, errors %p.\n", iface, instance, errors);
++
++    if (errors)
++        *errors = NULL;
++    if (!instance)
++        return E_INVALIDARG;
++    *instance = NULL;
++
++    if (graph->failed)
++    {
++        if (errors && graph->last_error)
++            make_error_blob(graph->last_error, errors);
++        return E_FAIL;
++    }
++    if (!graph->input || !graph->output)
++    {
++        flg_error(graph, "CreateModuleInstance", 9000, "input and output signatures must be set");
++        make_error_blob(graph->last_error, errors);
++        return E_FAIL;
++    }
++
++    if (!graph->closed)
++        flg_check_initialized(graph);
++    graph->closed = TRUE;
++    if (errors && graph->last_error)
++        make_error_blob(graph->last_error, errors);
++
++    if (!(copy = flg_copy(graph)))
++        return E_OUTOFMEMORY;
++    if (FAILED(hr = create_module_instance("", NULL, copy, instance)))
++        flg_destroy(copy);
++    return hr;
++}
++
++static HRESULT flg_set_signature(struct d3d11_flg *graph, enum flg_node_kind kind,
++        const D3D11_PARAMETER_DESC *params, UINT count, ID3D11LinkingNode **out)
++{
++    const char *method = kind == FLG_NODE_INPUT ? "SetInputSignature" : "SetOutputSignature";
++    struct flg_node *node;
++    unsigned int i;
++
++    if (!out || (count && !params))
++    {
++        flg_error(graph, method, 9000, "NULL parameter");
++        return E_INVALIDARG;
++    }
++    *out = NULL;
++    if (graph->failed || graph->closed)
++        return E_FAIL;
++    if (kind == FLG_NODE_INPUT && graph->node_count > (graph->input ? 1 : 0))
++    {
++        flg_error(graph, method, 9003, "input signature must be the first FLG node");
++        return E_FAIL;
++    }
++    if (kind == FLG_NODE_INPUT && graph->input)
++    {
++        flg_error(graph, method, 9001, "input signature has already been set");
++        return E_FAIL;
++    }
++    if (kind == FLG_NODE_OUTPUT && graph->output)
++    {
++        flg_error(graph, method, 9002, "output signature has already been specified");
++        return E_FAIL;
++    }
++
++    if (!(node = flg_new_node(graph, kind)))
++        return E_OUTOFMEMORY;
++    if (count && (!(node->params = calloc(count, sizeof(*node->params)))
++            || !(node->written = calloc(count, sizeof(*node->written)))))
++        return E_OUTOFMEMORY;
++    node->param_count = count;
++    for (i = 0; i < count; ++i)
++    {
++        node->params[i].desc = params[i];
++        node->params[i].name = strdup_or_null(params[i].Name);
++        node->params[i].semantic = strdup_or_null(params[i].SemanticName);
++        node->params[i].desc.Name = node->params[i].name;
++        node->params[i].desc.SemanticName = node->params[i].semantic;
++    }
++    if (kind == FLG_NODE_INPUT)
++        graph->input = node;
++    else
++        graph->output = node;
++
++    ID3D11LinkingNode_AddRef(&node->ID3D11LinkingNode_iface);
++    *out = &node->ID3D11LinkingNode_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI d3d11_flg_SetInputSignature(ID3D11FunctionLinkingGraph *iface,
++        const D3D11_PARAMETER_DESC *params, UINT count, ID3D11LinkingNode **node)
++{
++    TRACE("iface %p, params %p, count %u, node %p.\n", iface, params, count, node);
++
++    return flg_set_signature(impl_from_ID3D11FunctionLinkingGraph(iface), FLG_NODE_INPUT, params, count, node);
++}
++
++static HRESULT WINAPI d3d11_flg_SetOutputSignature(ID3D11FunctionLinkingGraph *iface,
++        const D3D11_PARAMETER_DESC *params, UINT count, ID3D11LinkingNode **node)
++{
++    TRACE("iface %p, params %p, count %u, node %p.\n", iface, params, count, node);
++
++    return flg_set_signature(impl_from_ID3D11FunctionLinkingGraph(iface), FLG_NODE_OUTPUT, params, count, node);
++}
++
++static HRESULT WINAPI d3d11_flg_CallFunction(ID3D11FunctionLinkingGraph *iface, const char *namespace,
++        ID3D11Module *module_iface, const char *name, ID3D11LinkingNode **out)
++{
++    struct d3d11_flg *graph = impl_from_ID3D11FunctionLinkingGraph(iface);
++    struct d3d11_module *module = unsafe_impl_from_ID3D11Module(module_iface);
++    const struct module_function *function;
++    struct flg_node *node;
++
++    TRACE("iface %p, namespace %s, module %p, name %s, out %p.\n",
++            iface, debugstr_a(namespace), module_iface, debugstr_a(name), out);
++
++    if (!out || !module || !name)
++    {
++        flg_error(graph, "CallFunction", 9000, "NULL parameter");
++        return E_INVALIDARG;
++    }
++    *out = NULL;
++    if (graph->failed || graph->closed)
++        return E_FAIL;
++    if (graph->output)
++    {
++        flg_error(graph, "CallFunction", 9004, "a function cannot be called after the output signature has been set");
++        return E_FAIL;
++    }
++    if (!(function = find_function(module, name)))
++    {
++        flg_error(graph, "CallFunction", 9007, "function '%s' prototype is not found in the module", name);
++        return E_FAIL;
++    }
++
++    if (!(node = flg_new_node(graph, FLG_NODE_CALL)))
++        return E_OUTOFMEMORY;
++    node->call_index = ++graph->call_count;
++    node->namespace = strdup(namespace ? namespace : "");
++    node->function = strdup(name);
++    if (!copy_params(&node->proto_params, function->params, function->param_count))
++        return E_OUTOFMEMORY;
++    node->proto_param_count = function->param_count;
++    if (function->param_count && !(node->written = calloc(function->param_count, sizeof(*node->written))))
++        return E_OUTOFMEMORY;
++    node->proto_has_return = function->has_return;
++    node->proto_ret = function->ret;
++    node->proto_ret.Name = strdup_or_null(function->ret.Name);
++    node->proto_ret.SemanticName = strdup_or_null(function->ret.SemanticName);
++
++    ID3D11LinkingNode_AddRef(&node->ID3D11LinkingNode_iface);
++    *out = &node->ID3D11LinkingNode_iface;
++    return S_OK;
++}
++
++static int swizzle_component(char c)
++{
++    const char *p;
++
++    if (c == 'r') c = 'x';
++    else if (c == 'g') c = 'y';
++    else if (c == 'b') c = 'z';
++    else if (c == 'a') c = 'w';
++    if (!c || !(p = strchr(component_names, c)))
++        return -1;
++    return p - component_names;
++}
++
++/* Parses a swizzle into its first four component indices; FALSE if a character is not a component. */
++static BOOL parse_swizzle(const char *swizzle, unsigned int components[4], unsigned int *count)
++{
++    unsigned int i;
++    int c;
++
++    for (i = 0; swizzle[i]; ++i)
++    {
++        if ((c = swizzle_component(swizzle[i])) < 0)
++            return FALSE;
++        if (i < 4)
++            components[i] = c;
++    }
++    *count = min(i, 4);
++    return TRUE;
++}
++
++static BOOL types_compatible(D3D_SHADER_VARIABLE_TYPE a, D3D_SHADER_VARIABLE_TYPE b)
++{
++    return a == b;
++}
++
++static HRESULT WINAPI d3d11_flg_PassValueWithSwizzle(ID3D11FunctionLinkingGraph *iface,
++        ID3D11LinkingNode *src_iface, INT src_index, const char *src_swizzle,
++        ID3D11LinkingNode *dst_iface, INT dst_index, const char *dst_swizzle)
++{
++    static const char method[] = "PassValueWithSwizzle";
++    struct d3d11_flg *graph = impl_from_ID3D11FunctionLinkingGraph(iface);
++    unsigned int src_components[4], dst_components[4], src_count, dst_count, i, mask = 0;
++    const D3D11_PARAMETER_DESC *src_desc, *dst_desc;
++    struct flg_node *src, *dst;
++    struct flg_edge *edge;
++
++    TRACE("iface %p, src %p, src_index %d, src_swizzle %s, dst %p, dst_index %d, dst_swizzle %s.\n",
++            iface, src_iface, src_index, debugstr_a(src_swizzle), dst_iface, dst_index, debugstr_a(dst_swizzle));
++
++    if (!src_iface || !dst_iface)
++    {
++        flg_error(graph, method, 9000, "NULL parameter");
++        return E_INVALIDARG;
++    }
++    if (graph->failed || graph->closed)
++        return E_FAIL;
++    if (!(src = flg_find_node(graph, src_iface)) || !(dst = flg_find_node(graph, dst_iface)))
++    {
++        flg_error(graph, method, 9000, "node does not belong to this FLG");
++        return E_FAIL;
++    }
++    if (src->index >= dst->index)
++    {
++        flg_error(graph, method, 9010, "source node must preceed destination node in FLG");
++        return E_FAIL;
++    }
++    if (!(src_desc = flg_node_param(src, src_index)) || src->kind == FLG_NODE_OUTPUT)
++    {
++        flg_error(graph, method, 9008, "illegal source parameter index");
++        return E_FAIL;
++    }
++    if (dst_index < 0 || !(dst_desc = flg_node_param(dst, dst_index)) || dst->kind == FLG_NODE_INPUT)
++    {
++        flg_error(graph, method, 9009, "illegal destination parameter index");
++        return E_FAIL;
++    }
++    if (src->kind == FLG_NODE_CALL && !(src_desc->Flags & D3D_PF_OUT))
++    {
++        flg_error(graph, method, 9012, "source parameter must be an INOUT or OUT parameter");
++        return E_FAIL;
++    }
++    if (dst->kind == FLG_NODE_CALL && !(dst_desc->Flags & D3D_PF_IN))
++    {
++        flg_error(graph, method, 9012, "destination parameter must be an IN or INOUT parameter");
++        return E_FAIL;
++    }
++
++    if (src_swizzle)
++    {
++        if (!*src_swizzle)
++        {
++            flg_error(graph, method, 9000, "swizzle string cannot be empty");
++            return E_FAIL;
++        }
++        if (!parse_swizzle(src_swizzle, src_components, &src_count))
++        {
++            flg_error(graph, method, 9028, "bad source swizzle '%s'", src_swizzle);
++            return E_FAIL;
++        }
++    }
++    else
++    {
++        src_count = param_components(src_desc);
++        for (i = 0; i < src_count; ++i)
++            src_components[i] = i;
++    }
++    if (dst_swizzle)
++    {
++        if (!*dst_swizzle)
++        {
++            flg_error(graph, method, 9000, "swizzle string cannot be empty");
++            return E_FAIL;
++        }
++        if (!parse_swizzle(dst_swizzle, dst_components, &dst_count))
++        {
++            flg_error(graph, method, 9028, "bad destination swizzle '%s'", dst_swizzle);
++            return E_FAIL;
++        }
++    }
++    else
++    {
++        dst_count = param_components(dst_desc);
++        for (i = 0; i < dst_count; ++i)
++            dst_components[i] = i;
++    }
++
++    for (i = 0; i < dst_count; ++i)
++    {
++        if (dst_components[i] >= param_components(dst_desc))
++        {
++            flg_error(graph, method, 9000, "destination parameter component '%c' is not defined",
++                    component_names[dst_components[i]]);
++            return E_FAIL;
++        }
++        if ((dst->written[dst_index] | mask) & (1u << dst_components[i]))
++        {
++            flg_error(graph, method, 9027, "destination parameter component '%c' has already been initialized",
++                    component_names[dst_components[i]]);
++            return E_FAIL;
++        }
++        mask |= 1u << dst_components[i];
++    }
++    for (i = 0; i < src_count; ++i)
++    {
++        if (src_components[i] >= param_components(src_desc))
++        {
++            flg_error(graph, method, 9000, "source parameter component '%c' is not defined",
++                    component_names[src_components[i]]);
++            return E_FAIL;
++        }
++    }
++    if (src_count < dst_count)
++    {
++        flg_error(graph, method, 9012, "source value has too few components");
++        return E_FAIL;
++    }
++    if (!types_compatible(src_desc->Type, dst_desc->Type))
++    {
++        flg_error(graph, method, 9012, "incompatible element types");
++        return E_FAIL;
++    }
++
++    if (!(edge = calloc(1, sizeof(*edge))))
++        return E_OUTOFMEMORY;
++    edge->src = src;
++    edge->dst = dst;
++    edge->src_index = src_index;
++    edge->dst_index = dst_index;
++    for (i = 0; i < dst_count; ++i)
++    {
++        edge->dst_swizzle[i] = component_names[dst_components[i]];
++        edge->src_swizzle[i] = component_names[src_components[i]];
++    }
++    dst->written[dst_index] |= mask;
++    list_add_tail(&graph->edges, &edge->entry);
++    return S_OK;
++}
++
++static HRESULT WINAPI d3d11_flg_PassValue(ID3D11FunctionLinkingGraph *iface, ID3D11LinkingNode *src,
++        INT src_index, ID3D11LinkingNode *dst, INT dst_index)
++{
++    TRACE("iface %p, src %p, src_index %d, dst %p, dst_index %d.\n", iface, src, src_index, dst, dst_index);
++
++    return d3d11_flg_PassValueWithSwizzle(iface, src, src_index, NULL, dst, dst_index, NULL);
++}
++
++static HRESULT WINAPI d3d11_flg_GetLastError(ID3D11FunctionLinkingGraph *iface, ID3DBlob **errors)
++{
++    struct d3d11_flg *graph = impl_from_ID3D11FunctionLinkingGraph(iface);
++
++    TRACE("iface %p, errors %p.\n", iface, errors);
++
++    if (!errors)
++        return E_INVALIDARG;
++    *errors = NULL;
++    if (!graph->last_error)
++        return S_OK;
++    return make_error_blob(graph->last_error, errors);
++}
++
++static HRESULT WINAPI d3d11_flg_GenerateHlsl(ID3D11FunctionLinkingGraph *iface, UINT flags, ID3DBlob **buffer)
++{
++    FIXME("iface %p, flags %#x, buffer %p stub!\n", iface, flags, buffer);
++    return E_NOTIMPL;
++}
++
++static const struct ID3D11FunctionLinkingGraphVtbl d3d11_flg_vtbl =
++{
++    d3d11_flg_QueryInterface,
++    d3d11_flg_AddRef,
++    d3d11_flg_Release,
++    d3d11_flg_CreateModuleInstance,
++    d3d11_flg_SetInputSignature,
++    d3d11_flg_SetOutputSignature,
++    d3d11_flg_CallFunction,
++    d3d11_flg_PassValue,
++    d3d11_flg_PassValueWithSwizzle,
++    d3d11_flg_GetLastError,
++    d3d11_flg_GenerateHlsl,
++};
++
++HRESULT WINAPI D3DCreateFunctionLinkingGraph(UINT flags, ID3D11FunctionLinkingGraph **graph)
++{
++    struct d3d11_flg *object;
++
++    TRACE("flags %#x, graph %p.\n", flags, graph);
++
++    if (!graph)
++        return E_INVALIDARG;
++    if (flags)
++    {
++        WARN("Invalid flags %#x.\n", flags);
++        return E_INVALIDARG;
++    }
++    *graph = NULL;
++    if (!(object = flg_alloc()))
++        return E_OUTOFMEMORY;
++
++    TRACE("Created function linking graph %p.\n", object);
++    *graph = &object->ID3D11FunctionLinkingGraph_iface;
++    return S_OK;
++}
++
++/* The linker */
++
++struct bytecode
++{
++    DWORD *data;
++    SIZE_T count, capacity;
++};
++
++static BOOL put_dword(struct bytecode *bc, DWORD value)
++{
++    if (bc->count == bc->capacity)
++    {
++        SIZE_T capacity = max(64, bc->capacity * 2);
++        DWORD *data;
++
++        if (!(data = realloc(bc->data, capacity * sizeof(*data))))
++            return FALSE;
++        bc->data = data;
++        bc->capacity = capacity;
++    }
++    bc->data[bc->count++] = value;
++    return TRUE;
++}
++
++struct cb_decl
++{
++    BOOL used, dynamic;
++    UINT size;
++};
++
++struct slot_decl
++{
++    BOOL used;
++    DWORD tokens[3];    /* the declaration's opcode, operand and index tokens, and its return type */
++    unsigned int token_count;
++};
++
++struct link_node
++{
++    struct flg_node *node;
++    const struct module_function *function;
++    struct d3d11_module_instance *instance;
++    unsigned int temp_base;     /* the function's own temporaries */
++    unsigned int input_base;    /* its v# registers */
++    unsigned int output_base;   /* its o# registers */
++};
++
++struct link_context
++{
++    struct d3d11_linker *linker;
++    struct d3d11_flg *graph;
++    struct link_node *nodes;
++    unsigned int node_count;
++
++    struct bytecode code;
++    unsigned int temp_count;
++    struct cb_decl cbs[LINK_CB_SLOT_COUNT];
++    struct slot_decl srvs[LINK_SRV_SLOT_COUNT];
++    struct slot_decl samplers[LINK_SAMPLER_SLOT_COUNT];
++    char error[512];
++};
++
++static void link_error(struct link_context *ctx, const char *format, ...)
++{
++    va_list args;
++
++    if (ctx->error[0])
++        return;
++    va_start(args, format);
++    vsnprintf(ctx->error, sizeof(ctx->error), format, args);
++    va_end(args);
++    WARN("%s\n", debugstr_a(ctx->error));
++}
++
++static BOOL remap_slot(struct link_context *ctx, const struct d3d11_module_instance *instance,
++        enum resource_kind kind, UINT src, UINT *dst, UINT *offset)
++{
++    static const char *const names[] = {"constant buffer", "resource", "sampler", "unordered access view"};
++    const struct slot_binding *binding;
++
++    LIST_FOR_EACH_ENTRY(binding, &instance->bindings, struct slot_binding, entry)
++    {
++        if (binding->kind != kind || src < binding->src || src - binding->src >= binding->count)
++            continue;
++        *dst = binding->dst + (src - binding->src);
++        if (offset)
++            *offset = binding->offset;
++        return TRUE;
++    }
++    link_error(ctx, "Function '%s' uses %s %u, which its module instance does not bind.",
++            ctx->nodes ? "" : "", names[kind], src);
++    return FALSE;
++}
++
++/* Rewrites one operand in place; returns the number of tokens it takes, or 0 on error. */
++static unsigned int remap_operand(struct link_context *ctx, const struct link_node *node,
++        DWORD *tokens, unsigned int count)
++{
++    unsigned int pos = 1, dim, i, n, type, num_components;
++    DWORD token;
++
++    if (!count)
++        return 0;
++    token = tokens[0];
++    if (token & SM4_EXTENDED)
++    {
++        if (count < 2)
++            return 0;
++        ++pos;
++    }
++    type = (token & SM4_OPERAND_TYPE_MASK) >> SM4_OPERAND_TYPE_SHIFT;
++    dim = (token >> SM4_OPERAND_INDEX_DIM_SHIFT) & 3;
++    num_components = token & 3;
++
++    if (type == SM4_TYPE_IMMEDIATE32 || type == SM4_TYPE_IMMEDIATE64)
++    {
++        n = num_components == SM4_OPERAND_NUM_COMPONENTS_4 ? 4 : 1;
++        if (type == SM4_TYPE_IMMEDIATE64)
++            n *= 2;
++        return pos + n <= count ? pos + n : 0;
++    }
++
++    for (i = 0; i < dim; ++i)
++    {
++        unsigned int rep = (token >> (SM4_OPERAND_INDEX_REP_SHIFT + 3 * i)) & 7;
++        DWORD *value = NULL;
++
++        switch (rep)
++        {
++            case SM4_INDEX_IMM32:
++            case SM4_INDEX_IMM32_RELATIVE:
++                if (pos >= count)
++                    return 0;
++                value = &tokens[pos++];
++                break;
++            case SM4_INDEX_IMM64:
++            case SM4_INDEX_IMM64_RELATIVE:
++                if (pos + 1 >= count)
++                    return 0;
++                value = &tokens[pos];  /* the low part */
++                pos += 2;
++                break;
++            case SM4_INDEX_RELATIVE:
++                break;
++            default:
++                link_error(ctx, "Unhandled index representation %u.", rep);
++                return 0;
++        }
++
++        /* rewrite the register itself, by its first index */
++        if (!i && value)
++        {
++            UINT dst, offset = 0;
++
++            switch (type)
++            {
++                case SM4_TYPE_TEMP:
++                    *value += node->temp_base;
++                    break;
++                case SM4_TYPE_INPUT:
++                    tokens[0] = (tokens[0] & ~SM4_OPERAND_TYPE_MASK) | (SM4_TYPE_TEMP << SM4_OPERAND_TYPE_SHIFT);
++                    *value += node->input_base;
++                    break;
++                case SM4_TYPE_OUTPUT:
++                    tokens[0] = (tokens[0] & ~SM4_OPERAND_TYPE_MASK) | (SM4_TYPE_TEMP << SM4_OPERAND_TYPE_SHIFT);
++                    *value += node->output_base;
++                    break;
++                case SM4_TYPE_CONSTANT_BUFFER:
++                    if (!remap_slot(ctx, node->instance, RESOURCE_CB, *value, &dst, &offset))
++                        return 0;
++                    *value = dst;
++                    break;
++                case SM4_TYPE_RESOURCE:
++                    if (!remap_slot(ctx, node->instance, RESOURCE_SRV, *value, &dst, NULL))
++                        return 0;
++                    *value = dst;
++                    break;
++                case SM4_TYPE_SAMPLER:
++                    if (!remap_slot(ctx, node->instance, RESOURCE_SAMPLER, *value, &dst, NULL))
++                        return 0;
++                    *value = dst;
++                    break;
++                case SM4_TYPE_INDEXABLE_TEMP:
++                case SM4_TYPE_IMMEDIATE_CONSTANT_BUFFER:
++                    link_error(ctx, "Unhandled register type %#x.", type);
++                    return 0;
++                default:
++                    break;
++            }
++        }
++
++        if (rep == SM4_INDEX_RELATIVE || rep == SM4_INDEX_IMM32_RELATIVE || rep == SM4_INDEX_IMM64_RELATIVE)
++        {
++            if (!(n = remap_operand(ctx, node, &tokens[pos], count - pos)))
++                return 0;
++            pos += n;
++        }
++    }
++    return pos <= count ? pos : 0;
++}
++
++static unsigned int instruction_length(const DWORD *tokens, unsigned int count)
++{
++    unsigned int length;
++
++    if ((tokens[0] & SM4_OPCODE_MASK) == SM4_OP_CUSTOMDATA)
++        length = count >= 2 ? tokens[1] : 0;
++    else
++        length = (tokens[0] & SM4_INSTRUCTION_LENGTH_MASK) >> SM4_INSTRUCTION_LENGTH_SHIFT;
++    return length <= count ? length : 0;
++}
++
++/* Collects the resource declarations of a function, moved to their bound slots. */
++static BOOL collect_declaration(struct link_context *ctx, const struct link_node *node,
++        const DWORD *tokens, unsigned int length)
++{
++    unsigned int opcode = tokens[0] & SM4_OPCODE_MASK;
++    struct slot_decl *decl;
++    UINT dst, offset;
++
++    switch (opcode)
++    {
++        case SM4_OP_DCL_CONSTANT_BUFFER:
++            /* opcode, operand (2D: slot, size) */
++            if (length < 4)
++                break;
++            if (!remap_slot(ctx, node->instance, RESOURCE_CB, tokens[2], &dst, &offset))
++                return FALSE;
++            if (dst >= ARRAY_SIZE(ctx->cbs))
++                break;
++            ctx->cbs[dst].used = TRUE;
++            ctx->cbs[dst].size = max(ctx->cbs[dst].size, tokens[3] + offset);
++            if (tokens[0] & 0x800) /* D3D10_SB_CONSTANT_BUFFER_DYNAMIC_INDEXED */
++                ctx->cbs[dst].dynamic = TRUE;
++            return TRUE;
++
++        case SM4_OP_DCL_RESOURCE:
++        case SM4_OP_DCL_SAMPLER:
++            /* opcode, operand, index (, return type) */
++            if (length < 3)
++                break;
++            if (!remap_slot(ctx, node->instance, opcode == SM4_OP_DCL_SAMPLER ? RESOURCE_SAMPLER : RESOURCE_SRV,
++                    tokens[2], &dst, NULL))
++                return FALSE;
++            if (opcode == SM4_OP_DCL_SAMPLER)
++            {
++                if (dst >= ARRAY_SIZE(ctx->samplers))
++                    break;
++                decl = &ctx->samplers[dst];
++            }
++            else
++            {
++                if (dst >= ARRAY_SIZE(ctx->srvs))
++                    break;
++                decl = &ctx->srvs[dst];
++            }
++            if (decl->used)
++            {
++                if (decl->tokens[0] != tokens[0] || (length > 3 && decl->tokens[2] != tokens[3]))
++                {
++                    link_error(ctx, "Slot %u is declared differently by two functions.", dst);
++                    return FALSE;
++                }
++                return TRUE;
++            }
++            decl->used = TRUE;
++            decl->tokens[0] = tokens[0];
++            decl->tokens[1] = tokens[1];
++            decl->tokens[2] = length > 3 ? tokens[3] : 0;
++            decl->token_count = length;
++            return TRUE;
++
++        case SM4_OP_DCL_INPUT:
++        case SM4_OP_DCL_OUTPUT:
++        case SM4_OP_DCL_TEMPS:
++        case SM4_OP_DCL_GLOBAL_FLAGS:
++            return TRUE;
++    }
++
++    link_error(ctx, "Function '%s': unhandled declaration %#x.", node->function->name, opcode);
++    return FALSE;
++}
++
++static BOOL is_declaration(unsigned int opcode)
++{
++    return (opcode >= 0x58 && opcode <= 0x6a) || (opcode >= 0x8f && opcode <= 0xa7);
++}
++
++/* Counts the function's temporaries and its v# and o# registers. */
++static void function_register_counts(const struct module_function *function,
++        unsigned int *temps, unsigned int *inputs, unsigned int *outputs)
++{
++    unsigned int i, pos = 2, length;
++
++    *temps = *inputs = *outputs = 0;
++    for (i = 0; i < function->param_count; ++i)
++    {
++        const D3D11_PARAMETER_DESC *p = &function->params[i];
++        UINT rows = max(p->Rows, 1);
++
++        if (p->Flags & D3D_PF_IN)
++            *inputs = max(*inputs, p->FirstInRegister + rows);
++        if (p->Flags & D3D_PF_OUT)
++            *outputs = max(*outputs, p->FirstOutRegister + rows);
++    }
++    if (function->has_return)
++        *outputs = max(*outputs, function->ret.FirstOutRegister + max(function->ret.Rows, 1));
++
++    while (pos < function->code_count && (length = instruction_length(&function->code[pos], function->code_count - pos)))
++    {
++        if ((function->code[pos] & SM4_OPCODE_MASK) == SM4_OP_DCL_TEMPS && length >= 2)
++            *temps = function->code[pos + 1];
++        pos += length;
++    }
++}
++
++static BOOL emit_function(struct link_context *ctx, const struct link_node *node)
++{
++    const struct module_function *function = node->function;
++    unsigned int pos = 2, length, opcode, op_pos, n, last_ret = 0, i;
++    DWORD *tokens;
++
++    /* find the final ret */
++    while (pos < function->code_count && (length = instruction_length(&function->code[pos], function->code_count - pos)))
++    {
++        opcode = function->code[pos] & SM4_OPCODE_MASK;
++        if (opcode == SM4_OP_RET)
++            last_ret = pos;
++        pos += length;
++    }
++
++    pos = 2;
++    while (pos < function->code_count)
++    {
++        if (!(length = instruction_length(&function->code[pos], function->code_count - pos)))
++        {
++            link_error(ctx, "Function '%s': invalid instruction length.", function->name);
++            return FALSE;
++        }
++        opcode = function->code[pos] & SM4_OPCODE_MASK;
++
++        if (is_declaration(opcode))
++        {
++            if (!collect_declaration(ctx, node, &function->code[pos], length))
++                return FALSE;
++            pos += length;
++            continue;
++        }
++        if (opcode == SM4_OP_CUSTOMDATA)
++        {
++            link_error(ctx, "Function '%s': unhandled custom data.", function->name);
++            return FALSE;
++        }
++        if (opcode == SM4_OP_RET && pos == last_ret)
++        {
++            pos += length;
++            continue;
++        }
++        if (opcode == SM4_OP_RET || opcode == SM4_OP_RETC)
++        {
++            link_error(ctx, "Function '%s': returning early is not handled.", function->name);
++            return FALSE;
++        }
++
++        /* copy, then rewrite the operands */
++        op_pos = ctx->code.count;
++        for (i = 0; i < length; ++i)
++        {
++            if (!put_dword(&ctx->code, function->code[pos + i]))
++                return FALSE;
++        }
++        tokens = &ctx->code.data[op_pos];
++        i = 1;
++        if (tokens[0] & SM4_EXTENDED)
++        {
++            while (i < length && (tokens[i++] & SM4_EXTENDED));
++        }
++        while (i < length)
++        {
++            if (!(n = remap_operand(ctx, node, &tokens[i], length - i)))
++            {
++                if (!ctx->error[0])
++                    link_error(ctx, "Function '%s': invalid operand.", function->name);
++                return FALSE;
++            }
++            i += n;
++        }
++        pos += length;
++    }
++    return TRUE;
++}
++
++/* Where a parameter of a node lives: the register type and index, and its first component. */
++static BOOL param_location(const struct link_context *ctx, const struct link_node *node,
++        const struct flg_node *flg, INT index, BOOL as_source, unsigned int *type,
++        unsigned int *reg, unsigned int *component, const D3D11_PARAMETER_DESC **desc)
++{
++    if (!(*desc = flg_node_param(flg, index)))
++        return FALSE;
++    switch (flg->kind)
++    {
++        case FLG_NODE_INPUT:
++            *type = SM4_TYPE_INPUT;
++            *reg = index;
++            *component = 0;
++            return TRUE;
++        case FLG_NODE_OUTPUT:
++            *type = SM4_TYPE_OUTPUT;
++            *reg = index;
++            *component = 0;
++            return TRUE;
++        case FLG_NODE_CALL:
++            *type = SM4_TYPE_TEMP;
++            if (as_source)
++            {
++                *reg = node->output_base + (*desc)->FirstOutRegister;
++                *component = (*desc)->FirstOutComponent;
++            }
++            else
++            {
++                *reg = node->input_base + (*desc)->FirstInRegister;
++                *component = (*desc)->FirstInComponent;
++            }
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static struct link_node *find_link_node(struct link_context *ctx, const struct flg_node *flg)
++{
++    unsigned int i;
++
++    for (i = 0; i < ctx->node_count; ++i)
++    {
++        if (ctx->nodes[i].node == flg)
++            return &ctx->nodes[i];
++    }
++    return NULL;
++}
++
++/* The output register a signature parameter goes to: SV_Target<n> to o<n>. */
++static unsigned int output_register(const struct flg_node *output, unsigned int index)
++{
++    const char *semantic = output->params[index].desc.SemanticName;
++    size_t len;
++
++    if (!semantic)
++        return index;
++    len = strlen(semantic);
++    if (!strncasecmp(semantic, "SV_Target", 9))
++        return len > 9 ? atoi(semantic + 9) : 0;
++    return index;
++}
++
++static BOOL emit_edge(struct link_context *ctx, const struct flg_edge *edge)
++{
++    unsigned int src_type, src_reg, src_comp, dst_type, dst_reg, dst_comp, i, row, rows;
++    const D3D11_PARAMETER_DESC *src_desc, *dst_desc;
++    struct link_node *src_node = NULL, *dst_node = NULL;
++    unsigned int dst_components[4], src_components[4], count, mask = 0, swizzle = 0;
++
++    if (edge->src->kind == FLG_NODE_CALL && !(src_node = find_link_node(ctx, edge->src)))
++        return FALSE;
++    if (edge->dst->kind == FLG_NODE_CALL && !(dst_node = find_link_node(ctx, edge->dst)))
++        return FALSE;
++    if (!param_location(ctx, src_node, edge->src, edge->src_index, TRUE, &src_type, &src_reg, &src_comp, &src_desc)
++            || !param_location(ctx, dst_node, edge->dst, edge->dst_index, FALSE, &dst_type, &dst_reg, &dst_comp, &dst_desc))
++        return FALSE;
++    if (edge->dst->kind == FLG_NODE_OUTPUT)
++        dst_reg = output_register(edge->dst, edge->dst_index);
++
++    /* the components moved, as the graph recorded them */
++    count = strlen(edge->dst_swizzle);
++    for (i = 0; i < count; ++i)
++    {
++        dst_components[i] = swizzle_component(edge->dst_swizzle[i]);
++        src_components[i] = swizzle_component(edge->src_swizzle[i]);
++    }
++
++    rows = max(min(src_desc->Rows, dst_desc->Rows), 1);
++    for (row = 0; row < rows; ++row)
++    {
++        unsigned int lane_src[4] = {0};
++
++        mask = 0;
++        for (i = 0; i < count; ++i)
++        {
++            unsigned int d = dst_comp + dst_components[i], s = src_comp + src_components[i];
++
++            if (d > 3 || s > 3)
++            {
++                link_error(ctx, "Invalid component in a value passed.");
++                return FALSE;
++            }
++            mask |= 1u << d;
++            lane_src[d] = s;
++        }
++        swizzle = lane_src[0] | (lane_src[1] << 2) | (lane_src[2] << 4) | (lane_src[3] << 6);
++
++        /* mov dst.mask, src.swizzle */
++        if (!put_dword(&ctx->code, SM4_OP_MOV | (5u << SM4_INSTRUCTION_LENGTH_SHIFT))
++                || !put_dword(&ctx->code, SM4_OPERAND_NUM_COMPONENTS_4 | (SM4_SWIZZLE_MODE_MASK << 2)
++                        | (mask << 4) | (dst_type << SM4_OPERAND_TYPE_SHIFT) | (1u << SM4_OPERAND_INDEX_DIM_SHIFT))
++                || !put_dword(&ctx->code, dst_reg + row)
++                || !put_dword(&ctx->code, SM4_OPERAND_NUM_COMPONENTS_4 | (SM4_SWIZZLE_MODE_SWIZZLE << 2)
++                        | (swizzle << 4) | (src_type << SM4_OPERAND_TYPE_SHIFT) | (1u << SM4_OPERAND_INDEX_DIM_SHIFT))
++                || !put_dword(&ctx->code, src_reg + row))
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static unsigned int signature_mask(const D3D11_PARAMETER_DESC *desc)
++{
++    return (1u << max(min(desc->Columns, 4), 1)) - 1;
++}
++
++static void split_semantic(const char *semantic, char *name, size_t size, unsigned int *index)
++{
++    size_t len = strlen(semantic);
++
++    while (len && semantic[len - 1] >= '0' && semantic[len - 1] <= '9')
++        --len;
++    *index = semantic[len] ? atoi(semantic + len) : 0;
++    lstrcpynA(name, semantic, min(size, len + 1));
++}
++
++static unsigned int component_type(D3D_SHADER_VARIABLE_TYPE type)
++{
++    switch (type)
++    {
++        case D3D_SVT_UINT:
++        case D3D_SVT_BOOL:
++            return D3D_REGISTER_COMPONENT_UINT32;
++        case D3D_SVT_INT:
++            return D3D_REGISTER_COMPONENT_SINT32;
++        default:
++            return D3D_REGISTER_COMPONENT_FLOAT32;
++    }
++}
++
++static unsigned int system_value(const char *name)
++{
++    if (!strcasecmp(name, "SV_Position"))
++        return SIG_NAME_POSITION;
++    if (!strcasecmp(name, "SV_IsFrontFace"))
++        return D3D_NAME_IS_FRONT_FACE;
++    if (!strcasecmp(name, "SV_PrimitiveID"))
++        return D3D_NAME_PRIMITIVE_ID;
++    if (!strcasecmp(name, "SV_SampleIndex"))
++        return D3D_NAME_SAMPLE_INDEX;
++    if (!strcasecmp(name, "SV_Target"))
++        return D3D_NAME_TARGET;
++    return D3D_NAME_UNDEFINED;
++}
++
++/* ISGN/OSGN: count, 8, then (name, index, system value, component type, register, mask, used) */
++static BOOL write_signature(struct bytecode *bc, const struct flg_node *node, BOOL output)
++{
++    unsigned int i, string_offset, start = bc->count;
++    char names[64][64];
++    unsigned int indices[64];
++
++    if (node->param_count > ARRAY_SIZE(names))
++        return FALSE;
++    if (!put_dword(bc, node->param_count) || !put_dword(bc, 8))
++        return FALSE;
++    string_offset = 8 + node->param_count * 24;
++    for (i = 0; i < node->param_count; ++i)
++    {
++        const D3D11_PARAMETER_DESC *desc = &node->params[i].desc;
++        unsigned int mask = signature_mask(desc), sv;
++
++        split_semantic(desc->SemanticName ? desc->SemanticName : "", names[i], sizeof(names[i]), &indices[i]);
++        sv = system_value(names[i]);
++        if (output && sv == D3D_NAME_TARGET)
++            sv = D3D_NAME_UNDEFINED;
++        if (!put_dword(bc, string_offset) || !put_dword(bc, indices[i]) || !put_dword(bc, sv)
++                || !put_dword(bc, component_type(desc->Type))
++                || !put_dword(bc, output ? output_register(node, i) : i)
++                || !put_dword(bc, mask | ((output ? 0 : mask) << 8)))
++            return FALSE;
++        string_offset += (strlen(names[i]) + 4) & ~3;
++    }
++    for (i = 0; i < node->param_count; ++i)
++    {
++        size_t len = strlen(names[i]), j;
++        DWORD word = 0;
++
++        for (j = 0; j < ((len + 4) & ~3); ++j)
++        {
++            word |= (DWORD)(j < len ? (unsigned char)names[i][j] : (j == len ? 0 : 0xab)) << (8 * (j & 3));
++            if ((j & 3) == 3)
++            {
++                if (!put_dword(bc, word))
++                    return FALSE;
++                word = 0;
++            }
++        }
++    }
++    TRACE("Signature of %Iu bytes.\n", (bc->count - start) * sizeof(DWORD));
++    return TRUE;
++}
++
++static unsigned int interpolation_mode(const D3D11_PARAMETER_DESC *desc, const char *name)
++{
++    if (!strcasecmp(name, "SV_Position"))
++        return 4; /* linear noperspective */
++    switch (desc->InterpolationMode)
++    {
++        case D3D_INTERPOLATION_CONSTANT: return 1;
++        case D3D_INTERPOLATION_LINEAR_CENTROID: return 3;
++        case D3D_INTERPOLATION_LINEAR_NOPERSPECTIVE: return 4;
++        case D3D_INTERPOLATION_LINEAR_NOPERSPECTIVE_CENTROID: return 5;
++        case D3D_INTERPOLATION_LINEAR_SAMPLE: return 6;
++        case D3D_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE: return 7;
++        default: return SM4_INTERPOLATION_LINEAR;
++    }
++}
++
++static BOOL write_shader(struct link_context *ctx, struct bytecode *bc, DWORD version)
++{
++    const struct flg_node *input = ctx->graph->input, *output = ctx->graph->output;
++    unsigned int i, length_pos;
++    char name[64];
++    unsigned int index;
++
++    if (!put_dword(bc, version))
++        return FALSE;
++    length_pos = bc->count;
++    if (!put_dword(bc, 0))
++        return FALSE;
++
++    for (i = 0; i < ARRAY_SIZE(ctx->cbs); ++i)
++    {
++        if (!ctx->cbs[i].used)
++            continue;
++        if (!put_dword(bc, SM4_OP_DCL_CONSTANT_BUFFER | (4u << SM4_INSTRUCTION_LENGTH_SHIFT)
++                    | (ctx->cbs[i].dynamic ? 0x800 : 0))
++                || !put_dword(bc, 0x00208e46) /* cb, 2D, swizzle xyzw */
++                || !put_dword(bc, i) || !put_dword(bc, ctx->cbs[i].size))
++            return FALSE;
++    }
++    for (i = 0; i < ARRAY_SIZE(ctx->samplers); ++i)
++    {
++        if (!ctx->samplers[i].used)
++            continue;
++        if (!put_dword(bc, ctx->samplers[i].tokens[0]) || !put_dword(bc, ctx->samplers[i].tokens[1])
++                || !put_dword(bc, i))
++            return FALSE;
++    }
++    for (i = 0; i < ARRAY_SIZE(ctx->srvs); ++i)
++    {
++        if (!ctx->srvs[i].used)
++            continue;
++        if (!put_dword(bc, ctx->srvs[i].tokens[0]) || !put_dword(bc, ctx->srvs[i].tokens[1])
++                || !put_dword(bc, i) || (ctx->srvs[i].token_count > 3 && !put_dword(bc, ctx->srvs[i].tokens[2])))
++            return FALSE;
++    }
++
++    for (i = 0; i < input->param_count; ++i)
++    {
++        const D3D11_PARAMETER_DESC *desc = &input->params[i].desc;
++        unsigned int mask = signature_mask(desc), sv;
++
++        split_semantic(desc->SemanticName ? desc->SemanticName : "", name, sizeof(name), &index);
++        sv = system_value(name);
++        if (sv == SIG_NAME_POSITION)
++        {
++            /* dcl_input_ps_siv linear noperspective v#, position */
++            if (!put_dword(bc, SM4_OP_DCL_INPUT_PS_SIV | (4u << SM4_INSTRUCTION_LENGTH_SHIFT)
++                        | (interpolation_mode(desc, name) << 11))
++                    || !put_dword(bc, SM4_OPERAND_NUM_COMPONENTS_4 | (mask << 4)
++                        | (SM4_TYPE_INPUT << SM4_OPERAND_TYPE_SHIFT) | (1u << SM4_OPERAND_INDEX_DIM_SHIFT))
++                    || !put_dword(bc, i) || !put_dword(bc, sv))
++                return FALSE;
++        }
++        else if (sv == D3D_NAME_UNDEFINED)
++        {
++            if (!put_dword(bc, SM4_OP_DCL_INPUT_PS | (3u << SM4_INSTRUCTION_LENGTH_SHIFT)
++                        | (interpolation_mode(desc, name) << 11))
++                    || !put_dword(bc, SM4_OPERAND_NUM_COMPONENTS_4 | (mask << 4)
++                        | (SM4_TYPE_INPUT << SM4_OPERAND_TYPE_SHIFT) | (1u << SM4_OPERAND_INDEX_DIM_SHIFT))
++                    || !put_dword(bc, i))
++                return FALSE;
++        }
++        else
++        {
++            link_error(ctx, "Unhandled system value input %s.", name);
++            return FALSE;
++        }
++    }
++    for (i = 0; i < output->param_count; ++i)
++    {
++        unsigned int mask = signature_mask(&output->params[i].desc);
++
++        if (!put_dword(bc, SM4_OP_DCL_OUTPUT | (3u << SM4_INSTRUCTION_LENGTH_SHIFT))
++                || !put_dword(bc, SM4_OPERAND_NUM_COMPONENTS_4 | (mask << 4)
++                    | (SM4_TYPE_OUTPUT << SM4_OPERAND_TYPE_SHIFT) | (1u << SM4_OPERAND_INDEX_DIM_SHIFT))
++                || !put_dword(bc, output_register(output, i)))
++            return FALSE;
++    }
++    if (ctx->temp_count && (!put_dword(bc, SM4_OP_DCL_TEMPS | (2u << SM4_INSTRUCTION_LENGTH_SHIFT))
++            || !put_dword(bc, ctx->temp_count)))
++        return FALSE;
++
++    for (i = 0; i < ctx->code.count; ++i)
++    {
++        if (!put_dword(bc, ctx->code.data[i]))
++            return FALSE;
++    }
++    if (!put_dword(bc, SM4_OP_RET | (1u << SM4_INSTRUCTION_LENGTH_SHIFT)))
++        return FALSE;
++    bc->data[length_pos] = bc->count;
++    return TRUE;
++}
++
++static struct d3d11_module_instance *find_library(struct d3d11_linker *linker, const char *namespace,
++        const char *name, const struct module_function **function)
++{
++    unsigned int i;
++
++    for (i = 0; i < linker->library_count; ++i)
++    {
++        struct d3d11_module_instance *instance = linker->libraries[i];
++
++        if (!instance->module || strcmp(instance->namespace, namespace))
++            continue;
++        if ((*function = find_function(instance->module, name)))
++            return instance;
++    }
++    return NULL;
++}
++
++static HRESULT link_graph(struct d3d11_linker *linker, struct d3d11_flg *graph, DWORD version, ID3DBlob **shader,
++        ID3DBlob **errors)
++{
++    struct vkd3d_shader_dxbc_section_desc sections[3];
++    struct bytecode isgn = {0}, osgn = {0}, shdr = {0};
++    struct vkd3d_shader_code dxbc;
++    struct link_context *ctx;
++    struct flg_node *node;
++    struct flg_edge *edge;
++    unsigned int i, temps, inputs, outputs;
++    HRESULT hr = E_FAIL;
++
++    if (!(ctx = calloc(1, sizeof(*ctx))))
++        return E_OUTOFMEMORY;
++    ctx->linker = linker;
++    ctx->graph = graph;
++
++    if (!(ctx->nodes = calloc(graph->node_count, sizeof(*ctx->nodes))))
++    {
++        free(ctx);
++        return E_OUTOFMEMORY;
++    }
++
++    /* the calls, in the order they were made, each with its registers */
++    LIST_FOR_EACH_ENTRY(node, &graph->nodes, struct flg_node, entry)
++    {
++        struct link_node *link;
++
++        if (node->kind != FLG_NODE_CALL)
++            continue;
++        link = &ctx->nodes[ctx->node_count++];
++        link->node = node;
++        if (!(link->instance = find_library(linker, node->namespace, node->function, &link->function)))
++        {
++            link_error(ctx, "No library used has function '%s' in namespace '%s'.", node->function, node->namespace);
++            goto done;
++        }
++        function_register_counts(link->function, &temps, &inputs, &outputs);
++        link->temp_base = ctx->temp_count;
++        link->input_base = link->temp_base + temps;
++        link->output_base = link->input_base + inputs;
++        ctx->temp_count = link->output_base + outputs;
++        TRACE("Call %s: temps %u, r%u inputs, r%u outputs.\n", debugstr_a(node->function),
++                link->temp_base, link->input_base, link->output_base);
++    }
++
++    for (i = 0; i < ctx->node_count; ++i)
++    {
++        LIST_FOR_EACH_ENTRY(edge, &graph->edges, struct flg_edge, entry)
++        {
++            if (edge->dst == ctx->nodes[i].node && !emit_edge(ctx, edge))
++                goto done;
++        }
++        if (!emit_function(ctx, &ctx->nodes[i]))
++            goto done;
++    }
++    LIST_FOR_EACH_ENTRY(edge, &graph->edges, struct flg_edge, entry)
++    {
++        if (edge->dst->kind == FLG_NODE_OUTPUT && !emit_edge(ctx, edge))
++            goto done;
++    }
++
++    if (!write_signature(&isgn, graph->input, FALSE) || !write_signature(&osgn, graph->output, TRUE)
++            || !write_shader(ctx, &shdr, version))
++    {
++        link_error(ctx, "Failed to write the shader.");
++        goto done;
++    }
++
++    sections[0].tag = TAG_ISGN;
++    sections[0].data.code = isgn.data;
++    sections[0].data.size = isgn.count * sizeof(DWORD);
++    sections[1].tag = TAG_OSGN;
++    sections[1].data.code = osgn.data;
++    sections[1].data.size = osgn.count * sizeof(DWORD);
++    sections[2].tag = (version & 0xf0) >= 0x50 ? TAG_SHEX : TAG_SHDR;
++    sections[2].data.code = shdr.data;
++    sections[2].data.size = shdr.count * sizeof(DWORD);
++    if (vkd3d_shader_serialize_dxbc(ARRAY_SIZE(sections), sections, &dxbc, NULL) < 0)
++    {
++        link_error(ctx, "Failed to write the shader.");
++        goto done;
++    }
++    if (SUCCEEDED(hr = D3DCreateBlob(dxbc.size, shader)))
++        memcpy(ID3D10Blob_GetBufferPointer(*shader), dxbc.code, dxbc.size);
++    vkd3d_shader_free_shader_code(&dxbc);
++
++done:
++    if (FAILED(hr) && ctx->error[0])
++        make_error_blob(ctx->error, errors);
++    free(isgn.data);
++    free(osgn.data);
++    free(shdr.data);
++    free(ctx->code.data);
++    free(ctx->nodes);
++    free(ctx);
++    return hr;
++}
++
++static inline struct d3d11_linker *impl_from_ID3D11Linker(ID3D11Linker *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d11_linker, ID3D11Linker_iface);
++}
++
++static HRESULT WINAPI d3d11_linker_QueryInterface(ID3D11Linker *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_ID3D11Linker) || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID3D11Linker_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI d3d11_linker_AddRef(ID3D11Linker *iface)
++{
++    struct d3d11_linker *linker = impl_from_ID3D11Linker(iface);
++    ULONG refcount = InterlockedIncrement(&linker->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++    return refcount;
++}
++
++static ULONG WINAPI d3d11_linker_Release(ID3D11Linker *iface)
++{
++    struct d3d11_linker *linker = impl_from_ID3D11Linker(iface);
++    ULONG refcount = InterlockedDecrement(&linker->refcount);
++    unsigned int i;
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++    {
++        for (i = 0; i < linker->library_count; ++i)
++            ID3D11ModuleInstance_Release(&linker->libraries[i]->ID3D11ModuleInstance_iface);
++        free(linker->libraries);
++        free(linker);
++    }
++    return refcount;
++}
++
++static BOOL parse_target(const char *target, DWORD *version)
++{
++    static const struct
++    {
++        const char *name;
++        DWORD version;
++    }
++    targets[] =
++    {
++        {"ps_4_0", 0x40},
++        {"ps_4_0_level_9_1", 0x40},
++        {"ps_4_0_level_9_3", 0x40},
++        {"ps_4_1", 0x41},
++        {"ps_5_0", 0x50},
++    };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(targets); ++i)
++    {
++        if (!strcmp(target, targets[i].name))
++        {
++            *version = (SM4_PROGRAM_PIXEL << 16) | targets[i].version;
++            if (strstr(target, "level_9"))
++                FIXME("No Direct3D 9 shader for target %s.\n", debugstr_a(target));
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++static HRESULT WINAPI d3d11_linker_Link(ID3D11Linker *iface, ID3D11ModuleInstance *entry_iface,
++        const char *entry_name, const char *target, UINT flags, ID3DBlob **shader, ID3DBlob **errors)
++{
++    struct d3d11_module_instance *entry = unsafe_impl_from_ID3D11ModuleInstance(entry_iface);
++    struct d3d11_linker *linker = impl_from_ID3D11Linker(iface);
++    char message[256];
++    DWORD version;
++
++    TRACE("iface %p, entry %p, entry_name %s, target %s, flags %#x, shader %p, errors %p.\n",
++            iface, entry_iface, debugstr_a(entry_name), debugstr_a(target), flags, shader, errors);
++
++    if (errors)
++        *errors = NULL;
++    if (!shader || !entry || !target)
++        return E_INVALIDARG;
++    *shader = NULL;
++    if (flags)
++        FIXME("Ignoring flags %#x.\n", flags);
++
++    if (!parse_target(target, &version))
++    {
++        FIXME("Unhandled target %s.\n", debugstr_a(target));
++        snprintf(message, sizeof(message), "Linking for target '%s' is not supported.", target);
++        make_error_blob(message, errors);
++        return E_FAIL;
++    }
++    if (!entry->graph)
++    {
++        FIXME("Linking a library function as the entry point is not implemented.\n");
++        make_error_blob("Linking a library function as the entry point is not supported.", errors);
++        return E_NOTIMPL;
++    }
++
++    return link_graph(linker, entry->graph, version, shader, errors);
++}
++
++static HRESULT WINAPI d3d11_linker_UseLibrary(ID3D11Linker *iface, ID3D11ModuleInstance *instance_iface)
++{
++    struct d3d11_module_instance *instance = unsafe_impl_from_ID3D11ModuleInstance(instance_iface);
++    struct d3d11_linker *linker = impl_from_ID3D11Linker(iface);
++    struct d3d11_module_instance **libraries;
++
++    TRACE("iface %p, instance %p.\n", iface, instance_iface);
++
++    if (!instance)
++        return E_INVALIDARG;
++    if (!instance->module)
++        return E_INVALIDARG;
++    if (!(libraries = realloc(linker->libraries, (linker->library_count + 1) * sizeof(*libraries))))
++        return E_OUTOFMEMORY;
++    linker->libraries = libraries;
++    ID3D11ModuleInstance_AddRef(instance_iface);
++    linker->libraries[linker->library_count++] = instance;
++    return S_OK;
++}
++
++static HRESULT WINAPI d3d11_linker_AddClipPlaneFromCBuffer(ID3D11Linker *iface, UINT slot, UINT entry)
++{
++    FIXME("iface %p, slot %u, entry %u stub!\n", iface, slot, entry);
++    return E_NOTIMPL;
++}
++
++static const struct ID3D11LinkerVtbl d3d11_linker_vtbl =
++{
++    d3d11_linker_QueryInterface,
++    d3d11_linker_AddRef,
++    d3d11_linker_Release,
++    d3d11_linker_Link,
++    d3d11_linker_UseLibrary,
++    d3d11_linker_AddClipPlaneFromCBuffer,
++};
++
++HRESULT WINAPI D3DCreateLinker(ID3D11Linker **linker)
++{
++    struct d3d11_linker *object;
++
++    TRACE("linker %p.\n", linker);
++
++    if (!linker)
++        return E_INVALIDARG;
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++    object->ID3D11Linker_iface.lpVtbl = &d3d11_linker_vtbl;
++    object->refcount = 1;
++
++    TRACE("Created linker %p.\n", object);
++    *linker = &object->ID3D11Linker_iface;
++    return S_OK;
++}
+diff --git a/dlls/d3dcompiler_47/Makefile.in b/dlls/d3dcompiler_47/Makefile.in
+index a98ca72..ab5da88 100644
+--- a/dlls/d3dcompiler_47/Makefile.in
++++ b/dlls/d3dcompiler_47/Makefile.in
+@@ -14,6 +14,7 @@ SOURCES = \
+ 	blob.c \
+ 	bytecodewriter.c \
+ 	compiler.c \
++	linker.c \
+ 	reflection.c \
+ 	utils.c \
+ 	version.rc
+diff --git a/dlls/d3dcompiler_47/d3dcompiler_47.spec b/dlls/d3dcompiler_47/d3dcompiler_47.spec
+index 3ed049e..333dde2 100644
+--- a/dlls/d3dcompiler_47/d3dcompiler_47.spec
++++ b/dlls/d3dcompiler_47/d3dcompiler_47.spec
+@@ -4,7 +4,7 @@
+ @ stdcall D3DCompileFromFile(wstr ptr ptr str str long long ptr ptr)
+ @ stub D3DCompressShaders
+ @ stdcall D3DCreateBlob(long ptr)
+-@ stub D3DCreateFunctionLinkingGraph
++@ stdcall D3DCreateFunctionLinkingGraph(long ptr)
+ @ stdcall D3DCreateLinker(ptr)
+ @ stub D3DDecompressShaders
+ @ stdcall D3DDisassemble(ptr long long ptr ptr)
+diff --git a/include/d3d11shader.h b/include/d3d11shader.h
+index 81d14fc..1de51f0 100644
+--- a/include/d3d11shader.h
++++ b/include/d3d11shader.h
+@@ -287,4 +287,92 @@ DECLARE_INTERFACE_(ID3D11Linker, IUnknown)
+ };
+ #undef INTERFACE
+ 
++#define D3D_RETURN_PARAMETER_INDEX (-1)
++
++typedef struct _D3D11_PARAMETER_DESC
++{
++    const char *Name;
++    const char *SemanticName;
++    D3D_SHADER_VARIABLE_TYPE Type;
++    D3D_SHADER_VARIABLE_CLASS Class;
++    UINT Rows;
++    UINT Columns;
++    D3D_INTERPOLATION_MODE InterpolationMode;
++    D3D_PARAMETER_FLAGS Flags;
++    UINT FirstInRegister;
++    UINT FirstInComponent;
++    UINT FirstOutRegister;
++    UINT FirstOutComponent;
++} D3D11_PARAMETER_DESC;
++
++DEFINE_GUID(IID_ID3D11LinkingNode, 0xd80dd70c, 0x8d2f, 0x4751, 0x94, 0xa1, 0x03, 0xc7, 0x9b, 0x35, 0x56, 0xdb);
++
++#define INTERFACE ID3D11LinkingNode
++DECLARE_INTERFACE_(ID3D11LinkingNode, IUnknown)
++{
++    STDMETHOD(QueryInterface)(THIS_ REFIID iid, void **out) PURE;
++    STDMETHOD_(ULONG, AddRef)(THIS) PURE;
++    STDMETHOD_(ULONG, Release)(THIS) PURE;
++};
++#undef INTERFACE
++
++DEFINE_GUID(IID_ID3D11FunctionLinkingGraph, 0x54133220, 0x1ce8, 0x43d3, 0x82, 0x36, 0x98, 0x55, 0xc5, 0xce, 0xec, 0xff);
++
++#define INTERFACE ID3D11FunctionLinkingGraph
++DECLARE_INTERFACE_(ID3D11FunctionLinkingGraph, IUnknown)
++{
++    STDMETHOD(QueryInterface)(THIS_ REFIID iid, void **out) PURE;
++    STDMETHOD_(ULONG, AddRef)(THIS) PURE;
++    STDMETHOD_(ULONG, Release)(THIS) PURE;
++
++    /* ID3D11FunctionLinkingGraph methods */
++    STDMETHOD(CreateModuleInstance)(THIS_ ID3D11ModuleInstance **instance, ID3DBlob **errors) PURE;
++    STDMETHOD(SetInputSignature)(THIS_ const D3D11_PARAMETER_DESC *params, UINT count, ID3D11LinkingNode **node) PURE;
++    STDMETHOD(SetOutputSignature)(THIS_ const D3D11_PARAMETER_DESC *params, UINT count, ID3D11LinkingNode **node) PURE;
++    STDMETHOD(CallFunction)(THIS_ const char *instance_namespace, ID3D11Module *module,
++            const char *function, ID3D11LinkingNode **node) PURE;
++    STDMETHOD(PassValue)(THIS_ ID3D11LinkingNode *src, INT src_index, ID3D11LinkingNode *dst, INT dst_index) PURE;
++    STDMETHOD(PassValueWithSwizzle)(THIS_ ID3D11LinkingNode *src, INT src_index, const char *src_swizzle,
++            ID3D11LinkingNode *dst, INT dst_index, const char *dst_swizzle) PURE;
++    STDMETHOD(GetLastError)(THIS_ ID3DBlob **errors) PURE;
++    STDMETHOD(GenerateHlsl)(THIS_ UINT flags, ID3DBlob **buffer) PURE;
++};
++#undef INTERFACE
++
++#if !defined(__cplusplus) || defined(CINTERFACE)
++#define ID3D11Module_QueryInterface(p,a,b) (p)->lpVtbl->QueryInterface(p,a,b)
++#define ID3D11Module_AddRef(p) (p)->lpVtbl->AddRef(p)
++#define ID3D11Module_Release(p) (p)->lpVtbl->Release(p)
++#define ID3D11Module_CreateInstance(p,a,b) (p)->lpVtbl->CreateInstance(p,a,b)
++#define ID3D11ModuleInstance_QueryInterface(p,a,b) (p)->lpVtbl->QueryInterface(p,a,b)
++#define ID3D11ModuleInstance_AddRef(p) (p)->lpVtbl->AddRef(p)
++#define ID3D11ModuleInstance_Release(p) (p)->lpVtbl->Release(p)
++#define ID3D11ModuleInstance_BindConstantBuffer(p,a,b,c) (p)->lpVtbl->BindConstantBuffer(p,a,b,c)
++#define ID3D11ModuleInstance_BindConstantBufferByName(p,a,b,c) (p)->lpVtbl->BindConstantBufferByName(p,a,b,c)
++#define ID3D11ModuleInstance_BindResource(p,a,b,c) (p)->lpVtbl->BindResource(p,a,b,c)
++#define ID3D11ModuleInstance_BindResourceByName(p,a,b,c) (p)->lpVtbl->BindResourceByName(p,a,b,c)
++#define ID3D11ModuleInstance_BindSampler(p,a,b,c) (p)->lpVtbl->BindSampler(p,a,b,c)
++#define ID3D11ModuleInstance_BindSamplerByName(p,a,b,c) (p)->lpVtbl->BindSamplerByName(p,a,b,c)
++#define ID3D11Linker_QueryInterface(p,a,b) (p)->lpVtbl->QueryInterface(p,a,b)
++#define ID3D11Linker_AddRef(p) (p)->lpVtbl->AddRef(p)
++#define ID3D11Linker_Release(p) (p)->lpVtbl->Release(p)
++#define ID3D11Linker_Link(p,a,b,c,d,e,f) (p)->lpVtbl->Link(p,a,b,c,d,e,f)
++#define ID3D11Linker_UseLibrary(p,a) (p)->lpVtbl->UseLibrary(p,a)
++#define ID3D11Linker_AddClipPlaneFromCBuffer(p,a,b) (p)->lpVtbl->AddClipPlaneFromCBuffer(p,a,b)
++#define ID3D11LinkingNode_QueryInterface(p,a,b) (p)->lpVtbl->QueryInterface(p,a,b)
++#define ID3D11LinkingNode_AddRef(p) (p)->lpVtbl->AddRef(p)
++#define ID3D11LinkingNode_Release(p) (p)->lpVtbl->Release(p)
++#define ID3D11FunctionLinkingGraph_QueryInterface(p,a,b) (p)->lpVtbl->QueryInterface(p,a,b)
++#define ID3D11FunctionLinkingGraph_AddRef(p) (p)->lpVtbl->AddRef(p)
++#define ID3D11FunctionLinkingGraph_Release(p) (p)->lpVtbl->Release(p)
++#define ID3D11FunctionLinkingGraph_CreateModuleInstance(p,a,b) (p)->lpVtbl->CreateModuleInstance(p,a,b)
++#define ID3D11FunctionLinkingGraph_SetInputSignature(p,a,b,c) (p)->lpVtbl->SetInputSignature(p,a,b,c)
++#define ID3D11FunctionLinkingGraph_SetOutputSignature(p,a,b,c) (p)->lpVtbl->SetOutputSignature(p,a,b,c)
++#define ID3D11FunctionLinkingGraph_CallFunction(p,a,b,c,d) (p)->lpVtbl->CallFunction(p,a,b,c,d)
++#define ID3D11FunctionLinkingGraph_PassValue(p,a,b,c,d) (p)->lpVtbl->PassValue(p,a,b,c,d)
++#define ID3D11FunctionLinkingGraph_PassValueWithSwizzle(p,a,b,c,d,e,f) (p)->lpVtbl->PassValueWithSwizzle(p,a,b,c,d,e,f)
++#define ID3D11FunctionLinkingGraph_GetLastError(p,a) (p)->lpVtbl->GetLastError(p,a)
++#define ID3D11FunctionLinkingGraph_GenerateHlsl(p,a,b) (p)->lpVtbl->GenerateHlsl(p,a,b)
++#endif
++
+ #endif
+diff --git a/include/d3dcompiler.h b/include/d3dcompiler.h
+index 87821a9..14e5990 100644
+--- a/include/d3dcompiler.h
++++ b/include/d3dcompiler.h
+@@ -153,6 +153,7 @@ typedef HRESULT (WINAPI *pD3DPreprocess)(const void *data, SIZE_T size, const ch
+         const D3D_SHADER_MACRO *defines, ID3DInclude *include,
+         ID3DBlob **shader, ID3DBlob **error_messages);
+ 
++HRESULT WINAPI D3DCreateFunctionLinkingGraph(UINT flags, ID3D11FunctionLinkingGraph **graph);
+ HRESULT WINAPI D3DCreateLinker(ID3D11Linker **linker);
+ HRESULT WINAPI D3DLoadModule(const void *data, SIZE_T size, ID3D11Module **module);
+ 
