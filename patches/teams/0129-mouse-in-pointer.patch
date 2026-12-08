@@ -1,0 +1,1028 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u, user32, winex11: Deliver the mouse as pointer messages in mouse-in-pointer mode.
+
+After EnableMouseInPointer(TRUE), or NtUserEnableMouseInPointerForThread for
+one thread, Windows delivers mouse input as WM_POINTER* messages and keeps
+the mouse messages for windows that leave the pointer message to
+DefWindowProc. Wine accepted the call but went on sending mouse messages, so
+programs that read only pointer messages saw no mouse: no hover, clicks or
+WM_SETCURSOR answers, and the cursor they set never appeared.
+
+As on Windows (checked with a message probe on Windows 11):
+- moves, buttons and the wheel come as WM_POINTERUPDATE/DOWN/UP and
+  WM_POINTERWHEEL/HWHEEL (WM_NCPOINTER* over the non-client area), pointer
+  id 1, screen coordinates, the INRANGE/INCONTACT/button/PRIMARY flags, no
+  WM_POINTERENTER; WM_NCHITTEST, WM_MOUSEACTIVATE and WM_SETCURSOR (none for
+  the wheel) come first;
+- a pointer message left to DefWindowProc is processed again as the mouse
+  message, with its extra info; a handled one is dropped. While such a press
+  lasts, the pointer is no longer the primary one;
+- during a press the pointer stays with the window it began in;
+- WM_POINTERLEAVE is sent when the pointer moves to another window of the
+  thread, and posted when it leaves the thread's windows (winex11 now
+  reports LeaveNotify), after the buttons are released if a press is held;
+- GetPointerInfo returns PT_MOUSE data: UPDATE/DOWN/UP/WHEEL flags, himetric
+  locations, the wheel delta, key states, the performance count and the
+  button change; an unwritable buffer fails with ERROR_NOACCESS.
+  GetPointerCursorId fails for the mouse;
+- EnableMouseInPointer can be set only once: the same value again succeeds,
+  the other one fails with ERROR_ACCESS_DENIED.
+
+The input test's todos for this now pass, and a new test of the message
+mapping passes on Windows 11 and Wine. The input and msg tests show no other
+changes.
+---
+diff --git a/dlls/user32/misc.c b/dlls/user32/misc.c
+index bb24adc..649b645 100644
+--- a/dlls/user32/misc.c
++++ b/dlls/user32/misc.c
+@@ -1085,13 +1085,26 @@ static void fill_pointer_info( const struct sg_pointer_data *data, POINTER_INFO
+     info->hwndTarget = ULongToHandle( data->hwnd );
+     info->ptPixelLocation.x = info->ptPixelLocationRaw.x = data->x;
+     info->ptPixelLocation.y = info->ptPixelLocationRaw.y = data->y;
+-    /* the device's space is the screen's (GetPointerDeviceRects) */
+-    info->ptHimetricLocation = info->ptHimetricLocationRaw = info->ptPixelLocation;
+     info->dwTime = data->time;
+     info->historyCount = 1;
++    info->ButtonChangeType = data->button_change;
++    if (data->type == PT_MOUSE)
++    {
++        /* the mouse, as on Windows: no device of its own, HIMETRIC at 96
++         * pixels to the inch, the wheel's turn, and its MK_* key state */
++        info->sourceDevice = INVALID_HANDLE_VALUE;
++        info->ptHimetricLocation.x = MulDiv( data->x, 2540, 96 );
++        info->ptHimetricLocation.y = MulDiv( data->y, 2540, 96 );
++        info->ptHimetricLocationRaw = info->ptHimetricLocation;
++        info->InputData = data->input_data;
++        info->dwKeyStates = data->key_states;
++        info->PerformanceCount = ((UINT64)data->perf_hi << 32) | data->perf_lo;
++        return;
++    }
++    /* the device's space is the screen's (GetPointerDeviceRects) */
++    info->ptHimetricLocation = info->ptHimetricLocationRaw = info->ptPixelLocation;
+     if (NtUserGetKeyState( VK_SHIFT ) < 0) info->dwKeyStates |= POINTER_MOD_SHIFT;
+     if (NtUserGetKeyState( VK_CONTROL ) < 0) info->dwKeyStates |= POINTER_MOD_CTRL;
+-    info->ButtonChangeType = data->button_change;
+ }
+ 
+ static void fill_pen_info( const struct sg_pointer_data *data, POINTER_PEN_INFO *info )
+@@ -1237,6 +1250,12 @@ BOOL WINAPI GetPointerCursorId(UINT32 id, UINT32 *cursor)
+     TRACE("(%d %p)\n", id, cursor);
+ 
+     if (!cursor || !get_pointer_data( id, &data )) return FALSE;
++    /* the mouse has no cursor id */
++    if (data.type == PT_MOUSE)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
+     *cursor = (data.pen_flags & PEN_FLAG_INVERTED) ? 1 : 0;
+     return TRUE;
+ }
+@@ -1247,6 +1266,11 @@ BOOL WINAPI GetPointerInfo(UINT32 id, POINTER_INFO *info)
+ 
+     TRACE("(%d %p)\n", id, info);
+ 
++    if (info && IsBadWritePtr( info, sizeof(*info) ))
++    {
++        SetLastError( ERROR_NOACCESS );
++        return FALSE;
++    }
+     if (!info || !get_pointer_data( id, &data )) return FALSE;
+     fill_pointer_info( &data, info );
+     return TRUE;
+diff --git a/dlls/user32/tests/input.c b/dlls/user32/tests/input.c
+index b066a3e..138d7ed 100644
+--- a/dlls/user32/tests/input.c
++++ b/dlls/user32/tests/input.c
+@@ -5461,7 +5461,6 @@ static void test_GetPointerInfo( BOOL mouse_in_pointer_enabled )
+ 
+     ret = pGetPointerInfo( 1, invalid_ptr );
+     ok( !ret, "GetPointerInfo succeeded\n" );
+-    todo_wine
+     ok( GetLastError() == ERROR_NOACCESS || broken(GetLastError() == ERROR_INVALID_PARAMETER) /* w10 32bit */,
+         "got error %lu\n", GetLastError() );
+ 
+@@ -5498,7 +5497,6 @@ static void test_GetPointerInfo( BOOL mouse_in_pointer_enabled )
+     memset( pointer_info, 0xcd, sizeof(pointer_info) );
+     ret = pGetPointerInfo( 1, pointer_info );
+     info_ok = ret;
+-    todo_wine_if(mouse_in_pointer_enabled)
+     ok( ret == mouse_in_pointer_enabled, "GetPointerInfo failed, error %lu\n", GetLastError() );
+     if (!mouse_in_pointer_enabled)
+     {
+@@ -5506,18 +5504,13 @@ static void test_GetPointerInfo( BOOL mouse_in_pointer_enabled )
+         return;
+     }
+ 
+-    todo_wine
+     ok( pointer_info[0].pointerType == PT_MOUSE, "got pointerType %lu\n", pointer_info[0].pointerType );
+-    todo_wine
+     ok( pointer_info[0].pointerId == 1, "got pointerId %u\n", pointer_info[0].pointerId );
+     ok( !!pointer_info[0].frameId, "got frameId %u\n", pointer_info[0].frameId );
+-    todo_wine
+     ok( pointer_info[0].pointerFlags == (0x20000 | POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_PRIMARY),
+         "got pointerFlags %#x\n", pointer_info[0].pointerFlags );
+-    todo_wine
+     ok( pointer_info[0].sourceDevice == INVALID_HANDLE_VALUE || broken(!!pointer_info[0].sourceDevice) /* < w10 & 32bit */,
+         "got sourceDevice %p\n", pointer_info[0].sourceDevice );
+-    todo_wine
+     ok( pointer_info[0].hwndTarget == hwnd, "got hwndTarget %p\n", pointer_info[0].hwndTarget );
+     ok( !!pointer_info[0].ptPixelLocation.x, "got ptPixelLocation %s\n", wine_dbgstr_point( &pointer_info[0].ptPixelLocation ) );
+     ok( !!pointer_info[0].ptPixelLocation.y, "got ptPixelLocation %s\n", wine_dbgstr_point( &pointer_info[0].ptPixelLocation ) );
+@@ -5528,14 +5521,10 @@ static void test_GetPointerInfo( BOOL mouse_in_pointer_enabled )
+     ok( !!pointer_info[0].ptHimetricLocationRaw.x, "got ptHimetricLocationRaw %s\n", wine_dbgstr_point( &pointer_info[0].ptHimetricLocationRaw ) );
+     ok( !!pointer_info[0].ptHimetricLocationRaw.y, "got ptHimetricLocationRaw %s\n", wine_dbgstr_point( &pointer_info[0].ptHimetricLocationRaw ) );
+     ok( !!pointer_info[0].dwTime, "got dwTime %lu\n", pointer_info[0].dwTime );
+-    todo_wine
+     ok( pointer_info[0].historyCount == 1, "got historyCount %u\n", pointer_info[0].historyCount );
+-    todo_wine
+     ok( pointer_info[0].InputData == 0, "got InputData %u\n", pointer_info[0].InputData );
+-    todo_wine
+     ok( pointer_info[0].dwKeyStates == 0, "got dwKeyStates %lu\n", pointer_info[0].dwKeyStates );
+     ok( !!pointer_info[0].PerformanceCount, "got PerformanceCount %I64u\n", pointer_info[0].PerformanceCount );
+-    todo_wine
+     ok( pointer_info[0].ButtonChangeType == 0, "got ButtonChangeType %u\n", pointer_info[0].ButtonChangeType );
+ 
+     thread = CreateThread( NULL, 0, test_GetPointerInfo_thread, NULL, 0, NULL );
+@@ -5548,33 +5537,23 @@ static void test_GetPointerInfo( BOOL mouse_in_pointer_enabled )
+     entry_count = pointer_count = 2;
+     if (!pGetPointerFrameInfo) ret = FALSE;
+     else ret = pGetPointerFrameInfo( 1, &pointer_count, pointer_info );
+-    todo_wine_if(!pGetPointerFrameInfo || !info_ok)
+     ok( ret, "GetPointerFrameInfo failed, error %lu\n", GetLastError() );
+-    todo_wine_if(!pGetPointerFrameInfo || !info_ok)
+     ok( pointer_count == 1, "got pointer_count %u\n", pointer_count );
+-    todo_wine_if(!pGetPointerFrameInfo || !info_ok)
+     check_pointer_info( &pointer_info[0], &expect_pointer );
+     memset( pointer_info, 0xa5, sizeof(pointer_info) );
+     entry_count = pointer_count = 2;
+     if (!pGetPointerInfoHistory) ret = FALSE;
+     else ret = pGetPointerInfoHistory( 1, &entry_count, pointer_info );
+-    todo_wine_if(!pGetPointerInfoHistory || !info_ok)
+     ok( ret, "GetPointerInfoHistory failed, error %lu\n", GetLastError() );
+-    todo_wine_if(!pGetPointerInfoHistory || !info_ok)
+     ok( entry_count == 1, "got entry_count %u\n", entry_count );
+-    todo_wine_if(!pGetPointerInfoHistory || !info_ok)
+     check_pointer_info( &pointer_info[0], &expect_pointer );
+     memset( pointer_info, 0xa5, sizeof(pointer_info) );
+     entry_count = pointer_count = 2;
+     if (!pGetPointerFrameInfoHistory) ret = FALSE;
+     else ret = pGetPointerFrameInfoHistory( 1, &entry_count, &pointer_count, pointer_info );
+-    todo_wine_if(!pGetPointerFrameInfoHistory || !info_ok)
+     ok( ret, "GetPointerFrameInfoHistory failed, error %lu\n", GetLastError() );
+-    todo_wine_if(!pGetPointerFrameInfoHistory || !info_ok)
+     ok( entry_count == 1, "got pointer_count %u\n", pointer_count );
+-    todo_wine_if(!pGetPointerFrameInfoHistory || !info_ok)
+     ok( pointer_count == 1, "got pointer_count %u\n", pointer_count );
+-    todo_wine_if(!pGetPointerFrameInfoHistory || !info_ok)
+     check_pointer_info( &pointer_info[0], &expect_pointer );
+ 
+     DestroyWindow( hwnd );
+@@ -5583,6 +5562,163 @@ static void test_GetPointerInfo( BOOL mouse_in_pointer_enabled )
+     ok( ret, "UnregisterClassW failed: %lu\n", GetLastError() );
+ }
+ 
++static struct
++{
++    UINT msg;
++    HWND hwnd;
++    WPARAM wparam;
++    LPARAM lparam;
++} mip_msgs[64];
++static int mip_count;
++static BOOL mip_def;
++
++static LRESULT CALLBACK mip_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    switch (msg)
++    {
++    case WM_POINTERUPDATE: case WM_POINTERDOWN: case WM_POINTERUP: case WM_POINTERWHEEL:
++    case WM_POINTERLEAVE: case WM_POINTERENTER: case WM_NCPOINTERUPDATE:
++    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_MOUSEWHEEL:
++    case WM_SETCURSOR:
++        if (mip_count < ARRAY_SIZE(mip_msgs))
++        {
++            mip_msgs[mip_count].msg = msg;
++            mip_msgs[mip_count].hwnd = hwnd;
++            mip_msgs[mip_count].wparam = wparam;
++            mip_msgs[mip_count].lparam = lparam;
++            mip_count++;
++        }
++        if (msg >= WM_NCPOINTERUPDATE && msg <= WM_POINTERHWHEEL && !mip_def) return 0;
++        break;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static int mip_find( UINT msg, int start )
++{
++    int i;
++    for (i = start; i < mip_count; i++) if (mip_msgs[i].msg == msg) return i;
++    return -1;
++}
++
++static void mip_input( DWORD flags, int dx, int dy, int data )
++{
++    mip_count = 0;
++    mouse_event( flags, dx, dy, data, 0 );
++    empty_message_queue();
++}
++
++/* in mouse-in-pointer mode, the mouse comes as WM_POINTER* messages: a
++ * message the window leaves to DefWindowProc comes again as the mouse
++ * message, one the window handles does not */
++static void test_mouse_in_pointer_messages(void)
++{
++    WNDCLASSW cls =
++    {
++        .lpfnWndProc   = mip_wndproc,
++        .hInstance     = GetModuleHandleW( NULL ),
++        .hbrBackground = GetStockObject( WHITE_BRUSH ),
++        .lpszClassName = L"mip",
++    };
++    POINTER_INFO info;
++    HWND hwnd;
++    POINT pt;
++    int i, j;
++    BOOL ret;
++
++    RegisterClassW( &cls );
++    SetCursorPos( 500, 500 );
++    hwnd = CreateWindowW( L"mip", L"mip", WS_POPUP | WS_VISIBLE, 100, 100, 200, 200, 0, 0, NULL, 0 );
++    SetForegroundWindow( hwnd );
++    empty_message_queue();
++    SetCursorPos( 200, 200 );
++    empty_message_queue();
++
++    for (mip_def = FALSE; mip_def <= TRUE; mip_def++)
++    {
++        winetest_push_context( mip_def ? "default" : "handled" );
++
++        mip_input( MOUSEEVENTF_MOVE, 2, 1, 0 );
++        GetCursorPos( &pt );
++        i = mip_find( WM_POINTERUPDATE, 0 );
++        ok( i >= 0, "no WM_POINTERUPDATE\n" );
++        if (i >= 0)
++        {
++            ok( mip_msgs[i].hwnd == hwnd, "got hwnd %p\n", mip_msgs[i].hwnd );
++            ok( mip_msgs[i].wparam == MAKEWPARAM( 1, POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_PRIMARY ),
++                "got wparam %#Ix\n", mip_msgs[i].wparam );
++            ok( mip_msgs[i].lparam == MAKELPARAM( pt.x, pt.y ), "got lparam %#Ix\n", mip_msgs[i].lparam );
++            j = mip_find( WM_SETCURSOR, 0 );
++            ok( j >= 0 && j < i, "WM_SETCURSOR %d, WM_POINTERUPDATE %d\n", j, i );
++        }
++        ok( mip_find( WM_POINTERENTER, 0 ) < 0, "got WM_POINTERENTER\n" );
++        j = mip_find( WM_MOUSEMOVE, 0 );
++        if (mip_def) ok( j > i, "WM_MOUSEMOVE %d, WM_POINTERUPDATE %d\n", j, i );
++        else ok( j < 0, "got WM_MOUSEMOVE\n" );
++
++        memset( &info, 0xcd, sizeof(info) );
++        ret = pGetPointerInfo( 1, &info );
++        ok( ret, "GetPointerInfo failed, error %lu\n", GetLastError() );
++        ok( info.pointerType == PT_MOUSE, "got pointerType %lu\n", info.pointerType );
++        ok( info.pointerFlags == (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY),
++            "got pointerFlags %#x\n", info.pointerFlags );
++        ok( info.ptPixelLocation.x == pt.x && info.ptPixelLocation.y == pt.y, "got %s\n",
++            wine_dbgstr_point( &info.ptPixelLocation ) );
++        ok( info.ptHimetricLocation.x == MulDiv( pt.x, 2540, 96 ), "got himetric x %ld\n",
++            info.ptHimetricLocation.x );
++
++        mip_input( MOUSEEVENTF_LEFTDOWN, 0, 0, 0 );
++        i = mip_find( WM_POINTERDOWN, 0 );
++        ok( i >= 0, "no WM_POINTERDOWN\n" );
++        if (i >= 0) ok( mip_msgs[i].wparam == MAKEWPARAM( 1, POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_INCONTACT |
++                                                          POINTER_MESSAGE_FLAG_FIRSTBUTTON | POINTER_MESSAGE_FLAG_PRIMARY ),
++                        "got wparam %#Ix\n", mip_msgs[i].wparam );
++        j = mip_find( WM_LBUTTONDOWN, 0 );
++        if (mip_def) ok( j > i, "WM_LBUTTONDOWN %d, WM_POINTERDOWN %d\n", j, i );
++        else ok( j < 0, "got WM_LBUTTONDOWN\n" );
++        ret = pGetPointerInfo( 1, &info );
++        ok( ret, "GetPointerInfo failed, error %lu\n", GetLastError() );
++        ok( info.pointerFlags == (POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
++                                  POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_PRIMARY),
++            "got pointerFlags %#x\n", info.pointerFlags );
++        ok( info.ButtonChangeType == POINTER_CHANGE_FIRSTBUTTON_DOWN, "got ButtonChangeType %u\n", info.ButtonChangeType );
++        ok( info.dwKeyStates == MK_LBUTTON, "got dwKeyStates %#lx\n", info.dwKeyStates );
++
++        mip_input( MOUSEEVENTF_LEFTUP, 0, 0, 0 );
++        i = mip_find( WM_POINTERUP, 0 );
++        ok( i >= 0, "no WM_POINTERUP\n" );
++        /* a press left to DefWindowProc is no longer the primary pointer's */
++        if (i >= 0) ok( mip_msgs[i].wparam == MAKEWPARAM( 1, POINTER_MESSAGE_FLAG_INRANGE |
++                                                          (mip_def ? 0 : POINTER_MESSAGE_FLAG_PRIMARY) ),
++                        "got wparam %#Ix\n", mip_msgs[i].wparam );
++        j = mip_find( WM_LBUTTONUP, 0 );
++        if (mip_def) ok( j > i, "WM_LBUTTONUP %d, WM_POINTERUP %d\n", j, i );
++        else ok( j < 0, "got WM_LBUTTONUP\n" );
++        ret = pGetPointerInfo( 1, &info );
++        ok( ret, "GetPointerInfo failed, error %lu\n", GetLastError() );
++        ok( info.ButtonChangeType == POINTER_CHANGE_FIRSTBUTTON_UP, "got ButtonChangeType %u\n", info.ButtonChangeType );
++
++        mip_input( MOUSEEVENTF_WHEEL, 0, 0, WHEEL_DELTA );
++        i = mip_find( WM_POINTERWHEEL, 0 );
++        ok( i >= 0, "no WM_POINTERWHEEL\n" );
++        if (i >= 0) ok( mip_msgs[i].wparam == MAKEWPARAM( 1, WHEEL_DELTA ), "got wparam %#Ix\n", mip_msgs[i].wparam );
++        ok( mip_find( WM_SETCURSOR, 0 ) < 0, "got WM_SETCURSOR\n" );
++        j = mip_find( WM_MOUSEWHEEL, 0 );
++        if (mip_def) ok( j > i, "WM_MOUSEWHEEL %d, WM_POINTERWHEEL %d\n", j, i );
++        else ok( j < 0, "got WM_MOUSEWHEEL\n" );
++        ret = pGetPointerInfo( 1, &info );
++        ok( ret, "GetPointerInfo failed, error %lu\n", GetLastError() );
++        ok( info.pointerFlags == (POINTER_FLAG_WHEEL | POINTER_FLAG_INRANGE | POINTER_FLAG_PRIMARY),
++            "got pointerFlags %#x\n", info.pointerFlags );
++        ok( info.InputData == WHEEL_DELTA, "got InputData %d\n", info.InputData );
++
++        winetest_pop_context();
++    }
++
++    DestroyWindow( hwnd );
++    UnregisterClassW( L"mip", GetModuleHandleW( NULL ) );
++}
++
+ static void test_EnableMouseInPointer( const char *arg )
+ {
+     DWORD enable = strtoul( arg, 0, 10 );
+@@ -5591,7 +5727,6 @@ static void test_EnableMouseInPointer( const char *arg )
+     winetest_push_context( "enable %lu", enable );
+ 
+     ret = pEnableMouseInPointer( enable );
+-    todo_wine_if(enable)
+     ok( ret, "EnableMouseInPointer failed, error %lu\n", GetLastError() );
+ 
+     SetLastError( 0xdeadbeef );
+@@ -5599,17 +5734,15 @@ static void test_EnableMouseInPointer( const char *arg )
+     ok( !ret, "EnableMouseInPointer succeeded\n" );
+     ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
+     ret = pIsMouseInPointerEnabled();
+-    todo_wine_if(enable)
+     ok( ret == enable, "IsMouseInPointerEnabled returned %u, error %lu\n", ret, GetLastError() );
+ 
+     ret = pEnableMouseInPointer( enable );
+-    todo_wine_if(enable)
+     ok( ret, "EnableMouseInPointer failed, error %lu\n", GetLastError() );
+     ret = pIsMouseInPointerEnabled();
+-    todo_wine_if(enable)
+     ok( ret == enable, "IsMouseInPointerEnabled returned %u, error %lu\n", ret, GetLastError() );
+ 
+     test_GetPointerInfo( enable );
++    if (enable && pGetPointerInfo) test_mouse_in_pointer_messages();
+ 
+     winetest_pop_context();
+ }
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index d557665..4814abb 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -3285,6 +3285,15 @@ static LRESULT default_window_proc_dpi( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+     case WM_POINTERUPDATE:
+     case WM_POINTERUP:
+         sg_touch_defwindowproc( hwnd, msg, wparam );
++        mouse_pointer_defwindowproc( hwnd, msg, wparam );
++        break;
++    /* the mouse as a pointer: its mouse message follows */
++    case WM_NCPOINTERUPDATE:
++    case WM_NCPOINTERDOWN:
++    case WM_NCPOINTERUP:
++    case WM_POINTERWHEEL:
++    case WM_POINTERHWHEEL:
++        mouse_pointer_defwindowproc( hwnd, msg, wparam );
+         break;
+     case WM_GESTURE:
+         sg_gesture_defwindowproc( hwnd, wparam, lparam );
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index 845de8c..a288fd6 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -3070,10 +3070,16 @@ BOOL WINAPI NtUserBlockInput( BOOL block )
+ /**********************************************************************
+  *       NtUserEnableMouseInPointer    (win32u.@)
+  */
+-/* set once per process (user32 input tests): -1 not yet, 0 off, 1 on,
+- * 2 asked for on but refused (still set: it cannot be switched off) */
++/* set once per process (user32 input tests): -1 not yet, 0 off, 1 on; the
++ * mouse's input then reaches the process's windows as pointer messages
++ * (message.c) */
+ static LONG mouse_in_pointer = -1;
+ 
++BOOL is_mouse_in_pointer_enabled(void)
++{
++    return mouse_in_pointer == 1;
++}
++
+ BOOL WINAPI NtUserEnableMouseInPointer( BOOL enable )
+ {
+     LONG prev;
+@@ -3082,22 +3088,10 @@ BOOL WINAPI NtUserEnableMouseInPointer( BOOL enable )
+ 
+     enable = !!enable;
+ #ifndef SG_MUTANT_MIP_NO_STATE
+-    /* mouse input does not turn into WM_POINTER messages here, so it cannot
+-     * be switched on; switching it off is what the process has anyway */
+-    if (enable)
+-    {
+-        prev = InterlockedCompareExchange( &mouse_in_pointer, 2, -1 );
+-        if (prev == 0)
+-        {
+-            RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
+-            return FALSE;
+-        }
+-        FIXME( "mouse in pointer mode not supported\n" );
+-        RtlSetLastWin32Error( ERROR_CALL_NOT_IMPLEMENTED );
+-        return FALSE;
+-    }
+-    prev = InterlockedCompareExchange( &mouse_in_pointer, 0, -1 );
+-    if (prev == -1 || prev == 0) return TRUE;
++    /* as Windows: asking for what it is succeeds, changing it once set
++     * fails with ERROR_ACCESS_DENIED */
++    prev = InterlockedCompareExchange( &mouse_in_pointer, enable, -1 );
++    if (prev == -1 || prev == enable) return TRUE;
+     RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
+     return FALSE;
+ #else
+@@ -3110,11 +3104,12 @@ BOOL WINAPI NtUserEnableMouseInPointer( BOOL enable )
+ /**********************************************************************
+  *       NtUserEnableMouseInPointerForThread    (win32u.@)
+  */
++/* the mouse as a pointer for the calling thread's windows only; the
++ * process's IsMouseInPointerEnabled stays as it is (as on Windows) */
+ BOOL WINAPI NtUserEnableMouseInPointerForThread( void )
+ {
+-    FIXME( "stub!\n" );
+-    RtlSetLastWin32Error( ERROR_CALL_NOT_IMPLEMENTED );
+-    return FALSE;
++    TRACE( "\n" );
++    return enable_thread_mouse_pointer();
+ }
+ 
+ /**********************************************************************
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index f3dd529..72d0368 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2362,6 +2362,7 @@ static inline void call_sendmsg_callback( SENDASYNCPROC callback, HWND hwnd, UIN
+  */
+ static void accept_hardware_message( UINT hw_id )
+ {
++    if (!hw_id) return;  /* a mouse message replayed after its pointer message */
+     SERVER_START_REQ( accept_hardware_message )
+     {
+         req->hw_id = hw_id;
+@@ -2570,9 +2571,279 @@ static BOOL process_keyboard_message( MSG *msg, UINT hw_id, HWND hwnd_filter,
+  *
+  * returns TRUE if the contents of 'msg' should be passed to the application
+  */
++
++/* ---- the mouse as a pointer (EnableMouseInPointer) ------------------------
++ *
++ * With mouse in pointer mode on for the process (EnableMouseInPointer) or for
++ * the thread (EnableMouseInPointerForThread), the mouse reaches a window as
++ * pointer messages of pointer 1, PT_MOUSE, as on Windows: a move as
++ * WM_POINTERUPDATE (WM_NCPOINTERUPDATE over the frame), a button as
++ * WM_POINTERDOWN and WM_POINTERUP, the wheels as WM_POINTERWHEEL and
++ * WM_POINTERHWHEEL, in screen coordinates. WM_NCHITTEST, WM_MOUSEACTIVATE
++ * and WM_SETCURSOR come first, as for the mouse message. A window that leaves
++ * a pointer message to DefWindowProc gets the mouse message after it: the
++ * hardware message is gone through again (hit test, WM_SETCURSOR, double
++ * clicks) when the thread next looks for messages. While a button is down,
++ * the pointer messages go to the window it went down in, and while a press
++ * that was left to DefWindowProc lasts, they are not marked primary. Leaving
++ * a window sends it WM_POINTERLEAVE (posted when the mouse leaves the
++ * thread's windows). There is no WM_POINTERENTER for the mouse. */
++struct mouse_pointer_state
++{
++    BOOL      thread_enabled; /* EnableMouseInPointerForThread */
++    HWND      target;         /* the window of the last pointer message */
++    HWND      capture;        /* where the buttons went down */
++    UINT      last_flags;     /* POINTER_MESSAGE_FLAG_* of the last message */
++    BOOL      promoted_press; /* a WM_POINTERDOWN left to DefWindowProc, until the buttons are up */
++    BOOL      pending;        /* the last pointer message's mouse message is due */
++    BOOL      promote;        /* DefWindowProc had that pointer message */
++    UINT      pointer_msg;    /* that pointer message */
++    UINT      frame;          /* the last pointer message's frame id */
++    HWND      pointer_hwnd;   /* the window of that pointer message */
++    BOOL      left;           /* the mouse left the windows while a button held it */
++    MSG       raw;            /* its hardware message, as it came */
++    ULONG_PTR extra_info;
++};
++
++static struct mouse_pointer_state *get_mouse_pointer_state( BOOL create )
++{
++    struct user_thread_info *thread_info = get_user_thread_info();
++
++    if (!thread_info->mouse_pointer && create)
++        thread_info->mouse_pointer = calloc( 1, sizeof(*thread_info->mouse_pointer) );
++    return thread_info->mouse_pointer;
++}
++
++BOOL enable_thread_mouse_pointer(void)
++{
++    struct mouse_pointer_state *state = get_mouse_pointer_state( TRUE );
++
++    if (!state) return FALSE;
++    state->thread_enabled = TRUE;
++    return TRUE;
++}
++
++static BOOL mouse_is_pointer(void)
++{
++    struct mouse_pointer_state *state = get_user_thread_info()->mouse_pointer;
++    return is_mouse_in_pointer_enabled() || (state && state->thread_enabled);
++}
++
++/* a mouse message of a pen or a touch stays one */
++static BOOL is_pointer_device_mouse( ULONG_PTR extra_info )
++{
++    return ((UINT32)extra_info & 0xffffff00) == 0xff515700;
++}
++
++/* the pointer message of a (non-client) mouse message */
++static UINT pointer_message_of( UINT message )
++{
++    switch (message)
++    {
++    case WM_MOUSEMOVE: return WM_POINTERUPDATE;
++    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN: return WM_POINTERDOWN;
++    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP: return WM_POINTERUP;
++    case WM_MOUSEWHEEL: return WM_POINTERWHEEL;
++    case WM_MOUSEHWHEEL: return WM_POINTERHWHEEL;
++    case WM_NCMOUSEMOVE: return WM_NCPOINTERUPDATE;
++    case WM_NCLBUTTONDOWN: case WM_NCRBUTTONDOWN: case WM_NCMBUTTONDOWN: case WM_NCXBUTTONDOWN: return WM_NCPOINTERDOWN;
++    case WM_NCLBUTTONUP: case WM_NCRBUTTONUP: case WM_NCMBUTTONUP: case WM_NCXBUTTONUP: return WM_NCPOINTERUP;
++    }
++    return 0;
++}
++
++static UINT pointer_button_change( UINT message, WPARAM wparam )
++{
++    UINT base;
++
++    switch (message)
++    {
++    case WM_LBUTTONDOWN: case WM_NCLBUTTONDOWN: return POINTER_CHANGE_FIRSTBUTTON_DOWN;
++    case WM_LBUTTONUP: case WM_NCLBUTTONUP: return POINTER_CHANGE_FIRSTBUTTON_UP;
++    case WM_RBUTTONDOWN: case WM_NCRBUTTONDOWN: return POINTER_CHANGE_SECONDBUTTON_DOWN;
++    case WM_RBUTTONUP: case WM_NCRBUTTONUP: return POINTER_CHANGE_SECONDBUTTON_UP;
++    case WM_MBUTTONDOWN: case WM_NCMBUTTONDOWN: return POINTER_CHANGE_THIRDBUTTON_DOWN;
++    case WM_MBUTTONUP: case WM_NCMBUTTONUP: return POINTER_CHANGE_THIRDBUTTON_UP;
++    case WM_XBUTTONDOWN: case WM_NCXBUTTONDOWN:
++    case WM_XBUTTONUP: case WM_NCXBUTTONUP:
++        base = HIWORD( wparam ) == XBUTTON2 ? POINTER_CHANGE_FIFTHBUTTON_DOWN : POINTER_CHANGE_FOURTHBUTTON_DOWN;
++        return message == WM_XBUTTONDOWN || message == WM_NCXBUTTONDOWN ? base : base + 1;
++    }
++    return POINTER_CHANGE_NONE;
++}
++
++/* POINTER_MESSAGE_FLAG_* of the buttons down (MK_*) */
++static UINT pointer_button_flags( UINT keys )
++{
++    UINT flags = 0;
++
++    if (keys & MK_LBUTTON) flags |= POINTER_MESSAGE_FLAG_FIRSTBUTTON;
++    if (keys & MK_RBUTTON) flags |= POINTER_MESSAGE_FLAG_SECONDBUTTON;
++    if (keys & MK_MBUTTON) flags |= POINTER_MESSAGE_FLAG_THIRDBUTTON;
++    if (keys & MK_XBUTTON1) flags |= POINTER_MESSAGE_FLAG_FOURTHBUTTON;
++    if (keys & MK_XBUTTON2) flags |= POINTER_MESSAGE_FLAG_FIFTHBUTTON;
++    if (flags) flags |= POINTER_MESSAGE_FLAG_INCONTACT;
++    return flags;
++}
++
++static void mouse_pointer_leave( struct mouse_pointer_state *state, HWND hwnd, BOOL post )
++{
++    if (!state->target) return;
++    if (state->target != hwnd && is_window( state->target ))
++    {
++        WPARAM wparam = MAKEWPARAM( SG_MOUSE_POINTER_ID, state->last_flags );
++        if (post) NtUserPostMessage( state->target, WM_POINTERLEAVE, wparam, 0 );
++        else send_message( state->target, WM_POINTERLEAVE, wparam, 0 );
++    }
++    state->target = 0;
++}
++
++/* the display driver: the mouse left the window (and its children), or came
++ * back -- WM_POINTERLEAVE is posted, or when a button holds the pointer, once
++ * the buttons are up */
++void mouse_pointer_crossed_window( HWND hwnd, BOOL entered )
++{
++    struct mouse_pointer_state *state = get_user_thread_info()->mouse_pointer;
++
++    if (!state || !state->target) return;
++    if (state->target != hwnd && !is_child( hwnd, state->target )) return;
++    if (entered) state->left = FALSE;
++    else if (state->capture) state->left = TRUE;
++    else mouse_pointer_leave( state, 0, TRUE );
++}
++
++/* DefWindowProc of the mouse's pointer message: its mouse message follows */
++void mouse_pointer_defwindowproc( HWND hwnd, UINT msg, WPARAM wparam )
++{
++    struct mouse_pointer_state *state = get_user_thread_info()->mouse_pointer;
++
++    if (!state || !state->pending || state->promote) return;
++    if (GET_POINTERID_WPARAM( wparam ) != SG_MOUSE_POINTER_ID) return;
++    if (msg != state->pointer_msg || hwnd != state->pointer_hwnd) return;
++    state->promote = TRUE;
++    if (msg == WM_POINTERDOWN || msg == WM_NCPOINTERDOWN) state->promoted_press = TRUE;
++}
++
++/* the mouse message as a pointer message; FALSE when it is not one (or not
++ * for this filter) */
++static BOOL mouse_to_pointer_message( MSG *msg, const MSG *raw, UINT hw_id, ULONG_PTR extra_info, INT hittest,
++                                      UINT message, UINT first, UINT last, BOOL remove, BOOL *ret )
++{
++    struct mouse_pointer_state *state;
++    struct sg_pointer_data *data;
++    UINT pointer_msg, keys, flags, pointer_flags;
++    LARGE_INTEGER counter;
++    GUITHREADINFO info;
++    BOOL eat = FALSE;
++
++    if (!(pointer_msg = pointer_message_of( message ))) return FALSE;
++    if (!(state = get_mouse_pointer_state( TRUE ))) return FALSE;
++
++    *ret = FALSE;
++    if (pointer_msg < first || pointer_msg > last) return TRUE;  /* left in the queue */
++    if (hittest == HTERROR || hittest == HTNOWHERE)
++    {
++        send_message( msg->hwnd, WM_SETCURSOR, (WPARAM)msg->hwnd, MAKELONG( hittest, message ));
++        accept_hardware_message( hw_id );
++        return TRUE;
++    }
++
++    keys = LOWORD( msg->wParam );
++    flags = POINTER_MESSAGE_FLAG_INRANGE | pointer_button_flags( keys );
++    if (!state->promoted_press) flags |= POINTER_MESSAGE_FLAG_PRIMARY;
++
++    if (remove)
++    {
++        accept_hardware_message( hw_id );
++
++        if (state->target != msg->hwnd) mouse_pointer_leave( state, msg->hwnd, FALSE );
++
++        if (pointer_msg == WM_POINTERDOWN || pointer_msg == WM_NCPOINTERDOWN)
++        {
++            HWND top = NtUserGetAncestor( msg->hwnd, GA_ROOT );
++
++            info.cbSize = sizeof(info);
++            NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info );
++            if ((msg->hwnd != info.hwndActive || top != NtUserGetForegroundWindow()) &&
++                (get_window_long( top, GWL_STYLE ) & (WS_POPUP|WS_CHILD)) != WS_CHILD)
++            {
++                switch (send_message( msg->hwnd, WM_MOUSEACTIVATE, (WPARAM)top, MAKELONG( hittest, message ) ))
++                {
++                case MA_NOACTIVATEANDEAT: eat = TRUE; break;
++                case MA_NOACTIVATE: break;
++                case MA_ACTIVATEANDEAT: eat = TRUE; /* fall through */
++                default: if (!set_foreground_window( top, TRUE )) eat = TRUE; break;
++                }
++            }
++        }
++        /* not for the wheels, as for their mouse messages */
++        if (pointer_msg != WM_POINTERWHEEL && pointer_msg != WM_POINTERHWHEEL)
++            send_message( msg->hwnd, WM_SETCURSOR, (WPARAM)msg->hwnd, MAKELONG( hittest, message ));
++        if (eat) return TRUE;
++
++        /* GetPointerInfo and the like */
++        pointer_flags = flags;
++        switch (pointer_msg)
++        {
++        case WM_POINTERDOWN: case WM_NCPOINTERDOWN: pointer_flags |= POINTER_FLAG_DOWN; break;
++        case WM_POINTERUP: case WM_NCPOINTERUP: pointer_flags |= POINTER_FLAG_UP; break;
++        case WM_POINTERWHEEL: pointer_flags |= POINTER_FLAG_WHEEL; break;
++        case WM_POINTERHWHEEL: pointer_flags |= POINTER_FLAG_HWHEEL; break;
++        default: pointer_flags |= POINTER_FLAG_UPDATE; break;
++        }
++        data = &get_user_thread_info()->sg_pointer;
++        memset( data, 0, sizeof(*data) );
++        data->type = PT_MOUSE;
++        data->id = SG_MOUSE_POINTER_ID;
++        data->frame = ++state->frame;
++        data->flags = pointer_flags;
++        data->device = SG_MOUSE_DEVICE_HANDLE;
++        data->hwnd = HandleToUlong( msg->hwnd );
++        data->x = msg->pt.x;
++        data->y = msg->pt.y;
++        data->time = msg->time;
++        data->button_change = pointer_button_change( message, msg->wParam );
++        if (pointer_msg == WM_POINTERWHEEL || pointer_msg == WM_POINTERHWHEEL)
++            data->input_data = (short)HIWORD( msg->wParam );
++        data->key_states = keys;
++        NtQueryPerformanceCounter( &counter, NULL );
++        data->perf_lo = counter.LowPart;
++        data->perf_hi = counter.HighPart;
++
++        /* the mouse message, if DefWindowProc gets the pointer message */
++        state->pending = TRUE;
++        state->promote = FALSE;
++        state->pointer_msg = pointer_msg;
++        state->raw = *raw;
++        state->extra_info = extra_info;
++        state->last_flags = flags;
++        state->target = state->pointer_hwnd = msg->hwnd;
++        state->capture = (flags & POINTER_MESSAGE_FLAG_INCONTACT) ? msg->hwnd : 0;
++        /* the press is over: and if it ended outside, the mouse has left */
++        if (!(flags & POINTER_MESSAGE_FLAG_INCONTACT))
++        {
++            state->promoted_press = FALSE;
++            if (state->left) mouse_pointer_leave( state, 0, TRUE );
++            state->left = FALSE;
++        }
++    }
++
++    msg->message = pointer_msg;
++    if (pointer_msg == WM_POINTERWHEEL || pointer_msg == WM_POINTERHWHEEL)
++        msg->wParam = MAKEWPARAM( SG_MOUSE_POINTER_ID, HIWORD( msg->wParam ) );
++    else
++        msg->wParam = MAKEWPARAM( SG_MOUSE_POINTER_ID, flags );
++    msg->lParam = MAKELONG( msg->pt.x, msg->pt.y );
++    *ret = TRUE;
++    return TRUE;
++}
++
+ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, HWND hwnd_filter,
+-                                   UINT first, UINT last, BOOL remove )
++                                   UINT first, UINT last, BOOL remove, BOOL replay )
+ {
++    struct mouse_pointer_state *pointer_state = get_user_thread_info()->mouse_pointer;
++    BOOL as_pointer = !replay && mouse_is_pointer() && !is_pointer_device_mouse( extra_info );
++    MSG raw = *msg;
+     static MSG clk_msg;
+ 
+     POINT pt;
+@@ -2595,6 +2866,15 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+         hittest = HTCLIENT;
+         msg->hwnd = info.hwndCapture;
+     }
++    /* the mouse as a pointer: to the window its buttons went down in (the
++     * window under it is still hit-tested, as on Windows) */
++    else if (pointer_state && pointer_state->capture && is_window( pointer_state->capture ) &&
++             (as_pointer || replay))
++    {
++        window_from_point( msg->hwnd, msg->pt, &hittest );
++        hittest = HTCLIENT;
++        msg->hwnd = pointer_state->capture;
++    }
+     else
+     {
+         HWND orig = msg->hwnd;
+@@ -2678,6 +2958,18 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+     }
+     msg->lParam = MAKELONG( pt.x, pt.y );
+ 
++    if (as_pointer)
++    {
++        BOOL ret;
++        MSG pointer = *msg;
++
++        if (mouse_to_pointer_message( &pointer, &raw, hw_id, extra_info, hittest, message, first, last, remove, &ret ))
++        {
++            *msg = pointer;
++            return ret;
++        }
++    }
++
+     /* translate double clicks */
+ 
+     if (msg->message == WM_LBUTTONDOWN ||
+@@ -2809,13 +3101,52 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+     /* send the WM_SETCURSOR message */
+ 
+     /* Windows sends the normal mouse message as the message parameter
+-       in the WM_SETCURSOR message even if it's non-client mouse message */
+-    send_message( msg->hwnd, WM_SETCURSOR, (WPARAM)msg->hwnd, MAKELONG( hittest, msg->message ));
++       in the WM_SETCURSOR message even if it's non-client mouse message;
++       and none for the wheels */
++    if (msg->message != WM_MOUSEWHEEL && msg->message != WM_MOUSEHWHEEL)
++        send_message( msg->hwnd, WM_SETCURSOR, (WPARAM)msg->hwnd, MAKELONG( hittest, msg->message ));
+ 
+     msg->message = message;
+     return !eat_msg;
+ }
+ 
++/* The mouse message of a pointer message that went to DefWindowProc: the
++ * hardware message once more, as a mouse message. A pointer message the
++ * window took itself is only hit-tested again, as on Windows. */
++static BOOL replay_pointer_mouse_message( MSG *msg, HWND hwnd_filter, UINT first, UINT last, BOOL remove )
++{
++    struct mouse_pointer_state *state = get_user_thread_info()->mouse_pointer;
++    UINT context;
++    INT hittest;
++    BOOL ret;
++    MSG m;
++
++    if (!state || !state->pending) return FALSE;
++    if (hwnd_filter && hwnd_filter != state->pointer_hwnd && !is_child( hwnd_filter, state->pointer_hwnd )) return FALSE;
++    /* the mouse and non-client mouse messages */
++    if (last < WM_NCMOUSEMOVE || first > WM_MOUSELAST) return FALSE;
++
++    m = state->raw;
++    context = set_thread_dpi_awareness_context( NTUSER_DPI_PER_MONITOR_AWARE );
++    if (!state->promote)
++    {
++        ret = FALSE;
++        if (remove)
++        {
++            state->pending = FALSE;
++            window_from_point( m.hwnd, m.pt, &hittest );
++        }
++    }
++    else
++    {
++        if (remove) state->pending = FALSE;
++        ret = process_mouse_message( &m, 0, state->extra_info, hwnd_filter, first, last, remove, TRUE );
++    }
++    set_thread_dpi_awareness_context( context );
++    if (ret) *msg = m;
++    return ret;
++}
++
+ /***********************************************************************
+  *           process_hardware_message
+  *
+@@ -2843,7 +3174,7 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
+     else if (is_keyboard_message( msg->message ))
+         ret = process_keyboard_message( msg, hw_id, hwnd_filter, first, last, remove );
+     else if (is_mouse_message( msg->message ))
+-        ret = process_mouse_message( msg, hw_id, msg_data->info, hwnd_filter, first, last, remove );
++        ret = process_mouse_message( msg, hw_id, msg_data->info, hwnd_filter, first, last, remove, FALSE );
+     else if (msg->message >= WM_POINTERUPDATE && msg->message <= WM_POINTERLEAVE)
+         ret = process_pointer_message( msg, hw_id, msg_data );
+     else if (msg->message == WM_WINE_CLIPCURSOR)
+@@ -3045,6 +3376,21 @@ int peek_message( MSG *msg, const struct peek_message_filter *filter )
+         /* use the same logic as in server/queue.c get_message */
+         if (!(signal_bits = flags >> 16)) signal_bits = QS_ALLINPUT;
+ 
++        /* the mouse as a pointer: the mouse message of a pointer message left to DefWindowProc */
++        if ((signal_bits & (QS_MOUSEMOVE | QS_MOUSEBUTTON)) &&
++            replay_pointer_mouse_message( &info.msg, hwnd, first, last, flags & PM_REMOVE ))
++        {
++            struct mouse_pointer_state *state = thread_info->mouse_pointer;
++
++            *msg = info.msg;
++            thread_info->client_info.message_pos   = MAKELONG( info.msg.pt.x, info.msg.pt.y );
++            thread_info->client_info.message_time  = info.msg.time;
++            thread_info->client_info.message_extra = state->extra_info;
++            if (buffer != buffer_init) free( buffer );
++            call_hooks( WH_GETMESSAGE, HC_ACTION, flags & PM_REMOVE, (LPARAM)msg, sizeof(*msg) );
++            return 1;
++        }
++
+         if (signal_bits & QS_POSTMESSAGE)
+         {
+             clear_bits |= QS_POSTMESSAGE | QS_HOTKEY | QS_TIMER;
+@@ -4130,6 +4476,7 @@ LRESULT WINAPI NtUserDispatchMessage( const MSG *msg )
+                 update_mouse_tracking_info( msg->hwnd );
+                 return 0;
+ 
++
+             case SYSTEM_TIMER_FLASH_WINDOW:
+                 flash_window_timer( msg->hwnd );
+                 return 0;
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index 3d53e58..da3bd45 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -134,6 +134,7 @@ struct user_thread_info
+     struct session_thread_data   *session_data;           /* shared session thread data */
+     struct sg_pointer_data        sg_pointer;             /* Stained Glass OS: the pen message last retrieved */
+     struct sg_touch_state        *sg_touch;               /* Stained Glass OS: the touches (wine-sg 1150) */
++    struct mouse_pointer_state   *mouse_pointer;          /* the mouse as a pointer (EnableMouseInPointer) */
+     WCHAR                         sg_dead_char;           /* Stained Glass OS: a dead key typed, waiting (wine-sg 8204) */
+     struct core_messaging_thread *core_messaging;         /* CoreMessaging completion port and windows */
+ };
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 6dcb440..ef9799c 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -136,6 +136,10 @@ extern BOOL sg_touch_pointer_data( UINT32 id, struct sg_pointer_data *data );
+ extern BOOL sg_touch_mouse_wanted( ULONG_PTR extra_info );
+ extern void sg_touch_dispatch( const MSG *msg, BOOL done );
+ extern void sg_touch_defwindowproc( HWND hwnd, UINT msg, WPARAM wparam );
++extern BOOL is_mouse_in_pointer_enabled(void);
++extern BOOL enable_thread_mouse_pointer(void);
++extern void mouse_pointer_defwindowproc( HWND hwnd, UINT msg, WPARAM wparam );
++extern void mouse_pointer_crossed_window( HWND hwnd, BOOL entered );
+ extern void sg_gesture_defwindowproc( HWND hwnd, WPARAM wparam, LPARAM lparam );
+ extern BOOL sg_get_gesture( UINT32 handle, struct sg_gesture *gesture );
+ extern BOOL sg_get_touch_input( UINT32 handle, struct sg_touch_input *input );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index f32f398..df7fe49 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -6745,6 +6745,14 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
+     case NtUserIsCurrentThreadWindow:
+         return HandleToUlong( is_current_thread_window( hwnd ));
+ 
++    case NtUserCallHwnd_MouseLeftWindow:
++        mouse_pointer_crossed_window( hwnd, FALSE );
++        return 0;
++
++    case NtUserCallHwnd_MouseEnteredWindow:
++        mouse_pointer_crossed_window( hwnd, TRUE );
++        return 0;
++
+     default:
+         FIXME( "invalid code %u\n", (int)code );
+         return 0;
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index fb367c9..a78f85c 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -103,7 +103,7 @@ static x11drv_event_handler handlers[MAX_EVENT_HANDLERS] =
+     X11DRV_ButtonRelease,     /*  5 ButtonRelease */
+     X11DRV_MotionNotify,      /*  6 MotionNotify */
+     X11DRV_EnterNotify,       /*  7 EnterNotify */
+-    NULL,                     /*  8 LeaveNotify */
++    X11DRV_LeaveNotify,       /*  8 LeaveNotify */
+     X11DRV_FocusIn,           /*  9 FocusIn */
+     X11DRV_FocusOut,          /* 10 FocusOut */
+     X11DRV_KeymapNotify,      /* 11 KeymapNotify */
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+index 88f2e82..13f0770 100644
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -1957,6 +1957,7 @@ BOOL X11DRV_EnterNotify( HWND hwnd, XEvent *xev )
+     TRACE( "hwnd %p/%lx pos %d,%d detail %d\n", hwnd, event->window, event->x, event->y, event->detail );
+ 
+     x11drv_thread_data()->keymapnotify_hwnd = hwnd;
++    if (event->detail != NotifyInferior) NtUserCallHwnd( hwnd, NtUserCallHwnd_MouseEnteredWindow );
+ 
+     if (hwnd == x11drv_thread_data()->grab_hwnd) return FALSE;
+ 
+@@ -1978,6 +1979,24 @@ BOOL X11DRV_EnterNotify( HWND hwnd, XEvent *xev )
+     return TRUE;
+ }
+ 
++/***********************************************************************
++ *           X11DRV_LeaveNotify
++ *
++ * The pointer left the window for another window, not one of its children
++ * and not because a grab began: win32u tells its pointer messages' window.
++ */
++BOOL X11DRV_LeaveNotify( HWND hwnd, XEvent *xev )
++{
++    XCrossingEvent *event = &xev->xcrossing;
++
++    TRACE( "hwnd %p/%lx pos %d,%d detail %d mode %d\n", hwnd, event->window, event->x, event->y,
++           event->detail, event->mode );
++
++    if (!hwnd || event->detail == NotifyInferior || event->mode == NotifyGrab) return FALSE;
++    NtUserCallHwnd( hwnd, NtUserCallHwnd_MouseLeftWindow );
++    return FALSE;
++}
++
+ #ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
+ 
+ /***********************************************************************
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 5cef44b..4fa18ed 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -483,7 +483,7 @@ static int get_window_attributes( struct x11drv_win_data *data, XSetWindowAttrib
+      * it has not drawn. */
+     attr->background_pixmap = None;
+     attr->event_mask        = (ExposureMask | PointerMotionMask |
+-                               ButtonPressMask | ButtonReleaseMask | EnterWindowMask |
++                               ButtonPressMask | ButtonReleaseMask | EnterWindowMask | LeaveWindowMask |
+                                KeyPressMask | KeyReleaseMask | FocusChangeMask |
+                                KeymapStateMask | StructureNotifyMask | PropertyChangeMask);
+ 
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 944410d..9cd443c 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -699,6 +699,7 @@ extern BOOL X11DRV_ButtonPress( HWND hwnd, XEvent *event );
+ extern BOOL X11DRV_ButtonRelease( HWND hwnd, XEvent *event );
+ extern BOOL X11DRV_MotionNotify( HWND hwnd, XEvent *event );
+ extern BOOL X11DRV_EnterNotify( HWND hwnd, XEvent *event );
++extern BOOL X11DRV_LeaveNotify( HWND hwnd, XEvent *event );
+ extern BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *event );
+ extern BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event );
+ extern BOOL X11DRV_DestroyNotify( HWND hwnd, XEvent *event );
+diff --git a/include/ntuser.h b/include/ntuser.h
+index 3815710..03ac558 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1288,7 +1288,13 @@ struct sg_pointer_data
+     UINT32 pen_mask;      /* PEN_MASK_* */
+     UINT32 pressure;      /* 0..1024 */
+     INT32  tilt_x, tilt_y;/* -90..90 */
++    INT32  input_data;    /* the mouse's: the wheel's turn */
++    UINT32 key_states;    /* the mouse's: MK_* when it moved */
++    UINT32 perf_lo, perf_hi; /* the performance counter when it came */
+ };
++/* the mouse, as a pointer (EnableMouseInPointer) */
++#define SG_MOUSE_POINTER_ID     1
++#define SG_MOUSE_DEVICE_HANDLE  0x5d01
+ 
+ /* a pen device: its handle, and whether it is an eraser */
+ struct sg_pointer_device
+@@ -1518,6 +1524,8 @@ enum
+     NtUserGetFullWindowHandle,
+     NtUserIsCurrentProcessWindow,
+     NtUserIsCurrentThreadWindow,
++    NtUserCallHwnd_MouseLeftWindow,  /* a driver's: the mouse left the window */
++    NtUserCallHwnd_MouseEnteredWindow, /* a driver's: the mouse came into the window */
+ };
+ 
+ static inline void NtUserActivateOtherWindow( HWND hwnd )
