@@ -1,0 +1,441 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] user32: Add IsWindowInDestroy, GetWindowBand and ordinal 2574.
+
+Programs built on the Windows App SDK delay-load GetWindowBand and user32
+ordinal 2574 from ext-ms-win-ntuser-private-l1-1-1.dll, and call
+IsWindowInDestroy; a missing import fails the delay load and ends the
+process.
+
+Windows answers, measured on Windows 11:
+- IsWindowInDestroy returns 0x80 from a window's own WM_DESTROY on when
+  DestroyWindow was called on it; a child destroyed with its parent reads 0
+  in its WM_DESTROY and 0x80 in WM_NCDESTROY. An invalid, NULL or destroyed
+  handle returns 0 with ERROR_INVALID_WINDOW_HANDLE. The flag lives in
+  win32u (NtUserCallHwnd_IsWindowInDestroy).
+- GetWindowBand gives band 1 (ZBID_DESKTOP) and TRUE for every valid window;
+  an invalid handle fails with ERROR_INVALID_WINDOW_HANDLE, a NULL band
+  pointer with ERROR_INVALID_PARAMETER.
+- Ordinal 2574 reads a window state bit that was FALSE for every window
+  tried; an invalid handle returns FALSE with ERROR_INVALID_PARAMETER.
+
+The new user32 win tests pass on Windows 11 and on Wine.
+---
+diff --git a/dlls/user32/tests/win.c b/dlls/user32/tests/win.c
+index dfd1539..8e0430e 100644
+--- a/dlls/user32/tests/win.c
++++ b/dlls/user32/tests/win.c
+@@ -13350,6 +13350,217 @@ static void test_ReleaseCapture(void)
+     UnregisterClassA(cls.lpszClassName, GetModuleHandleA(0));
+ }
+ 
++static BOOL (WINAPI *pIsWindowInDestroy)(HWND);
++static BOOL (WINAPI *pUser32_2574)(HWND);
++static HWND in_destroy_parent, in_destroy_child;
++static BOOL in_destroy_states[2][4];
++static BOOL in_destroy_parent_during_child, in_destroy_creating_child;
++
++static LRESULT CALLBACK in_destroy_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
++{
++    int which = hwnd == in_destroy_child || in_destroy_creating_child;
++
++    switch (msg)
++    {
++    case WM_NCCREATE:
++        ok(!pUser32_2574(hwnd), "ordinal 2574 is TRUE in WM_NCCREATE.\n");
++        break;
++    case WM_CREATE:
++        in_destroy_states[which][0] = pIsWindowInDestroy(hwnd);
++        break;
++    case WM_DESTROY:
++        in_destroy_states[which][1] = pIsWindowInDestroy(hwnd);
++        if (which) in_destroy_parent_during_child = pIsWindowInDestroy(in_destroy_parent);
++        break;
++    case WM_NCDESTROY:
++        in_destroy_states[which][2] = pIsWindowInDestroy(hwnd);
++        ok(!pUser32_2574(hwnd), "ordinal 2574 is TRUE in WM_NCDESTROY.\n");
++        break;
++    }
++    return DefWindowProcA(hwnd, msg, wparam, lparam);
++}
++
++static void test_window_in_destroy(void)
++{
++    HMODULE user32 = GetModuleHandleA("user32.dll");
++    WNDCLASSA cls = {0};
++    HWND hwnd;
++    BOOL ret;
++
++    pIsWindowInDestroy = (void *)GetProcAddress(user32, "IsWindowInDestroy");
++    pUser32_2574 = (void *)GetProcAddress(user32, (const char *)2574);
++    if (!pIsWindowInDestroy || !pUser32_2574)
++    {
++        win_skip("IsWindowInDestroy or ordinal 2574 is not available.\n");
++        return;
++    }
++
++    cls.lpfnWndProc = in_destroy_proc;
++    cls.hInstance = GetModuleHandleA(NULL);
++    cls.lpszClassName = "in_destroy_class";
++    RegisterClassA(&cls);
++
++    SetLastError(0xdeadbeef);
++    ret = pIsWindowInDestroy(NULL);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError());
++    SetLastError(0xdeadbeef);
++    ret = pIsWindowInDestroy((HWND)0xdead0);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError());
++    SetLastError(0xdeadbeef);
++    ret = pUser32_2574(NULL);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++    SetLastError(0xdeadbeef);
++    ret = pUser32_2574((HWND)0xdead0);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++    ret = pIsWindowInDestroy(GetDesktopWindow());
++    ok(!ret, "got %d.\n", ret);
++
++    /* a window answers 0x80 from its own WM_DESTROY on; a child destroyed with its parent only
++     * from its WM_NCDESTROY */
++    memset(in_destroy_states, 0xcc, sizeof(in_destroy_states));
++    in_destroy_child = NULL;
++    in_destroy_parent = CreateWindowA("in_destroy_class", NULL, WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
++    ok(!!in_destroy_parent, "got error %lu.\n", GetLastError());
++    in_destroy_creating_child = TRUE;
++    in_destroy_child = CreateWindowA("in_destroy_class", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 10, 10,
++            in_destroy_parent, NULL, NULL, NULL);
++    in_destroy_creating_child = FALSE;
++    ok(!!in_destroy_child, "got error %lu.\n", GetLastError());
++    ok(!pIsWindowInDestroy(in_destroy_parent), "got TRUE.\n");
++    SetLastError(0xdeadbeef);
++    ret = pUser32_2574(in_destroy_parent);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == 0xdeadbeef, "got error %lu.\n", GetLastError());
++    ShowWindow(in_destroy_parent, SW_SHOWMAXIMIZED);
++    ok(!pUser32_2574(in_destroy_parent), "ordinal 2574 is TRUE for a maximized window.\n");
++    DestroyWindow(in_destroy_parent);
++    ok(in_destroy_states[0][0] == 0, "parent WM_CREATE: got %#x.\n", in_destroy_states[0][0]);
++    ok(in_destroy_states[0][1] == 0x80, "parent WM_DESTROY: got %#x.\n", in_destroy_states[0][1]);
++    ok(in_destroy_states[0][2] == 0x80, "parent WM_NCDESTROY: got %#x.\n", in_destroy_states[0][2]);
++    ok(in_destroy_states[1][0] == 0, "child WM_CREATE: got %#x.\n", in_destroy_states[1][0]);
++    ok(in_destroy_states[1][1] == 0, "child WM_DESTROY: got %#x.\n", in_destroy_states[1][1]);
++    ok(in_destroy_states[1][2] == 0x80, "child WM_NCDESTROY: got %#x.\n", in_destroy_states[1][2]);
++    ok(in_destroy_parent_during_child == 0x80, "parent in the child's WM_DESTROY: got %#x.\n",
++            in_destroy_parent_during_child);
++    SetLastError(0xdeadbeef);
++    ret = pIsWindowInDestroy(in_destroy_parent);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError());
++    SetLastError(0xdeadbeef);
++    ret = pUser32_2574(in_destroy_parent);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++
++    /* a child destroyed on its own answers from its own WM_DESTROY */
++    memset(in_destroy_states, 0xcc, sizeof(in_destroy_states));
++    in_destroy_parent = CreateWindowA("in_destroy_class", NULL, WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
++    in_destroy_child = CreateWindowA("in_destroy_class", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 10, 10,
++            in_destroy_parent, NULL, NULL, NULL);
++    DestroyWindow(in_destroy_child);
++    ok(in_destroy_states[1][1] == 0x80, "child WM_DESTROY: got %#x.\n", in_destroy_states[1][1]);
++    ok(in_destroy_states[1][2] == 0x80, "child WM_NCDESTROY: got %#x.\n", in_destroy_states[1][2]);
++    ok(in_destroy_parent_during_child == 0, "parent in the child's WM_DESTROY: got %#x.\n",
++            in_destroy_parent_during_child);
++    ok(!pIsWindowInDestroy(in_destroy_parent), "got TRUE.\n");
++    hwnd = in_destroy_parent;
++    in_destroy_child = NULL;
++    DestroyWindow(hwnd);
++
++    UnregisterClassA("in_destroy_class", GetModuleHandleA(NULL));
++}
++
++static LRESULT CALLBACK window_band_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
++{
++    BOOL (WINAPI *pGetWindowBand)(HWND, DWORD *) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "GetWindowBand");
++    DWORD band = 0xdeadbeef;
++
++    if (msg == WM_NCCREATE)
++    {
++        ok(pGetWindowBand(hwnd, &band), "got error %lu.\n", GetLastError());
++        ok(band == 1, "got band %lu in WM_NCCREATE.\n", band);
++    }
++    return DefWindowProcA(hwnd, msg, wparam, lparam);
++}
++
++static void test_window_band(void)
++{
++    BOOL (WINAPI *pGetWindowBand)(HWND, DWORD *) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "GetWindowBand");
++    static const DWORD styles[][2] =
++    {
++        {0, WS_OVERLAPPEDWINDOW}, {0, WS_POPUP | WS_VISIBLE},
++        {WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, WS_POPUP}, {WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW},
++    };
++    WNDCLASSA cls = {0};
++    HWND hwnd, child;
++    unsigned int i;
++    DWORD band;
++    BOOL ret;
++
++    if (!pGetWindowBand)
++    {
++        win_skip("GetWindowBand is not available.\n");
++        return;
++    }
++    cls.lpfnWndProc = window_band_proc;
++    cls.hInstance = GetModuleHandleA(NULL);
++    cls.lpszClassName = "window_band_class";
++    RegisterClassA(&cls);
++
++    band = 0xdeadbeef;
++    SetLastError(0xdeadbeef);
++    ret = pGetWindowBand(NULL, &band);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError());
++    ok(band == 0xdeadbeef, "got band %lu.\n", band);
++    SetLastError(0xdeadbeef);
++    ret = pGetWindowBand((HWND)0xdead0, &band);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError());
++
++    /* every window is in the desktop band (ZBID_DESKTOP) */
++    band = 0xdeadbeef;
++    ret = pGetWindowBand(GetDesktopWindow(), &band);
++    ok(ret, "got error %lu.\n", GetLastError());
++    ok(band == 1, "got band %lu.\n", band);
++    for (i = 0; i < ARRAY_SIZE(styles); ++i)
++    {
++        hwnd = CreateWindowExA(styles[i][0], "window_band_class", NULL, styles[i][1], 0, 0, 100, 100, NULL, NULL, NULL, NULL);
++        ok(!!hwnd, "got error %lu.\n", GetLastError());
++        band = 0xdeadbeef;
++        SetLastError(0xdeadbeef);
++        ret = pGetWindowBand(hwnd, &band);
++        ok(ret, "%u: got error %lu.\n", i, GetLastError());
++        ok(band == 1, "%u: got band %lu.\n", i, band);
++        ok(GetLastError() == 0xdeadbeef, "%u: got error %lu.\n", i, GetLastError());
++        if (!i)
++        {
++            child = CreateWindowA("window_band_class", NULL, WS_CHILD, 0, 0, 10, 10, hwnd, NULL, NULL, NULL);
++            band = 0xdeadbeef;
++            ret = pGetWindowBand(child, &band);
++            ok(ret && band == 1, "child: got %d, band %lu.\n", ret, band);
++            SetLastError(0xdeadbeef);
++            ret = pGetWindowBand(hwnd, NULL);
++            ok(!ret, "got %d.\n", ret);
++            ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++        }
++        DestroyWindow(hwnd);
++        SetLastError(0xdeadbeef);
++        ret = pGetWindowBand(hwnd, &band);
++        ok(!ret, "got %d.\n", ret);
++        ok(GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu.\n", GetLastError());
++    }
++    hwnd = CreateWindowA("window_band_class", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
++    band = 0xdeadbeef;
++    ret = pGetWindowBand(hwnd, &band);
++    ok(ret && band == 1, "message-only: got %d, band %lu.\n", ret, band);
++    DestroyWindow(hwnd);
++    UnregisterClassA("window_band_class", GetModuleHandleA(NULL));
++}
++
+ START_TEST(win)
+ {
+     char **argv;
+@@ -13549,4 +13760,6 @@ START_TEST(win)
+ 
+     test_shell_window();
+     test_shell_tray();
++    test_window_in_destroy();
++    test_window_band();
+ }
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index c3b6c9d..586b380 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -85,7 +85,7 @@
+ # 2571 stub SetCoreWindow
+ 2572 stub @
+ 2573 stub @
+-2574 stub @
++2574 stdcall -noname @(long) user32_2574
+ 2575 stub @
+ 2576 stub @
+ 
+@@ -696,7 +696,7 @@
+ @ stdcall GetUserObjectSecurity(long ptr ptr long ptr)
+ # @ stub GetWinStationInfo
+ @ stdcall GetWindow(long long)
+-# @ stub GetWindowBand
++@ stdcall GetWindowBand(long ptr)
+ # @ stub GetWindowCompositionAttribute
+ # @ stub GetWindowCompositionInfo
+ @ stdcall GetWindowContextHelpId(long)
+@@ -804,7 +804,7 @@
+ @ stdcall IsWindow(long)
+ @ stdcall IsWindowArranged(long)
+ @ stdcall IsWindowEnabled(long)
+-# @ stub IsWindowInDestroy
++@ stdcall IsWindowInDestroy(long)
+ @ stdcall IsWindowRedirectedForPrint(long)
+ @ stdcall IsWindowUnicode(long)
+ @ stdcall IsWindowVisible(long)
+diff --git a/dlls/user32/win.c b/dlls/user32/win.c
+index 19b172c..5a4c78e 100644
+--- a/dlls/user32/win.c
++++ b/dlls/user32/win.c
+@@ -605,6 +605,53 @@ BOOL WINAPI IsWindowEnabled( HWND hwnd )
+     return NtUserIsWindowEnabled( hwnd );
+ }
+ 
++/***********************************************************************
++ *		IsWindowInDestroy (USER32.@)
++ */
++BOOL WINAPI IsWindowInDestroy( HWND hwnd )
++{
++    return NtUserIsWindowInDestroy( hwnd );
++}
++
++/***********************************************************************
++ *		user32_2574 (USER32.2574)
++ *
++ * Takes a window and answers a state bit Windows 11 keeps for it; no ordinary window has it,
++ * from creation to destruction. A window handle that is not valid is ERROR_INVALID_PARAMETER.
++ */
++BOOL WINAPI user32_2574( HWND hwnd )
++{
++    TRACE( "hwnd %p\n", hwnd );
++    if (!IsWindow( hwnd ))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    return FALSE;
++}
++
++/***********************************************************************
++ *		GetWindowBand (USER32.@)
++ *
++ * The z-order band a window is in: every window of a desktop program is in the desktop band.
++ */
++BOOL WINAPI GetWindowBand( HWND hwnd, DWORD *band )
++{
++    TRACE( "hwnd %p, band %p\n", hwnd, band );
++    if (!IsWindow( hwnd ))
++    {
++        SetLastError( ERROR_INVALID_WINDOW_HANDLE );
++        return FALSE;
++    }
++    if (!band)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    *band = 1;  /* ZBID_DESKTOP */
++    return TRUE;
++}
++
+ /***********************************************************************
+  *		IsWindowUnicode (USER32.@)
+  */
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index 2404d48..a9d95ab 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -99,6 +99,7 @@ typedef struct tagWND
+ #define WIN_CHILDREN_MOVED        0x0040 /* children may have moved, ignore stored positions */
+ #define WIN_HAS_IME_WIN           0x0080 /* the window has been registered with imm32 */
+ #define WIN_DPI_MIXED_HOSTING     0x0100 /* created by a thread with DPI_HOSTING_BEHAVIOR_MIXED */
++#define WIN_IN_DESTROY            0x0200 /* DestroyWindow sent it WM_DESTROY, or it is being freed */
+ 
+ #define WND_OTHER_PROCESS ((WND *)1)  /* returned by get_win_ptr on unknown window handles */
+ #define WND_DESKTOP       ((WND *)2)  /* returned by get_win_ptr on the desktop window */
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index e4c95b6..f32f398 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -5807,6 +5807,34 @@ static void free_window_handle( HWND hwnd )
+ /***********************************************************************
+  *           destroy_window
+  */
++/* Windows marks the window DestroyWindow was called for before its WM_DESTROY, and every window
++ * before its WM_NCDESTROY: a child destroyed with its parent is not marked in its WM_DESTROY. */
++static void set_window_in_destroy( HWND hwnd )
++{
++    WND *win;
++
++    if (!(win = get_win_ptr( hwnd )) || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
++    win->flags |= WIN_IN_DESTROY;
++    release_win_ptr( win );
++}
++
++/* IsWindowInDestroy: 0x80 (the bit Windows keeps it in), FALSE for windows of other processes */
++static BOOL is_window_in_destroy( HWND hwnd )
++{
++    WND *win;
++    BOOL ret;
++
++    if (!(win = get_win_ptr( hwnd )) || (win == WND_OTHER_PROCESS && !is_window( hwnd )))
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
++        return FALSE;
++    }
++    if (win == WND_OTHER_PROCESS || win == WND_DESKTOP) return FALSE;
++    ret = (win->flags & WIN_IN_DESTROY) ? 0x80 : 0;
++    release_win_ptr( win );
++    return ret;
++}
++
+ LRESULT destroy_window( HWND hwnd )
+ {
+     struct list vulkan_surfaces = LIST_INIT(vulkan_surfaces);
+@@ -5843,6 +5871,7 @@ LRESULT destroy_window( HWND hwnd )
+     }
+     SERVER_END_REQ;
+ 
++    set_window_in_destroy( hwnd );
+     send_message( hwnd, WM_NCDESTROY, 0, 0 );
+ 
+     /* FIXME: do we need to fake QS_MOUSEMOVE wakebit? */
+@@ -5978,6 +6007,7 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
+         }
+     }
+ 
++    set_window_in_destroy( hwnd );
+     send_destroy_message( hwnd, winevent );
+     if (!is_window( hwnd )) return TRUE;
+ 
+@@ -6690,6 +6720,9 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
+     case NtUserCallHwnd_SetForegroundWindowInput:
+         return set_foreground_window_flags( hwnd, FALSE, SET_FOREGROUND_INPUT, NULL );
+ 
++    case NtUserCallHwnd_IsWindowInDestroy:
++        return is_window_in_destroy( hwnd );
++
+     case NtUserCallHwnd_SetProgmanWindow:
+         return HandleToUlong( set_progman_window( hwnd ));
+ 
+diff --git a/include/ntuser.h b/include/ntuser.h
+index 4f7c810..1656bf3 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1505,6 +1505,7 @@ enum
+     NtUserCallHwnd_GetWindowCloaked,
+     NtUserCallHwnd_GetUIState,   /* wine-sg 6541: the keyboard cues a control hides (WM_QUERYUISTATE, no message) */
+     NtUserCallHwnd_SetForegroundWindowInput,   /* wine-sg 9930: a driver's, for the person's input */
++    NtUserCallHwnd_IsWindowInDestroy,
+     /* temporary exports */
+     NtUserGetFullWindowHandle,
+     NtUserIsCurrentProcessWindow,
+@@ -1591,6 +1592,11 @@ static inline BOOL NtUserIsWindowEnabled( HWND hwnd )
+     return NtUserCallHwnd( hwnd, NtUserCallHwnd_IsWindowEnabled );
+ }
+ 
++static inline BOOL NtUserIsWindowInDestroy( HWND hwnd )
++{
++    return NtUserCallHwnd( hwnd, NtUserCallHwnd_IsWindowInDestroy );
++}
++
+ static inline BOOL NtUserIsWindowUnicode( HWND hwnd )
+ {
+     return NtUserCallHwnd( hwnd, NtUserCallHwnd_IsWindowUnicode );
