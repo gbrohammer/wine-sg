@@ -1,0 +1,332 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Add the device's private interface.
+
+Windows' own drawing components, among them the composition engine an
+application can carry in process, query a Direct2D device for
+{46fdbfea-53f8-440c-b9e2-81dfec612a72} before drawing with it, and
+fail when it is missing.
+
+The interface is a separate interface of the device that shares its
+reference count and gives the device back through QueryInterface. Its
+methods follow d2d1's public symbols: GetResourceUsage (no caches to
+report), FlushD3DDevice, ClearResources, ClearProtectedResources,
+CreateDepthBuffer, SetMapDefaultTextureEnabled, LogEncodeEvent,
+SetPrivateDxgiFormatSupportOverrides, GetPrivateDeviceOptions (none
+for a device made through the public API), SetPixelCountingThreshold
+and CreateResourceWeakReference, answering as Windows 11 does.
+
+Covered by test_private_device in dlls/d2d1/tests/d2d1.c, which passes
+on Windows 11 and on Wine.
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index e975ef7..1fbeb45 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -678,6 +678,7 @@ struct d2d_geometry *unsafe_impl_from_ID2D1Geometry(ID2D1Geometry *iface);
+ struct d2d_device
+ {
+     ID2D1Device6 ID2D1Device6_iface;
++    IUnknown ID2D1PrivateDevice_iface;          /* {46fdbfea-53f8-440c-b9e2-81dfec612a72} */
+     LONG refcount;
+     ID2D1Factory1 *factory;
+     IDXGIDevice *dxgi_device;
+@@ -690,6 +691,7 @@ struct d2d_device
+     UINT64 max_texture_memory;
+     UINT64 max_color_glyph_cache;
+     D2D1_RENDERING_PRIORITY rendering_priority;
++    BOOL map_default_texture;
+ 
+     /* command lists other contexts made, kept a while (d2d_command_list_release_later) */
+     CRITICAL_SECTION lists_cs;
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index a1cf655..950e57f 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -6115,6 +6115,146 @@ HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *su
+     return S_OK;
+ }
+ 
++/* The device's private interface, {46fdbfea-53f8-440c-b9e2-81dfec612a72}: what Windows'
++ * own components (an application's composition engine among them) ask a Direct2D device
++ * for before they draw with it. It is a separate interface of the device, sharing its
++ * reference count, and it gives the device back. Method names and signatures from the
++ * public symbols of Windows 11's d2d1.dll. */
++static const GUID d2d_private_device_iid = {0x46fdbfea, 0x53f8, 0x440c, {0xb9, 0xe2, 0x81, 0xdf, 0xec, 0x61, 0x2a, 0x72}};
++
++static inline struct d2d_device *impl_from_private_device(IUnknown *iface)
++{
++    return CONTAINING_RECORD(iface, struct d2d_device, ID2D1PrivateDevice_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_private_device_QueryInterface(IUnknown *iface, REFIID iid, void **out)
++{
++    struct d2d_device *device = impl_from_private_device(iface);
++    return ID2D1Device6_QueryInterface(&device->ID2D1Device6_iface, iid, out);
++}
++
++static ULONG STDMETHODCALLTYPE d2d_private_device_AddRef(IUnknown *iface)
++{
++    struct d2d_device *device = impl_from_private_device(iface);
++    return ID2D1Device6_AddRef(&device->ID2D1Device6_iface);
++}
++
++static ULONG STDMETHODCALLTYPE d2d_private_device_Release(IUnknown *iface)
++{
++    struct d2d_device *device = impl_from_private_device(iface);
++    return ID2D1Device6_Release(&device->ID2D1Device6_iface);
++}
++
++/* D2D1_RESOURCE_USAGE: 16 bytes on Windows */
++static void STDMETHODCALLTYPE d2d_private_device_GetResourceUsage(IUnknown *iface, void *usage)
++{
++    TRACE("iface %p, usage %p.\n", iface, usage);
++
++    /* the device keeps no resource caches to report */
++    memset(usage, 0, 16);
++}
++
++static void STDMETHODCALLTYPE d2d_private_device_FlushD3DDevice(IUnknown *iface)
++{
++    struct d2d_device *device = impl_from_private_device(iface);
++    ID3D11DeviceContext *context;
++    ID3D11Device *d3d_device;
++
++    TRACE("iface %p.\n", iface);
++
++    if (FAILED(IDXGIDevice_QueryInterface(device->dxgi_device, &IID_ID3D11Device, (void **)&d3d_device)))
++        return;
++    ID3D11Device_GetImmediateContext(d3d_device, &context);
++    ID3D11DeviceContext_Flush(context);
++    ID3D11DeviceContext_Release(context);
++    ID3D11Device_Release(d3d_device);
++}
++
++static void STDMETHODCALLTYPE d2d_private_device_ClearResources(IUnknown *iface)
++{
++    struct d2d_device *device = impl_from_private_device(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    ID2D1Device6_ClearResources(&device->ID2D1Device6_iface, 0);
++}
++
++static void STDMETHODCALLTYPE d2d_private_device_ClearProtectedResources(IUnknown *iface)
++{
++    TRACE("iface %p.\n", iface);
++
++    /* no protected (hardware DRM) resources are made */
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_private_device_CreateDepthBuffer(IUnknown *iface, D2D1_SIZE_U size,
++        BOOL unknown, IUnknown **buffer)
++{
++    FIXME("iface %p, size %ux%u, unknown %d, buffer %p stub!\n", iface, size.width, size.height, unknown, buffer);
++
++    if (buffer) *buffer = NULL;
++    return E_NOTIMPL;
++}
++
++static void STDMETHODCALLTYPE d2d_private_device_SetMapDefaultTextureEnabled(IUnknown *iface, BOOL enable)
++{
++    struct d2d_device *device = impl_from_private_device(iface);
++
++    TRACE("iface %p, enable %d.\n", iface, enable);
++
++    device->map_default_texture = enable;
++}
++
++static void STDMETHODCALLTYPE d2d_private_device_LogEncodeEvent(IUnknown *iface)
++{
++    TRACE("iface %p.\n", iface);
++}
++
++static void STDMETHODCALLTYPE d2d_private_device_SetPrivateDxgiFormatSupportOverrides(IUnknown *iface,
++        const DXGI_FORMAT *formats, const UINT *support, UINT count)
++{
++    FIXME("iface %p, formats %p, support %p, count %u stub!\n", iface, formats, support, count);
++}
++
++/* D2D1_PRIVATE_DEVICE_OPTIONS: none for a device made through the public API */
++static UINT STDMETHODCALLTYPE d2d_private_device_GetPrivateDeviceOptions(IUnknown *iface)
++{
++    TRACE("iface %p.\n", iface);
++
++    return 0;
++}
++
++static void STDMETHODCALLTYPE d2d_private_device_SetPixelCountingThreshold(IUnknown *iface, const UINT *threshold)
++{
++    TRACE("iface %p, threshold %p.\n", iface, threshold);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_private_device_CreateResourceWeakReference(IUnknown *iface,
++        ID2D1Resource *resource, IUnknown **reference)
++{
++    FIXME("iface %p, resource %p, reference %p stub!\n", iface, resource, reference);
++
++    if (reference) *reference = NULL;
++    return E_NOTIMPL;
++}
++
++static const void *d2d_private_device_vtbl[] =
++{
++    d2d_private_device_QueryInterface,
++    d2d_private_device_AddRef,
++    d2d_private_device_Release,
++    d2d_private_device_GetResourceUsage,
++    d2d_private_device_FlushD3DDevice,
++    d2d_private_device_ClearResources,
++    d2d_private_device_ClearProtectedResources,
++    d2d_private_device_CreateDepthBuffer,
++    d2d_private_device_SetMapDefaultTextureEnabled,
++    d2d_private_device_LogEncodeEvent,
++    d2d_private_device_SetPrivateDxgiFormatSupportOverrides,
++    d2d_private_device_GetPrivateDeviceOptions,
++    d2d_private_device_SetPixelCountingThreshold,
++    d2d_private_device_CreateResourceWeakReference,
++};
++
+ static HRESULT WINAPI d2d_device_QueryInterface(ID2D1Device6 *iface, REFIID iid, void **out)
+ {
+     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
+@@ -6133,6 +6273,12 @@ static HRESULT WINAPI d2d_device_QueryInterface(ID2D1Device6 *iface, REFIID iid,
+         *out = iface;
+         return S_OK;
+     }
++    if (IsEqualGUID(iid, &d2d_private_device_iid))
++    {
++        ID2D1Device6_AddRef(iface);
++        *out = &impl_from_ID2D1Device(iface)->ID2D1PrivateDevice_iface;
++        return S_OK;
++    }
+ 
+     WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+ 
+@@ -6464,6 +6610,7 @@ struct d2d_bitmap *d2d_render_target_get_bitmap(ID2D1RenderTarget *iface)
+ void d2d_device_init(struct d2d_device *device, struct d2d_factory *factory, IDXGIDevice *dxgi_device)
+ {
+     device->ID2D1Device6_iface.lpVtbl = &d2d_device_vtbl;
++    device->ID2D1PrivateDevice_iface.lpVtbl = (const IUnknownVtbl *)d2d_private_device_vtbl;
+     device->refcount = 1;
+     device->factory = (ID2D1Factory1 *)&factory->ID2D1Factory7_iface;
+     ID2D1Factory1_AddRef(device->factory);
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 7b0569a..02aa471 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -15840,6 +15840,107 @@ struct d2d_compositor_context_vtbl
+ };
+ struct d2d_compositor_context { const struct d2d_compositor_context_vtbl *lpVtbl; };
+ 
++DEFINE_GUID(IID_d2d_private_device, 0x46fdbfea, 0x53f8, 0x440c, 0xb9, 0xe2, 0x81, 0xdf, 0xec, 0x61, 0x2a, 0x72);
++
++/* the device's private interface, as Windows 11's d2d1.dll lays it out */
++struct d2d_private_device
++{
++    const struct d2d_private_device_vtbl
++    {
++        HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *iface, REFIID iid, void **out);
++        ULONG (STDMETHODCALLTYPE *AddRef)(void *iface);
++        ULONG (STDMETHODCALLTYPE *Release)(void *iface);
++        void (STDMETHODCALLTYPE *GetResourceUsage)(void *iface, void *usage);
++        void (STDMETHODCALLTYPE *FlushD3DDevice)(void *iface);
++        void (STDMETHODCALLTYPE *ClearResources)(void *iface);
++        void (STDMETHODCALLTYPE *ClearProtectedResources)(void *iface);
++        HRESULT (STDMETHODCALLTYPE *CreateDepthBuffer)(void *iface, D2D1_SIZE_U size, BOOL unknown, IUnknown **buffer);
++        void (STDMETHODCALLTYPE *SetMapDefaultTextureEnabled)(void *iface, BOOL enable);
++        void (STDMETHODCALLTYPE *LogEncodeEvent)(void *iface);
++        void (STDMETHODCALLTYPE *SetPrivateDxgiFormatSupportOverrides)(void *iface, const DXGI_FORMAT *formats,
++                const UINT *support, UINT count);
++        UINT (STDMETHODCALLTYPE *GetPrivateDeviceOptions)(void *iface);
++        void (STDMETHODCALLTYPE *SetPixelCountingThreshold)(void *iface, const UINT *threshold);
++        HRESULT (STDMETHODCALLTYPE *CreateResourceWeakReference)(void *iface, ID2D1Resource *resource,
++                IUnknown **reference);
++    } *vtbl;
++};
++
++static void test_private_device(BOOL d3d11)
++{
++    struct d2d_private_device *priv;
++    IUnknown *unk, *unk2;
++    IDXGIDevice *dxgi_device;
++    ID2D1Factory1 *factory;
++    ID2D1Device *device, *device2;
++    ID2D1DeviceContext *context;
++    BYTE usage[32];
++    ULONG refcount;
++    HRESULT hr;
++    UINT i;
++
++    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory1, NULL, (void **)&factory)))
++    {
++        win_skip("ID2D1Factory1 is not supported.\n");
++        return;
++    }
++    if (!(dxgi_device = create_device(d3d11)))
++    {
++        skip("Failed to create device.\n");
++        ID2D1Factory1_Release(factory);
++        return;
++    }
++    hr = ID2D1Factory1_CreateDevice(factory, dxgi_device, &device);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    /* the factory and a device context do not have it */
++    hr = ID2D1Factory1_QueryInterface(factory, &IID_d2d_private_device, (void **)&unk);
++    ok(hr == E_NOINTERFACE, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Device_CreateDeviceContext(device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1DeviceContext_QueryInterface(context, &IID_d2d_private_device, (void **)&unk);
++    ok(hr == E_NOINTERFACE, "Got unexpected hr %#lx.\n", hr);
++    ID2D1DeviceContext_Release(context);
++
++    hr = ID2D1Device_QueryInterface(device, &IID_d2d_private_device, (void **)&priv);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok((void *)priv != (void *)device, "Got the device itself.\n");
++
++    /* one object: the same identity and the device's reference count */
++    hr = priv->vtbl->QueryInterface(priv, &IID_ID2D1Device, (void **)&device2);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(device2 == device, "Got device %p, expected %p.\n", device2, device);
++    ID2D1Device_Release(device2);
++    hr = priv->vtbl->QueryInterface(priv, &IID_IUnknown, (void **)&unk);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Device_QueryInterface(device, &IID_IUnknown, (void **)&unk2);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(unk == unk2, "Got different identities %p, %p.\n", unk, unk2);
++    IUnknown_Release(unk);
++    IUnknown_Release(unk2);
++    refcount = priv->vtbl->AddRef(priv);
++    ok(refcount == ID2D1Device_AddRef(device) - 1, "Got refcount %lu.\n", refcount);
++    ID2D1Device_Release(device);
++    priv->vtbl->Release(priv);
++
++    ok(!priv->vtbl->GetPrivateDeviceOptions(priv), "Got options.\n");
++    memset(usage, 0xcc, sizeof(usage));
++    priv->vtbl->GetResourceUsage(priv, usage);
++    for (i = 16; i < sizeof(usage); ++i)
++        ok(usage[i] == 0xcc, "Byte %u written.\n", i);
++    priv->vtbl->FlushD3DDevice(priv);
++    priv->vtbl->ClearResources(priv);
++    priv->vtbl->ClearProtectedResources(priv);
++    priv->vtbl->SetMapDefaultTextureEnabled(priv, TRUE);
++    priv->vtbl->SetMapDefaultTextureEnabled(priv, FALSE);
++
++    priv->vtbl->Release(priv);
++    refcount = ID2D1Device_Release(device);
++    ok(!refcount, "Device has %lu references left.\n", refcount);
++    IDXGIDevice_Release(dxgi_device);
++    ID2D1Factory1_Release(factory);
++}
++
+ static void test_compositor_context(BOOL d3d11)
+ {
+     D2D1_BITMAP_PROPERTIES1 desc, src_desc = {{DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
+@@ -16114,6 +16215,7 @@ START_TEST(d2d1)
+ 
+     queue_test(test_private_factory);
+     queue_test(test_compositor_context);
++    queue_test(test_private_device);
+ 
+     run_queued_tests();
+ }
