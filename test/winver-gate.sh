@@ -2,7 +2,8 @@
 . "$(dirname "$0")/scratch-home.sh"
 # Windows 10 22H2 (patches/sg/0175) and DXGIDeclareAdapterRemovalSupport
 # (0176): what Paint.NET 5 checked first. Also that an existing prefix
-# moves to 19045 on `wineboot -u` (wine.inf rewrites the values).
+# moves to 19045 on `wineboot -u` (wineboot moves build 19043 on), while a
+# version the prefix was set to, such as Windows 11, stays.
 #
 #   WINE=/opt/wine-sg/bin/wine test/winver-gate.sh
 set -u
@@ -38,5 +39,11 @@ expect "declare=0,0x887a0036" "DXGIDeclareAdapterRemovalSupport: S_OK, then DXGI
 timeout -s KILL 300 "$WINE" wineboot -u >/dev/null 2>&1; "$WINESERVER" -w
 out=$(timeout -s KILL 60 "$WINE" "$T/winver-probe.exe" 2>/dev/null | tr -d '\r')
 expect "version=10.0.19045" "an existing 19043 prefix reports 19045 after wineboot -u"
+# a version the prefix was set to stays: wine.inf does not overwrite it
+"$WINE" winecfg /v win11 >/dev/null 2>&1; "$WINESERVER" -w
+timeout -s KILL 300 "$WINE" wineboot -u >/dev/null 2>&1; "$WINESERVER" -w
+out=$(timeout -s KILL 60 "$WINE" "$T/winver-probe.exe" 2>/dev/null | tr -d '\r')
+expect "version=10.0.26100" "a prefix set to Windows 11 stays Windows 11 after wineboot -u"
+expect "DisplayVersion=24H2" "and keeps its DisplayVersion"
 [ $RC = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
 exit $RC
