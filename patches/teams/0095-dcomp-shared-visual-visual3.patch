@@ -1,0 +1,854 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Add shared visual handles, IDCompositionVisual3 and the visual's private interface.
+
+DCompositionCreateSharedVisualHandle (ordinal 1040) returns a handle for a
+visual another device binds; ordinal 1038 wraps any handle in a shared
+resource object. The desktop device's partner interface
+{d14b6158-c3fa-4bce-9c1f-b61d8665eab0} opens such a handle as a visual
+(once; then E_ACCESSDENIED) or as a target, and answers E_HANDLE for other
+handles and E_INVALIDARG for other interfaces, as on Windows.
+
+A visual answers IDCompositionVisualDebug and IDCompositionVisual3, and a
+private interface {2c4eef28-1bc0-4736-b7dd-b62692f9bd67} on the same
+vtable. After IDCompositionVisual3's methods it has property setters: an
+integer, the input sink handle (NULL or an input sink, E_HANDLE for other
+handles), width and height, two more floats, and relative width and
+height; non-finite floats are E_INVALIDARG. The values are kept, not yet
+used when composing.
+---
+diff --git a/dlls/dcomp/dcomp.spec b/dlls/dcomp/dcomp.spec
+index 2539511..34664d4 100644
+--- a/dlls/dcomp/dcomp.spec
++++ b/dlls/dcomp/dcomp.spec
+@@ -3,9 +3,9 @@
+ 1028 stub @
+ 1031 stub @
+ 1033 stub @
+-1038 stub @
++1038 stdcall -noname DCompositionCreateSharedResource(ptr ptr)
+ 1039 stub @
+-1040 stub @
++1040 stdcall DCompositionCreateSharedVisualHandle(ptr)
+ 1041 stub @
+ 1042 stub @
+ 
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index dab3bc4..38f0357 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -67,8 +67,12 @@ struct shared_visual_state
+     ULONG64 window;
+     D2D_MATRIX_3X2_F matrix;
+     WCHAR wake_name[64];
++    DWORD magic;        /* SHARED_VISUAL_MAGIC */
++    LONG bound;         /* a visual shows it: one opened from the handle, or the one it was made for */
+ };
+ 
++#define SHARED_VISUAL_MAGIC 0x56444753 /* "SGDV" */
++
+ struct shared_watch;
+ 
+ /* the desktop device's partner interface (below) */
+@@ -94,6 +98,12 @@ struct composition_visual
+     unsigned int child_count, child_capacity;
+     struct shared_visual_state *shared;
+     HANDLE shared_section, shared_wake;
++    /* IDCompositionVisual3 and the private interface's properties: kept, not yet drawn */
++    enum DCOMPOSITION_DEPTH_MODE depth_mode;
++    float offset_z, opacity;
++    BOOL visible;
++    int private_mode;
++    float size[2], private_values[2], relative_size[2];
+ };
+ 
+ struct composition_target
+@@ -133,7 +143,40 @@ struct shared_watch
+     HWND container;
+ };
+ 
+-static const IDCompositionVisual2Vtbl composition_visual_vtbl;
++/* A visual has one vtable: IDCompositionVisual2's methods, IDCompositionVisualDebug's and
++ * IDCompositionVisual3's, then those of a private interface {2c4eef28-1bc0-4736-b7dd-b62692f9bd67}
++ * that WinUI's composition layer sets a visual's size, relative size and input sink with. */
++struct composition_visual_vtbl
++{
++    IDCompositionVisual2Vtbl visual2;
++    /* IDCompositionVisualDebug */
++    HRESULT (STDMETHODCALLTYPE *EnableHeatMap)(IDCompositionVisual2 *iface, const D2D_COLOR_F *color);
++    HRESULT (STDMETHODCALLTYPE *DisableHeatMap)(IDCompositionVisual2 *iface);
++    HRESULT (STDMETHODCALLTYPE *EnableRedrawRegions)(IDCompositionVisual2 *iface);
++    HRESULT (STDMETHODCALLTYPE *DisableRedrawRegions)(IDCompositionVisual2 *iface);
++    /* IDCompositionVisual3 */
++    HRESULT (STDMETHODCALLTYPE *SetDepthMode)(IDCompositionVisual2 *iface, enum DCOMPOSITION_DEPTH_MODE mode);
++    HRESULT (STDMETHODCALLTYPE *SetOffsetZAnimation)(IDCompositionVisual2 *iface, IDCompositionAnimation *animation);
++    HRESULT (STDMETHODCALLTYPE *SetOffsetZ)(IDCompositionVisual2 *iface, float offset_z);
++    HRESULT (STDMETHODCALLTYPE *SetOpacityAnimation)(IDCompositionVisual2 *iface, IDCompositionAnimation *animation);
++    HRESULT (STDMETHODCALLTYPE *SetOpacity)(IDCompositionVisual2 *iface, float opacity);
++    HRESULT (STDMETHODCALLTYPE *SetTransform3DObject)(IDCompositionVisual2 *iface, IDCompositionTransform3D *transform);
++    HRESULT (STDMETHODCALLTYPE *SetTransform3D)(IDCompositionVisual2 *iface, const D2D_MATRIX_4X4_F *matrix);
++    HRESULT (STDMETHODCALLTYPE *SetVisible)(IDCompositionVisual2 *iface, BOOL visible);
++    /* {2c4eef28-1bc0-4736-b7dd-b62692f9bd67} */
++    HRESULT (STDMETHODCALLTYPE *SetPrivateMode)(IDCompositionVisual2 *iface, int mode);
++    HRESULT (STDMETHODCALLTYPE *SetInputSink)(IDCompositionVisual2 *iface, HANDLE handle);
++    HRESULT (STDMETHODCALLTYPE *SetWidth)(IDCompositionVisual2 *iface, float value);
++    HRESULT (STDMETHODCALLTYPE *SetHeight)(IDCompositionVisual2 *iface, float value);
++    HRESULT (STDMETHODCALLTYPE *SetPrivateValue0)(IDCompositionVisual2 *iface, float value);
++    HRESULT (STDMETHODCALLTYPE *SetPrivateValue1)(IDCompositionVisual2 *iface, float value);
++    HRESULT (STDMETHODCALLTYPE *SetRelativeWidth)(IDCompositionVisual2 *iface, float value);
++    HRESULT (STDMETHODCALLTYPE *SetRelativeHeight)(IDCompositionVisual2 *iface, float value);
++};
++
++DEFINE_GUID(IID_composition_visual_private, 0x2c4eef28, 0x1bc0, 0x4736, 0xb7, 0xdd, 0xb6, 0x26, 0x92, 0xf9, 0xbd, 0x67);
++
++static const struct composition_visual_vtbl composition_visual_vtbl;
+ 
+ static struct composition_visual *unsafe_impl_from_IDCompositionVisual(IDCompositionVisual *iface)
+ {
+@@ -154,7 +197,8 @@ static HRESULT STDMETHODCALLTYPE visual_QueryInterface(IDCompositionVisual2 *ifa
+     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
+ 
+     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDCompositionVisual)
+-            || IsEqualGUID(iid, &IID_IDCompositionVisual2))
++            || IsEqualGUID(iid, &IID_IDCompositionVisual2) || IsEqualGUID(iid, &IID_IDCompositionVisualDebug)
++            || IsEqualGUID(iid, &IID_IDCompositionVisual3) || IsEqualGUID(iid, &IID_composition_visual_private))
+     {
+         IDCompositionVisual2_AddRef(iface);
+         *out = iface;
+@@ -477,8 +521,142 @@ static HRESULT STDMETHODCALLTYPE visual_SetBackFaceVisibility(IDCompositionVisua
+     return S_OK;
+ }
+ 
+-static const IDCompositionVisual2Vtbl composition_visual_vtbl =
++static HRESULT STDMETHODCALLTYPE visual_EnableHeatMap(IDCompositionVisual2 *iface, const D2D_COLOR_F *color)
++{
++    TRACE("iface %p, color %p.\n", iface, color);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_DisableHeatMap(IDCompositionVisual2 *iface)
++{
++    TRACE("iface %p.\n", iface);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_EnableRedrawRegions(IDCompositionVisual2 *iface)
++{
++    TRACE("iface %p.\n", iface);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_DisableRedrawRegions(IDCompositionVisual2 *iface)
++{
++    TRACE("iface %p.\n", iface);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetDepthMode(IDCompositionVisual2 *iface, enum DCOMPOSITION_DEPTH_MODE mode)
++{
++    TRACE("iface %p, mode %#x.\n", iface, mode);
++    impl_from_IDCompositionVisual2(iface)->depth_mode = mode;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOffsetZAnimation(IDCompositionVisual2 *iface, IDCompositionAnimation *animation)
++{
++    FIXME("iface %p, animation %p, ignoring the animation.\n", iface, animation);
++    return animation ? S_OK : E_INVALIDARG;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOffsetZ(IDCompositionVisual2 *iface, float offset_z)
++{
++    TRACE("iface %p, offset_z %.8e.\n", iface, offset_z);
++    if (!dc_finite(offset_z)) return E_INVALIDARG;
++    impl_from_IDCompositionVisual2(iface)->offset_z = offset_z;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOpacityAnimation(IDCompositionVisual2 *iface, IDCompositionAnimation *animation)
++{
++    FIXME("iface %p, animation %p, ignoring the animation.\n", iface, animation);
++    return animation ? S_OK : E_INVALIDARG;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOpacity(IDCompositionVisual2 *iface, float opacity)
++{
++    TRACE("iface %p, opacity %.8e.\n", iface, opacity);
++    if (!dc_finite(opacity)) return E_INVALIDARG;
++    impl_from_IDCompositionVisual2(iface)->opacity = opacity;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetTransform3DObject(IDCompositionVisual2 *iface, IDCompositionTransform3D *transform)
++{
++    if (transform) FIXME("iface %p, transform %p, ignoring the 3D transform.\n", iface, transform);
++    else TRACE("iface %p, transform %p.\n", iface, transform);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetTransform3D(IDCompositionVisual2 *iface, const D2D_MATRIX_4X4_F *matrix)
++{
++    FIXME("iface %p, matrix %p, ignoring the 3D transform.\n", iface, matrix);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetVisible(IDCompositionVisual2 *iface, BOOL visible)
++{
++    TRACE("iface %p, visible %d.\n", iface, visible);
++    impl_from_IDCompositionVisual2(iface)->visible = !!visible;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetPrivateMode(IDCompositionVisual2 *iface, int mode)
++{
++    TRACE("iface %p, mode %d.\n", iface, mode);
++    impl_from_IDCompositionVisual2(iface)->private_mode = mode;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetInputSink(IDCompositionVisual2 *iface, HANDLE handle)
++{
++    TRACE("iface %p, handle %p.\n", iface, handle);
++    /* Windows takes only an input sink's handle (a composition object): any other is E_HANDLE */
++    if (!handle) return S_OK;
++    FIXME("input sinks are not supported.\n");
++    return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
++}
++
++static HRESULT visual_set_float(IDCompositionVisual2 *iface, float *field, float value)
++{
++    TRACE("iface %p, value %.8e.\n", iface, value);
++    if (!dc_finite(value)) return E_INVALIDARG;
++    *field = value;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetWidth(IDCompositionVisual2 *iface, float value)
++{
++    return visual_set_float(iface, &impl_from_IDCompositionVisual2(iface)->size[0], value);
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetHeight(IDCompositionVisual2 *iface, float value)
++{
++    return visual_set_float(iface, &impl_from_IDCompositionVisual2(iface)->size[1], value);
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetPrivateValue0(IDCompositionVisual2 *iface, float value)
++{
++    return visual_set_float(iface, &impl_from_IDCompositionVisual2(iface)->private_values[0], value);
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetPrivateValue1(IDCompositionVisual2 *iface, float value)
++{
++    return visual_set_float(iface, &impl_from_IDCompositionVisual2(iface)->private_values[1], value);
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetRelativeWidth(IDCompositionVisual2 *iface, float value)
++{
++    return visual_set_float(iface, &impl_from_IDCompositionVisual2(iface)->relative_size[0], value);
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetRelativeHeight(IDCompositionVisual2 *iface, float value)
+ {
++    return visual_set_float(iface, &impl_from_IDCompositionVisual2(iface)->relative_size[1], value);
++}
++
++static const struct composition_visual_vtbl composition_visual_vtbl =
++{
++  {
+     visual_QueryInterface,
+     visual_AddRef,
+     visual_Release,
+@@ -501,6 +679,27 @@ static const IDCompositionVisual2Vtbl composition_visual_vtbl =
+     visual_SetCompositeMode,
+     visual_SetOpacityMode,
+     visual_SetBackFaceVisibility,
++  },
++    visual_EnableHeatMap,
++    visual_DisableHeatMap,
++    visual_EnableRedrawRegions,
++    visual_DisableRedrawRegions,
++    visual_SetDepthMode,
++    visual_SetOffsetZAnimation,
++    visual_SetOffsetZ,
++    visual_SetOpacityAnimation,
++    visual_SetOpacity,
++    visual_SetTransform3DObject,
++    visual_SetTransform3D,
++    visual_SetVisible,
++    visual_SetPrivateMode,
++    visual_SetInputSink,
++    visual_SetWidth,
++    visual_SetHeight,
++    visual_SetPrivateValue0,
++    visual_SetPrivateValue1,
++    visual_SetRelativeWidth,
++    visual_SetRelativeHeight,
+ };
+ 
+ /* IDCompositionTarget */
+@@ -994,7 +1193,10 @@ static HRESULT STDMETHODCALLTYPE device_CreateVisual(IDCompositionDevice *iface,
+         return E_INVALIDARG;
+     if (!(visual = calloc(1, sizeof(*visual))))
+         return E_OUTOFMEMORY;
+-    visual->IDCompositionVisual2_iface.lpVtbl = &composition_visual_vtbl;
++    visual->IDCompositionVisual2_iface.lpVtbl = &composition_visual_vtbl.visual2;
++    visual->depth_mode = DCOMPOSITION_DEPTH_MODE_INHERIT;
++    visual->opacity = 1.0f;
++    visual->visible = TRUE;
+     visual->refcount = 1;
+     *out = (IDCompositionVisual *)&visual->IDCompositionVisual2_iface;
+     return S_OK;
+@@ -1375,6 +1577,58 @@ static HRESULT STDMETHODCALLTYPE desktop_device_CreateSurfaceFromHwnd(IDComposit
+     return device_CreateSurfaceFromHwnd(DD(iface), window, surface);
+ }
+ 
++/* a section holding the state of a visual to share, with the name of its wake event */
++static HANDLE create_shared_visual_section(void)
++{
++    static LONG counter;
++    struct shared_visual_state *state;
++    HANDLE section;
++
++    if (!(section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
++            sizeof(struct shared_visual_state), NULL)))
++        return NULL;
++    if (!(state = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0)))
++    {
++        CloseHandle(section);
++        return NULL;
++    }
++    state->magic = SHARED_VISUAL_MAGIC;
++    swprintf(state->wake_name, ARRAY_SIZE(state->wake_name),
++            L"__wine_dcomp_shared_visual_%lx_%lx", GetCurrentProcessId(), InterlockedIncrement(&counter));
++    UnmapViewOfFile(state);
++    return section;
++}
++
++/* the state in a shared visual handle, mapped for writing; NULL if it is not one */
++static struct shared_visual_state *map_shared_visual(HANDLE handle)
++{
++    struct shared_visual_state *state;
++
++    if (!handle || handle == INVALID_HANDLE_VALUE)
++        return NULL;
++    if (!(state = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(*state))))
++        return NULL;
++    if (state->magic != SHARED_VISUAL_MAGIC)
++    {
++        UnmapViewOfFile(state);
++        return NULL;
++    }
++    return state;
++}
++
++/* Ordinal 1040: a handle for a visual to share, not yet shown by any; whoever opens it as a
++ * visual (OpenSharedVisualTarget below, asked for IDCompositionVisual) shows it. */
++HRESULT WINAPI DCompositionCreateSharedVisualHandle(HANDLE *handle)
++{
++    TRACE("handle %p.\n", handle);
++
++    if (!handle)
++        return E_INVALIDARG;
++    if (!(*handle = create_shared_visual_section()))
++        return HRESULT_FROM_WIN32(GetLastError());
++    return S_OK;
++}
++
+ /* Stained Glass OS: the desktop device's partner interface. It is not documented; the WebView2
+  * runtime asks for it when its host composes it without a window of its own (Office's task panes,
+  * --enable-features=msAbydosForWindowlessWV2) and gives up on E_NOINTERFACE. It is the desktop
+@@ -1403,7 +1657,6 @@ static HRESULT STDMETHODCALLTYPE partner_CreateSharedVisualHandle(IDCompositionD
+         IUnknown *object, HANDLE *handle)
+ {
+     struct composition_visual *visual = unsafe_impl_from_IDCompositionVisual((IDCompositionVisual *)object);
+-    static LONG counter;
+     HANDLE section;
+ 
+     TRACE("iface %p, object %p, handle %p.\n", iface, object, handle);
+@@ -1413,17 +1666,15 @@ static HRESULT STDMETHODCALLTYPE partner_CreateSharedVisualHandle(IDCompositionD
+     if (!visual) return E_INVALIDARG;
+     if (!visual->shared)
+     {
+-        if (!(section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+-                sizeof(struct shared_visual_state), NULL)))
++        if (!(section = create_shared_visual_section()))
+             return HRESULT_FROM_WIN32(GetLastError());
+-        if (!(visual->shared = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0)))
++        if (!(visual->shared = map_shared_visual(section)))
+         {
+             CloseHandle(section);
+-            return HRESULT_FROM_WIN32(GetLastError());
++            return E_FAIL;
+         }
++        visual->shared->bound = 1;
+         visual->shared_section = section;
+-        swprintf(visual->shared->wake_name, ARRAY_SIZE(visual->shared->wake_name),
+-                L"__wine_dcomp_shared_visual_%lx_%lx", GetCurrentProcessId(), InterlockedIncrement(&counter));
+         visual->shared_wake = CreateEventW(NULL, FALSE, FALSE, visual->shared->wake_name);
+     }
+     if (!DuplicateHandle(GetCurrentProcess(), visual->shared_section, GetCurrentProcess(), handle, 0, FALSE,
+@@ -1432,6 +1683,38 @@ static HRESULT STDMETHODCALLTYPE partner_CreateSharedVisualHandle(IDCompositionD
+     return S_OK;
+ }
+ 
++/* Opening a shared visual handle as a visual makes the visual that shows it: once, as on
++ * Windows; then the handle is bound and opening it again gives E_ACCESSDENIED. */
++static HRESULT open_shared_visual(struct composition_device *device, HANDLE handle, REFIID iid, void **out)
++{
++    struct shared_visual_state *state;
++    struct composition_visual *visual;
++    IDCompositionVisual *iface;
++    HRESULT hr;
++
++    if (!(state = map_shared_visual(handle)))
++        return E_HANDLE;
++    if (InterlockedCompareExchange(&state->bound, 1, 0))
++    {
++        UnmapViewOfFile(state);
++        return E_ACCESSDENIED;
++    }
++    if (FAILED(hr = device_CreateVisual(&device->IDCompositionDevice_iface, &iface)))
++    {
++        state->bound = 0;
++        UnmapViewOfFile(state);
++        return hr;
++    }
++    visual = unsafe_impl_from_IDCompositionVisual(iface);
++    visual->shared = state;
++    DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &visual->shared_section, 0, FALSE,
++            DUPLICATE_SAME_ACCESS);
++    visual->shared_wake = CreateEventW(NULL, FALSE, FALSE, state->wake_name);
++    hr = IDCompositionVisual_QueryInterface(iface, iid, out);
++    IDCompositionVisual_Release(iface);
++    return hr;
++}
++
+ static HRESULT STDMETHODCALLTYPE partner_OpenSharedVisualTarget(IDCompositionDesktopDevice *iface, HANDLE handle,
+         REFIID iid, void **out)
+ {
+@@ -1445,11 +1728,15 @@ static HRESULT STDMETHODCALLTYPE partner_OpenSharedVisualTarget(IDCompositionDes
+ 
+     if (!out) return E_POINTER;
+     *out = NULL;
++    if (IsEqualGUID(iid, &IID_IDCompositionVisual) || IsEqualGUID(iid, &IID_IDCompositionVisual2))
++        return open_shared_visual(device, handle, iid, out);
++    if (!IsEqualGUID(iid, &IID_IDCompositionTarget))
++        return E_INVALIDARG;
+     if (!(watch = calloc(1, sizeof(*watch)))) return E_OUTOFMEMORY;
+-    if (!(watch->state = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(struct shared_visual_state))))
++    if (!(watch->state = map_shared_visual(handle)))
+     {
+         free(watch);
+-        return E_INVALIDARG;
++        return E_HANDLE;
+     }
+     if (!(target = calloc(1, sizeof(*target))))
+     {
+@@ -1457,7 +1744,8 @@ static HRESULT STDMETHODCALLTYPE partner_OpenSharedVisualTarget(IDCompositionDes
+         free(watch);
+         return E_OUTOFMEMORY;
+     }
+-    watch->wake = OpenEventW(SYNCHRONIZE, FALSE, watch->state->wake_name);
++    /* the visual showing it may come later (a handle from DCompositionCreateSharedVisualHandle) */
++    watch->wake = CreateEventW(NULL, FALSE, FALSE, watch->state->wake_name);
+     watch->kick = CreateEventW(NULL, FALSE, TRUE, NULL);
+     watch->device = device;
+     watch->target = target;
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 98f37d7..cf9de91 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -626,3 +626,115 @@ HWND dc_surface_get_window(IUnknown *content)
+ 
+     return surface ? surface->window : NULL;
+ }
++
++/* ---- shared resources ---------------------------------------------------------- */
++
++/* Ordinal 1038: a reference to a shared resource handle (a duplicate of it), as an object. */
++struct shared_resource
++{
++    IUnknown IUnknown_iface;
++    LONG refcount;
++    HANDLE handle;
++};
++
++static struct shared_resource *impl_from_shared_resource(IUnknown *iface)
++{
++    return CONTAINING_RECORD(iface, struct shared_resource, IUnknown_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE shared_resource_QueryInterface(IUnknown *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (!out)
++        return E_INVALIDARG;
++    if (IsEqualGUID(iid, &IID_IUnknown))
++    {
++        IUnknown_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    FIXME("%s not implemented.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE shared_resource_AddRef(IUnknown *iface)
++{
++    struct shared_resource *resource = impl_from_shared_resource(iface);
++    ULONG refcount = InterlockedIncrement(&resource->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", resource, refcount);
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE shared_resource_Release(IUnknown *iface)
++{
++    struct shared_resource *resource = impl_from_shared_resource(iface);
++    ULONG refcount = InterlockedDecrement(&resource->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", resource, refcount);
++    if (!refcount)
++    {
++        CloseHandle(resource->handle);
++        free(resource);
++    }
++    return refcount;
++}
++
++#define SHARED_RESOURCE_STUB(n) \
++    static HRESULT STDMETHODCALLTYPE shared_resource_method##n(IUnknown *iface, void *a, void *b, void *c) \
++    { \
++        FIXME("iface %p, method %u, %p, %p, %p stub!\n", iface, n, a, b, c); \
++        return E_NOTIMPL; \
++    }
++SHARED_RESOURCE_STUB(3)
++SHARED_RESOURCE_STUB(4)
++SHARED_RESOURCE_STUB(5)
++SHARED_RESOURCE_STUB(6)
++SHARED_RESOURCE_STUB(7)
++
++static const struct
++{
++    IUnknownVtbl unknown;
++    HRESULT (STDMETHODCALLTYPE *methods[5])(IUnknown *iface, void *a, void *b, void *c);
++}
++shared_resource_vtbl =
++{
++    {
++        shared_resource_QueryInterface,
++        shared_resource_AddRef,
++        shared_resource_Release,
++    },
++    {
++        shared_resource_method3,
++        shared_resource_method4,
++        shared_resource_method5,
++        shared_resource_method6,
++        shared_resource_method7,
++    },
++};
++
++HRESULT WINAPI DCompositionCreateSharedResource(HANDLE handle, IUnknown **out)
++{
++    struct shared_resource *resource;
++    HANDLE dup;
++
++    TRACE("handle %p, out %p.\n", handle, out);
++
++    if (!handle || !out)
++        return E_INVALIDARG;
++    *out = NULL;
++    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
++        return HRESULT_FROM_WIN32(GetLastError());
++    if (!(resource = calloc(1, sizeof(*resource))))
++    {
++        CloseHandle(dup);
++        return E_OUTOFMEMORY;
++    }
++    resource->IUnknown_iface.lpVtbl = &shared_resource_vtbl.unknown;
++    resource->refcount = 1;
++    resource->handle = dup;
++    *out = &resource->IUnknown_iface;
++    return S_OK;
++}
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index fd60eca..c6e23f0 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #define COBJMACROS
++#include <math.h>
+ #include "initguid.h"
+ #include "d3d11_1.h"
+ #include "dxgi1_2.h"
+@@ -479,9 +480,221 @@ done:
+     UnregisterClassA("dcomp_test", NULL);
+ }
+ 
++/* the desktop device's partner interface: three methods after IDCompositionDesktopDevice's */
++static const GUID IID_desktop_device_partner = {0xd14b6158, 0xc3fa, 0x4bce, {0x9c, 0x1f, 0xb6, 0x1d, 0x86, 0x65, 0xea, 0xb0}};
++
++typedef HRESULT (WINAPI *partner_create_shared_visual)(IUnknown *iface, REFIID iid, void **out);
++typedef HRESULT (WINAPI *partner_create_shared_visual_handle)(IUnknown *iface, IUnknown *visual, HANDLE *handle);
++typedef HRESULT (WINAPI *partner_open_shared)(IUnknown *iface, HANDLE handle, REFIID iid, void **out);
++
++/* A handle from DCompositionCreateSharedVisualHandle (ordinal 1040) opens once as the visual
++ * that shows it and as often as wanted as a target shown in that visual; a visual's own handle
++ * is bound to it already. */
++static void test_shared_visual(void)
++{
++    HRESULT (WINAPI *create_handle)(HANDLE *);
++    HRESULT (WINAPI *create_resource)(HANDLE, IUnknown **);
++    IUnknown *device, *partner, *visual, *visual2, *target, *unk;
++    HANDLE handle, handle2;
++    void **vtbl;
++    HRESULT hr;
++
++    create_handle = (void *)GetProcAddress(GetModuleHandleA("dcomp.dll"), (const char *)1040);
++    create_resource = (void *)GetProcAddress(GetModuleHandleA("dcomp.dll"), (const char *)1038);
++    ok(create_handle == (void *)GetProcAddress(GetModuleHandleA("dcomp.dll"), "DCompositionCreateSharedVisualHandle"),
++            "ordinal 1040 is not DCompositionCreateSharedVisualHandle.\n");
++
++    hr = DCompositionCreateDevice3(NULL, &IID_IDCompositionDesktopDevice, (void **)&device);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IUnknown_QueryInterface(device, &IID_desktop_device_partner, (void **)&partner);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(partner == device, "got a different interface.\n");
++    vtbl = *(void ***)partner;
++
++    hr = create_handle(NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = create_handle(&handle);
++    if (hr == E_ACCESSDENIED)
++    {
++        skip("Shared visuals are not available here (a service session).\n");
++        IUnknown_Release(partner);
++        IUnknown_Release(device);
++        return;
++    }
++    ok(hr == S_OK, "got %#lx.\n", hr);
++
++    hr = ((partner_open_shared)vtbl[29])(partner, handle, &IID_IDCompositionVisual, (void **)&visual);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IUnknown_QueryInterface(visual, &IID_IDCompositionVisual2, (void **)&unk);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    IUnknown_Release(unk);
++    hr = IUnknown_QueryInterface(visual, &IID_IDCompositionTarget, (void **)&unk);
++    ok(hr == E_NOINTERFACE, "got %#lx.\n", hr);
++    hr = ((partner_open_shared)vtbl[29])(partner, handle, &IID_IDCompositionVisual, (void **)&visual2);
++    ok(hr == E_ACCESSDENIED, "got %#lx.\n", hr);
++    hr = ((partner_open_shared)vtbl[29])(partner, handle, &IID_IDCompositionTarget, (void **)&target);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IUnknown_QueryInterface(target, &IID_IDCompositionVisual, (void **)&unk);
++    ok(hr == E_NOINTERFACE, "got %#lx.\n", hr);
++    IUnknown_Release(target);
++    hr = ((partner_open_shared)vtbl[29])(partner, handle, &IID_IUnknown, (void **)&unk);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = ((partner_open_shared)vtbl[29])(partner, NULL, &IID_IDCompositionVisual, (void **)&unk);
++    ok(hr == E_HANDLE, "got %#lx.\n", hr);
++    hr = ((partner_open_shared)vtbl[29])(partner, GetCurrentProcess(), &IID_IDCompositionVisual, (void **)&unk);
++    ok(hr == E_HANDLE, "got %#lx.\n", hr);
++    IUnknown_Release(visual);
++
++    /* a visual's own handle */
++    hr = ((partner_create_shared_visual)vtbl[27])(partner, &IID_IDCompositionVisual, (void **)&visual);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = ((partner_create_shared_visual_handle)vtbl[28])(partner, visual, &handle2);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = ((partner_open_shared)vtbl[29])(partner, handle2, &IID_IDCompositionVisual, (void **)&visual2);
++    ok(hr == E_ACCESSDENIED, "got %#lx.\n", hr);
++    hr = ((partner_open_shared)vtbl[29])(partner, handle2, &IID_IDCompositionTarget, (void **)&target);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    IUnknown_Release(target);
++    IUnknown_Release(visual);
++    CloseHandle(handle2);
++
++    /* ordinal 1038 keeps a handle, any handle */
++    hr = create_resource(NULL, &unk);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = create_resource(handle, NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = create_resource(handle, &unk);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IUnknown_QueryInterface(unk, &IID_IUnknown, (void **)&visual);
++    ok(hr == S_OK && visual == unk, "got %#lx.\n", hr);
++    IUnknown_Release(visual);
++    ok(!IUnknown_Release(unk), "object left.\n");
++
++    hr = IDCompositionDesktopDevice_Commit((IDCompositionDesktopDevice *)device);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    CloseHandle(handle);
++    IUnknown_Release(partner);
++    IUnknown_Release(device);
++}
++
++static void test_visual_interfaces(void)
++{
++    static const D2D_MATRIX_4X4_F identity = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
++    static const GUID IID_visual_private = {0x2c4eef28, 0x1bc0, 0x4736, {0xb7, 0xdd, 0xb6, 0x26, 0x92, 0xf9, 0xbd, 0x67}};
++    typedef HRESULT (WINAPI *float_fn)(void *iface, float value);
++    typedef HRESULT (WINAPI *int_fn)(void *iface, int value);
++    typedef HRESULT (WINAPI *handle_fn)(void *iface, HANDLE handle);
++    static const unsigned int float_slots[] = {36, 37, 38, 39, 40, 41};
++    HRESULT (WINAPI *create_handle)(HANDLE *);
++    IDCompositionDesktopDevice *device;
++    IDCompositionVisual2 *visual;
++    static const D2D_COLOR_F color = {1.0f, 0.0f, 0.0f, 0.5f};
++    IDCompositionVisualDebug *debug;
++    IDCompositionVisual3 *visual3;
++    IUnknown *unk;
++    HANDLE handle, event;
++    unsigned int i;
++    void **vtbl;
++    HRESULT hr;
++
++    hr = DCompositionCreateDevice3(NULL, &IID_IDCompositionDesktopDevice, (void **)&device);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionDesktopDevice_CreateVisual(device, &visual);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++
++    hr = IDCompositionVisual2_QueryInterface(visual, &IID_IDCompositionVisualDebug, (void **)&debug);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok((void *)debug == (void *)visual, "got a different interface.\n");
++    hr = IDCompositionVisualDebug_EnableHeatMap(debug, &color);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisualDebug_DisableHeatMap(debug);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisualDebug_EnableRedrawRegions(debug);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisualDebug_DisableRedrawRegions(debug);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    IDCompositionVisualDebug_Release(debug);
++    hr = IDCompositionVisual2_QueryInterface(visual, &IID_IDCompositionVisual3, (void **)&visual3);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok((void *)visual3 == (void *)visual, "got a different interface.\n");
++
++    hr = IDCompositionVisual3_SetDepthMode(visual3, DCOMPOSITION_DEPTH_MODE_TREE);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetOffsetZ(visual3, 2.0f);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetOffsetZ(visual3, INFINITY);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetOpacity(visual3, 0.5f);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetOpacity(visual3, 2.0f);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetOpacity(visual3, NAN);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetTransform3D(visual3, &identity);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetTransform3DObject(visual3, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetVisible(visual3, FALSE);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetVisible(visual3, TRUE);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionVisual3_SetOpacityAnimation(visual3, NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++
++    /* A private interface: the visual's own vtable, which goes on after IDCompositionVisual3 with
++     * property setters (size, relative size) and the input sink, which takes only an input sink
++     * handle or NULL. */
++    hr = IDCompositionVisual2_QueryInterface(visual, &IID_visual_private, (void **)&unk);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok((void *)unk == (void *)visual, "got a different interface.\n");
++    vtbl = *(void ***)unk;
++    ok(vtbl == *(void ***)visual, "got a different vtable.\n");
++    for (i = 0; i < ARRAY_SIZE(float_slots); ++i)
++    {
++        hr = ((float_fn)vtbl[float_slots[i]])(unk, 10.0f);
++        ok(hr == S_OK, "slot %u: got %#lx.\n", float_slots[i], hr);
++        hr = ((float_fn)vtbl[float_slots[i]])(unk, -1.0f);
++        ok(hr == S_OK, "slot %u: got %#lx.\n", float_slots[i], hr);
++        hr = ((float_fn)vtbl[float_slots[i]])(unk, INFINITY);
++        ok(hr == E_INVALIDARG, "slot %u: got %#lx.\n", float_slots[i], hr);
++        hr = ((float_fn)vtbl[float_slots[i]])(unk, NAN);
++        ok(hr == E_INVALIDARG, "slot %u: got %#lx.\n", float_slots[i], hr);
++    }
++    hr = ((int_fn)vtbl[34])(unk, 0);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = ((int_fn)vtbl[34])(unk, 1);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = ((handle_fn)vtbl[35])(unk, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = ((handle_fn)vtbl[35])(unk, (HANDLE)0xdead0);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "got %#lx.\n", hr);
++    event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    hr = ((handle_fn)vtbl[35])(unk, event);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "got %#lx.\n", hr);
++    CloseHandle(event);
++    create_handle = (void *)GetProcAddress(GetModuleHandleA("dcomp.dll"), "DCompositionCreateSharedVisualHandle");
++    if (create_handle(&handle) == S_OK)
++    {
++        hr = ((handle_fn)vtbl[35])(unk, handle);
++        ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "got %#lx.\n", hr);
++        CloseHandle(handle);
++    }
++    hr = ((handle_fn)vtbl[35])(unk, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    IUnknown_Release(unk);
++
++    hr = IDCompositionDesktopDevice_Commit(device);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    IDCompositionVisual3_Release(visual3);
++    IDCompositionVisual2_Release(visual);
++    IDCompositionDesktopDevice_Release(device);
++}
++
+ START_TEST(dcomp)
+ {
+     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+     test_device_interfaces();
++    test_shared_visual();
++    test_visual_interfaces();
+     test_composition();
+ }
+diff --git a/include/dcomp.idl b/include/dcomp.idl
+index 862ac77..7149f1c 100644
+--- a/include/dcomp.idl
++++ b/include/dcomp.idl
+@@ -359,6 +359,39 @@ interface IDCompositionVisual2 : IDCompositionVisual
+     HRESULT SetBackFaceVisibility([in] enum DCOMPOSITION_BACKFACE_VISIBILITY visibility);
+ }
+ 
++[
++    object,
++    uuid(fed2b808-5eb4-43a0-aea3-35f65280f91b),
++    local,
++    pointer_default(unique)
++]
++interface IDCompositionVisualDebug : IDCompositionVisual2
++{
++    HRESULT EnableHeatMap([in] const D2D_COLOR_F *color);
++    HRESULT DisableHeatMap();
++    HRESULT EnableRedrawRegions();
++    HRESULT DisableRedrawRegions();
++}
++
++[
++    object,
++    uuid(2775f462-b6c1-4015-b0be-b3e7d6a4976d),
++    local,
++    pointer_default(unique)
++]
++interface IDCompositionVisual3 : IDCompositionVisualDebug
++{
++    HRESULT SetDepthMode([in] enum DCOMPOSITION_DEPTH_MODE mode);
++    HRESULT SetOffsetZAnimation([in] IDCompositionAnimation *animation);
++    HRESULT SetOffsetZ([in] float offset_z);
++    HRESULT SetOpacityAnimation([in] IDCompositionAnimation *animation);
++    HRESULT SetOpacity([in] float opacity);
++    HRESULT SetTransform3DObject([in] IDCompositionTransform3D *transform);
++    /* C++ method: HRESULT SetTransform(const D2D_MATRIX_4X4_F &matrix); Use pointer instead of reference */
++    HRESULT SetTransform3D([in] const D2D_MATRIX_4X4_F *matrix);
++    HRESULT SetVisible([in] BOOL visible);
++}
++
+ [
+     object,
+     uuid(eacdd04c-117e-4e17-88f4-d1b12b0e3d89),
