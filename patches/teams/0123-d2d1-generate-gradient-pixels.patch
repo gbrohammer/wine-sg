@@ -1,0 +1,748 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Implement the private factory's GenerateGradientPixels.
+
+The system compositor's gradient brushes sample a one-dimensional texture
+that the private factory interface ({6f72c0a2-...}) fills from the gradient
+stops: GenerateGradientPixels(stops, count, type, input space, interpolation
+space, output space, extend mode, interpolation mode, format, buffer, size).
+It was a stub that returned E_NOTIMPL and left the buffer untouched, so every
+gradient the compositor drew, and what it drew after them, came out
+transparent.
+
+Windows sorts the stops and makes them run from 0 to 1 (interpolating at the
+ends, keeping the first and last of several stops at one position). Each
+texel is the segment's colour at its centre, or, across stops, the sum of the
+segments' colours weighted by their part of the texel. With a clamped
+gradient of type 0 the first and last texels are the end colours, with types
+1 to 3 only the last; one texel is the mean of the ends. The colour is
+unpremultiplied, clamped to the format, converted between sRGB and scRGB,
+premultiplied and rounded half up; scRGB to sRGB bytes go through a 3355-step
+table and premultiply as bytes. The formats are R32G32B32A32_FLOAT,
+R16G16B16A16_FLOAT, R16G16B16A16_UNORM, B8G8R8A8_UNORM and _SRGB, and the
+width must be a power of two.
+
+A probe of 809 cases (types, extend and interpolation modes, colour spaces,
+formats, widths, unsorted, coincident, out-of-range stops) gives the same
+bytes on Windows 11 and Wine. The new test in test_private_factory passes on
+both.
+---
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+index 65e8457..0219a82 100644
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -58,7 +58,10 @@ struct d2d_factory_private_vtbl
+     HRESULT (STDMETHODCALLTYPE *CreateGeometryFromRectangles)(struct d2d_factory_private *iface, const void *rects,
+             UINT32 count, ID2D1Geometry **geometry);
+     HRESULT (STDMETHODCALLTYPE *CreateCombinedGeometry)(struct d2d_factory_private *iface);
+-    HRESULT (STDMETHODCALLTYPE *GenerateGradientPixels)(struct d2d_factory_private *iface);
++    HRESULT (STDMETHODCALLTYPE *GenerateGradientPixels)(struct d2d_factory_private *iface,
++            const D2D1_GRADIENT_STOP *stops, UINT32 stop_count, UINT32 type, D2D1_COLOR_SPACE input_space,
++            D2D1_COLOR_SPACE interpolation_space, D2D1_COLOR_SPACE output_space, D2D1_EXTEND_MODE extend_mode,
++            D2D1_COLOR_INTERPOLATION_MODE interpolation_mode, DXGI_FORMAT format, BYTE *buffer, UINT32 size);
+     void (STDMETHODCALLTYPE *ControlOfferReclaim)(struct d2d_factory_private *iface, BOOL enable);
+     void (STDMETHODCALLTYPE *SetFastStrokeTessellatorEnabled)(struct d2d_factory_private *iface, BOOL enable);
+     void (STDMETHODCALLTYPE *SetDpiDependentOptimizationsEnabled)(struct d2d_factory_private *iface, BOOL enable);
+@@ -1525,10 +1528,454 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_private_CreateCombinedGeometry(stru
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE d2d_factory_private_GenerateGradientPixels(struct d2d_factory_private *iface)
++static float srgb_transfer_function(float x);
++static float srgb_inverse_transfer_function(float x);
++static UINT32 STDMETHODCALLTYPE d2d_factory_private_GetDXGIFormatSize(struct d2d_factory_private *iface,
++        DXGI_FORMAT format);
++
++/* The one-dimensional gradient texture the system compositor samples for its
++ * gradient brushes, as Windows' d2d1 makes it. The stops are sorted and made
++ * to start at 0 and end at 1; each texel is the gradient's mean over the
++ * texel's width (a box filter), and with a clamped gradient the texels at the
++ * ends are the end colours. */
++struct d2d_gradient_generator
++{
++    D2D1_GRADIENT_STOP *stops;
++    UINT32 count;
++    BOOL premultiplied;
++    float min, max;
++    D2D1_COLOR_SPACE interpolation_space, output_space;
++};
++
++static D2D1_COLOR_F d2d_gradient_lerp(const D2D1_GRADIENT_STOP *s0, const D2D1_GRADIENT_STOP *s1, float pos)
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    float f = (pos - s0->position) / (s1->position - s0->position), g = 1.0f - f;
++    D2D1_COLOR_F c;
++
++    c.r = f * s1->color.r + g * s0->color.r;
++    c.g = f * s1->color.g + g * s0->color.g;
++    c.b = f * s1->color.b + g * s0->color.b;
++    c.a = f * s1->color.a + g * s0->color.a;
++    return c;
++}
++
++static BOOL d2d_gradient_is_close(float a, float b)
++{
++    return fabsf((a - b) / (b == 0.0f ? 1.0f : b)) < FLT_EPSILON * 10.0f;
++}
++
++static BOOL d2d_gradient_near(float a, float b)
++{
++    return fabsf(a - b) < FLT_EPSILON * 10.0f;
++}
++
++/* Sorts the stops (keeping the order of equal ones) and makes them run from 0
++ * to 1: a colour is interpolated at 0 and 1 where stops lie beyond them, the
++ * end stops are repeated where none does, and of several stops at one position
++ * only the first and the last are kept. Of several stops at 0 or 1 the
++ * gradient takes the inner one, and the colour beyond the end (the clamped
++ * texels) is the outer one. */
++static void d2d_gradient_make_well_formed(struct d2d_gradient_generator *gen, D2D1_COLOR_F *first,
++        D2D1_COLOR_F *last)
++{
++    D2D1_GRADIENT_STOP *s = gen->stops, tmp;
++    UINT32 n = gen->count, i, j, dst;
++
++    for (i = 1; i < n; ++i)
++    {
++        tmp = s[i];
++        for (j = i; j && s[j - 1].position > tmp.position; --j)
++            s[j] = s[j - 1];
++        s[j] = tmp;
++    }
++
++    /* the first stop, at 0 */
++    if (s[0].position < 0.0f || d2d_gradient_near(s[0].position, 0.0f))
++    {
++        for (i = 0; i < n && s[i].position < 0.0f && !d2d_gradient_is_close(s[i].position, 0.0f); ++i);
++        if (i == n)
++        {
++            s[0].position = 0.0f;
++            s[0].color = *first = s[n - 1].color;
++        }
++        else if (d2d_gradient_near(s[i].position, 0.0f))
++        {
++            *first = s[i].color;
++            for (++i; i < n && d2d_gradient_near(s[i].position, 0.0f); ++i);
++            s[0].position = 0.0f;
++            s[0].color = s[i - 1].color;
++        }
++        else
++        {
++            s[0].color = *first = d2d_gradient_lerp(&s[i - 1], &s[i], 0.0f);
++            s[0].position = 0.0f;
++        }
++    }
++    else
++    {
++        *first = s[0].color;
++        memmove(&s[1], &s[0], n * sizeof(*s));
++        s[0].position = 0.0f;
++        ++n;
++        i = 1;
++    }
++
++    /* the stops between, then the last one, at 1 */
++    for (dst = 1; i < n; )
++    {
++        float pos = s[i].position, prev = s[i - 1].position;
++
++        if (pos >= 1.0f || d2d_gradient_near(pos, 1.0f))
++        {
++            if (d2d_gradient_near(pos, 1.0f))
++            {
++                s[dst].color = s[i].color;
++                for (++i; i < n && d2d_gradient_is_close(s[i].position, 1.0f); ++i);
++                *last = s[i - 1].color;
++            }
++            else
++            {
++                s[dst].color = *last = d2d_gradient_lerp(&s[i - 1], &s[i], 1.0f);
++            }
++            s[dst++].position = 1.0f;
++            gen->count = dst;
++            return;
++        }
++        if (d2d_gradient_is_close(prev, pos))
++        {
++            /* skip all but the last of a run at one position */
++            while (i + 1 < n && s[i + 1].position < 1.0f && !d2d_gradient_is_close(s[i + 1].position, 1.0f)
++                    && d2d_gradient_is_close(s[i + 1].position, prev))
++                ++i;
++            s[i].position = prev;
++        }
++        s[dst++] = s[i++];
++    }
++    s[dst].position = 1.0f;
++    s[dst].color = *last = s[dst - 1].color;
++    gen->count = dst + 1;
++}
++
++/* The texel's colour, straight and clamped to the format's range. */
++static D2D1_COLOR_F d2d_gradient_straight(const struct d2d_gradient_generator *gen, D2D1_COLOR_F c)
++{
++    float inv;
++
++    if (gen->premultiplied && c.a != 0.0f)
++    {
++        inv = 1.0f / c.a;
++        c.r *= inv;
++        c.g *= inv;
++        c.b *= inv;
++    }
++    c.r = min(max(c.r, gen->min), gen->max);
++    c.g = min(max(c.g, gen->min), gen->max);
++    c.b = min(max(c.b, gen->min), gen->max);
++    c.a = min(max(c.a, gen->min), gen->max);
++    return c;
++}
++
++/* The texel's colour: straight, converted to the output colour space and
++ * premultiplied. */
++static D2D1_COLOR_F d2d_gradient_post_process(const struct d2d_gradient_generator *gen, D2D1_COLOR_F c)
++{
++    if (gen->interpolation_space != gen->output_space)
++    {
++        float (*convert)(float) = gen->output_space == D2D1_COLOR_SPACE_SCRGB
++                ? srgb_inverse_transfer_function : srgb_transfer_function;
++
++        c.r = convert(c.r);
++        c.g = convert(c.g);
++        c.b = convert(c.b);
++    }
++    c.r *= c.a;
++    c.g *= c.a;
++    c.b *= c.a;
++    return c;
++}
++
++static UINT32 d2d_gradient_unorm(float x, unsigned int max_value)
++{
++    int i;
++
++    x *= max_value;
++    i = lrintf(x);
++    /* halves round up */
++    if ((float)i - x == -0.5f)
++        ++i;
++    return min(max(i, 0), (int)max_value);
++}
++
++static UINT16 d2d_gradient_half(float x)
++{
++    union { float f; UINT32 u; } v = {x};
++    UINT32 sign = (v.u >> 16) & 0x8000, mantissa = v.u & 0x7fffff, bits;
++    int exponent = ((v.u >> 23) & 0xff) - 127 + 15;
++
++    if (((v.u >> 23) & 0xff) == 0xff)
++        return sign | 0x7c00 | (mantissa ? 0x200 : 0);
++    if (exponent >= 0x1f)
++        return sign | 0x7c00;
++    if (exponent <= 0)
++    {
++        if (exponent < -10)
++            return sign;
++        mantissa |= 0x800000;
++        bits = 14 - exponent;
++        v.u = mantissa >> bits;
++        if ((mantissa & ((1u << bits) - 1)) > (1u << (bits - 1))
++                || ((mantissa & ((1u << bits) - 1)) == (1u << (bits - 1)) && (v.u & 1)))
++            ++v.u;
++        return sign | v.u;
++    }
++    bits = (exponent << 10) | (mantissa >> 13);
++    if ((mantissa & 0x1fff) > 0x1000 || ((mantissa & 0x1fff) == 0x1000 && (bits & 1)))
++        ++bits;
++    return sign | bits;
++}
++
++/* An scRGB channel as an sRGB byte, as Windows' table of 3355 steps gives it. */
++static UINT32 d2d_gradient_srgb_byte(float x)
++{
++    double v;
++
++    if (!(x > 0.0f))
++        return 0;
++    if (!(x < 1.0f))
++        return 0xff;
++    v = d2d_gradient_unorm(x, 3354) / 3354.0;
++    v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
++    return floor(v * 255.0 + 0.5);
++}
++
++static UINT32 d2d_gradient_premultiply_byte(UINT32 c, UINT32 a)
++{
++    c = c * a + 0x80;
++    return (c + (c >> 8)) >> 8;
++}
++
++static void d2d_gradient_write(const struct d2d_gradient_generator *gen, DXGI_FORMAT format, BYTE *buffer,
++        UINT32 index, D2D1_COLOR_F c)
++{
++    UINT32 a;
++
++    c = d2d_gradient_straight(gen, c);
++    if (format == DXGI_FORMAT_B8G8R8A8_UNORM && gen->interpolation_space == D2D1_COLOR_SPACE_SCRGB
++            && gen->output_space == D2D1_COLOR_SPACE_SRGB)
++    {
++        /* encoded through a table, then premultiplied as bytes */
++        if (!(a = d2d_gradient_unorm(c.a, 0xff)))
++            ((UINT32 *)buffer)[index] = 0;
++        else if (a == 0xff)
++            ((UINT32 *)buffer)[index] = 0xff000000 | d2d_gradient_srgb_byte(c.r) << 16
++                    | d2d_gradient_srgb_byte(c.g) << 8 | d2d_gradient_srgb_byte(c.b);
++        else
++            ((UINT32 *)buffer)[index] = a << 24 | d2d_gradient_premultiply_byte(d2d_gradient_srgb_byte(c.r), a) << 16
++                    | d2d_gradient_premultiply_byte(d2d_gradient_srgb_byte(c.g), a) << 8
++                    | d2d_gradient_premultiply_byte(d2d_gradient_srgb_byte(c.b), a);
++        return;
++    }
++    c = d2d_gradient_post_process(gen, c);
++    switch (format)
++    {
++        case DXGI_FORMAT_R32G32B32A32_FLOAT:
++            ((D2D1_COLOR_F *)buffer)[index] = c;
++            break;
++
++        case DXGI_FORMAT_R16G16B16A16_FLOAT:
++            ((UINT16 *)buffer)[index * 4 + 0] = d2d_gradient_half(c.r);
++            ((UINT16 *)buffer)[index * 4 + 1] = d2d_gradient_half(c.g);
++            ((UINT16 *)buffer)[index * 4 + 2] = d2d_gradient_half(c.b);
++            ((UINT16 *)buffer)[index * 4 + 3] = d2d_gradient_half(c.a);
++            break;
++
++        case DXGI_FORMAT_R16G16B16A16_UNORM:
++            ((UINT16 *)buffer)[index * 4 + 0] = d2d_gradient_unorm(c.r, 0xffff);
++            ((UINT16 *)buffer)[index * 4 + 1] = d2d_gradient_unorm(c.g, 0xffff);
++            ((UINT16 *)buffer)[index * 4 + 2] = d2d_gradient_unorm(c.b, 0xffff);
++            ((UINT16 *)buffer)[index * 4 + 3] = d2d_gradient_unorm(c.a, 0xffff);
++            break;
++
++        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++            /* the texture holds the premultiplied colour, encoded */
++            c.r = srgb_transfer_function(c.r);
++            c.g = srgb_transfer_function(c.g);
++            c.b = srgb_transfer_function(c.b);
++            /* fall through */
++        default:
++            ((UINT32 *)buffer)[index] = d2d_gradient_unorm(c.a, 0xff) << 24 | d2d_gradient_unorm(c.r, 0xff) << 16
++                    | d2d_gradient_unorm(c.g, 0xff) << 8 | d2d_gradient_unorm(c.b, 0xff);
++            break;
++    }
++}
++
++/* Fills "count" texels, which together cover the gradient from 0 to 1. A
++ * texel inside a segment is the segment's colour at its centre; a texel across
++ * stops is the sum of each segment's colour at the middle of its part of the
++ * texel, weighted by that part's width. */
++static void d2d_gradient_fill_span(const struct d2d_gradient_generator *gen, DXGI_FORMAT format, BYTE *buffer,
++        UINT32 start, UINT32 count)
++{
++    const D2D1_GRADIENT_STOP *s0 = &gen->stops[0], *s1 = &gen->stops[1], *last = &gen->stops[gen->count - 1];
++    float width = 1.0f / count, n = count, x0, x1, lo, hi, overlap, weight;
++    D2D1_COLOR_F c, sum;
++    UINT32 i = 0, end;
++    int floor_index;
++
++    while (i < count)
++    {
++        floor_index = (int)(s1->position * n);
++        if ((float)floor_index > s1->position * n)
++            --floor_index;
++        end = floor_index > (int)count ? count : max(floor_index, 0);
++        for (; i < end; ++i)
++            d2d_gradient_write(gen, format, buffer, start + i, d2d_gradient_lerp(s0, s1, i * width + width * 0.5f));
++        if (i >= count)
++            break;
++
++        x0 = i * width;
++        x1 = (i + 1) * width;
++        memset(&sum, 0, sizeof(sum));
++        for (;;)
++        {
++            lo = max(x0, s0->position);
++            hi = min(x1, s1->position);
++            overlap = hi - lo;
++            if (overlap >= 0.0f && fabsf(overlap) >= FLT_EPSILON * 10.0f)
++            {
++                weight = overlap * n;
++                c = d2d_gradient_lerp(s0, s1, overlap * 0.5f + lo);
++                sum.r += c.r * weight;
++                sum.g += c.g * weight;
++                sum.b += c.b * weight;
++                sum.a += c.a * weight;
++            }
++            if (!(x1 > s1->position) || s1 == last)
++                break;
++            do
++            {
++                ++s0;
++                ++s1;
++            } while (s0->position == s1->position && s1 != last);
++        }
++        d2d_gradient_write(gen, format, buffer, start + i++, sum);
++    }
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_factory_private_GenerateGradientPixels(struct d2d_factory_private *iface,
++        const D2D1_GRADIENT_STOP *stops, UINT32 stop_count, UINT32 type, D2D1_COLOR_SPACE input_space,
++        D2D1_COLOR_SPACE interpolation_space, D2D1_COLOR_SPACE output_space, D2D1_EXTEND_MODE extend_mode,
++        D2D1_COLOR_INTERPOLATION_MODE interpolation_mode, DXGI_FORMAT format, BYTE *buffer, UINT32 size)
++{
++    struct d2d_gradient_generator gen;
++    UINT32 format_size, count, i;
++    D2D1_COLOR_F first, last;
++
++    TRACE("iface %p, stops %p, stop_count %u, type %u, input_space %#x, interpolation_space %#x, "
++            "output_space %#x, extend_mode %#x, interpolation_mode %#x, format %#x, buffer %p, size %u.\n",
++            iface, stops, stop_count, type, input_space, interpolation_space, output_space, extend_mode,
++            interpolation_mode, format, buffer, size);
++
++    /* the texture is a power of two texels wide */
++    if (!(format_size = d2d_factory_private_GetDXGIFormatSize(iface, format))
++            || !(count = size / format_size) || (count & (count - 1)))
++        return E_INVALIDARG;
++    if (type > 3 || extend_mode > D2D1_EXTEND_MODE_MIRROR
++            || interpolation_mode > D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED || !stop_count)
++        return E_INVALIDARG;
++    if ((input_space != D2D1_COLOR_SPACE_SRGB && input_space != D2D1_COLOR_SPACE_SCRGB)
++            || (interpolation_space != D2D1_COLOR_SPACE_SRGB && interpolation_space != D2D1_COLOR_SPACE_SCRGB)
++            || (output_space != D2D1_COLOR_SPACE_SRGB && output_space != D2D1_COLOR_SPACE_SCRGB))
++        return E_INVALIDARG;
++    switch (format)
++    {
++        case DXGI_FORMAT_R32G32B32A32_FLOAT:
++            gen.min = -FLT_MAX;
++            gen.max = FLT_MAX;
++            break;
++        case DXGI_FORMAT_R16G16B16A16_FLOAT:
++            gen.min = -65504.0f;
++            gen.max = 65504.0f;
++            break;
++        case DXGI_FORMAT_R16G16B16A16_UNORM:
++        case DXGI_FORMAT_B8G8R8A8_UNORM:
++        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++            gen.min = 0.0f;
++            gen.max = 1.0f;
++            break;
++        default:
++            return E_INVALIDARG;
++    }
++
++    if (!(gen.stops = malloc((stop_count + 2) * sizeof(*gen.stops))))
++        return E_OUTOFMEMORY;
++    gen.count = stop_count;
++    gen.premultiplied = interpolation_mode == D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED;
++    gen.interpolation_space = interpolation_space;
++    gen.output_space = output_space;
++
++    /* the stops' colours as they are interpolated; Windows converts them from
++     * sRGB to scRGB whenever the input and interpolation spaces differ */
++    for (i = 0; i < stop_count; ++i)
++    {
++        D2D1_COLOR_F *c = &gen.stops[i].color;
++
++        gen.stops[i] = stops[i];
++        if (gen.max == 1.0f)
++        {
++            c->r = min(max(c->r, 0.0f), 1.0f);
++            c->g = min(max(c->g, 0.0f), 1.0f);
++            c->b = min(max(c->b, 0.0f), 1.0f);
++            c->a = min(max(c->a, 0.0f), 1.0f);
++        }
++        if (input_space != interpolation_space)
++        {
++            c->r = srgb_inverse_transfer_function(c->r);
++            c->g = srgb_inverse_transfer_function(c->g);
++            c->b = srgb_inverse_transfer_function(c->b);
++        }
++        if (gen.premultiplied)
++        {
++            c->r *= c->a;
++            c->g *= c->a;
++            c->b *= c->a;
++        }
++    }
++    d2d_gradient_make_well_formed(&gen, &first, &last);
++
++    if (extend_mode != D2D1_EXTEND_MODE_CLAMP)
++    {
++        d2d_gradient_fill_span(&gen, format, buffer, 0, count);
++    }
++    else if (!type)
++    {
++        /* both ends are the end colours; one texel is their mean */
++        if (count == 1)
++        {
++            first.r = first.r * 0.5f + last.r * 0.5f;
++            first.g = first.g * 0.5f + last.g * 0.5f;
++            first.b = first.b * 0.5f + last.b * 0.5f;
++            first.a = first.a * 0.5f + last.a * 0.5f;
++            d2d_gradient_write(&gen, format, buffer, 0, first);
++        }
++        else
++        {
++            d2d_gradient_write(&gen, format, buffer, 0, first);
++            d2d_gradient_write(&gen, format, buffer, count - 1, last);
++            if (count > 2)
++                d2d_gradient_fill_span(&gen, format, buffer, 1, count - 2);
++        }
++    }
++    else
++    {
++        /* only the last texel is the end colour */
++        d2d_gradient_write(&gen, format, buffer, count - 1, last);
++        if (count > 1)
++            d2d_gradient_fill_span(&gen, format, buffer, 0, count - 1);
++    }
++
++    free(gen.stops);
++    return S_OK;
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_factory_private_ControlOfferReclaim(struct d2d_factory_private *iface, BOOL enable)
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 933ae6a..69e2aa6 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -15855,7 +15855,9 @@ struct d2d_factory_private_vtbl
+     ULONG (STDMETHODCALLTYPE *Release)(struct d2d_factory_private *iface);
+     void *CreateGeometryFromRectangles;
+     void *CreateCombinedGeometry;
+-    void *GenerateGradientPixels;
++    HRESULT (STDMETHODCALLTYPE *GenerateGradientPixels)(struct d2d_factory_private *iface,
++            const D2D1_GRADIENT_STOP *stops, UINT32 count, UINT32 type, UINT32 input, UINT32 interpolation,
++            UINT32 output, UINT32 extend, UINT32 mode, DXGI_FORMAT format, BYTE *buffer, UINT32 size);
+     void (STDMETHODCALLTYPE *ControlOfferReclaim)(struct d2d_factory_private *iface, BOOL enable);
+     void (STDMETHODCALLTYPE *SetFastStrokeTessellatorEnabled)(struct d2d_factory_private *iface, BOOL enable);
+     void (STDMETHODCALLTYPE *SetDpiDependentOptimizationsEnabled)(struct d2d_factory_private *iface, BOOL enable);
+@@ -15882,6 +15884,221 @@ static DWORD WINAPI private_factory_owner_thread(void *arg)
+     return priv->lpVtbl->IsOwnedByCurrentThreadInternal(priv);
+ }
+ 
++static void test_gradient_pixels(struct d2d_factory_private *priv)
++{
++    static const D2D1_GRADIENT_STOP two_stops[] =
++            {{0.0f, {1.0f, 0.0f, 0.0f, 1.0f}}, {1.0f, {0.0f, 0.0f, 1.0f, 0.5f}}};
++    static const D2D1_GRADIENT_STOP mid_stops[] =
++            {{0.25f, {1.0f, 1.0f, 1.0f, 1.0f}}, {0.75f, {0.0f, 0.5f, 0.0f, 0.0f}}};
++    static const D2D1_GRADIENT_STOP uns_stops[] = {{0.75f, {0.0f, 0.0f, 1.0f, 1.0f}},
++            {0.25f, {1.0f, 0.0f, 0.0f, 1.0f}}, {0.5f, {0.0f, 1.0f, 0.0f, 0.2f}}};
++    static const D2D1_GRADIENT_STOP same_stops[] =
++            {{0.5f, {1.0f, 0.0f, 0.0f, 1.0f}}, {0.5f, {0.0f, 0.0f, 1.0f, 1.0f}}};
++    static const D2D1_GRADIENT_STOP out_stops[] =
++            {{-0.5f, {1.0f, 0.0f, 0.0f, 1.0f}}, {1.5f, {0.0f, 0.0f, 1.0f, 1.0f}}};
++    static const D2D1_GRADIENT_STOP e1_stops[] = {{0.0f, {1.0f, 0.0f, 0.0f, 1.0f}},
++            {1.0f, {0.0f, 1.0f, 0.0f, 1.0f}}, {1.0f, {0.0f, 0.0f, 1.0f, 1.0f}}};
++    static const D2D1_GRADIENT_STOP e2_stops[] = {{0.0f, {1.0f, 0.0f, 0.0f, 1.0f}},
++            {0.0f, {0.0f, 1.0f, 0.0f, 1.0f}}, {0.0f, {0.0f, 1.0f, 1.0f, 1.0f}}, {1.0f, {0.0f, 0.0f, 1.0f, 1.0f}}};
++    static const D2D1_GRADIENT_STOP e3_stops[] = {{0.0f, {1.0f, 0.0f, 0.0f, 1.0f}},
++            {0.5f, {0.0f, 1.0f, 0.0f, 1.0f}}, {0.5f, {0.0f, 0.0f, 1.0f, 1.0f}}, {0.5f, {1.0f, 1.0f, 1.0f, 1.0f}},
++            {1.0f, {0.0f, 0.0f, 0.0f, 1.0f}}};
++    static const D2D1_GRADIENT_STOP e7_stops[] = {{0.2f, {1.0f, 0.0f, 0.0f, 1.0f}},
++            {0.4f, {0.0f, 1.0f, 0.0f, 1.0f}}, {1.3f, {0.0f, 0.0f, 1.0f, 0.0f}}, {1.6f, {1.0f, 1.0f, 1.0f, 1.0f}}};
++    static const D2D1_GRADIENT_STOP e8_stops[] = {{0.9999999f, {1.0f, 0.0f, 0.0f, 1.0f}},
++            {1.0000001f, {0.0f, 1.0f, 0.0f, 1.0f}}, {0.0000001f, {0.0f, 0.0f, 1.0f, 1.0f}},
++            {-0.0000001f, {1.0f, 1.0f, 0.0f, 1.0f}}};
++    static const D2D1_GRADIENT_STOP e9_stops[] = {{0.1f, {0.3f, 0.6f, 0.9f, 0.4f}},
++            {0.13f, {0.9f, 0.1f, 0.5f, 1.0f}}, {0.77f, {0.2f, 0.8f, 0.4f, 0.7f}}, {0.95f, {1.0f, 1.0f, 1.0f, 0.0f}}};
++    static const D2D1_GRADIENT_STOP over_stops[] =
++            {{0.0f, {2.0f, -1.0f, 0.5f, 1.0f}}, {1.0f, {0.25f, 0.5f, 0.75f, 1.0f}}};
++    /* the type, the input, interpolation and output colour spaces, the extend
++     * and interpolation modes, the format and the width */
++    static const struct
++    {
++        const D2D1_GRADIENT_STOP *stops;
++        UINT32 count, type, input, interpolation, output, extend, mode;
++        DXGI_FORMAT format;
++        UINT32 width;
++        DWORD expected[16];
++    }
++    tests[] =
++    {
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 1, 1, 0, 0, 87, 16, {
++            0xffff0000, 0xfaf20009, 0xf1d7001a, 0xe8bf0029, 0xdfa70038, 0xd6910045,
++            0xcd7c0051, 0xc469005b, 0xbb570064, 0xb246006c, 0xa8360072, 0x9f280078,
++            0x961b007b, 0x8d0f007e, 0x8405007f, 0x80000080,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 1, 1, 0, 1, 87, 16, {
++            0xffff0000, 0xfaf60005, 0xf1e4000e, 0xe8d10017, 0xdfbf0020, 0xd6ad0029,
++            0xcd9b0032, 0xc489003b, 0xbb760044, 0xb264004d, 0xa8520057, 0x9f400060,
++            0x962e0069, 0x8d1b0072, 0x8409007b, 0x80000080,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 1, 1, 1, 0, 87, 16, {
++            0xfbf30008, 0xf3dc0017, 0xebc60025, 0xe3b10032, 0xdb9e003e, 0xd38b0049,
++            0xcb790053, 0xc368005c, 0xbb580063, 0xb349006a, 0xab3b0070, 0xa32e0075,
++            0x9b220079, 0x9317007c, 0x8b0d007e, 0x8304007f,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 1, 1, 1, 1, 0, 1, 87, 16, {
++            0xfbf60004, 0xf2e6000d, 0xead50015, 0xe1c3001e, 0xd9b30026, 0xd0a2002f,
++            0xc8900037, 0xbf7f0040, 0xb76e0048, 0xae5d0051, 0xa64c0059, 0x9d3b0062,
++            0x952a006a, 0x8c190073, 0x8408007b, 0x80000080,
++        }},
++        {mid_stops, ARRAY_SIZE(mid_stops), 0, 1, 1, 1, 0, 0, 87, 16, {
++            0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xfaf6f8f6, 0xdbbbcbbb,
++            0xb6829c82, 0x92537253, 0x6d2f4e2f, 0x49152f15, 0x24051505, 0x05000200,
++            0x00000000, 0x00000000, 0x00000000, 0x00000000,
++        }},
++        {mid_stops, ARRAY_SIZE(mid_stops), 1, 1, 1, 1, 0, 0, 87, 16, {
++            0xffffffff, 0xffffffff, 0xffffffff, 0xfefdfdfd, 0xe6cfdacf, 0xc496ad96,
++            0xa1668466, 0x7f406040, 0x5d224022, 0x3b0e250e, 0x19030e03, 0x01000100,
++            0x00000000, 0x00000000, 0x00000000, 0x00000000,
++        }},
++        {uns_stops, ARRAY_SIZE(uns_stops), 0, 1, 1, 1, 2, 0, 87, 16, {
++            0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xe6c91d00, 0xb3704300,
++            0x80305000, 0x4d0a4300, 0x4d00430a, 0x80005030, 0xb3004370, 0xe6001dc9,
++            0xff0000ff, 0xff0000ff, 0xff0000ff, 0xff0000ff,
++        }},
++        {same_stops, ARRAY_SIZE(same_stops), 1, 1, 1, 1, 0, 0, 87, 16, {
++            0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
++            0xffff0000, 0xff7f0080, 0xff0000ff, 0xff0000ff, 0xff0000ff, 0xff0000ff,
++            0xff0000ff, 0xff0000ff, 0xff0000ff, 0xff0000ff,
++        }},
++        {out_stops, ARRAY_SIZE(out_stops), 0, 1, 1, 1, 0, 0, 87, 16, {
++            0xffbf0040, 0xffbb0044, 0xffb2004d, 0xffa80057, 0xff9f0060, 0xff960069,
++            0xff8d0072, 0xff84007b, 0xff7b0084, 0xff72008d, 0xff690096, 0xff60009f,
++            0xff5700a8, 0xff4d00b2, 0xff4400bb, 0xff4000bf,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 2, 1, 0, 0, 87, 16, {
++            0xffff0000, 0xfaf60034, 0xf1e60057, 0xe8d5006a, 0xdfc50078, 0xd6b40081,
++            0xcda40087, 0xc494008b, 0xbb85008e, 0xb275008e, 0xa865008e, 0x9f55008c,
++            0x9645008a, 0x8d330086, 0x841b0082, 0x80000080,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 1, 2, 0, 0, 87, 16, {
++            0xffff0000, 0xfae70001, 0xf1bb0003, 0xe8950006, 0xdf75000b, 0xd6590012,
++            0xcd43001a, 0xc4310024, 0xbb22002e, 0xb217003a, 0xa80e0046, 0x9f080053,
++            0x96040060, 0x8d02006d, 0x8400007a, 0x80000080,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 1, 1, 0, 0, 91, 16, {
++            0xffff0000, 0xfaf90035, 0xf1ed005a, 0xe8e00070, 0xdfd40081, 0xd6c7008e,
++            0xcdb90098, 0xc4ac00a1, 0xbb9e00a8, 0xb28f00ae, 0xa87f00b3, 0x9f6e00b6,
++            0x965b00b9, 0x8d4500bb, 0x842500bb, 0x800000bc,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 1, 1, 0, 0, 87, 1, {
++            0xbf600060,
++        }},
++        {two_stops, ARRAY_SIZE(two_stops), 0, 1, 1, 1, 0, 0, 87, 4, {
++            0xffff0000, 0xdfa70038, 0x9f280078, 0x80000080,
++        }},
++        {e3_stops, ARRAY_SIZE(e3_stops), 0, 1, 1, 1, 0, 0, 87, 16, {
++            0xffff0000, 0xffed1200, 0xffc83700, 0xffa45b00, 0xff7f8000, 0xff5ba400,
++            0xff37c800, 0xff12ed00, 0xffededed, 0xffc8c8c8, 0xffa4a4a4, 0xff808080,
++            0xff5b5b5b, 0xff373737, 0xff121212, 0xff000000,
++        }},
++        {e7_stops, ARRAY_SIZE(e7_stops), 1, 1, 1, 1, 2, 1, 87, 16, {
++            0xffff0000, 0xffff0000, 0xffff0000, 0xffe61900, 0xff976800, 0xff48b700,
++            0xfc06f500, 0xec00ec00, 0xda00da00, 0xc800c800, 0xb600b600, 0xa500a500,
++            0x93009300, 0x81008100, 0x70007000, 0x5e005e00,
++        }},
++        {e8_stops, ARRAY_SIZE(e8_stops), 0, 1, 1, 1, 0, 0, 87, 16, {
++            0xffffff00, 0xff0900f6, 0xff1b00e4, 0xff2e00d1, 0xff4000bf, 0xff5200ad,
++            0xff64009b, 0xff760089, 0xff890076, 0xff9b0064, 0xffad0052, 0xffbf0040,
++            0xffd1002e, 0xffe4001b, 0xfff60009, 0xff00ff00,
++        }},
++        {e9_stops, ARRAY_SIZE(e9_stops), 0, 1, 1, 1, 0, 1, 87, 16, {
++            0x661f3d5c, 0x661f3d5c, 0xa26c2f6a, 0xf9d7227b, 0xf1c12f75, 0xe8ac3d6f,
++            0xe0964a68, 0xd7805762, 0xcf6b645c, 0xc6557156, 0xbd3f7e4f, 0xb32a8949,
++            0x7f196633, 0x390b2d17, 0x03010301, 0x00000000,
++        }},
++        {e1_stops, ARRAY_SIZE(e1_stops), 0, 1, 1, 1, 0, 0, 87, 16, {
++            0xffff0000, 0xfff60900, 0xffe41b00, 0xffd12e00, 0xffbf4000, 0xffad5200,
++            0xff9b6400, 0xff897600, 0xff768900, 0xff649b00, 0xff52ad00, 0xff40bf00,
++            0xff2ed100, 0xff1be400, 0xff09f600, 0xff0000ff,
++        }},
++        {e2_stops, ARRAY_SIZE(e2_stops), 0, 1, 1, 1, 0, 0, 87, 16, {
++            0xffff0000, 0xff00f6ff, 0xff00e4ff, 0xff00d1ff, 0xff00bfff, 0xff00adff,
++            0xff009bff, 0xff0089ff, 0xff0076ff, 0xff0064ff, 0xff0052ff, 0xff0040ff,
++            0xff002eff, 0xff001bff, 0xff0009ff, 0xff0000ff,
++        }},
++    };
++    static const struct
++    {
++        UINT32 count, type, input, interpolation, output, extend, mode;
++        DXGI_FORMAT format;
++        UINT32 size;
++    }
++    invalid[] =
++    {
++        {0, 0, 1, 1, 1, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 64},
++        {2, 4, 1, 1, 1, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 64},
++        {2, 0, 0, 1, 1, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 64},
++        {2, 0, 1, 3, 1, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 64},
++        {2, 0, 1, 1, 0, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 64},
++        {2, 0, 1, 1, 1, 3, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 64},
++        {2, 0, 1, 1, 1, 0, 2, DXGI_FORMAT_B8G8R8A8_UNORM, 64},
++        {2, 0, 1, 1, 1, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM, 64},
++        {2, 0, 1, 1, 1, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 60},
++        {2, 0, 1, 1, 1, 0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0},
++        {2, 0, 1, 1, 1, 0, 0, DXGI_FORMAT_BC1_UNORM, 64},
++    };
++    static const float over_expected[] =
++    {
++        1.78125f, -0.8125f, 0.53125f, 1.0f, 1.34375f, -0.4375f, 0.59375f, 1.0f,
++        0.90625f, -0.0625f, 0.65625f, 1.0f, 0.46875f, 0.3125f, 0.71875f, 1.0f,
++    };
++    static const UINT16 over_unorm16[] =
++    {
++        0xe7ff, 0x1000, 0x87ff, 0xffff, 0xb7ff, 0x3000, 0x97ff, 0xffff,
++        0x87ff, 0x5000, 0xa7ff, 0xffff, 0x5800, 0x7000, 0xb7ff, 0xffff,
++    };
++    HRESULT (STDMETHODCALLTYPE *generate)(struct d2d_factory_private *iface, const D2D1_GRADIENT_STOP *stops,
++            UINT32 count, UINT32 type, UINT32 input, UINT32 interpolation, UINT32 output, UINT32 extend,
++            UINT32 mode, DXGI_FORMAT format, BYTE *buffer, UINT32 size) = priv->lpVtbl->GenerateGradientPixels;
++    float floats[17];
++    UINT16 words[17];
++    DWORD pixels[17];
++    unsigned int i, j;
++    HRESULT hr;
++
++    for (i = 0; i < ARRAY_SIZE(tests); ++i)
++    {
++        winetest_push_context("Test %u", i);
++        memset(pixels, 0xcc, sizeof(pixels));
++        hr = generate(priv, tests[i].stops, tests[i].count, tests[i].type, tests[i].input, tests[i].interpolation,
++                tests[i].output, tests[i].extend, tests[i].mode, tests[i].format, (BYTE *)pixels, tests[i].width * 4);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        for (j = 0; j < tests[i].width; ++j)
++            ok(pixels[j] == tests[i].expected[j], "Texel %u: got %#08lx, expected %#08lx.\n",
++                    j, pixels[j], tests[i].expected[j]);
++        ok(pixels[j] == 0xcccccccc, "Got %#08lx after the texture.\n", pixels[j]);
++        winetest_pop_context();
++    }
++
++    for (i = 0; i < ARRAY_SIZE(invalid); ++i)
++    {
++        memset(pixels, 0xcc, sizeof(pixels));
++        hr = generate(priv, two_stops, invalid[i].count, invalid[i].type, invalid[i].input, invalid[i].interpolation,
++                invalid[i].output, invalid[i].extend, invalid[i].mode, invalid[i].format, (BYTE *)pixels,
++                invalid[i].size);
++        ok(hr == E_INVALIDARG, "Test %u: got unexpected hr %#lx.\n", i, hr);
++        ok(pixels[0] == 0xcccccccc, "Test %u: got %#08lx.\n", i, pixels[0]);
++    }
++
++    /* floating point formats are not clamped; 16-bit normalised ones clamp the stops */
++    hr = generate(priv, over_stops, 2, 0, 1, 1, 1, 1, 0, DXGI_FORMAT_R32G32B32A32_FLOAT, (BYTE *)floats, 64);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    for (i = 0; i < 16; ++i)
++        ok(compare_float(floats[i], over_expected[i], 1), "Float %u: got %.8e.\n", i, floats[i]);
++    hr = generate(priv, over_stops, 2, 0, 1, 1, 1, 1, 0, DXGI_FORMAT_R16G16B16A16_FLOAT, (BYTE *)words, 32);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ok(words[0] == 0x3f20 && words[1] == 0xba80 && words[2] == 0x3840 && words[3] == 0x3c00,
++            "Got %#x, %#x, %#x, %#x.\n", words[0], words[1], words[2], words[3]);
++    hr = generate(priv, over_stops, 2, 0, 1, 1, 1, 1, 0, DXGI_FORMAT_R16G16B16A16_UNORM, (BYTE *)words, 32);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    for (i = 0; i < 16; ++i)
++        ok(words[i] == over_unorm16[i], "Word %u: got %#x.\n", i, words[i]);
++}
++
+ static void test_private_factory(BOOL d3d11)
+ {
+     static const struct
+@@ -15996,6 +16213,8 @@ static void test_private_factory(BOOL d3d11)
+             IUnknown_Release(device);
+         }
+ 
++        test_gradient_pixels(priv);
++
+         priv->lpVtbl->Release(priv);
+         ID2D1Factory_Release(factory);
+         winetest_pop_context();
