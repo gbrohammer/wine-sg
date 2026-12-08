@@ -1,0 +1,138 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] nsiproxy.sys: Complete IRPs only after releasing nsiproxy_cs.
+
+ntoskrnl holds its IRP completion lock while it calls a driver's cancel
+routine, and nsiproxy's cancel routines take nsiproxy_cs. nsiproxy's
+notification, request and ICMP listen threads completed IRPs while holding
+nsiproxy_cs, and completing an IRP takes the completion lock. A change
+notification cancelled (CancelMibChangeNotify2) while a network change
+completed other notifications deadlocked the device service process. Every
+driver in that process stopped answering, including mountmgr, so
+GetFileInformationByHandle and other volume queries hung in all programs.
+
+The IRPs are now collected while nsiproxy_cs is held, with their cancel
+routine cleared there so a cancel cannot complete them as well, and
+completed after it is released.
+---
+diff --git a/dlls/nsiproxy.sys/device.c b/dlls/nsiproxy.sys/device.c
+index 9e31b86..3af92ff 100644
+--- a/dlls/nsiproxy.sys/device.c
++++ b/dlls/nsiproxy.sys/device.c
+@@ -211,6 +211,22 @@ static inline icmp_handle irp_set_icmp_handle( IRP *irp, icmp_handle handle )
+                                                    ULongToPtr( handle ) ) );
+ }
+ 
++/* Completing an IRP takes ntoskrnl's completion lock, which ntoskrnl holds while it calls our cancel
++ * routines, and they take nsiproxy_cs: so IRPs are completed only after nsiproxy_cs is released.
++ * Their cancel routine is cleared first, under nsiproxy_cs, so that a cancel cannot complete them too. */
++static void complete_irps( LIST_ENTRY *done )
++{
++    LIST_ENTRY *entry;
++
++    while ((entry = RemoveHeadList( done )) != done)
++    {
++        IRP *irp = CONTAINING_RECORD( entry, IRP, Tail.Overlay.ListEntry );
++
++        TRACE( "completing irp %p, status %#lx.\n", irp, irp->IoStatus.Status );
++        IoCompleteRequest( irp, IO_NO_INCREMENT );
++    }
++}
++
+ static void WINAPI icmp_echo_cancel( DEVICE_OBJECT *device, IRP *irp )
+ {
+     struct icmp_cancel_listen_params params;
+@@ -433,14 +449,15 @@ static DWORD WINAPI listen_thread_proc( void *arg )
+         irp->IoStatus.Information = params.reply_len;
+     else
+         irp->IoStatus.Information = 0;
+-    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    IoSetCancelRoutine( irp, NULL );
+ 
+     LeaveCriticalSection( &nsiproxy_cs );
+ 
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
+     return 0;
+ }
+ 
+-static void handle_queued_send_echo( IRP *irp )
++static void handle_queued_send_echo( IRP *irp, LIST_ENTRY *done )
+ {
+     struct nsiproxy_icmp_echo *in = (struct nsiproxy_icmp_echo *)irp->AssociatedIrp.SystemBuffer;
+     struct icmp_send_echo_params params;
+@@ -466,7 +483,8 @@ static void handle_queued_send_echo( IRP *irp )
+         irp->IoStatus.Status = status;
+         if (status == STATUS_SUCCESS)
+             irp->IoStatus.Information = params.reply_len;
+-        IoCompleteRequest( irp, IO_NO_INCREMENT );
++        IoSetCancelRoutine( irp, NULL );
++        InsertTailList( done, &irp->Tail.Overlay.ListEntry );
+     }
+     else
+     {
+@@ -477,11 +495,12 @@ static void handle_queued_send_echo( IRP *irp )
+ 
+ static DWORD WINAPI request_thread_proc( void *arg )
+ {
+-    LIST_ENTRY *entry;
++    LIST_ENTRY *entry, done;
+ 
+     while (WaitForSingleObject( request_event, INFINITE ) == WAIT_OBJECT_0)
+     {
+         TRACE( "request_event triggered\n" );
++        InitializeListHead( &done );
+         EnterCriticalSection( &nsiproxy_cs );
+         while ((entry = RemoveHeadList( &request_queue )) != &request_queue )
+         {
+@@ -491,13 +510,15 @@ static DWORD WINAPI request_thread_proc( void *arg )
+             {
+                 irp->IoStatus.Status = STATUS_CANCELLED;
+                 TRACE( "already cancelled\n" );
+-                IoCompleteRequest( irp, IO_NO_INCREMENT );
++                IoSetCancelRoutine( irp, NULL );
++                InsertTailList( &done, &irp->Tail.Overlay.ListEntry );
+                 continue;
+             }
+ 
+-            handle_queued_send_echo( irp );
++            handle_queued_send_echo( irp, &done );
+         }
+         LeaveCriticalSection( &nsiproxy_cs );
++        complete_irps( &done );
+     }
+     return 0;
+ }
+@@ -505,13 +526,14 @@ static DWORD WINAPI request_thread_proc( void *arg )
+ static DWORD WINAPI notification_thread_proc( void *arg )
+ {
+     struct nsi_get_notification_params params;
+-    LIST_ENTRY *entry, *next;
++    LIST_ENTRY *entry, *next, done;
+     NTSTATUS status;
+ 
+     while (!(status = nsiproxy_call( nsi_get_notification, &params )))
+     {
+         /* Stained Glass OS: an address, route or interface changed: the TCP/IP keys follow */
+         tcpip_registry_changed( &params.module, params.table );
++        InitializeListHead( &done );
+         EnterCriticalSection( &nsiproxy_cs );
+         for (entry = notification_queue.Flink; entry != &notification_queue; entry = next)
+         {
+@@ -528,14 +550,16 @@ static DWORD WINAPI notification_thread_proc( void *arg )
+             if (!NmrIsEqualNpiModuleId( &data->module, &params.module ) || data->table != params.table)
+                 continue;
+ 
++            /* a cancel that is under way removes and completes the IRP itself */
++            if (!IoSetCancelRoutine( irp, NULL )) continue;
+             irp->IoStatus.Status = 0;
+             RemoveEntryList( entry );
+             irp->Tail.Overlay.DriverContext[0] = NULL;
+             free( data );
+-            TRACE("completing irp %p.\n", irp);
+-            IoCompleteRequest( irp, IO_NO_INCREMENT );
++            InsertTailList( &done, entry );
+         }
+         LeaveCriticalSection( &nsiproxy_cs );
++        complete_irps( &done );
+     }
+ 
+     WARN( "nsi_get_notification failed, status %#lx.\n", status );
