@@ -1,0 +1,2326 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] bcp47langs, bcp47mrm, profapi: Add language list and app container storage helpers.
+
+bcp47langs: GetUserLanguages, GetApplicationLanguages,
+LanguageListAsMuiForm and GetFontFallbackLanguageList. Lists are HSTRINGs
+joined by a delimiter (0 ends each tag with a NUL). A tag's MUI form (de-CH
+is de-DE, en is en-GB) and normal form (ja-JP is ja) come from a table
+recorded from Windows 11 for every tag it knows, with Windows' fallbacks for
+tags it does not list. Without a package, GetApplicationLanguages fails with
+APPMODEL_ERROR_NO_PACKAGE, as on Windows.
+
+bcp47mrm: new module with IsWellFormedTag, Windows' RFC 5646 check (at most
+one extlang, two- or three-letter languages, the grandfathered tags).
+
+profapi: ordinal 114 opens the user's registry storage of an app container
+(AppContainer\Storage\<family>[\Children\<child>][\<subkey>]).
+appxdeploymentclient now creates that storage (lower-case family name, with
+its Children key) when a user registers a package, and removes it with the
+package's data, as Windows does.
+
+New tests for the three modules pass on Windows 11 and Wine; Wine's answers
+match Windows for all 898 locale names both know.
+---
+diff --git a/configure b/configure
+index b3b1385..55a973d 100755
+--- a/configure
++++ b/configure
+@@ -995,6 +995,7 @@ enable_avicap32
+ enable_avifil32
+ enable_avrt
+ enable_bcp47langs
++enable_bcp47mrm
+ enable_bcrypt
+ enable_bcryptprimitives
+ enable_biwinrt
+@@ -22248,6 +22249,9 @@ wine_fn_config_makefile dlls/avifil32/tests enable_tests
+ wine_fn_config_makefile dlls/avifile.dll16 enable_win16
+ wine_fn_config_makefile dlls/avrt enable_avrt
+ wine_fn_config_makefile dlls/bcp47langs enable_bcp47langs
++wine_fn_config_makefile dlls/bcp47langs/tests enable_tests
++wine_fn_config_makefile dlls/bcp47mrm enable_bcp47mrm
++wine_fn_config_makefile dlls/bcp47mrm/tests enable_tests
+ wine_fn_config_makefile dlls/bcrypt enable_bcrypt
+ wine_fn_config_makefile dlls/bcrypt/tests enable_tests
+ wine_fn_config_makefile dlls/bcryptprimitives enable_bcryptprimitives
+@@ -22856,6 +22860,7 @@ wine_fn_config_makefile dlls/printui enable_printui
+ wine_fn_config_makefile dlls/prntvpt enable_prntvpt
+ wine_fn_config_makefile dlls/prntvpt/tests enable_tests
+ wine_fn_config_makefile dlls/profapi enable_profapi
++wine_fn_config_makefile dlls/profapi/tests enable_tests
+ wine_fn_config_makefile dlls/propsys enable_propsys
+ wine_fn_config_makefile dlls/propsys/tests enable_tests
+ wine_fn_config_makefile dlls/psapi enable_psapi
+diff --git a/configure.ac b/configure.ac
+index 280a78e..521fc23 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2431,6 +2431,9 @@ WINE_CONFIG_MAKEFILE(dlls/avifil32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/avifile.dll16,enable_win16)
+ WINE_CONFIG_MAKEFILE(dlls/avrt)
+ WINE_CONFIG_MAKEFILE(dlls/bcp47langs)
++WINE_CONFIG_MAKEFILE(dlls/bcp47langs/tests)
++WINE_CONFIG_MAKEFILE(dlls/bcp47mrm)
++WINE_CONFIG_MAKEFILE(dlls/bcp47mrm/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bcrypt)
+ WINE_CONFIG_MAKEFILE(dlls/bcrypt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/bcryptprimitives)
+@@ -3039,6 +3042,7 @@ WINE_CONFIG_MAKEFILE(dlls/printui)
+ WINE_CONFIG_MAKEFILE(dlls/prntvpt)
+ WINE_CONFIG_MAKEFILE(dlls/prntvpt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/profapi)
++WINE_CONFIG_MAKEFILE(dlls/profapi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/propsys)
+ WINE_CONFIG_MAKEFILE(dlls/propsys/tests)
+ WINE_CONFIG_MAKEFILE(dlls/psapi)
+diff --git a/dlls/appxdeploymentclient/deploy.c b/dlls/appxdeploymentclient/deploy.c
+index 3b845cd..6ffaa30 100644
+--- a/dlls/appxdeploymentclient/deploy.c
++++ b/dlls/appxdeploymentclient/deploy.c
+@@ -342,6 +342,33 @@ static BOOL removed_for_all( const WCHAR *full_name )
+     return ret;
+ }
+ 
++#define APP_CONTAINER_STORAGE L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\"
++
++/* As on Windows, a user's package family gets the registry storage of its app container, named
++ * after the family in lower case, with a key for its child containers. */
++static void create_app_container_storage( const WCHAR *family_name )
++{
++    WCHAR path[MAX_PATH], *p;
++    HKEY key;
++
++    if (!family_name || !family_name[0] || wcschr( family_name, '\\' ) ||
++        wcslen( APP_CONTAINER_STORAGE ) + wcslen( family_name ) + 10 > ARRAY_SIZE(path))
++        return;
++    swprintf( path, ARRAY_SIZE(path), L"%s%s", APP_CONTAINER_STORAGE, family_name );
++    for (p = path + wcslen( APP_CONTAINER_STORAGE ); *p; p++) *p = towlower( *p );
++    wcscat( path, L"\\Children" );
++    if (!RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )) RegCloseKey( key );
++}
++
++static void delete_app_container_storage( const WCHAR *family_name )
++{
++    WCHAR path[MAX_PATH];
++
++    if (wcslen( APP_CONTAINER_STORAGE ) + wcslen( family_name ) + 1 > ARRAY_SIZE(path)) return;
++    swprintf( path, ARRAY_SIZE(path), L"%s%s", APP_CONTAINER_STORAGE, family_name );
++    RegDeleteTreeW( HKEY_CURRENT_USER, path );
++}
++
+ static HRESULT write_record( const struct package_record *rec, const struct strlist *shortcuts,
+                              const struct strlist *aliases, const struct strlist *resources )
+ {
+@@ -393,6 +420,8 @@ static HRESULT write_record( const struct package_record *rec, const struct strl
+     reg_set_multi( key, L"Aliases", aliases );
+     reg_set_multi( key, L"ResourcePackages", resources );
+     RegCloseKey( key );
++    if (!caller_is_system() && !rec->framework && !rec->resource_package)
++        create_app_container_storage( rec->family_name );
+     return S_OK;
+ }
+ 
+@@ -3352,6 +3381,7 @@ static void remove_app_data( const WCHAR *family_name )
+         swprintf( key, ARRAY_SIZE(key), L"Software\\Wine\\ApplicationData\\%s", family_name );
+         RegDeleteTreeW( HKEY_CURRENT_USER, key );
+     }
++    delete_app_container_storage( family_name );
+ }
+ 
+ HRESULT remove_package_work( const WCHAR *full_name, DeploymentOptions options, WCHAR **error_text )
+diff --git a/dlls/bcp47langs/Makefile.in b/dlls/bcp47langs/Makefile.in
+index 5eb4caa..c29ae08 100644
+--- a/dlls/bcp47langs/Makefile.in
++++ b/dlls/bcp47langs/Makefile.in
+@@ -1,2 +1,6 @@
+ MODULE    = bcp47langs.dll
+ IMPORTLIB = bcp47langs
++IMPORTS   = combase kernelbase
++
++SOURCES = \
++	main.c
+diff --git a/dlls/bcp47langs/bcp47langs.spec b/dlls/bcp47langs/bcp47langs.spec
+index a054c14..8ab8d8e 100644
+--- a/dlls/bcp47langs/bcp47langs.spec
++++ b/dlls/bcp47langs/bcp47langs.spec
+@@ -31,13 +31,13 @@
+ @ stub DllGetActivationFactory
+ @ stub DllGetClassObject
+ @ stub GetApplicationLanguageOverride
+-@ stub GetApplicationLanguages
++@ stdcall GetApplicationLanguages(wstr long ptr)
+ @ stub GetApplicationManifestLanguages
+ @ stub GetAppropriateUserLocaleForUserLanguages
+ @ stub GetAppropriateUserPreferredAndDisplayLanguagesForUser
+ @ stub GetClosestMatchingUserLanguage
+ @ stub GetDisplayLanguagesForAllUsers
+-@ stub GetFontFallbackLanguageList
++@ stdcall GetFontFallbackLanguageList(wstr long ptr ptr)
+ @ stub GetHttpAcceptLanguageOptOut
+ @ stub GetInputMethodOverrideForUser
+ @ stub GetPendingUserDisplayLanguage
+@@ -48,12 +48,12 @@
+ @ stub GetUserDisplayLanguageOverride
+ @ stub GetUserLanguageInputMethods
+ @ stub GetUserLanguageInputMethodsForUser
+-@ stub GetUserLanguages
++@ stdcall GetUserLanguages(long ptr)
+ @ stub GetUserLanguagesForAllUsers
+ @ stub GetUserLanguagesForUser
+ @ stub GetUserLocaleFromLanguageProfileOptOut
+ @ stub IsTransientLcid
+-@ stub LanguageListAsMuiForm
++@ stdcall LanguageListAsMuiForm(long ptr long ptr)
+ @ stub LcidFromBcp47
+ @ stub RemoveInputsForAllLanguagesInternal
+ @ stub RemoveUserLanguageInputMethods
+diff --git a/dlls/bcp47langs/main.c b/dlls/bcp47langs/main.c
+new file mode 100644
+index 0000000..18325b6
+--- /dev/null
++++ b/dlls/bcp47langs/main.c
+@@ -0,0 +1,1363 @@
++/*
++ * BCP 47 language tag helpers
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * Language lists are HSTRINGs of tags joined by a delimiter; a delimiter of 0 ends each tag
++ * with a NUL instead, as a multi-string.  A tag's MUI form is the Windows display language
++ * that serves it (de-CH is de-DE), and its normal form is the tag as Windows writes it
++ * (ja-JP is ja); Windows takes both from its language data, as the table below does.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winstring.h"
++#include "appmodel.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(locale);
++
++struct tag_forms
++{
++    const WCHAR *tag;
++    const WCHAR *mui;
++    const WCHAR *normal;
++};
++
++/* from Windows 11 24H2 (bcp47-probe "all" and "tags"): the MUI and normal forms of the tags it knows, NULL for the tag itself */
++static const struct tag_forms tag_forms[] =
++{
++    { L"aa", NULL, NULL },
++    { L"aa-DJ", L"aa-Latn-DJ", L"aa-Latn-DJ" },
++    { L"aa-ER", L"aa-Latn-ER", L"aa-Latn-ER" },
++    { L"aa-ET", L"aa-Latn-ET", L"aa-Latn-ET" },
++    { L"af", L"af-ZA", NULL },
++    { L"af-NA", L"af-ZA", NULL },
++    { L"af-ZA", NULL, L"af" },
++    { L"agq", NULL, NULL },
++    { L"agq-CM", L"agq-Latn-CM", L"agq-Latn-CM" },
++    { L"ak", NULL, NULL },
++    { L"ak-GH", L"ak-Latn-GH", L"ak-Latn-GH" },
++    { L"am", L"am-ET", NULL },
++    { L"am-ET", NULL, L"am" },
++    { L"ar", L"ar-SA", NULL },
++    { L"ar-001", L"ar-SA", NULL },
++    { L"ar-AE", L"ar-SA", NULL },
++    { L"ar-BH", L"ar-SA", NULL },
++    { L"ar-DJ", L"ar-SA", NULL },
++    { L"ar-DZ", L"ar-SA", NULL },
++    { L"ar-EG", L"ar-SA", NULL },
++    { L"ar-EH", L"ar-SA", NULL },
++    { L"ar-ER", L"ar-SA", NULL },
++    { L"ar-IL", L"ar-SA", NULL },
++    { L"ar-IQ", L"ar-SA", NULL },
++    { L"ar-JO", L"ar-SA", NULL },
++    { L"ar-KM", L"ar-SA", NULL },
++    { L"ar-KW", L"ar-SA", NULL },
++    { L"ar-LB", L"ar-SA", NULL },
++    { L"ar-LY", L"ar-SA", NULL },
++    { L"ar-MA", L"ar-SA", NULL },
++    { L"ar-MR", L"ar-SA", NULL },
++    { L"ar-OM", L"ar-SA", NULL },
++    { L"ar-PS", L"ar-SA", NULL },
++    { L"ar-QA", L"ar-SA", NULL },
++    { L"ar-SA", NULL, NULL },
++    { L"ar-SD", L"ar-SA", NULL },
++    { L"ar-SO", L"ar-SA", NULL },
++    { L"ar-SS", L"ar-SA", NULL },
++    { L"ar-SY", L"ar-SA", NULL },
++    { L"ar-TD", L"ar-SA", NULL },
++    { L"ar-TN", L"ar-SA", NULL },
++    { L"ar-YE", L"ar-SA", NULL },
++    { L"arn", NULL, NULL },
++    { L"arn-CL", L"arn-Latn", L"arn-Latn" },
++    { L"as", L"as-IN", NULL },
++    { L"as-IN", NULL, L"as" },
++    { L"asa", NULL, NULL },
++    { L"asa-TZ", L"asa-Latn-TZ", L"asa-Latn-TZ" },
++    { L"ast", NULL, NULL },
++    { L"ast-ES", L"ast-Latn-ES", L"ast-Latn-ES" },
++    { L"az", L"az-Latn-AZ", NULL },
++    { L"az-Cyrl", L"az-Latn-AZ", NULL },
++    { L"az-Cyrl-AZ", L"az-Latn-AZ", L"az-Cyrl" },
++    { L"az-Latn", L"az-Latn-AZ", NULL },
++    { L"az-Latn-AZ", NULL, L"az-Latn" },
++    { L"ba", NULL, NULL },
++    { L"ba-RU", L"ba-Cyrl", L"ba-Cyrl" },
++    { L"bas", NULL, NULL },
++    { L"bas-CM", L"bas-Latn-CM", L"bas-Latn-CM" },
++    { L"be", L"be-BY", NULL },
++    { L"be-BY", NULL, L"be" },
++    { L"bem", NULL, NULL },
++    { L"bem-ZM", L"bem-Latn-ZM", L"bem-Latn-ZM" },
++    { L"bew", NULL, NULL },
++    { L"bew-ID", NULL, NULL },
++    { L"bez", NULL, NULL },
++    { L"bez-TZ", L"bez-Latn-TZ", L"bez-Latn-TZ" },
++    { L"bg", L"bg-BG", NULL },
++    { L"bg-BG", NULL, L"bg" },
++    { L"bgc", NULL, NULL },
++    { L"bgc-Deva", NULL, NULL },
++    { L"bgc-Deva-IN", NULL, NULL },
++    { L"bho", NULL, NULL },
++    { L"bho-Deva", NULL, NULL },
++    { L"bho-Deva-IN", NULL, NULL },
++    { L"bin", NULL, NULL },
++    { L"bin-NG", L"bin-Latn-NG", L"bin-Latn-NG" },
++    { L"blo", NULL, NULL },
++    { L"blo-BJ", NULL, NULL },
++    { L"bm", NULL, NULL },
++    { L"bm-Latn", NULL, NULL },
++    { L"bm-Latn-ML", NULL, NULL },
++    { L"bn", L"bn-IN", NULL },
++    { L"bn-BD", NULL, NULL },
++    { L"bn-IN", NULL, NULL },
++    { L"bo", NULL, NULL },
++    { L"bo-CN", L"bo-Tibt", L"bo-Tibt" },
++    { L"bo-IN", NULL, NULL },
++    { L"br", NULL, NULL },
++    { L"br-FR", L"br-Latn", L"br-Latn" },
++    { L"brx", NULL, NULL },
++    { L"brx-IN", L"brx-Deva-IN", L"brx-Deva-IN" },
++    { L"bs", L"bs-Latn-BA", NULL },
++    { L"bs-Cyrl", L"bs-Cyrl-BA", NULL },
++    { L"bs-Cyrl-BA", NULL, L"bs-Cyrl" },
++    { L"bs-Latn", L"bs-Latn-BA", L"bs" },
++    { L"bs-Latn-BA", NULL, L"bs" },
++    { L"byn", NULL, NULL },
++    { L"byn-ER", L"byn-Ethi-ER", L"byn-Ethi-ER" },
++    { L"ca", L"ca-ES", NULL },
++    { L"ca-AD", L"ca-ES", NULL },
++    { L"ca-ES", NULL, L"ca" },
++    { L"ca-ES-valencia", NULL, NULL },
++    { L"ca-FR", L"ca-ES", NULL },
++    { L"ca-IT", L"ca-ES", NULL },
++    { L"ccp", NULL, NULL },
++    { L"ccp-Cakm", NULL, NULL },
++    { L"ccp-Cakm-BD", NULL, NULL },
++    { L"ccp-Cakm-IN", NULL, NULL },
++    { L"ce", NULL, NULL },
++    { L"ce-RU", L"ce-Cyrl-RU", L"ce-Cyrl-RU" },
++    { L"ceb", NULL, NULL },
++    { L"ceb-Latn", NULL, NULL },
++    { L"ceb-Latn-PH", NULL, NULL },
++    { L"cgg", NULL, NULL },
++    { L"cgg-UG", L"cgg-Latn-UG", L"cgg-Latn-UG" },
++    { L"chr", L"chr-Cher-US", NULL },
++    { L"chr-Cher", L"chr-Cher-US", NULL },
++    { L"chr-Cher-US", NULL, L"chr-Cher" },
++    { L"co", NULL, NULL },
++    { L"co-FR", L"co-Latn", L"co-Latn" },
++    { L"cs", L"cs-CZ", NULL },
++    { L"cs-CZ", NULL, L"cs" },
++    { L"csw", NULL, NULL },
++    { L"csw-CA", NULL, NULL },
++    { L"cu", NULL, NULL },
++    { L"cu-RU", L"cu-Cyrl-RU", L"cu-Cyrl-RU" },
++    { L"cv", NULL, NULL },
++    { L"cv-Cyrl", NULL, NULL },
++    { L"cv-Cyrl-RU", NULL, NULL },
++    { L"cy", L"cy-GB", NULL },
++    { L"cy-GB", NULL, L"cy" },
++    { L"da", L"da-DK", NULL },
++    { L"da-DK", NULL, L"da" },
++    { L"da-GL", L"da-DK", NULL },
++    { L"dav", NULL, NULL },
++    { L"dav-KE", L"dav-Latn-KE", L"dav-Latn-KE" },
++    { L"de", L"de-DE", NULL },
++    { L"de-AT", L"de-DE", NULL },
++    { L"de-BE", L"de-DE", NULL },
++    { L"de-CH", L"de-DE", NULL },
++    { L"de-DE", NULL, NULL },
++    { L"de-IT", L"de-DE", NULL },
++    { L"de-Latn-DE", L"de-DE", L"de-DE" },
++    { L"de-LI", L"de-DE", NULL },
++    { L"de-LU", L"de-DE", NULL },
++    { L"dje", NULL, NULL },
++    { L"dje-NE", L"dje-Latn-NE", L"dje-Latn-NE" },
++    { L"doi", NULL, NULL },
++    { L"doi-Deva", NULL, NULL },
++    { L"doi-Deva-IN", NULL, NULL },
++    { L"dsb", NULL, NULL },
++    { L"dsb-DE", L"dsb", L"dsb" },
++    { L"dua", NULL, NULL },
++    { L"dua-CM", L"dua-Latn-CM", L"dua-Latn-CM" },
++    { L"dv", NULL, NULL },
++    { L"dv-MV", L"dv", L"dv" },
++    { L"dyo", NULL, NULL },
++    { L"dyo-SN", L"dyo-Latn-SN", L"dyo-Latn-SN" },
++    { L"dz", NULL, NULL },
++    { L"dz-BT", L"dz", L"dz" },
++    { L"ebu", NULL, NULL },
++    { L"ebu-KE", L"ebu-Latn-KE", L"ebu-Latn-KE" },
++    { L"ee", NULL, NULL },
++    { L"ee-GH", L"ee-Latn-GH", L"ee-Latn-GH" },
++    { L"ee-TG", L"ee-Latn-TG", L"ee-Latn-TG" },
++    { L"el", L"el-GR", NULL },
++    { L"el-CY", L"el-GR", NULL },
++    { L"el-GR", NULL, L"el" },
++    { L"en", L"en-GB", NULL },
++    { L"en-001", L"en-GB", NULL },
++    { L"en-029", L"en-GB", NULL },
++    { L"en-150", L"en-GB", NULL },
++    { L"en-AE", L"en-GB", NULL },
++    { L"en-AG", L"en-GB", NULL },
++    { L"en-AI", L"en-GB", NULL },
++    { L"en-AS", L"en-US", NULL },
++    { L"en-AT", L"en-GB", NULL },
++    { L"en-AU", L"en-GB", NULL },
++    { L"en-BB", L"en-GB", NULL },
++    { L"en-BE", L"en-GB", NULL },
++    { L"en-BI", L"en-GB", NULL },
++    { L"en-BM", L"en-GB", NULL },
++    { L"en-BS", L"en-GB", NULL },
++    { L"en-BW", L"en-GB", NULL },
++    { L"en-BZ", L"en-GB", NULL },
++    { L"en-CA", L"en-GB", NULL },
++    { L"en-CC", L"en-GB", NULL },
++    { L"en-CH", L"en-GB", NULL },
++    { L"en-CK", L"en-GB", NULL },
++    { L"en-CM", L"en-GB", NULL },
++    { L"en-CX", L"en-GB", NULL },
++    { L"en-CY", L"en-GB", NULL },
++    { L"en-DE", L"en-GB", NULL },
++    { L"en-DG", L"en-GB", NULL },
++    { L"en-DK", L"en-GB", NULL },
++    { L"en-DM", L"en-US", NULL },
++    { L"en-ER", L"en-GB", NULL },
++    { L"en-FI", L"en-GB", NULL },
++    { L"en-FJ", L"en-GB", NULL },
++    { L"en-FK", L"en-GB", NULL },
++    { L"en-FM", L"en-GB", NULL },
++    { L"en-GB", NULL, NULL },
++    { L"en-GD", L"en-US", NULL },
++    { L"en-GG", L"en-GB", NULL },
++    { L"en-GH", L"en-GB", NULL },
++    { L"en-GI", L"en-GB", NULL },
++    { L"en-GM", L"en-GB", NULL },
++    { L"en-GU", L"en-US", NULL },
++    { L"en-GY", L"en-GB", NULL },
++    { L"en-HK", L"en-GB", NULL },
++    { L"en-ID", L"en-GB", NULL },
++    { L"en-IE", L"en-GB", NULL },
++    { L"en-IL", L"en-GB", NULL },
++    { L"en-IM", L"en-GB", NULL },
++    { L"en-IN", L"en-GB", NULL },
++    { L"en-IO", L"en-GB", NULL },
++    { L"en-JE", L"en-GB", NULL },
++    { L"en-JM", L"en-GB", NULL },
++    { L"en-KE", L"en-GB", NULL },
++    { L"en-KI", L"en-GB", NULL },
++    { L"en-KN", L"en-GB", NULL },
++    { L"en-KY", L"en-GB", NULL },
++    { L"en-Latn-US", L"en-US", L"en-US" },
++    { L"en-LC", L"en-GB", NULL },
++    { L"en-LR", L"en-US", NULL },
++    { L"en-LS", L"en-GB", NULL },
++    { L"en-MG", L"en-GB", NULL },
++    { L"en-MH", L"en-US", NULL },
++    { L"en-MO", L"en-GB", NULL },
++    { L"en-MP", L"en-GB", NULL },
++    { L"en-MS", L"en-GB", NULL },
++    { L"en-MT", L"en-GB", NULL },
++    { L"en-MU", L"en-GB", NULL },
++    { L"en-MV", L"en-GB", NULL },
++    { L"en-MW", L"en-GB", NULL },
++    { L"en-MY", L"en-GB", NULL },
++    { L"en-NA", L"en-GB", NULL },
++    { L"en-NF", L"en-GB", NULL },
++    { L"en-NG", L"en-GB", NULL },
++    { L"en-NL", L"en-GB", NULL },
++    { L"en-NR", L"en-GB", NULL },
++    { L"en-NU", L"en-GB", NULL },
++    { L"en-NZ", L"en-GB", NULL },
++    { L"en-PG", L"en-GB", NULL },
++    { L"en-PH", L"en-US", NULL },
++    { L"en-PK", L"en-GB", NULL },
++    { L"en-PN", L"en-GB", NULL },
++    { L"en-PR", L"en-US", NULL },
++    { L"en-PW", L"en-US", NULL },
++    { L"en-RW", L"en-GB", NULL },
++    { L"en-SB", L"en-GB", NULL },
++    { L"en-SC", L"en-GB", NULL },
++    { L"en-SD", L"en-GB", NULL },
++    { L"en-SE", L"en-GB", NULL },
++    { L"en-SG", L"en-GB", NULL },
++    { L"en-SH", L"en-GB", NULL },
++    { L"en-SI", L"en-GB", NULL },
++    { L"en-SL", L"en-GB", NULL },
++    { L"en-SS", L"en-GB", NULL },
++    { L"en-SX", L"en-GB", NULL },
++    { L"en-SZ", L"en-GB", NULL },
++    { L"en-TC", L"en-GB", NULL },
++    { L"en-TK", L"en-GB", NULL },
++    { L"en-TO", L"en-GB", NULL },
++    { L"en-TT", L"en-GB", NULL },
++    { L"en-TV", L"en-GB", NULL },
++    { L"en-TZ", L"en-GB", NULL },
++    { L"en-UG", L"en-GB", NULL },
++    { L"en-UM", L"en-US", NULL },
++    { L"en-US", NULL, NULL },
++    { L"en-VC", L"en-GB", NULL },
++    { L"en-VG", L"en-GB", NULL },
++    { L"en-VI", L"en-US", NULL },
++    { L"en-VU", L"en-GB", NULL },
++    { L"en-WS", L"en-GB", NULL },
++    { L"en-ZA", L"en-GB", NULL },
++    { L"en-ZM", L"en-GB", NULL },
++    { L"en-ZW", L"en-GB", NULL },
++    { L"eo", NULL, NULL },
++    { L"eo-001", NULL, NULL },
++    { L"es", L"es-ES", NULL },
++    { L"es-419", L"es-MX", NULL },
++    { L"es-AR", L"es-MX", NULL },
++    { L"es-BO", L"es-MX", NULL },
++    { L"es-BR", L"es-MX", NULL },
++    { L"es-BZ", L"es-MX", NULL },
++    { L"es-CL", L"es-MX", NULL },
++    { L"es-CO", L"es-MX", NULL },
++    { L"es-CR", L"es-MX", NULL },
++    { L"es-CU", L"es-MX", NULL },
++    { L"es-DO", L"es-MX", NULL },
++    { L"es-EA", L"es-MX", NULL },
++    { L"es-EC", L"es-MX", NULL },
++    { L"es-ES", NULL, NULL },
++    { L"es-GQ", L"es-ES", NULL },
++    { L"es-GT", L"es-MX", NULL },
++    { L"es-HN", L"es-MX", NULL },
++    { L"es-IC", L"es-MX", NULL },
++    { L"es-MX", NULL, NULL },
++    { L"es-NI", L"es-MX", NULL },
++    { L"es-PA", L"es-MX", NULL },
++    { L"es-PE", L"es-MX", NULL },
++    { L"es-PH", L"es-ES", NULL },
++    { L"es-PR", L"es-MX", NULL },
++    { L"es-PY", L"es-MX", NULL },
++    { L"es-SV", L"es-MX", NULL },
++    { L"es-US", L"es-MX", NULL },
++    { L"es-UY", L"es-MX", NULL },
++    { L"es-VE", L"es-MX", NULL },
++    { L"et", L"et-EE", NULL },
++    { L"et-EE", NULL, L"et" },
++    { L"eu", L"eu-ES", NULL },
++    { L"eu-ES", NULL, L"eu" },
++    { L"ewo", NULL, NULL },
++    { L"ewo-CM", L"ewo-Latn-CM", L"ewo-Latn-CM" },
++    { L"fa", L"fa-IR", NULL },
++    { L"fa-AF", L"fa-IR", NULL },
++    { L"fa-IR", NULL, L"fa" },
++    { L"ff", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-BF", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-CM", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-GH", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-GM", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-GN", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-GW", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-LR", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-MR", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-NE", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-NG", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-SL", L"ff-Latn-SN", NULL },
++    { L"ff-Adlm-SN", L"ff-Latn-SN", NULL },
++    { L"ff-Latn", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-BF", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-CM", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-GH", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-GM", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-GN", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-GW", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-LR", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-MR", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-NE", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-NG", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-SL", L"ff-Latn-SN", NULL },
++    { L"ff-Latn-SN", NULL, NULL },
++    { L"fi", L"fi-FI", NULL },
++    { L"fi-FI", NULL, L"fi" },
++    { L"fil", L"fil-PH", L"fil-Latn" },
++    { L"fil-PH", NULL, L"fil-Latn" },
++    { L"fo", NULL, NULL },
++    { L"fo-DK", NULL, NULL },
++    { L"fo-FO", L"fo", L"fo" },
++    { L"fr", L"fr-FR", NULL },
++    { L"fr-029", L"fr-FR", NULL },
++    { L"fr-BE", L"fr-FR", NULL },
++    { L"fr-BF", L"fr-FR", NULL },
++    { L"fr-BI", L"fr-FR", NULL },
++    { L"fr-BJ", L"fr-FR", NULL },
++    { L"fr-BL", L"fr-FR", NULL },
++    { L"fr-CA", NULL, NULL },
++    { L"fr-CD", L"fr-FR", NULL },
++    { L"fr-CF", L"fr-FR", NULL },
++    { L"fr-CG", L"fr-FR", NULL },
++    { L"fr-CH", L"fr-FR", NULL },
++    { L"fr-CI", L"fr-FR", NULL },
++    { L"fr-CM", L"fr-FR", NULL },
++    { L"fr-DJ", L"fr-FR", NULL },
++    { L"fr-DZ", L"fr-FR", NULL },
++    { L"fr-FR", NULL, NULL },
++    { L"fr-GA", L"fr-FR", NULL },
++    { L"fr-GF", L"fr-FR", NULL },
++    { L"fr-GN", L"fr-FR", NULL },
++    { L"fr-GP", L"fr-FR", NULL },
++    { L"fr-GQ", L"fr-FR", NULL },
++    { L"fr-HT", L"fr-FR", NULL },
++    { L"fr-KM", L"fr-FR", NULL },
++    { L"fr-LU", L"fr-FR", NULL },
++    { L"fr-MA", L"fr-FR", NULL },
++    { L"fr-MC", L"fr-FR", NULL },
++    { L"fr-MF", L"fr-FR", NULL },
++    { L"fr-MG", L"fr-FR", NULL },
++    { L"fr-ML", L"fr-FR", NULL },
++    { L"fr-MQ", L"fr-FR", NULL },
++    { L"fr-MR", L"fr-FR", NULL },
++    { L"fr-MU", L"fr-FR", NULL },
++    { L"fr-NC", L"fr-FR", NULL },
++    { L"fr-NE", L"fr-FR", NULL },
++    { L"fr-PF", L"fr-FR", NULL },
++    { L"fr-PM", L"fr-FR", NULL },
++    { L"fr-RE", L"fr-FR", NULL },
++    { L"fr-RW", L"fr-FR", NULL },
++    { L"fr-SC", L"fr-FR", NULL },
++    { L"fr-SN", L"fr-FR", NULL },
++    { L"fr-SY", L"fr-FR", NULL },
++    { L"fr-TD", L"fr-FR", NULL },
++    { L"fr-TG", L"fr-FR", NULL },
++    { L"fr-TN", L"fr-FR", NULL },
++    { L"fr-VU", L"fr-FR", NULL },
++    { L"fr-WF", L"fr-FR", NULL },
++    { L"fr-YT", L"fr-FR", NULL },
++    { L"fur", NULL, NULL },
++    { L"fur-IT", L"fur-Latn-IT", L"fur-Latn-IT" },
++    { L"fy", NULL, NULL },
++    { L"fy-NL", L"fy", L"fy" },
++    { L"ga", L"ga-IE", NULL },
++    { L"ga-GB", L"ga-IE", NULL },
++    { L"ga-IE", NULL, L"ga" },
++    { L"gd", L"gd-GB", NULL },
++    { L"gd-GB", NULL, L"gd-Latn" },
++    { L"gl", L"gl-ES", NULL },
++    { L"gl-ES", NULL, L"gl" },
++    { L"gn", NULL, NULL },
++    { L"gn-PY", L"gn", L"gn" },
++    { L"gsw", NULL, NULL },
++    { L"gsw-CH", L"gsw", L"gsw" },
++    { L"gsw-FR", NULL, NULL },
++    { L"gsw-LI", NULL, NULL },
++    { L"gu", L"gu-IN", NULL },
++    { L"gu-IN", NULL, L"gu" },
++    { L"guz", NULL, NULL },
++    { L"guz-KE", L"guz-Latn-KE", L"guz-Latn-KE" },
++    { L"gv", NULL, NULL },
++    { L"gv-GB", NULL, NULL },
++    { L"gv-IM", NULL, NULL },
++    { L"ha", L"ha-Latn-NG", NULL },
++    { L"ha-Latn", L"ha-Latn-NG", NULL },
++    { L"ha-Latn-GH", L"ha-Latn-NG", NULL },
++    { L"ha-Latn-NE", L"ha-Latn-NG", NULL },
++    { L"ha-Latn-NG", NULL, L"ha-Latn" },
++    { L"haw", L"haw-US", L"haw-Latn" },
++    { L"haw-US", NULL, L"haw-Latn" },
++    { L"he", L"he-IL", NULL },
++    { L"he-IL", NULL, L"he" },
++    { L"hi", L"hi-IN", NULL },
++    { L"hi-IN", NULL, L"hi" },
++    { L"hi-Latn", L"hi-IN", NULL },
++    { L"hi-Latn-IN", L"hi-IN", NULL },
++    { L"hr", L"hr-HR", NULL },
++    { L"hr-BA", L"hr-HR", NULL },
++    { L"hr-HR", NULL, NULL },
++    { L"hsb", NULL, NULL },
++    { L"hsb-DE", L"hsb", L"hsb" },
++    { L"hu", L"hu-HU", NULL },
++    { L"hu-HU", NULL, L"hu" },
++    { L"hy", L"hy-AM", NULL },
++    { L"hy-AM", NULL, L"hy" },
++    { L"i-klingon", L"tlh", L"tlh" },
++    { L"ia", NULL, NULL },
++    { L"ia-001", NULL, NULL },
++    { L"ibb", NULL, NULL },
++    { L"ibb-NG", L"ibb-Latn-NG", L"ibb-Latn-NG" },
++    { L"id", L"id-ID", NULL },
++    { L"id-ID", NULL, L"id" },
++    { L"ie", NULL, NULL },
++    { L"ie-EE", NULL, NULL },
++    { L"ig", L"ig-NG", NULL },
++    { L"ig-NG", NULL, L"ig-Latn" },
++    { L"ii", NULL, NULL },
++    { L"ii-CN", L"ii-Yiii", L"ii-Yiii" },
++    { L"is", L"is-IS", NULL },
++    { L"is-IS", NULL, L"is" },
++    { L"it", L"it-IT", NULL },
++    { L"it-CH", L"it-IT", NULL },
++    { L"it-IT", NULL, NULL },
++    { L"it-SM", L"it-IT", NULL },
++    { L"it-VA", L"it-IT", NULL },
++    { L"iu", L"iu-Latn-CA", NULL },
++    { L"iu-Cans", L"iu-Latn-CA", NULL },
++    { L"iu-Cans-CA", L"iu-Latn-CA", L"iu-Cans" },
++    { L"iu-Latn", L"iu-Latn-CA", NULL },
++    { L"iu-Latn-CA", NULL, L"iu-Latn" },
++    { L"ja", L"ja-JP", NULL },
++    { L"ja-JP", NULL, L"ja" },
++    { L"ja-Jpan-JP", L"ja-JP", L"ja" },
++    { L"jgo", NULL, NULL },
++    { L"jgo-CM", L"jgo-Latn-CM", L"jgo-Latn-CM" },
++    { L"jmc", NULL, NULL },
++    { L"jmc-TZ", L"jmc-Latn-TZ", L"jmc-Latn-TZ" },
++    { L"jv", NULL, NULL },
++    { L"jv-Java", NULL, NULL },
++    { L"jv-Java-ID", NULL, NULL },
++    { L"jv-Latn", NULL, NULL },
++    { L"jv-Latn-ID", NULL, NULL },
++    { L"ka", L"ka-GE", NULL },
++    { L"ka-GE", NULL, L"ka" },
++    { L"kaa", NULL, NULL },
++    { L"kaa-Cyrl", NULL, NULL },
++    { L"kaa-Cyrl-UZ", NULL, NULL },
++    { L"kaa-Latn", NULL, NULL },
++    { L"kaa-Latn-UZ", NULL, NULL },
++    { L"kab", NULL, NULL },
++    { L"kab-DZ", L"kab-Latn-DZ", L"kab-Latn-DZ" },
++    { L"kam", NULL, NULL },
++    { L"kam-KE", L"kam-Latn-KE", L"kam-Latn-KE" },
++    { L"kde", NULL, NULL },
++    { L"kde-TZ", L"kde-Latn-TZ", L"kde-Latn-TZ" },
++    { L"kea", NULL, NULL },
++    { L"kea-CV", L"kea-Latn-CV", L"kea-Latn-CV" },
++    { L"kgp", NULL, NULL },
++    { L"kgp-BR", NULL, NULL },
++    { L"kgp-Latn", NULL, NULL },
++    { L"kgp-Latn-BR", NULL, NULL },
++    { L"khq", NULL, NULL },
++    { L"khq-ML", L"khq-Latn-ML", L"khq-Latn-ML" },
++    { L"ki", NULL, NULL },
++    { L"ki-KE", L"ki-Latn-KE", L"ki-Latn-KE" },
++    { L"kk", L"kk-KZ", NULL },
++    { L"kk-Arab", L"kk-KZ", NULL },
++    { L"kk-Arab-CN", L"kk-KZ", NULL },
++    { L"kk-Cyrl", L"kk-KZ", L"kk" },
++    { L"kk-Cyrl-KZ", L"kk-KZ", L"kk" },
++    { L"kk-KZ", NULL, L"kk" },
++    { L"kkj", NULL, NULL },
++    { L"kkj-CM", L"kkj-Latn-CM", L"kkj-Latn-CM" },
++    { L"kl", NULL, NULL },
++    { L"kl-GL", L"kl", L"kl" },
++    { L"kln", NULL, NULL },
++    { L"kln-KE", L"kln-Latn-KE", L"kln-Latn-KE" },
++    { L"km", L"km-KH", NULL },
++    { L"km-KH", NULL, L"km" },
++    { L"kn", L"kn-IN", NULL },
++    { L"kn-IN", NULL, L"kn" },
++    { L"ko", L"ko-KR", NULL },
++    { L"ko-KP", L"ko-KR", NULL },
++    { L"ko-KR", NULL, L"ko" },
++    { L"kok", L"kok-IN", NULL },
++    { L"kok-Deva", L"kok-IN", L"kok" },
++    { L"kok-Deva-IN", L"kok-IN", L"kok" },
++    { L"kok-IN", NULL, L"kok" },
++    { L"kok-Latn", L"kok-IN", NULL },
++    { L"kok-Latn-IN", L"kok-IN", NULL },
++    { L"kr", NULL, NULL },
++    { L"kr-Latn", NULL, NULL },
++    { L"kr-Latn-NG", NULL, NULL },
++    { L"ks", NULL, NULL },
++    { L"ks-Arab", NULL, NULL },
++    { L"ks-Arab-IN", NULL, NULL },
++    { L"ks-Deva", NULL, NULL },
++    { L"ks-Deva-IN", NULL, NULL },
++    { L"ksb", NULL, NULL },
++    { L"ksb-TZ", L"ksb-Latn-TZ", L"ksb-Latn-TZ" },
++    { L"ksf", NULL, NULL },
++    { L"ksf-CM", L"ksf-Latn-CM", L"ksf-Latn-CM" },
++    { L"ksh", NULL, NULL },
++    { L"ksh-DE", L"ksh-Latn-DE", L"ksh-Latn-DE" },
++    { L"ku", L"ku-Arab-IQ", NULL },
++    { L"ku-Arab", L"ku-Arab-IQ", NULL },
++    { L"ku-Arab-IQ", NULL, L"ku-Arab" },
++    { L"ku-Arab-IR", L"ku-Arab-IQ", NULL },
++    { L"kw", NULL, NULL },
++    { L"kw-GB", L"kw-Latn-GB", L"kw-Latn-GB" },
++    { L"ky", L"ky-KG", NULL },
++    { L"ky-KG", NULL, L"ky-Cyrl" },
++    { L"la", NULL, NULL },
++    { L"la-VA", NULL, NULL },
++    { L"lag", NULL, NULL },
++    { L"lag-TZ", L"lag-Latn-TZ", L"lag-Latn-TZ" },
++    { L"lb", L"lb-LU", NULL },
++    { L"lb-LU", NULL, L"lb" },
++    { L"lg", NULL, NULL },
++    { L"lg-UG", L"lg-Latn-UG", L"lg-Latn-UG" },
++    { L"lkt", NULL, NULL },
++    { L"lkt-US", L"lkt-Latn-US", L"lkt-Latn-US" },
++    { L"lld", NULL, NULL },
++    { L"lld-IT", NULL, NULL },
++    { L"ln", NULL, NULL },
++    { L"ln-AO", NULL, NULL },
++    { L"ln-CD", NULL, NULL },
++    { L"ln-CF", NULL, NULL },
++    { L"ln-CG", NULL, NULL },
++    { L"lo", L"lo-LA", NULL },
++    { L"lo-LA", NULL, L"lo" },
++    { L"lrc", NULL, NULL },
++    { L"lrc-IQ", L"lrc-Arab-IQ", L"lrc-Arab-IQ" },
++    { L"lrc-IR", L"lrc-Arab-IR", L"lrc-Arab-IR" },
++    { L"lt", L"lt-LT", NULL },
++    { L"lt-LT", NULL, L"lt" },
++    { L"ltg", NULL, NULL },
++    { L"ltg-LV", NULL, NULL },
++    { L"lu", NULL, NULL },
++    { L"lu-CD", L"lu-Latn-CD", L"lu-Latn-CD" },
++    { L"luo", NULL, NULL },
++    { L"luo-KE", L"luo-Latn-KE", L"luo-Latn-KE" },
++    { L"luy", NULL, NULL },
++    { L"luy-KE", L"luy-Latn-KE", L"luy-Latn-KE" },
++    { L"lv", L"lv-LV", NULL },
++    { L"lv-LV", NULL, L"lv" },
++    { L"mai", NULL, NULL },
++    { L"mai-IN", NULL, NULL },
++    { L"mas", NULL, NULL },
++    { L"mas-KE", L"mas-Latn-KE", L"mas-Latn-KE" },
++    { L"mas-TZ", L"mas-Latn-TZ", L"mas-Latn-TZ" },
++    { L"mer", NULL, NULL },
++    { L"mer-KE", L"mer-Latn-KE", L"mer-Latn-KE" },
++    { L"mfe", NULL, NULL },
++    { L"mfe-MU", L"mfe-Latn-MU", L"mfe-Latn-MU" },
++    { L"mg", NULL, NULL },
++    { L"mg-MG", NULL, NULL },
++    { L"mgh", NULL, NULL },
++    { L"mgh-MZ", L"mgh-Latn-MZ", L"mgh-Latn-MZ" },
++    { L"mgo", NULL, NULL },
++    { L"mgo-CM", L"mgo-Latn-CM", L"mgo-Latn-CM" },
++    { L"mhn", NULL, NULL },
++    { L"mhn-IT", NULL, NULL },
++    { L"mi", L"mi-NZ", L"mi-Latn" },
++    { L"mi-NZ", NULL, L"mi-Latn" },
++    { L"mic", NULL, NULL },
++    { L"mic-CA", NULL, NULL },
++    { L"mk", L"mk-MK", NULL },
++    { L"mk-MK", NULL, L"mk" },
++    { L"ml", L"ml-IN", NULL },
++    { L"ml-IN", NULL, L"ml" },
++    { L"mn", L"mn-MN", NULL },
++    { L"mn-Cyrl", L"mn-MN", NULL },
++    { L"mn-MN", NULL, L"mn-Cyrl" },
++    { L"mn-Mong", L"mn-MN", NULL },
++    { L"mn-Mong-CN", L"mn-MN", L"mn-Mong" },
++    { L"mn-Mong-MN", L"mn-MN", NULL },
++    { L"mni", NULL, NULL },
++    { L"mni-Beng", NULL, NULL },
++    { L"mni-IN", L"mni-Beng-IN", L"mni-Beng-IN" },
++    { L"moh", NULL, NULL },
++    { L"moh-CA", L"moh-Latn", L"moh-Latn" },
++    { L"mr", L"mr-IN", NULL },
++    { L"mr-IN", NULL, L"mr" },
++    { L"ms", L"ms-MY", NULL },
++    { L"ms-BN", L"ms-MY", NULL },
++    { L"ms-ID", L"ms-MY", NULL },
++    { L"ms-MY", NULL, NULL },
++    { L"ms-SG", L"ms-MY", NULL },
++    { L"mt", L"mt-MT", NULL },
++    { L"mt-MT", NULL, L"mt" },
++    { L"mua", NULL, NULL },
++    { L"mua-CM", L"mua-Latn-CM", L"mua-Latn-CM" },
++    { L"my", L"my-MM", NULL },
++    { L"my-MM", NULL, L"my" },
++    { L"mzn", NULL, NULL },
++    { L"mzn-IR", L"mzn-Arab-IR", L"mzn-Arab-IR" },
++    { L"naq", NULL, NULL },
++    { L"naq-NA", L"naq-Latn-NA", L"naq-Latn-NA" },
++    { L"nb", L"nb-NO", NULL },
++    { L"nb-NO", NULL, L"nb" },
++    { L"nb-SJ", L"nb-NO", NULL },
++    { L"nd", NULL, NULL },
++    { L"nd-ZW", NULL, NULL },
++    { L"nds", NULL, NULL },
++    { L"nds-DE", NULL, NULL },
++    { L"nds-NL", NULL, NULL },
++    { L"ne", L"ne-NP", NULL },
++    { L"ne-IN", L"ne-NP", NULL },
++    { L"ne-NP", NULL, NULL },
++    { L"nl", L"nl-NL", NULL },
++    { L"nl-AW", L"nl-NL", NULL },
++    { L"nl-BE", L"nl-NL", NULL },
++    { L"nl-BQ", L"nl-NL", NULL },
++    { L"nl-CW", L"nl-NL", NULL },
++    { L"nl-NL", NULL, NULL },
++    { L"nl-SR", L"nl-NL", NULL },
++    { L"nl-SX", L"nl-NL", NULL },
++    { L"nmg", NULL, NULL },
++    { L"nmg-CM", L"nmg-Latn-CM", L"nmg-Latn-CM" },
++    { L"nn", L"nn-NO", NULL },
++    { L"nn-NO", NULL, L"nn" },
++    { L"nnh", NULL, NULL },
++    { L"nnh-CM", L"nnh-Latn-CM", L"nnh-Latn-CM" },
++    { L"no", NULL, NULL },
++    { L"nqo", NULL, NULL },
++    { L"nqo-GN", NULL, NULL },
++    { L"nr", NULL, NULL },
++    { L"nr-ZA", NULL, NULL },
++    { L"nso", L"nso-ZA", NULL },
++    { L"nso-ZA", NULL, L"nso" },
++    { L"nus", NULL, NULL },
++    { L"nus-SS", L"nus-Latn-SS", L"nus-Latn-SS" },
++    { L"nyn", NULL, NULL },
++    { L"nyn-UG", L"nyn-Latn-UG", L"nyn-Latn-UG" },
++    { L"oc", NULL, NULL },
++    { L"oc-ES", NULL, NULL },
++    { L"oc-FR", L"oc-Latn", L"oc-Latn" },
++    { L"om", NULL, NULL },
++    { L"om-ET", L"om", L"om" },
++    { L"om-KE", NULL, NULL },
++    { L"or", L"or-IN", NULL },
++    { L"or-IN", NULL, L"or" },
++    { L"os", NULL, NULL },
++    { L"os-GE", L"os-Cyrl-GE", L"os-Cyrl-GE" },
++    { L"os-RU", L"os-Cyrl-RU", L"os-Cyrl-RU" },
++    { L"pa", L"pa-IN", NULL },
++    { L"pa-Arab", L"pa-Arab-PK", NULL },
++    { L"pa-Arab-PK", NULL, L"pa-Arab" },
++    { L"pa-Guru", L"pa-IN", L"pa" },
++    { L"pa-IN", NULL, L"pa" },
++    { L"pap", NULL, NULL },
++    { L"pap-029", L"pap-Latn-029", L"pap-Latn-029" },
++    { L"pcm", NULL, NULL },
++    { L"pcm-Latn", NULL, NULL },
++    { L"pcm-Latn-NG", NULL, NULL },
++    { L"pl", L"pl-PL", NULL },
++    { L"pl-PL", NULL, L"pl" },
++    { L"prg", NULL, NULL },
++    { L"prg-001", L"prg-Latn-001", L"prg-Latn-001" },
++    { L"prg-PL", NULL, NULL },
++    { L"prs", L"prs-AF", L"prs-Arab" },
++    { L"prs-AF", NULL, L"prs-Arab" },
++    { L"ps", L"ps-AF", NULL },
++    { L"ps-AF", NULL, L"ps" },
++    { L"ps-PK", L"ps-AF", NULL },
++    { L"pt", L"pt-PT", NULL },
++    { L"pt-AO", L"pt-PT", NULL },
++    { L"pt-BR", NULL, NULL },
++    { L"pt-CH", L"pt-PT", NULL },
++    { L"pt-CV", L"pt-PT", NULL },
++    { L"pt-GQ", L"pt-PT", NULL },
++    { L"pt-GW", L"pt-PT", NULL },
++    { L"pt-LU", L"pt-PT", NULL },
++    { L"pt-MO", L"pt-PT", NULL },
++    { L"pt-MZ", L"pt-PT", NULL },
++    { L"pt-PT", NULL, NULL },
++    { L"pt-ST", L"pt-PT", NULL },
++    { L"pt-TL", L"pt-PT", NULL },
++    { L"quc", L"quc-Latn-GT", NULL },
++    { L"quc-Latn", L"quc-Latn-GT", NULL },
++    { L"quc-Latn-GT", NULL, L"quc-Latn" },
++    { L"quz", L"quz-PE", L"quz-Latn" },
++    { L"quz-BO", L"quz-PE", L"quz-Latn-BO" },
++    { L"quz-EC", L"quz-PE", L"quz-Latn-EC" },
++    { L"quz-PE", NULL, L"quz-Latn-PE" },
++    { L"raj", NULL, NULL },
++    { L"raj-Deva", NULL, NULL },
++    { L"raj-Deva-IN", NULL, NULL },
++    { L"rm", NULL, NULL },
++    { L"rm-CH", L"rm", L"rm" },
++    { L"rn", NULL, NULL },
++    { L"rn-BI", NULL, NULL },
++    { L"ro", L"ro-RO", NULL },
++    { L"ro-MD", L"ro-RO", NULL },
++    { L"ro-RO", NULL, NULL },
++    { L"rof", NULL, NULL },
++    { L"rof-TZ", L"rof-Latn-TZ", L"rof-Latn-TZ" },
++    { L"ru", L"ru-RU", NULL },
++    { L"ru-BY", L"ru-RU", NULL },
++    { L"ru-KG", L"ru-RU", NULL },
++    { L"ru-KZ", L"ru-RU", NULL },
++    { L"ru-MD", L"ru-RU", NULL },
++    { L"ru-RU", NULL, L"ru" },
++    { L"ru-UA", L"ru-RU", NULL },
++    { L"rw", L"rw-RW", NULL },
++    { L"rw-RW", NULL, L"rw" },
++    { L"rwk", NULL, NULL },
++    { L"rwk-TZ", L"rwk-Latn-TZ", L"rwk-Latn-TZ" },
++    { L"sa", NULL, NULL },
++    { L"sa-IN", L"sa-Deva", L"sa-Deva" },
++    { L"sah", NULL, NULL },
++    { L"sah-RU", L"sah-Cyrl", L"sah-Cyrl" },
++    { L"saq", NULL, NULL },
++    { L"saq-KE", L"saq-Latn-KE", L"saq-Latn-KE" },
++    { L"sat", NULL, NULL },
++    { L"sat-Olck", NULL, NULL },
++    { L"sat-Olck-IN", NULL, NULL },
++    { L"sbp", NULL, NULL },
++    { L"sbp-TZ", L"sbp-Latn-TZ", L"sbp-Latn-TZ" },
++    { L"sc", NULL, NULL },
++    { L"sc-IT", NULL, NULL },
++    { L"sc-Latn", NULL, NULL },
++    { L"sc-Latn-IT", NULL, NULL },
++    { L"sd", L"sd-Arab-PK", NULL },
++    { L"sd-Arab", L"sd-Arab-PK", NULL },
++    { L"sd-Arab-PK", NULL, L"sd-Arab" },
++    { L"sd-Deva", L"sd-Arab-PK", NULL },
++    { L"sd-Deva-IN", L"sd-Arab-PK", NULL },
++    { L"se", NULL, NULL },
++    { L"se-FI", L"se-Latn-FI", L"se-Latn-FI" },
++    { L"se-NO", L"se-Latn-NO", L"se-Latn-NO" },
++    { L"se-SE", L"se-Latn-SE", L"se-Latn-SE" },
++    { L"seh", NULL, NULL },
++    { L"seh-MZ", L"seh-Latn-MZ", L"seh-Latn-MZ" },
++    { L"ses", NULL, NULL },
++    { L"ses-ML", L"ses-Latn-ML", L"ses-Latn-ML" },
++    { L"sg", NULL, NULL },
++    { L"sg-CF", NULL, NULL },
++    { L"shi", NULL, NULL },
++    { L"shi-Latn", NULL, NULL },
++    { L"shi-Latn-MA", NULL, NULL },
++    { L"shi-Tfng", NULL, NULL },
++    { L"shi-Tfng-MA", NULL, NULL },
++    { L"si", L"si-LK", NULL },
++    { L"si-LK", NULL, L"si" },
++    { L"sk", L"sk-SK", NULL },
++    { L"sk-SK", NULL, L"sk" },
++    { L"skr", NULL, NULL },
++    { L"skr-PK", NULL, NULL },
++    { L"sl", L"sl-SI", NULL },
++    { L"sl-SI", NULL, L"sl" },
++    { L"sma", NULL, NULL },
++    { L"sma-NO", L"sma-Latn-NO", L"sma-Latn-NO" },
++    { L"sma-SE", L"sma-Latn-SE", L"sma-Latn-SE" },
++    { L"smj", NULL, NULL },
++    { L"smj-NO", L"smj-Latn-NO", L"smj-Latn-NO" },
++    { L"smj-SE", L"smj-Latn-SE", L"smj-Latn-SE" },
++    { L"smn", NULL, NULL },
++    { L"smn-FI", L"smn-Latn", L"smn-Latn" },
++    { L"sms", NULL, NULL },
++    { L"sms-FI", L"sms-Latn", L"sms-Latn" },
++    { L"sn", NULL, NULL },
++    { L"sn-Latn", NULL, NULL },
++    { L"sn-Latn-ZW", NULL, NULL },
++    { L"so", NULL, NULL },
++    { L"so-DJ", NULL, NULL },
++    { L"so-ET", NULL, NULL },
++    { L"so-KE", NULL, NULL },
++    { L"so-SO", L"so", L"so" },
++    { L"sq", L"sq-AL", NULL },
++    { L"sq-AL", NULL, L"sq" },
++    { L"sq-MK", L"sq-AL", NULL },
++    { L"sq-XK", L"sq-AL", NULL },
++    { L"sr", L"sr-Latn-RS", NULL },
++    { L"sr-Cyrl", L"sr-Cyrl-RS", NULL },
++    { L"sr-Cyrl-BA", NULL, NULL },
++    { L"sr-Cyrl-ME", L"sr-Cyrl-RS", NULL },
++    { L"sr-Cyrl-RS", NULL, NULL },
++    { L"sr-Cyrl-XK", L"sr-Cyrl-RS", NULL },
++    { L"sr-Latn", L"sr-Latn-RS", NULL },
++    { L"sr-Latn-BA", L"sr-Latn-RS", NULL },
++    { L"sr-Latn-ME", L"sr-Latn-RS", NULL },
++    { L"sr-Latn-RS", NULL, NULL },
++    { L"sr-Latn-XK", L"sr-Latn-RS", NULL },
++    { L"ss", NULL, NULL },
++    { L"ss-SZ", NULL, NULL },
++    { L"ss-ZA", NULL, NULL },
++    { L"ssy", NULL, NULL },
++    { L"ssy-ER", L"ssy-Latn-ER", L"ssy-Latn-ER" },
++    { L"st", NULL, NULL },
++    { L"st-LS", NULL, NULL },
++    { L"st-ZA", L"st", L"st" },
++    { L"su", NULL, NULL },
++    { L"su-Latn", NULL, NULL },
++    { L"su-Latn-ID", NULL, NULL },
++    { L"sv", L"sv-SE", NULL },
++    { L"sv-AX", L"sv-SE", NULL },
++    { L"sv-FI", L"sv-SE", NULL },
++    { L"sv-SE", NULL, NULL },
++    { L"sw", L"sw-KE", NULL },
++    { L"sw-CD", L"sw-KE", NULL },
++    { L"sw-KE", NULL, L"sw" },
++    { L"sw-TZ", L"sw-KE", NULL },
++    { L"sw-UG", L"sw-KE", NULL },
++    { L"syr", NULL, NULL },
++    { L"syr-SY", L"syr-Syrc", L"syr-Syrc" },
++    { L"ta", L"ta-IN", NULL },
++    { L"ta-IN", NULL, NULL },
++    { L"ta-LK", L"ta-IN", NULL },
++    { L"ta-MY", L"ta-IN", NULL },
++    { L"ta-SG", L"ta-IN", NULL },
++    { L"te", L"te-IN", NULL },
++    { L"te-IN", NULL, L"te" },
++    { L"teo", NULL, NULL },
++    { L"teo-KE", L"teo-Latn-KE", L"teo-Latn-KE" },
++    { L"teo-UG", L"teo-Latn-UG", L"teo-Latn-UG" },
++    { L"tg", L"tg-Cyrl-TJ", NULL },
++    { L"tg-Cyrl", L"tg-Cyrl-TJ", NULL },
++    { L"tg-Cyrl-TJ", NULL, L"tg-Cyrl" },
++    { L"th", L"th-TH", NULL },
++    { L"th-TH", NULL, L"th" },
++    { L"ti", L"ti-ET", NULL },
++    { L"ti-ER", NULL, NULL },
++    { L"ti-ET", NULL, NULL },
++    { L"tig", NULL, NULL },
++    { L"tig-ER", L"tig-Ethi-ER", L"tig-Ethi-ER" },
++    { L"tk", L"tk-TM", NULL },
++    { L"tk-TM", NULL, L"tk-Latn" },
++    { L"tn", L"tn-ZA", NULL },
++    { L"tn-BW", L"tn-ZA", NULL },
++    { L"tn-ZA", NULL, NULL },
++    { L"to", NULL, NULL },
++    { L"to-TO", NULL, NULL },
++    { L"tr", L"tr-TR", NULL },
++    { L"tr-CY", L"tr-TR", NULL },
++    { L"tr-TR", NULL, L"tr" },
++    { L"ts", NULL, NULL },
++    { L"ts-ZA", L"ts", L"ts" },
++    { L"tt", L"tt-RU", NULL },
++    { L"tt-RU", NULL, L"tt-Cyrl" },
++    { L"twq", NULL, NULL },
++    { L"twq-NE", L"twq-Latn-NE", L"twq-Latn-NE" },
++    { L"tyv", NULL, NULL },
++    { L"tyv-RU", NULL, NULL },
++    { L"tzm", NULL, NULL },
++    { L"tzm-Arab", NULL, NULL },
++    { L"tzm-Arab-MA", NULL, NULL },
++    { L"tzm-Latn", NULL, NULL },
++    { L"tzm-Latn-DZ", L"tzm-Latn", L"tzm-Latn" },
++    { L"tzm-Latn-MA", NULL, NULL },
++    { L"tzm-Tfng", NULL, NULL },
++    { L"tzm-Tfng-MA", L"tzm-Tfng", L"tzm-Tfng" },
++    { L"ug", L"ug-CN", NULL },
++    { L"ug-CN", NULL, L"ug-Arab" },
++    { L"uk", L"uk-UA", NULL },
++    { L"uk-UA", NULL, L"uk" },
++    { L"ur", L"ur-PK", NULL },
++    { L"ur-IN", L"ur-PK", NULL },
++    { L"ur-PK", NULL, NULL },
++    { L"uz", L"uz-Latn-UZ", NULL },
++    { L"uz-Arab", L"uz-Latn-UZ", NULL },
++    { L"uz-Arab-AF", L"uz-Latn-UZ", NULL },
++    { L"uz-Cyrl", L"uz-Latn-UZ", NULL },
++    { L"uz-Cyrl-UZ", L"uz-Latn-UZ", L"uz-Cyrl" },
++    { L"uz-Latn", L"uz-Latn-UZ", NULL },
++    { L"uz-Latn-UZ", NULL, L"uz-Latn" },
++    { L"vai", NULL, NULL },
++    { L"vai-Latn", NULL, NULL },
++    { L"vai-Latn-LR", NULL, NULL },
++    { L"vai-Vaii", NULL, NULL },
++    { L"vai-Vaii-LR", NULL, NULL },
++    { L"ve", NULL, NULL },
++    { L"ve-ZA", NULL, NULL },
++    { L"vi", L"vi-VN", NULL },
++    { L"vi-VN", NULL, L"vi" },
++    { L"vmw", NULL, NULL },
++    { L"vmw-MZ", NULL, NULL },
++    { L"vo", NULL, NULL },
++    { L"vo-001", L"vo-Latn-001", L"vo-Latn-001" },
++    { L"vun", NULL, NULL },
++    { L"vun-TZ", L"vun-Latn-TZ", L"vun-Latn-TZ" },
++    { L"wa", NULL, NULL },
++    { L"wa-BE", NULL, NULL },
++    { L"wae", NULL, NULL },
++    { L"wae-CH", L"wae-Latn-CH", L"wae-Latn-CH" },
++    { L"wal", NULL, NULL },
++    { L"wal-ET", L"wal-Ethi-ET", L"wal-Ethi-ET" },
++    { L"wo", L"wo-SN", L"wo-Latn" },
++    { L"wo-SN", NULL, L"wo-Latn" },
++    { L"xh", L"xh-ZA", NULL },
++    { L"xh-ZA", NULL, L"xh" },
++    { L"xnr", NULL, NULL },
++    { L"xnr-IN", NULL, NULL },
++    { L"xog", NULL, NULL },
++    { L"xog-UG", L"xog-Latn-UG", L"xog-Latn-UG" },
++    { L"yav", NULL, NULL },
++    { L"yav-CM", L"yav-Latn-CM", L"yav-Latn-CM" },
++    { L"yi", NULL, NULL },
++    { L"yi-001", L"yi", L"yi" },
++    { L"yi-UA", NULL, NULL },
++    { L"yo", L"yo-NG", NULL },
++    { L"yo-BJ", L"yo-NG", NULL },
++    { L"yo-NG", NULL, L"yo-Latn" },
++    { L"yrl", NULL, NULL },
++    { L"yrl-BR", NULL, NULL },
++    { L"yrl-CO", NULL, NULL },
++    { L"yrl-Latn", NULL, NULL },
++    { L"yrl-Latn-BR", NULL, NULL },
++    { L"yrl-Latn-CO", NULL, NULL },
++    { L"yrl-Latn-VE", NULL, NULL },
++    { L"yrl-VE", NULL, NULL },
++    { L"yue", NULL, NULL },
++    { L"yue-Hans", NULL, NULL },
++    { L"yue-Hans-CN", NULL, NULL },
++    { L"yue-Hant", NULL, NULL },
++    { L"yue-Hant-CN", NULL, NULL },
++    { L"yue-Hant-HK", NULL, NULL },
++    { L"za", NULL, NULL },
++    { L"za-CN", NULL, NULL },
++    { L"zgh", NULL, NULL },
++    { L"zgh-Tfng", NULL, NULL },
++    { L"zgh-Tfng-MA", NULL, NULL },
++    { L"zh", L"zh-CN", NULL },
++    { L"zh-CN", NULL, L"zh-Hans-CN" },
++    { L"zh-Hans", L"zh-CN", NULL },
++    { L"zh-Hans-CN", L"zh-CN", NULL },
++    { L"zh-Hans-HK", L"zh-CN", NULL },
++    { L"zh-Hans-MO", L"zh-CN", NULL },
++    { L"zh-Hans-MY", L"zh-CN", NULL },
++    { L"zh-Hant", L"zh-TW", NULL },
++    { L"zh-Hant-MY", L"zh-TW", NULL },
++    { L"zh-Hant-TW", L"zh-TW", NULL },
++    { L"zh-HK", L"zh-TW", L"zh-Hant-HK" },
++    { L"zh-Latn", L"zh-CN", NULL },
++    { L"zh-Latn-CN", L"zh-CN", NULL },
++    { L"zh-MO", L"zh-TW", L"zh-Hant-MO" },
++    { L"zh-SG", L"zh-CN", L"zh-Hans-SG" },
++    { L"zh-TW", NULL, L"zh-Hant-TW" },
++    { L"zu", L"zu-ZA", NULL },
++    { L"zu-ZA", NULL, L"zu" },
++};
++
++static const struct tag_forms *find_forms( const WCHAR *tag )
++{
++    int min = 0, max = ARRAY_SIZE(tag_forms) - 1;
++
++    while (min <= max)
++    {
++        int pos = (min + max) / 2, res = wcsicmp( tag, tag_forms[pos].tag );
++        if (!res) return &tag_forms[pos];
++        if (res < 0) max = pos - 1;
++        else min = pos + 1;
++    }
++    return NULL;
++}
++
++/* letters, digits and hyphens in subtags of one to eight; a language, or a private or grandfathered one */
++static BOOL tag_well_formed( const WCHAR *tag, unsigned int len )
++{
++    unsigned int i, sub = 0, first = 0;
++
++    if (!len) return FALSE;
++    for (i = 0; i <= len; i++)
++    {
++        if (i == len || tag[i] == '-')
++        {
++            unsigned int size = i - sub;
++            if (!size || size > 8) return FALSE;
++            if (!sub) first = size;
++            sub = i + 1;
++        }
++        else if (!iswalnum( tag[i] ) || tag[i] > 0x7f) return FALSE;
++    }
++    if (first == 1) return tag[0] == 'x' || tag[0] == 'X' || tag[0] == 'i' || tag[0] == 'I';
++    return first >= 2;
++}
++
++/* the conventional case: language lower, script title, region upper, the rest lower */
++static void tag_case( WCHAR *tag )
++{
++    WCHAR *sub = tag, *end;
++    BOOL extension = !wcsnicmp( tag, L"qps-", 4 ), first = TRUE;
++
++    /* the pseudo-locales' subtags stay as they are written */
++    for (;;)
++    {
++        unsigned int size, i;
++
++        if (!(end = wcschr( sub, '-' ))) end = sub + wcslen( sub );
++        size = end - sub;
++        for (i = 0; i < size; i++) sub[i] = towlower( sub[i] );
++        if (!first && !extension)
++        {
++            if (size == 4 && iswalpha( sub[0] )) sub[0] = towupper( sub[0] );
++            else if (size == 2) for (i = 0; i < size; i++) sub[i] = towupper( sub[i] );
++        }
++        if (size == 1) extension = TRUE;
++        first = FALSE;
++        if (!*end) break;
++        sub = end + 1;
++    }
++}
++
++enum tag_form { MUI_FORM, NORMAL_FORM };
++
++static const WCHAR *forms_value( const struct tag_forms *forms, enum tag_form form )
++{
++    const WCHAR *value = form == MUI_FORM ? forms->mui : forms->normal;
++    return value ? value : forms->tag;
++}
++
++/* the first subtags of a tag, up to "count" of them; FALSE if it has fewer */
++static BOOL tag_prefix( const WCHAR *tag, unsigned int count, WCHAR *out, unsigned int size )
++{
++    const WCHAR *p = tag;
++
++    while (count--)
++    {
++        if (!*p) return FALSE;
++        if (p != tag) p++;
++        while (*p && *p != '-') p++;
++    }
++    if (p - tag >= size) return FALSE;
++    memcpy( out, tag, (p - tag) * sizeof(WCHAR) );
++    out[p - tag] = 0;
++    return TRUE;
++}
++
++/* the language's usual script, as a script subtag: Japanese and Korean have their mixed ones */
++static BOOL default_script( const WCHAR *language, WCHAR *script )
++{
++    WCHAR scripts[64];
++
++    if (!GetLocaleInfoEx( language, LOCALE_SSCRIPTS, scripts, ARRAY_SIZE(scripts) )) return FALSE;
++    if (wcsstr( scripts, L"Hira" ) || wcsstr( scripts, L"Kana" )) wcscpy( script, L"Jpan" );
++    else if (wcsstr( scripts, L"Hang" )) wcscpy( script, L"Kore" );
++    else lstrcpynW( script, scripts, 5 );
++    return TRUE;
++}
++
++/* a tag Windows does not list takes its MUI form from its language-script, language-region or
++ * language (or, with extensions, from its language); its normal form drops the usual script */
++static void unlisted_form( const WCHAR *tag, enum tag_form form, WCHAR *out, unsigned int size )
++{
++    WCHAR language[16], prefix[LOCALE_NAME_MAX_LENGTH], script[8];
++    const struct tag_forms *forms = NULL;
++    const WCHAR *second, *third;
++    BOOL has_script, extension = FALSE;
++    const WCHAR *p;
++
++    lstrcpynW( out, tag, size );
++    for (p = tag; (p = wcschr( p, '-' )); p++) if (p[1] && (!p[2] || p[2] == '-')) extension = TRUE;
++    if (!tag_prefix( tag, 1, language, ARRAY_SIZE(language) )) return;
++    second = wcschr( tag, '-' );
++    third = second ? wcschr( second + 1, '-' ) : NULL;
++    has_script = second && (third ? third - second - 1 : wcslen( second + 1 )) == 4 && iswalpha( second[1] );
++
++    if (form == MUI_FORM)
++    {
++        if (!extension)
++        {
++            if (has_script && tag_prefix( tag, 2, prefix, ARRAY_SIZE(prefix) )) forms = find_forms( prefix );
++            if (!forms && has_script && third)
++            {
++                swprintf( prefix, ARRAY_SIZE(prefix), L"%s%s", language, third );
++                if (!wcschr( third + 1, '-' )) forms = find_forms( prefix );
++            }
++            if (!forms && !has_script && third && tag_prefix( tag, 2, prefix, ARRAY_SIZE(prefix) )) forms = find_forms( prefix );
++        }
++        if (!forms) forms = find_forms( language );
++        if (forms) lstrcpynW( out, forms_value( forms, MUI_FORM ), size );
++        return;
++    }
++
++    if (extension || !has_script || !default_script( language, script ) || wcsnicmp( second + 1, script, 4 )) return;
++    if (third) swprintf( prefix, ARRAY_SIZE(prefix), L"%s%s", language, third );
++    else lstrcpynW( prefix, language, ARRAY_SIZE(prefix) );
++    if ((forms = find_forms( prefix ))) lstrcpynW( out, forms_value( forms, NORMAL_FORM ), size );
++}
++
++static BOOL tag_form( const WCHAR *tag, unsigned int len, enum tag_form form, WCHAR *out, unsigned int size )
++{
++    const struct tag_forms *forms;
++    WCHAR buffer[LOCALE_NAME_MAX_LENGTH * 2];
++
++    if (!tag_well_formed( tag, len ) || len >= ARRAY_SIZE(buffer)) return FALSE;
++    memcpy( buffer, tag, len * sizeof(WCHAR) );
++    buffer[len] = 0;
++    tag_case( buffer );
++    if ((forms = find_forms( buffer ))) lstrcpynW( out, forms_value( forms, form ), size );
++    else unlisted_form( buffer, form, out, size );
++    return TRUE;
++}
++
++struct tag_list
++{
++    WCHAR *text;
++    SIZE_T len, size;
++};
++
++static BOOL list_contains( const struct tag_list *list, const WCHAR *tag, WCHAR delimiter )
++{
++    SIZE_T len = wcslen( tag ), start = 0, i;
++
++    for (i = 0; i <= list->len; i++)
++    {
++        if (i < list->len && list->text[i] != delimiter) continue;
++        if (i - start == len && !wcsnicmp( list->text + start, tag, len )) return TRUE;
++        start = i + 1;
++    }
++    return FALSE;
++}
++
++/* appends a tag once; with a delimiter of 0 each tag ends with a NUL */
++static BOOL list_add( struct tag_list *list, const WCHAR *tag, WCHAR delimiter )
++{
++    SIZE_T len = wcslen( tag );
++
++    if (list->len && delimiter && list_contains( list, tag, delimiter )) return TRUE;
++    if (!delimiter)
++    {
++        const WCHAR *p;
++        for (p = list->text; p && p < list->text + list->len; p += wcslen( p ) + 1)
++            if (!wcsicmp( p, tag )) return TRUE;
++    }
++    if (list->len + len + 2 > list->size)
++    {
++        SIZE_T size = max( list->size * 2, list->len + len + 64 );
++        WCHAR *text = realloc( list->text, size * sizeof(WCHAR) );
++        if (!text) return FALSE;
++        list->text = text;
++        list->size = size;
++    }
++    if (delimiter && list->len) list->text[list->len++] = delimiter;
++    memcpy( list->text + list->len, tag, len * sizeof(WCHAR) );
++    list->len += len;
++    if (!delimiter) list->text[list->len++] = 0;
++    list->text[list->len] = 0;
++    return TRUE;
++}
++
++static HRESULT list_to_hstring( struct tag_list *list, HSTRING *out )
++{
++    HRESULT hr = WindowsCreateString( list->text, list->len, out );
++    free( list->text );
++    return hr;
++}
++
++/* the user's display languages, in order */
++static HRESULT user_languages( struct tag_list *list, WCHAR delimiter )
++{
++    ULONG count = 0, size = 0;
++    WCHAR *names, *name;
++
++    if (!GetUserPreferredUILanguages( MUI_LANGUAGE_NAME, &count, NULL, &size ) || !size)
++        return list_add( list, L"en-US", delimiter ) ? S_OK : E_OUTOFMEMORY;
++    if (!(names = malloc( size * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    if (!GetUserPreferredUILanguages( MUI_LANGUAGE_NAME, &count, names, &size )) names[0] = 0;
++    for (name = names; *name; name += wcslen( name ) + 1)
++        if (!list_add( list, name, delimiter )) { free( names ); return E_OUTOFMEMORY; }
++    free( names );
++    if (!list->len && !list_add( list, L"en-US", delimiter )) return E_OUTOFMEMORY;
++    return S_OK;
++}
++
++/***********************************************************************
++ *      GetUserLanguages (bcp47langs.@)
++ */
++HRESULT WINAPI GetUserLanguages( WCHAR delimiter, HSTRING *languages )
++{
++    struct tag_list list = { 0 };
++    HRESULT hr;
++
++    TRACE( "delimiter %#x, languages %p.\n", delimiter, languages );
++
++    if (!languages) return E_POINTER;
++    *languages = NULL;
++    if (FAILED(hr = user_languages( &list, delimiter )))
++    {
++        free( list.text );
++        return hr;
++    }
++    return list_to_hstring( &list, languages );
++}
++
++/***********************************************************************
++ *      GetApplicationLanguages (bcp47langs.@)
++ *
++ * The languages a package shows itself in, the current process's package's without a name.
++ */
++HRESULT WINAPI GetApplicationLanguages( const WCHAR *package, WCHAR delimiter, HSTRING *languages )
++{
++    UINT32 len = 0;
++
++    TRACE( "package %s, delimiter %#x, languages %p.\n", debugstr_w( package ), delimiter, languages );
++
++    if (!package && GetCurrentPackageFullName( &len, NULL ) != ERROR_INSUFFICIENT_BUFFER)
++        return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
++    /* FIXME: the package's own languages and its language override */
++    return GetUserLanguages( delimiter, languages );
++}
++
++/***********************************************************************
++ *      LanguageListAsMuiForm (bcp47langs.@)
++ */
++HRESULT WINAPI LanguageListAsMuiForm( WCHAR delimiter, HSTRING languages, WCHAR out_delimiter, HSTRING *result )
++{
++    struct tag_list list = { 0 };
++    const WCHAR *text, *end, *tag;
++    WCHAR form[LOCALE_NAME_MAX_LENGTH * 2];
++    UINT32 len;
++
++    TRACE( "delimiter %#x, languages %s, out_delimiter %#x, result %p.\n", delimiter,
++           debugstr_hstring( languages ), out_delimiter, result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    text = WindowsGetStringRawBuffer( languages, &len );
++    if (!len) return E_POINTER;
++    for (tag = text, end = text + len; tag < end; )
++    {
++        const WCHAR *next = tag;
++        while (next < end && *next != delimiter) next++;
++        if (next > tag)
++        {
++            if (!tag_form( tag, next - tag, MUI_FORM, form, ARRAY_SIZE(form) ))
++            {
++                free( list.text );
++                return E_INVALIDARG;
++            }
++            if (!list_add( &list, form, out_delimiter ))
++            {
++                free( list.text );
++                return E_OUTOFMEMORY;
++            }
++        }
++        tag = next + 1;
++    }
++    return list_to_hstring( &list, result );
++}
++
++/***********************************************************************
++ *      GetFontFallbackLanguageList (bcp47langs.@)
++ *
++ * The languages to take fonts from for one language: the language, then the user's.
++ */
++HRESULT WINAPI GetFontFallbackLanguageList( const WCHAR *language, SIZE_T size, WCHAR *buffer, SIZE_T *required )
++{
++    struct tag_list list = { 0 };
++    WCHAR form[LOCALE_NAME_MAX_LENGTH * 2];
++    HRESULT hr;
++
++    TRACE( "language %s, size %Iu, buffer %p, required %p.\n", debugstr_w( language ), size, buffer, required );
++
++    if (!required) return E_POINTER;
++    if (language && language[0])
++    {
++        if (!tag_form( language, wcslen( language ), NORMAL_FORM, form, ARRAY_SIZE(form) )) return E_INVALIDARG;
++        if (!list_add( &list, form, ';' )) return E_OUTOFMEMORY;
++    }
++    if (FAILED(hr = user_languages( &list, ';' )))
++    {
++        free( list.text );
++        return hr;
++    }
++    *required = list.len + 1;
++    if (size < list.len + 1 || !buffer) hr = HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
++    else memcpy( buffer, list.text, (list.len + 1) * sizeof(WCHAR) );
++    free( list.text );
++    return hr;
++}
+diff --git a/dlls/bcp47langs/tests/Makefile.in b/dlls/bcp47langs/tests/Makefile.in
+new file mode 100644
+index 0000000..8b430c8
+--- /dev/null
++++ b/dlls/bcp47langs/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = bcp47langs.dll
++IMPORTS   = combase
++
++SOURCES = \
++	bcp47langs.c
+diff --git a/dlls/bcp47langs/tests/bcp47langs.c b/dlls/bcp47langs/tests/bcp47langs.c
+new file mode 100644
+index 0000000..8d93f39
+--- /dev/null
++++ b/dlls/bcp47langs/tests/bcp47langs.c
+@@ -0,0 +1,209 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++#include "appmodel.h"
++
++#include "wine/test.h"
++
++static HRESULT (WINAPI *pGetApplicationLanguages)( const WCHAR *, WCHAR, HSTRING * );
++static HRESULT (WINAPI *pGetFontFallbackLanguageList)( const WCHAR *, SIZE_T, WCHAR *, SIZE_T * );
++static HRESULT (WINAPI *pGetUserLanguages)( WCHAR, HSTRING * );
++static HRESULT (WINAPI *pLanguageListAsMuiForm)( WCHAR, HSTRING, WCHAR, HSTRING * );
++
++static void test_mui_form_( unsigned int line, const WCHAR *list, WCHAR delimiter, const WCHAR *expect, UINT32 expect_len )
++{
++    HSTRING str, result = (void *)0xdeadbeef;
++    const WCHAR *buffer;
++    UINT32 len;
++    HRESULT hr;
++
++    WindowsCreateString( list, wcslen( list ), &str );
++    hr = pLanguageListAsMuiForm( ';', str, delimiter, &result );
++    WindowsDeleteString( str );
++    ok_(__FILE__, line)( hr == S_OK, "%s: got %#lx.\n", debugstr_w( list ), hr );
++    buffer = WindowsGetStringRawBuffer( result, &len );
++    ok_(__FILE__, line)( len == expect_len && !memcmp( buffer, expect, len * sizeof(WCHAR) ), "%s: got %s.\n",
++                         debugstr_w( list ), debugstr_wn( buffer, len ) );
++    WindowsDeleteString( result );
++}
++#define test_mui_form( l, d, e ) test_mui_form_( __LINE__, l, d, e, ARRAY_SIZE(e) - 1 )
++
++static void test_LanguageListAsMuiForm(void)
++{
++    static const WCHAR nul_list[] = L"en-US\0fr-FR\0";
++    HSTRING str, result;
++    HRESULT hr;
++
++    test_mui_form( L"en-US;de-CH;fr;ja;zh-Hant-TW;sr-Latn-RS", ';', L"en-US;de-DE;fr-FR;ja-JP;zh-TW;sr-Latn-RS" );
++    test_mui_form( L"en-US;de-CH;fr", 0, L"en-US\0de-DE\0fr-FR\0" );
++    test_mui_form( L"de-DE", ',', L"de-DE" );
++    test_mui_form( L"en-US;;fr-FR", ',', L"en-US,fr-FR" );
++    test_mui_form( L"x-foo;en", ';', L"x-foo;en-GB" );
++    test_mui_form( L"EN-us;zh-CN;zh-TW;he-IL;es-419;qps-ploc", ';', L"en-US;zh-CN;zh-TW;he-IL;es-MX;qps-ploc" );
++    test_mui_form( L"de-CH;de-DE;de", ';', L"de-DE" );
++    test_mui_form( L"zh-HK;zh-SG;zh-Hant;zh-Hans-MY", ';', L"zh-TW;zh-CN" );
++    test_mui_form( L"ar-EH;en-DG;en-150;es-EA", ';', L"ar-SA;en-GB;es-MX" );
++    test_mui_form( L"de-Latn-DE;kk-Arab-CN;i-klingon;bew-ID", ';', L"de-DE;kk-KZ;tlh;bew-ID" );
++    test_mui_form( L"de-CH-x-foo;en-US-u-ca-gregory", ';', L"de-DE;en-GB" );
++
++    WindowsCreateString( nul_list, ARRAY_SIZE(nul_list) - 1, &str );
++    hr = pLanguageListAsMuiForm( 0, str, ';', &result );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( result, NULL ), L"en-US;fr-FR" ), "got %s.\n", debugstr_hstring( result ) );
++    WindowsDeleteString( result );
++    WindowsDeleteString( str );
++
++    result = (void *)0xdeadbeef;
++    hr = pLanguageListAsMuiForm( ';', NULL, ';', &result );
++    ok( hr == E_POINTER, "got %#lx.\n", hr );
++    ok( !result, "got %p.\n", result );
++    WindowsCreateString( L"en_US", 5, &str );
++    hr = pLanguageListAsMuiForm( ';', str, ';', &result );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    WindowsDeleteString( str );
++}
++
++static void test_GetFontFallbackLanguageList(void)
++{
++    static const struct
++    {
++        const WCHAR *language;
++        const WCHAR *first;
++    }
++    tests[] =
++    {
++        { L"en-US", L"en-US" },
++        { L"ja-JP", L"ja" },
++        { L"af-ZA", L"af" },
++        { L"aa-DJ", L"aa-Latn-DJ" },
++        { L"zh-HK", L"zh-Hant-HK" },
++        { L"zh-CN", L"zh-Hans-CN" },
++        { L"zh-Hant-TW", L"zh-Hant-TW" },
++        { L"es-419", L"es-419" },
++        { L"de-Latn-DE", L"de-DE" },
++        { L"ja-Jpan-JP", L"ja" },
++        { L"kok-Latn-IN", L"kok-Latn-IN" },
++        { L"i-klingon", L"tlh" },
++        { L"x-foo", L"x-foo" },
++        { L"", NULL },
++    };
++    WCHAR expect[256], buffer[256];
++    const WCHAR *user, *p;
++    unsigned int i;
++    SIZE_T required;
++    HSTRING users;
++    HRESULT hr;
++
++    hr = pGetUserLanguages( ';', &users );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    user = WindowsGetStringRawBuffer( users, NULL );
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%s", debugstr_w( tests[i].language ) );
++        expect[0] = 0;
++        if (tests[i].first) wcscpy( expect, tests[i].first );
++        /* then the user's languages, each once */
++        for (p = user; *p; )
++        {
++            const WCHAR *end = wcschr( p, ';' );
++            WCHAR tag[64];
++            unsigned int len = end ? end - p : wcslen( p );
++            memcpy( tag, p, len * sizeof(WCHAR) );
++            tag[len] = 0;
++            if (!tests[i].first || wcsicmp( tag, tests[i].first ))
++            {
++                if (expect[0]) wcscat( expect, L";" );
++                wcscat( expect, tag );
++            }
++            p += len + !!end;
++        }
++
++        required = 0xdead;
++        hr = pGetFontFallbackLanguageList( tests[i].language, 0, NULL, &required );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER ), "got %#lx.\n", hr );
++        ok( required == wcslen( expect ) + 1, "got %Iu.\n", required );
++        required = 0xdead;
++        hr = pGetFontFallbackLanguageList( tests[i].language, 3, buffer, &required );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER ), "got %#lx.\n", hr );
++        ok( required == wcslen( expect ) + 1, "got %Iu.\n", required );
++        required = 0xdead;
++        hr = pGetFontFallbackLanguageList( tests[i].language, ARRAY_SIZE(buffer), buffer, &required );
++        ok( hr == S_OK, "got %#lx.\n", hr );
++        ok( required == wcslen( expect ) + 1, "got %Iu.\n", required );
++        ok( !wcscmp( buffer, expect ), "got %s, expected %s.\n", debugstr_w( buffer ), debugstr_w( expect ) );
++        winetest_pop_context();
++    }
++
++    required = 0xdead;
++    hr = pGetFontFallbackLanguageList( L"en-US;ja-JP", ARRAY_SIZE(buffer), buffer, &required );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    ok( required == 0xdead, "got %Iu.\n", required );
++    hr = pGetFontFallbackLanguageList( L"en_US", ARRAY_SIZE(buffer), buffer, &required );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    WindowsDeleteString( users );
++}
++
++static void test_GetApplicationLanguages(void)
++{
++    HSTRING users, users0, result;
++    UINT32 len, len0;
++    HRESULT hr;
++
++    hr = pGetUserLanguages( ';', &users );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    hr = pGetUserLanguages( 0, &users0 );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    WindowsGetStringRawBuffer( users, &len );
++    WindowsGetStringRawBuffer( users0, &len0 );
++    ok( len && len0 == len + 1, "got %u, %u.\n", len, len0 );
++    ok( !wcschr( WindowsGetStringRawBuffer( users0, NULL ), ';' ), "got %s.\n", debugstr_hstring( users0 ) );
++
++    /* without a package of its own, a process needs to name one */
++    result = (void *)0xdeadbeef;
++    hr = pGetApplicationLanguages( NULL, ';', &result );
++    ok( hr == HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE ), "got %#lx.\n", hr );
++    ok( result == (void *)0xdeadbeef, "got %p.\n", result );
++
++    WindowsDeleteString( users );
++    WindowsDeleteString( users0 );
++}
++
++START_TEST(bcp47langs)
++{
++    HMODULE module = LoadLibraryW( L"bcp47langs.dll" );
++
++    if (!module)
++    {
++        win_skip( "bcp47langs.dll not found.\n" );
++        return;
++    }
++    pGetApplicationLanguages = (void *)GetProcAddress( module, "GetApplicationLanguages" );
++    pGetFontFallbackLanguageList = (void *)GetProcAddress( module, "GetFontFallbackLanguageList" );
++    pGetUserLanguages = (void *)GetProcAddress( module, "GetUserLanguages" );
++    pLanguageListAsMuiForm = (void *)GetProcAddress( module, "LanguageListAsMuiForm" );
++
++    test_LanguageListAsMuiForm();
++    test_GetFontFallbackLanguageList();
++    test_GetApplicationLanguages();
++}
+diff --git a/dlls/bcp47mrm/Makefile.in b/dlls/bcp47mrm/Makefile.in
+new file mode 100644
+index 0000000..390453e
+--- /dev/null
++++ b/dlls/bcp47mrm/Makefile.in
+@@ -0,0 +1,5 @@
++MODULE    = bcp47mrm.dll
++IMPORTLIB = bcp47mrm
++
++SOURCES = \
++	main.c
+diff --git a/dlls/bcp47mrm/bcp47mrm.spec b/dlls/bcp47mrm/bcp47mrm.spec
+new file mode 100644
+index 0000000..d9b1cbf
+--- /dev/null
++++ b/dlls/bcp47mrm/bcp47mrm.spec
+@@ -0,0 +1,17 @@
++@ stub Bcp47GetDistanceCString
++@ stub Bcp47GetNeutralFormCString
++@ stub Bcp47IsValid
++@ stub CompareBcp47Tags
++@ stub FormatLanguageList
++@ stub FormatLanguageTag
++@ stub GetApplicationLanguagesWithUserLanguagesFallback
++@ stub GetApplicationLayoutDirection
++@ stub GetClosenessOfUnIsoRegionTags
++@ stub GetCompositeRegionCode
++@ stub GetDistanceOfClosestLanguageInList
++@ stub GetLanguageDirectionality
++@ stub GetMrtDisplayLanguageList
++@ stub GetParentCompositeRegionCode
++@ stub IsValidTag
++@ stub IsValidUnIsoRegionTag
++@ stdcall IsWellFormedTag(wstr)
+diff --git a/dlls/bcp47mrm/main.c b/dlls/bcp47mrm/main.c
+new file mode 100644
+index 0000000..a023554
+--- /dev/null
++++ b/dlls/bcp47mrm/main.c
+@@ -0,0 +1,120 @@
++/*
++ * BCP 47 helpers of the resource manager
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(locale);
++
++/* RFC 5646's grandfathered tags, well-formed as they are */
++static const WCHAR *grandfathered[] =
++{
++    L"art-lojban", L"cel-gaulish", L"en-GB-oed", L"i-ami", L"i-bnn", L"i-default", L"i-enochian", L"i-hak",
++    L"i-klingon", L"i-lux", L"i-mingo", L"i-navajo", L"i-pwn", L"i-tao", L"i-tay", L"i-tsu", L"no-bok",
++    L"no-nyn", L"sgn-BE-FR", L"sgn-BE-NL", L"sgn-CH-DE", L"zh-guoyu", L"zh-hakka", L"zh-min", L"zh-min-nan",
++    L"zh-xiang",
++};
++
++static BOOL is_alpha( WCHAR c ) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
++static BOOL is_digit( WCHAR c ) { return c >= '0' && c <= '9'; }
++
++static BOOL all_alpha( const WCHAR *s, unsigned int len )
++{
++    while (len--) if (!is_alpha( *s++ )) return FALSE;
++    return TRUE;
++}
++
++static BOOL all_digit( const WCHAR *s, unsigned int len )
++{
++    while (len--) if (!is_digit( *s++ )) return FALSE;
++    return TRUE;
++}
++
++/*
++ * language ["-" extlang] ["-" script] ["-" region] *("-" variant) *("-" extension) ["-" privateuse],
++ * or privateuse alone; as on Windows, a language is two or three letters with at most one extlang
++ */
++static BOOL tag_well_formed( const WCHAR *tag )
++{
++    enum { LANGUAGE, EXTLANG, SCRIPT, REGION, VARIANT, EXTENSION, EXTENSION_SUBTAG, PRIVATE, PRIVATE_SUBTAG } state = LANGUAGE;
++    const WCHAR *p = tag;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(grandfathered); i++) if (!wcsicmp( tag, grandfathered[i] )) return TRUE;
++
++    for (;;)
++    {
++        unsigned int len = 0;
++
++        while (p[len] && p[len] != '-')
++        {
++            if (!is_alpha( p[len] ) && !is_digit( p[len] )) return FALSE;
++            len++;
++        }
++        if (!len || len > 8) return FALSE;
++
++        switch (state)
++        {
++        case LANGUAGE:
++            if (len == 1 && (p[0] == 'x' || p[0] == 'X')) state = PRIVATE;
++            else if ((len == 2 || len == 3) && all_alpha( p, len )) state = EXTLANG;
++            else return FALSE;
++            break;
++        case PRIVATE:
++        case PRIVATE_SUBTAG:
++            state = PRIVATE_SUBTAG;
++            break;
++        case EXTENSION:
++            if (len == 1) return FALSE;
++            state = EXTENSION_SUBTAG;
++            break;
++        default:
++            if (len == 1)
++            {
++                if (p[0] == 'x' || p[0] == 'X') state = PRIVATE;
++                else if (state == EXTENSION_SUBTAG || state <= VARIANT) state = EXTENSION;
++                else return FALSE;
++            }
++            else if (state == EXTENSION_SUBTAG) break;
++            else if (state == EXTLANG && len == 3 && all_alpha( p, len )) state = SCRIPT;
++            else if (state <= SCRIPT && len == 4 && all_alpha( p, len )) state = REGION;
++            else if (state <= REGION && ((len == 2 && all_alpha( p, len )) || (len == 3 && all_digit( p, len )))) state = VARIANT;
++            else if (len >= 5 || (len == 4 && is_digit( p[0] ))) state = VARIANT;
++            else return FALSE;
++            break;
++        }
++        if (!p[len]) break;
++        p += len + 1;
++    }
++    return state != PRIVATE && state != EXTENSION;
++}
++
++/***********************************************************************
++ *      IsWellFormedTag (bcp47mrm.@)
++ */
++BOOLEAN WINAPI IsWellFormedTag( const WCHAR *tag )
++{
++    TRACE( "tag %s.\n", debugstr_w( tag ) );
++    return tag && tag_well_formed( tag );
++}
+diff --git a/dlls/bcp47mrm/tests/Makefile.in b/dlls/bcp47mrm/tests/Makefile.in
+new file mode 100644
+index 0000000..47575ab
+--- /dev/null
++++ b/dlls/bcp47mrm/tests/Makefile.in
+@@ -0,0 +1,4 @@
++TESTDLL   = bcp47mrm.dll
++
++SOURCES = \
++	bcp47mrm.c
+diff --git a/dlls/bcp47mrm/tests/bcp47mrm.c b/dlls/bcp47mrm/tests/bcp47mrm.c
+new file mode 100644
+index 0000000..3608603
+--- /dev/null
++++ b/dlls/bcp47mrm/tests/bcp47mrm.c
+@@ -0,0 +1,145 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++
++#include "wine/test.h"
++
++static BOOLEAN (WINAPI *pIsWellFormedTag)( const WCHAR * );
++
++static void test_IsWellFormedTag(void)
++{
++    static const struct
++    {
++        const WCHAR *tag;
++        BOOLEAN expect;
++    }
++    tests[] =
++    {
++        { L"en", TRUE },
++        { L"en-US", TRUE },
++        { L"EN-us", TRUE },
++        { L"de-CH-1996", TRUE },
++        { L"sr-Latn-RS", TRUE },
++        { L"zh-Hant-TW", TRUE },
++        { L"es-419", TRUE },
++        { L"x-foo", TRUE },
++        { L"X-FOO", TRUE },
++        { L"i-klingon", TRUE },
++        { L"i-default", TRUE },
++        { L"x", FALSE },
++        { L"i", FALSE },
++        { L"a", FALSE },
++        { L"a-b", FALSE },
++        { L"en-", FALSE },
++        { L"-en", FALSE },
++        { L"en--US", FALSE },
++        { L"", FALSE },
++        { L"en_US", FALSE },
++        { L"e", FALSE },
++        { L"eng", TRUE },
++        { L"engl", FALSE },
++        { L"engli", FALSE },
++        { L"englishx", FALSE },
++        { L"englishxy", FALSE },
++        { L"en-a-bbb-x-a-ccc", TRUE },
++        { L"en-u-ca-gregory", TRUE },
++        { L"en-US-u-ca-gregory-nu-latn", TRUE },
++        { L"en-x-a-b-c", TRUE },
++        { L"en-x", FALSE },
++        { L"en-u", FALSE },
++        { L"en-u-x-foo", FALSE },
++        { L"en-a-b", FALSE },
++        { L"en-US-x-twain", TRUE },
++        { L"en-Latn-US-1996-a-abc-x-foo", TRUE },
++        { L"123", FALSE },
++        { L"en-123", TRUE },
++        { L"en-1234", TRUE },
++        { L"en-12345", TRUE },
++        { L"en-US-US", FALSE },
++        { L"en-Latn-Latn", FALSE },
++        { L"en-abcdefgh", TRUE },
++        { L"en-abcdefghi", FALSE },
++        { L"en-1abc", TRUE },
++        { L"en-a1b2", FALSE },
++        { L"de-DE-u-co-phonebk", TRUE },
++        { L"qps-ploc", TRUE },
++        { L"qps-plocm", TRUE },
++        { L"zh-min-nan", TRUE },
++        { L"art-lojban", TRUE },
++        { L"sgn-BE-FR", TRUE },
++        { L"zh-yue", TRUE },
++        { L"en-gb-oed", TRUE },
++        { L"cel-gaulish", TRUE },
++        { L"no-bok", TRUE },
++        { L"en-US-a-xyz-a-abc", TRUE },
++        { L"en-US-x-a-x", TRUE },
++        { L"de-1996-1996", TRUE },
++        { L"en-US-\x00fc", FALSE },
++        { L"en US", FALSE },
++        { L"en-US-", FALSE },
++        { L"x-12345678", TRUE },
++        { L"x-123456789", FALSE },
++        { L"en-x-123456789", FALSE },
++        { L"ja-Jpan-JP", TRUE },
++        { L"tlh", TRUE },
++        { L"und", TRUE },
++        { L"root", FALSE },
++        { L"mis", TRUE },
++        { L"ar-001", TRUE },
++        { L"en-001-x", FALSE },
++        { L"zh-cmn-Hans-CN", TRUE },
++        { L"aaa-bbb-ccc-ddd", FALSE },
++        { L"aaa-bbb-ccc", FALSE },
++        { L"aa-bbb-ccc-ddd", FALSE },
++        { L"en-abc", TRUE },
++        { L"en-abc-def", FALSE },
++        { L"en-abc-def-ghi", FALSE },
++        { L"en-abc-def-ghi-jkl", FALSE },
++        { L"en-Latn-abc", FALSE },
++        { L"x-a-b", TRUE },
++        { L"en-a", FALSE },
++        { L"en-a-", FALSE },
++        { L"en-b-ab", TRUE },
++        { L"en-b-abc", TRUE },
++        { L"en-0-abc", TRUE },
++        { L"en-9-abcdefgh", TRUE },
++    };
++    unsigned int i;
++
++    ok( !pIsWellFormedTag( NULL ), "NULL is well-formed.\n" );
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++        ok( pIsWellFormedTag( tests[i].tag ) == tests[i].expect, "%s: expected %d.\n",
++            debugstr_w( tests[i].tag ), tests[i].expect );
++}
++
++START_TEST(bcp47mrm)
++{
++    HMODULE module = LoadLibraryW( L"bcp47mrm.dll" );
++
++    if (!module)
++    {
++        win_skip( "bcp47mrm.dll not found.\n" );
++        return;
++    }
++    pIsWellFormedTag = (void *)GetProcAddress( module, "IsWellFormedTag" );
++    test_IsWellFormedTag();
++}
+diff --git a/dlls/profapi/Makefile.in b/dlls/profapi/Makefile.in
+index 83c6792..2d155f2 100644
+--- a/dlls/profapi/Makefile.in
++++ b/dlls/profapi/Makefile.in
+@@ -1,2 +1,6 @@
+ MODULE    = profapi.dll
+ IMPORTLIB = profapi
++IMPORTS   = advapi32
++
++SOURCES = \
++	main.c
+diff --git a/dlls/profapi/main.c b/dlls/profapi/main.c
+new file mode 100644
+index 0000000..7f7bfd5
+--- /dev/null
++++ b/dlls/profapi/main.c
+@@ -0,0 +1,75 @@
++/*
++ * User profile helpers
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(profile);
++
++/***********************************************************************
++ *      (profapi.114)
++ *
++ * Opens the current user's registry storage of an app container (a package family), of one of its
++ * child containers, or a key below it.
++ */
++HRESULT WINAPI OpenAppContainerStorageKey( const WCHAR *container, const WCHAR *child, const WCHAR *subkey,
++                                           REGSAM access, HKEY *key )
++{
++    static const WCHAR storage[] = L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\";
++    WCHAR *path;
++    HKEY user;
++    size_t len;
++    LSTATUS res;
++
++    TRACE( "container %s, child %s, subkey %s, access %#lx, key %p.\n", debugstr_w( container ),
++           debugstr_w( child ), debugstr_w( subkey ), access, key );
++
++    if (!container) return E_INVALIDARG;
++    if ((res = RegOpenCurrentUser( KEY_READ, &user ))) return HRESULT_FROM_WIN32( res );
++
++    len = ARRAY_SIZE(storage) + wcslen( container ) + 1;
++    if (child) len += wcslen( child ) + 10;
++    if (subkey) len += wcslen( subkey ) + 1;
++    if (!(path = malloc( len * sizeof(WCHAR) )))
++    {
++        RegCloseKey( user );
++        return E_OUTOFMEMORY;
++    }
++    swprintf( path, len, L"%s%s", storage, container );
++    if (child)
++    {
++        wcscat( path, L"\\Children\\" );
++        wcscat( path, child );
++    }
++    if (subkey)
++    {
++        wcscat( path, L"\\" );
++        wcscat( path, subkey );
++    }
++    res = RegOpenKeyExW( user, path, 0, access, key );
++    free( path );
++    RegCloseKey( user );
++    return HRESULT_FROM_WIN32( res );
++}
+diff --git a/dlls/profapi/profapi.spec b/dlls/profapi/profapi.spec
+index 529aaac..f6fe31f 100644
+--- a/dlls/profapi/profapi.spec
++++ b/dlls/profapi/profapi.spec
+@@ -11,7 +11,7 @@
+ 111 stub -noname @
+ 112 stub -noname @
+ 113 stub -noname @
+-114 stub -noname @
++114 stdcall -noname OpenAppContainerStorageKey(wstr wstr wstr long ptr)
+ 115 stub -noname @
+ 116 stub -noname @
+ 117 stub -noname @
+diff --git a/dlls/profapi/tests/Makefile.in b/dlls/profapi/tests/Makefile.in
+new file mode 100644
+index 0000000..6721e2f
+--- /dev/null
++++ b/dlls/profapi/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = profapi.dll
++IMPORTS   = advapi32
++
++SOURCES = \
++	profapi.c
+diff --git a/dlls/profapi/tests/profapi.c b/dlls/profapi/tests/profapi.c
+new file mode 100644
+index 0000000..4b8422f
+--- /dev/null
++++ b/dlls/profapi/tests/profapi.c
+@@ -0,0 +1,112 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++
++#include "wine/test.h"
++
++static HRESULT (WINAPI *pOpenAppContainerStorageKey)( const WCHAR *, const WCHAR *, const WCHAR *, REGSAM, HKEY * );
++
++#define STORAGE L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\"
++
++static void test_OpenAppContainerStorageKey(void)
++{
++    static const WCHAR container[] = L"wine.profapitest_0123456789abc";
++    WCHAR name[64];
++    DWORD size, type;
++    HKEY key, created;
++    HRESULT hr;
++    LSTATUS res;
++
++    res = RegCreateKeyExW( HKEY_CURRENT_USER, STORAGE L"wine.profapitest_0123456789abc\\Children\\child\\Sub", 0, NULL, 0,
++                           KEY_ALL_ACCESS, NULL, &created, NULL );
++    ok( !res, "got %ld.\n", res );
++    RegSetValueExW( created, L"Value", 0, REG_SZ, (const BYTE *)L"child", sizeof(L"child") );
++    RegCloseKey( created );
++    res = RegCreateKeyExW( HKEY_CURRENT_USER, STORAGE L"wine.profapitest_0123456789abc\\ResourcesConfig", 0, NULL, 0,
++                           KEY_ALL_ACCESS, NULL, &created, NULL );
++    ok( !res, "got %ld.\n", res );
++    RegSetValueExW( created, L"Value", 0, REG_SZ, (const BYTE *)L"config", sizeof(L"config") );
++    RegCloseKey( created );
++
++    key = (void *)0xdeadbeef;
++    hr = pOpenAppContainerStorageKey( NULL, NULL, NULL, KEY_READ, &key );
++    ok( hr == E_INVALIDARG, "got %#lx.\n", hr );
++    ok( key == (void *)0xdeadbeef, "got %p.\n", key );
++
++    hr = pOpenAppContainerStorageKey( L"wine.profapitest_missing", NULL, NULL, KEY_READ, &key );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got %#lx.\n", hr );
++
++    key = NULL;
++    hr = pOpenAppContainerStorageKey( container, NULL, NULL, KEY_READ, &key );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    res = RegOpenKeyExW( key, L"ResourcesConfig", 0, KEY_READ, &created );
++    ok( !res, "got %ld.\n", res );
++    RegCloseKey( created );
++    RegCloseKey( key );
++
++    /* names are not case sensitive */
++    key = NULL;
++    hr = pOpenAppContainerStorageKey( L"WINE.ProfapiTest_0123456789ABC", NULL, L"ResourcesConfig", KEY_READ, &key );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    size = sizeof(name);
++    res = RegQueryValueExW( key, L"Value", NULL, &type, (BYTE *)name, &size );
++    ok( !res && !wcscmp( name, L"config" ), "got %ld, %s.\n", res, debugstr_w( name ) );
++    RegCloseKey( key );
++
++    key = NULL;
++    hr = pOpenAppContainerStorageKey( container, L"child", L"Sub", KEY_READ, &key );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    size = sizeof(name);
++    res = RegQueryValueExW( key, L"Value", NULL, &type, (BYTE *)name, &size );
++    ok( !res && !wcscmp( name, L"child" ), "got %ld, %s.\n", res, debugstr_w( name ) );
++    /* the key has the access asked for */
++    res = RegSetValueExW( key, L"Other", 0, REG_SZ, (const BYTE *)L"x", sizeof(L"x") );
++    ok( res == ERROR_ACCESS_DENIED, "got %ld.\n", res );
++    RegCloseKey( key );
++
++    hr = pOpenAppContainerStorageKey( container, L"missing", NULL, KEY_READ, &key );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got %#lx.\n", hr );
++
++    key = NULL;
++    hr = pOpenAppContainerStorageKey( container, L"child", NULL, KEY_WRITE, &key );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    res = RegSetValueExW( key, L"Other", 0, REG_SZ, (const BYTE *)L"x", sizeof(L"x") );
++    ok( !res, "got %ld.\n", res );
++    RegCloseKey( key );
++
++    res = RegDeleteTreeW( HKEY_CURRENT_USER, STORAGE L"wine.profapitest_0123456789abc" );
++    ok( !res, "got %ld.\n", res );
++}
++
++START_TEST(profapi)
++{
++    HMODULE module = LoadLibraryW( L"profapi.dll" );
++
++    pOpenAppContainerStorageKey = (void *)GetProcAddress( module, (const char *)114 );
++    if (!pOpenAppContainerStorageKey)
++    {
++        win_skip( "profapi.114 not found.\n" );
++        return;
++    }
++    test_OpenAppContainerStorageKey();
++}
