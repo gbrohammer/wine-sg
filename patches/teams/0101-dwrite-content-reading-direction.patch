@@ -1,0 +1,379 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dwrite: Add the analyzer's content reading direction interface.
+
+The text analyzer of Windows' dwrite answers the private interface
+b7e6163e-7f46-43b4-84b3-e4e6249c365e, whose one method,
+GetContentReadingDirection, returns the reading direction of a text
+range: the first strong character (L, R or AL) decides, embedding
+controls are skipped, and without one it returns the paragraph direction
+and reports the result as ambiguous. A NULL source gives E_INVALIDARG.
+
+Also join a surrogate pair that the text source returns split across two
+GetTextAtPosition chunks, as Windows does, instead of reading the high
+surrogate alone. The new test passes on Windows 11 and Wine.
+---
+diff --git a/dlls/dwrite/analyzer.c b/dlls/dwrite/analyzer.c
+index 7496d36..5b88feb 100644
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -434,6 +434,26 @@ static void text_source_get_u32_char(struct text_source_context *context)
+         return;
+     }
+ 
++    /* A source may return a surrogate pair split across two chunks. */
++    if (available == 1 && IS_HIGH_SURROGATE(*text) && context->length - context->consumed > 1)
++    {
++        const WCHAR *next;
++        UINT32 next_length;
++
++        if (SUCCEEDED(IDWriteTextAnalysisSource_GetTextAtPosition(context->source,
++                context->position + context->cursor + 1, &next, &next_length))
++                && next && next_length && IS_LOW_SURROGATE(*next))
++        {
++            context->ch = 0x10000 + ((*text - 0xd800) << 10) + *next - 0xdc00;
++            context->position += context->cursor + 1;
++            context->text = next;
++            context->chunk_length = next_length;
++            context->cursor = 1;
++            context->consumed += 2;
++            return;
++        }
++    }
++
+     context->cursor++;
+     context->consumed++;
+     context->ch = *text;
+@@ -1276,6 +1296,22 @@ static HRESULT analyze_linebreaks(IDWriteTextAnalysisSource *source, UINT32 posi
+     return S_OK;
+ }
+ 
++/* Windows' text analyzer also exposes an undocumented interface, with one
++ * method after IUnknown: GetContentReadingDirection(). */
++static const GUID IID_IDWriteTextAnalyzerPrivate = {0xb7e6163e,0x7f46,0x43b4,{0x84,0xb3,0xe4,0xe6,0x24,0x9c,0x36,0x5e}};
++
++typedef struct text_analyzer_private text_analyzer_private;
++struct text_analyzer_private_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)(text_analyzer_private *iface, REFIID riid, void **obj);
++    ULONG (WINAPI *AddRef)(text_analyzer_private *iface);
++    ULONG (WINAPI *Release)(text_analyzer_private *iface);
++    HRESULT (WINAPI *GetContentReadingDirection)(text_analyzer_private *iface, IDWriteTextAnalysisSource *source,
++            UINT32 position, UINT32 length, DWRITE_READING_DIRECTION *direction, BOOL *ambiguous);
++};
++struct text_analyzer_private { const struct text_analyzer_private_vtbl *lpVtbl; };
++static text_analyzer_private text_analyzer_private_iface;
++
+ static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *iface, REFIID riid, void **obj)
+ {
+     TRACE("%s, %p.\n", debugstr_guid(riid), obj);
+@@ -1289,6 +1325,12 @@ static HRESULT WINAPI dwritetextanalyzer_QueryInterface(IDWriteTextAnalyzer2 *if
+         return S_OK;
+     }
+ 
++    if (IsEqualIID(riid, &IID_IDWriteTextAnalyzerPrivate))
++    {
++        *obj = &text_analyzer_private_iface;
++        return S_OK;
++    }
++
+     WARN("%s not implemented.\n", debugstr_guid(riid));
+ 
+     *obj = NULL;
+@@ -2592,6 +2634,74 @@ static const IDWriteTextAnalyzer2Vtbl textanalyzervtbl =
+ 
+ static IDWriteTextAnalyzer2 textanalyzer = { &textanalyzervtbl };
+ 
++static HRESULT WINAPI text_analyzer_private_QueryInterface(text_analyzer_private *iface, REFIID riid, void **obj)
++{
++    return IDWriteTextAnalyzer2_QueryInterface(&textanalyzer, riid, obj);
++}
++
++static ULONG WINAPI text_analyzer_private_AddRef(text_analyzer_private *iface)
++{
++    return 2;
++}
++
++static ULONG WINAPI text_analyzer_private_Release(text_analyzer_private *iface)
++{
++    return 1;
++}
++
++/* The direction of the first strong character in the range: L for
++ * left-to-right, R or AL for right-to-left; explicit embedding and isolate
++ * controls do not count. Without one the paragraph's direction is returned,
++ * flagged as ambiguous. */
++static HRESULT WINAPI text_analyzer_private_GetContentReadingDirection(text_analyzer_private *iface,
++        IDWriteTextAnalysisSource *source, UINT32 position, UINT32 length, DWRITE_READING_DIRECTION *direction,
++        BOOL *ambiguous)
++{
++    /* bidi.c's classes */
++    enum { BIDI_CLASS_L = 1, BIDI_CLASS_R = 2, BIDI_CLASS_AL = 5 };
++    struct text_source_context context;
++    UINT8 bidi_class;
++
++    TRACE("%p, %p, %u, %u, %p, %p.\n", iface, source, position, length, direction, ambiguous);
++
++    if (!source)
++    {
++        if (direction) *direction = DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
++        if (ambiguous) *ambiguous = TRUE;
++        return E_INVALIDARG;
++    }
++
++    if (length)
++    {
++        text_source_context_init(&context, source, position, length);
++        while (!text_source_get_next_u32_char(&context))
++        {
++            bidi_class = get_char_bidi_class(context.ch);
++            if (bidi_class == BIDI_CLASS_L || bidi_class == BIDI_CLASS_R || bidi_class == BIDI_CLASS_AL)
++            {
++                if (direction) *direction = bidi_class == BIDI_CLASS_L ? DWRITE_READING_DIRECTION_LEFT_TO_RIGHT :
++                        DWRITE_READING_DIRECTION_RIGHT_TO_LEFT;
++                if (ambiguous) *ambiguous = FALSE;
++                return S_OK;
++            }
++        }
++    }
++
++    if (direction) *direction = IDWriteTextAnalysisSource_GetParagraphReadingDirection(source);
++    if (ambiguous) *ambiguous = TRUE;
++    return S_OK;
++}
++
++static const struct text_analyzer_private_vtbl text_analyzer_private_vtbl =
++{
++    text_analyzer_private_QueryInterface,
++    text_analyzer_private_AddRef,
++    text_analyzer_private_Release,
++    text_analyzer_private_GetContentReadingDirection,
++};
++
++static text_analyzer_private text_analyzer_private_iface = { &text_analyzer_private_vtbl };
++
+ IDWriteTextAnalyzer2 *get_text_analyzer(void)
+ {
+     return &textanalyzer;
+diff --git a/dlls/dwrite/tests/analyzer.c b/dlls/dwrite/tests/analyzer.c
+index 23f23b0..a42486e 100644
+--- a/dlls/dwrite/tests/analyzer.c
++++ b/dlls/dwrite/tests/analyzer.c
+@@ -2955,6 +2955,210 @@ static void test_glyph_justification_property(void)
+     IDWriteFontFace_Release(fontface);
+ }
+ 
++/* the text analyzer's undocumented interface, with one method after IUnknown */
++static const GUID IID_IDWriteTextAnalyzerPrivate = {0xb7e6163e,0x7f46,0x43b4,{0x84,0xb3,0xe4,0xe6,0x24,0x9c,0x36,0x5e}};
++
++typedef struct text_analyzer_private text_analyzer_private;
++struct text_analyzer_private_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)(text_analyzer_private *iface, REFIID riid, void **obj);
++    ULONG (WINAPI *AddRef)(text_analyzer_private *iface);
++    ULONG (WINAPI *Release)(text_analyzer_private *iface);
++    HRESULT (WINAPI *GetContentReadingDirection)(text_analyzer_private *iface, IDWriteTextAnalysisSource *source,
++            UINT32 position, UINT32 length, DWRITE_READING_DIRECTION *direction, BOOL *ambiguous);
++};
++struct text_analyzer_private { const struct text_analyzer_private_vtbl *lpVtbl; };
++
++struct chunked_source
++{
++    IDWriteTextAnalysisSource IDWriteTextAnalysisSource_iface;
++    const WCHAR *text;
++    UINT32 length, chunk;
++    DWRITE_READING_DIRECTION direction;
++};
++
++static struct chunked_source *impl_from_chunked_source(IDWriteTextAnalysisSource *iface)
++{
++    return CONTAINING_RECORD(iface, struct chunked_source, IDWriteTextAnalysisSource_iface);
++}
++
++static HRESULT WINAPI chunked_source_QueryInterface(IDWriteTextAnalysisSource *iface, REFIID riid, void **obj)
++{
++    if (IsEqualIID(riid, &IID_IDWriteTextAnalysisSource) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI chunked_source_AddRef(IDWriteTextAnalysisSource *iface)
++{
++    return 2;
++}
++
++static ULONG WINAPI chunked_source_Release(IDWriteTextAnalysisSource *iface)
++{
++    return 1;
++}
++
++static HRESULT WINAPI chunked_source_GetTextAtPosition(IDWriteTextAnalysisSource *iface, UINT32 position,
++        const WCHAR **text, UINT32 *length)
++{
++    struct chunked_source *source = impl_from_chunked_source(iface);
++
++    if (position >= source->length)
++    {
++        *text = NULL;
++        *length = 0;
++        return S_OK;
++    }
++    *text = source->text + position;
++    *length = source->length - position;
++    if (source->chunk && *length > source->chunk) *length = source->chunk;
++    return S_OK;
++}
++
++static HRESULT WINAPI chunked_source_GetTextBeforePosition(IDWriteTextAnalysisSource *iface, UINT32 position,
++        const WCHAR **text, UINT32 *length)
++{
++    *text = NULL;
++    *length = 0;
++    return S_OK;
++}
++
++static DWRITE_READING_DIRECTION WINAPI chunked_source_GetParagraphReadingDirection(IDWriteTextAnalysisSource *iface)
++{
++    return impl_from_chunked_source(iface)->direction;
++}
++
++static HRESULT WINAPI chunked_source_GetLocaleName(IDWriteTextAnalysisSource *iface, UINT32 position,
++        UINT32 *length, const WCHAR **locale)
++{
++    *locale = NULL;
++    *length = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI chunked_source_GetNumberSubstitution(IDWriteTextAnalysisSource *iface, UINT32 position,
++        UINT32 *length, IDWriteNumberSubstitution **substitution)
++{
++    *substitution = NULL;
++    *length = 0;
++    return S_OK;
++}
++
++static const IDWriteTextAnalysisSourceVtbl chunked_source_vtbl =
++{
++    chunked_source_QueryInterface,
++    chunked_source_AddRef,
++    chunked_source_Release,
++    chunked_source_GetTextAtPosition,
++    chunked_source_GetTextBeforePosition,
++    chunked_source_GetParagraphReadingDirection,
++    chunked_source_GetLocaleName,
++    chunked_source_GetNumberSubstitution,
++};
++
++static void test_GetContentReadingDirection(void)
++{
++    static const struct
++    {
++        const WCHAR *text;
++        UINT32 position, length;
++        BOOL rtl, ambiguous;
++    }
++    tests[] =
++    {
++        { L"abc", 0, 3, FALSE, FALSE },
++        { L"\x05e9\x05dc\x05d5\x05dd", 0, 4, TRUE, FALSE },
++        { L"\x0627\x0644\x0639", 0, 3, TRUE, FALSE },
++        { L"123", 0, 3, FALSE, TRUE },
++        { L"\x0661\x0662", 0, 2, FALSE, TRUE },
++        { L"   ", 0, 3, FALSE, TRUE },
++        { L"!?.", 0, 3, FALSE, TRUE },
++        { L"", 0, 0, FALSE, TRUE },
++        { L"123 abc", 0, 7, FALSE, FALSE },
++        { L"123 \x05d0", 0, 5, TRUE, FALSE },
++        { L"a\x05d0", 0, 2, FALSE, FALSE },
++        { L"\x05d0" L"a", 0, 2, TRUE, FALSE },
++        { L"xx\x05d0", 2, 1, TRUE, FALSE },
++        { L"\x05d0" L"abc", 1, 3, FALSE, FALSE },
++        { L"\x05d0" L"abc", 0, 1, TRUE, FALSE },
++        { L"abc", 0, 0, FALSE, TRUE },
++        { L"abc", 1, 10, FALSE, FALSE },
++        { L"  \x05d0", 0, 2, FALSE, TRUE },
++        { L"\x202b" L"abc", 0, 4, FALSE, FALSE },
++        { L"\x200f" L"abc", 0, 4, TRUE, FALSE },
++        { L"\x2067" L"abc", 0, 4, FALSE, FALSE },
++        { L"\xd83a\xdd00", 0, 2, TRUE, FALSE },
++        { L"\x0700", 0, 1, TRUE, FALSE },
++        { L"\x07c0", 0, 1, TRUE, FALSE },
++        { L"\x4e2d", 0, 1, FALSE, FALSE },
++        { L"\x0300", 0, 1, FALSE, TRUE },
++    };
++    struct chunked_source source = {{ &chunked_source_vtbl }};
++    DWRITE_READING_DIRECTION direction, expected;
++    IDWriteTextAnalyzer *analyzer;
++    text_analyzer_private *priv;
++    unsigned int i, chunk, paragraph;
++    IUnknown *unk, *unk2;
++    BOOL ambiguous;
++    HRESULT hr;
++
++    hr = IDWriteFactory_CreateTextAnalyzer(factory, &analyzer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    hr = IDWriteTextAnalyzer_QueryInterface(analyzer, &IID_IDWriteTextAnalyzerPrivate, (void **)&priv);
++    ok(hr == S_OK || broken(hr == E_NOINTERFACE), "Unexpected hr %#lx.\n", hr);
++    if (hr != S_OK)
++    {
++        win_skip("The private text analyzer interface is not supported.\n");
++        IDWriteTextAnalyzer_Release(analyzer);
++        return;
++    }
++
++    hr = IDWriteTextAnalyzer_QueryInterface(analyzer, &IID_IUnknown, (void **)&unk);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = priv->lpVtbl->QueryInterface(priv, &IID_IUnknown, (void **)&unk2);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(unk == unk2, "Unexpected identity.\n");
++    IUnknown_Release(unk2);
++    IUnknown_Release(unk);
++
++    for (paragraph = 0; paragraph < 2; paragraph++)
++    for (chunk = 0; chunk < 2; chunk++)
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("paragraph %u, chunk %u, test %u", paragraph, chunk, i);
++        source.text = tests[i].text;
++        source.length = wcslen(tests[i].text);
++        source.chunk = chunk;
++        source.direction = paragraph ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
++        direction = 0xdead;
++        ambiguous = 0xdead;
++        hr = priv->lpVtbl->GetContentReadingDirection(priv, &source.IDWriteTextAnalysisSource_iface,
++                tests[i].position, tests[i].length, &direction, &ambiguous);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        if (tests[i].ambiguous) expected = source.direction;
++        else expected = tests[i].rtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
++        ok(direction == expected, "Unexpected direction %d.\n", direction);
++        ok(ambiguous == tests[i].ambiguous, "Unexpected ambiguous %d.\n", ambiguous);
++        winetest_pop_context();
++    }
++
++    direction = 0xdead;
++    ambiguous = 0xdead;
++    hr = priv->lpVtbl->GetContentReadingDirection(priv, NULL, 0, 3, &direction, &ambiguous);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    ok(direction == DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, "Unexpected direction %d.\n", direction);
++    ok(ambiguous == TRUE, "Unexpected ambiguous %d.\n", ambiguous);
++
++    priv->lpVtbl->Release(priv);
++    IDWriteTextAnalyzer_Release(analyzer);
++}
++
+ START_TEST(analyzer)
+ {
+     HRESULT hr;
+@@ -2984,6 +3188,7 @@ START_TEST(analyzer)
+     test_GetBaseline();
+     test_GetGdiCompatibleGlyphPlacements();
+     test_glyph_justification_property();
++    test_GetContentReadingDirection();
+ 
+     IDWriteFactory_Release(factory);
+ }
