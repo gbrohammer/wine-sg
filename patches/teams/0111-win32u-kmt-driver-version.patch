@@ -1,0 +1,165 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: Answer driver version queries and count adapter sources in every process.
+
+NtGdiDdDDIQueryAdapterInfo refused KMTQAITYPE_DRIVERVERSION(_RENDER),
+KMTQAITYPE_CHECKDRIVERUPDATESTATUS(_RENDER) and
+KMTQAITYPE_ADAPTERTYPE_RENDER as invalid parameters. Programs choose
+their rendering path from the driver's WDDM version and fall back to a
+software device when the query fails. Windows 11 24H2 answers WDDM 3.2
+(3200), no driver update in progress, and a render adapter type; it
+takes exactly the size of a UINT for these queries and refuses any
+other size.
+
+D3DKMTEnumAdapters2 reported no sources for an adapter in processes
+that had read the display configuration from the registry cache: the
+cache did not count each GPU's sources. It now does, so every display
+attached to the desktop belongs to an adapter with sources, as on
+Windows.
+
+Covered by dlls/gdi32/tests/driver.c, which passes on Windows 11 and
+on Wine.
+---
+diff --git a/dlls/gdi32/tests/driver.c b/dlls/gdi32/tests/driver.c
+index 60de9a7..5307bbe 100644
+--- a/dlls/gdi32/tests/driver.c
++++ b/dlls/gdi32/tests/driver.c
+@@ -52,6 +52,7 @@ static NTSTATUS (WINAPI *pD3DKMTOpenAdapterFromGdiDisplayName)(D3DKMT_OPENADAPTE
+ static NTSTATUS (WINAPI *pD3DKMTOpenAdapterFromHdc)(D3DKMT_OPENADAPTERFROMHDC *);
+ static NTSTATUS (WINAPI *pD3DKMTSetVidPnSourceOwner)(const D3DKMT_SETVIDPNSOURCEOWNER *);
+ static NTSTATUS (WINAPI *pD3DKMTQueryVideoMemoryInfo)(D3DKMT_QUERYVIDEOMEMORYINFO *);
++static NTSTATUS (WINAPI *pD3DKMTQueryAdapterInfo)(D3DKMT_QUERYADAPTERINFO *);
+ static HRESULT  (WINAPI *pDwmEnableComposition)(UINT);
+ 
+ static BOOL get_primary_adapter_name(WCHAR *name)
+@@ -223,6 +224,67 @@ static void test_D3DKMTEnumAdapters2(void)
+     ok(status == STATUS_SUCCESS, "Got unexpected return code %#lx.\n", status);
+     ok(enum_adapters_2_desc.NumAdapters, "Expect not zero.\n");
+ 
++    /* the adapter of each display attached to the desktop has sources */
++    if (pD3DKMTOpenAdapterFromGdiDisplayName)
++    {
++        DISPLAY_DEVICEW display = {sizeof(display)};
++        UINT j, k;
++
++        for (j = 0; EnumDisplayDevicesW(NULL, j, &display, 0); ++j)
++        {
++            D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open = {{0}};
++
++            if (!(display.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
++            lstrcpyW(open.DeviceName, display.DeviceName);
++            status = pD3DKMTOpenAdapterFromGdiDisplayName(&open);
++            ok(status == STATUS_SUCCESS, "Got unexpected return code %#lx.\n", status);
++            if (status) continue;
++            for (k = 0; k < enum_adapters_2_desc.NumAdapters; ++k)
++                if (!memcmp(&enum_adapters_2_desc.pAdapters[k].AdapterLuid, &open.AdapterLuid, sizeof(LUID))) break;
++            ok(k < enum_adapters_2_desc.NumAdapters, "%s: adapter not enumerated.\n", wine_dbgstr_w(display.DeviceName));
++            if (k < enum_adapters_2_desc.NumAdapters)
++                ok(enum_adapters_2_desc.pAdapters[k].NumOfSources,
++                   "%s: got %u sources.\n", wine_dbgstr_w(display.DeviceName), enum_adapters_2_desc.pAdapters[k].NumOfSources);
++            close_adapter_desc.hAdapter = open.hAdapter;
++            pD3DKMTCloseAdapter(&close_adapter_desc);
++        }
++    }
++
++    /* each adapter answers its driver's WDDM version, in exactly a UINT */
++    for (i = 0; pD3DKMTQueryAdapterInfo && i < enum_adapters_2_desc.NumAdapters; ++i)
++    {
++        static const KMTQUERYADAPTERINFOTYPE types[] =
++        {
++            KMTQAITYPE_DRIVERVERSION, KMTQAITYPE_DRIVERVERSION_RENDER,
++            KMTQAITYPE_CHECKDRIVERUPDATESTATUS, KMTQAITYPE_ADAPTERTYPE_RENDER,
++        };
++        D3DKMT_QUERYADAPTERINFO query = {0};
++        UINT data[2], j;
++
++        for (j = 0; j < ARRAY_SIZE(types); ++j)
++        {
++            query.hAdapter = enum_adapters_2_desc.pAdapters[i].hAdapter;
++            query.Type = types[j];
++            query.pPrivateDriverData = data;
++            query.PrivateDriverDataSize = sizeof(UINT);
++            data[0] = 0xdeadbeef;
++            status = pD3DKMTQueryAdapterInfo(&query);
++            ok(status == STATUS_SUCCESS, "type %u: got %#lx.\n", types[j], status);
++            if (types[j] == KMTQAITYPE_DRIVERVERSION || types[j] == KMTQAITYPE_DRIVERVERSION_RENDER)
++                ok(data[0] >= 1000 /* KMT_DRIVERVERSION_WDDM_1_0 */ && data[0] != 0xdeadbeef,
++                   "type %u: got version %u.\n", types[j], data[0]);
++            else if (types[j] == KMTQAITYPE_CHECKDRIVERUPDATESTATUS)
++                ok(!data[0], "got update status %u.\n", data[0]);
++
++            query.PrivateDriverDataSize = sizeof(UINT) - 1;
++            status = pD3DKMTQueryAdapterInfo(&query);
++            ok(status == STATUS_INVALID_PARAMETER, "type %u, short size: got %#lx.\n", types[j], status);
++            query.PrivateDriverDataSize = sizeof(data);
++            status = pD3DKMTQueryAdapterInfo(&query);
++            ok(status == STATUS_INVALID_PARAMETER, "type %u, larger size: got %#lx.\n", types[j], status);
++        }
++    }
++
+     for (i = 0; i < enum_adapters_2_desc.NumAdapters; ++i)
+     {
+         ok(enum_adapters_2_desc.pAdapters[i].hAdapter, "Expect not null.\n");
+@@ -1136,6 +1198,7 @@ START_TEST(driver)
+     pD3DKMTOpenAdapterFromHdc = (void *)GetProcAddress(gdi32, "D3DKMTOpenAdapterFromHdc");
+     pD3DKMTSetVidPnSourceOwner = (void *)GetProcAddress(gdi32, "D3DKMTSetVidPnSourceOwner");
+     pD3DKMTQueryVideoMemoryInfo = (void *)GetProcAddress(gdi32, "D3DKMTQueryVideoMemoryInfo");
++    pD3DKMTQueryAdapterInfo = (void *)GetProcAddress(gdi32, "D3DKMTQueryAdapterInfo");
+ 
+     if (dwmapi)
+         pDwmEnableComposition = (void *)GetProcAddress(dwmapi, "DwmEnableComposition");
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index c9721e9..ef939aa 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -720,6 +720,15 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
+     case KMTQAITYPE_NODEMETADATA:        size = sizeof(struct kmt_node_metadata); break;
+     case KMTQAITYPE_XBOX:                size = sizeof(BOOL); break;
+     case KMTQAITYPE_INDEPENDENTFLIP_SUPPORT: size = sizeof(BOOL); break;
++    case KMTQAITYPE_DRIVERVERSION:
++    case KMTQAITYPE_DRIVERVERSION_RENDER:
++    case KMTQAITYPE_CHECKDRIVERUPDATESTATUS:
++    case KMTQAITYPE_CHECKDRIVERUPDATESTATUS_RENDER:
++    case KMTQAITYPE_ADAPTERTYPE_RENDER:
++        /* Windows takes exactly the size of the answer for these */
++        if (desc->PrivateDriverDataSize != sizeof(UINT)) return STATUS_INVALID_PARAMETER;
++        size = sizeof(UINT);
++        break;
+     default:
+         /* Windows refuses a type the driver does not answer as an invalid parameter */
+         FIXME( "desc %p, type %d not supported\n", desc, desc->Type );
+@@ -741,6 +750,22 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
+ 
+     switch (desc->Type)
+     {
++    case KMTQAITYPE_ADAPTERTYPE_RENDER:
++        /* the adapter renders itself: a render device */
++        *(UINT *)desc->pPrivateDriverData = 0x1;
++        break;
++    case KMTQAITYPE_DRIVERVERSION:
++    case KMTQAITYPE_DRIVERVERSION_RENDER:
++        /* D3DKMT_DRIVERVERSION: Windows 11 24H2's drivers (its own render driver among them)
++         * are WDDM 3.2. Callers pick their rendering path from it, and fall back to a
++         * software device when the query fails. */
++        *(UINT *)desc->pPrivateDriverData = 3200; /* KMT_DRIVERVERSION_WDDM_3_2 */
++        break;
++    case KMTQAITYPE_CHECKDRIVERUPDATESTATUS:
++    case KMTQAITYPE_CHECKDRIVERUPDATESTATUS_RENDER:
++        /* no driver update in progress */
++        *(UINT *)desc->pPrivateDriverData = FALSE;
++        break;
+     case KMTQAITYPE_ADAPTERTYPE:
+     {
+         struct kmt_adapter_type *type = desc->pPrivateDriverData;
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 2622465..8583de5 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2496,6 +2496,8 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
+         }
+ 
+         list_add_tail( &sources, &source->entry );
++        /* D3DKMTEnumAdapters2 gives each adapter's number of sources, in every process */
++        source->gpu->source_count++;
+         if (!(hkey = reg_open_ascii_key( config_key, source->path ))) continue;
+ 
+         for (monitor_id = 0;; monitor_id++)
