@@ -1,0 +1,126 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.storage: Resolve ms-appx files through the package resource index.
+
+StorageFile.GetFileFromApplicationUriAsync() looks an ms-appx:///path
+URI up in the package's resource index (resources.pri) first, as the
+named resource Files/path, and opens the candidate that best matches the
+user's languages and the like; a package can ship Assets/x.language-en-US.rtf
+and the other languages' variants for ms-appx:///Assets/x.rtf without a
+file of that name. Only a file the index does not list is taken from
+the path as it is.
+
+Ask the main resource map of ResourceManager.Current for the file, and
+fall back to the path itself.
+
+Compared on Windows with a packaged application whose license text is
+in language-qualified files: Windows opens the en-US file, and so does
+Wine now; before, the lookup failed and the text stayed empty.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.storage/item.c b/dlls/windows.storage/item.c
+index 0e9fcd9..8636812 100644
+--- a/dlls/windows.storage/item.c
++++ b/dlls/windows.storage/item.c
+@@ -2078,7 +2078,9 @@ static HRESULT WINAPI file_statics_GetFileFromPathAsync( IStorageFileStatics *if
+ }
+ 
+ #define APPMODEL_NO_PACKAGE_HR ((HRESULT)0x80073d54)
++#ifndef PACKAGE_FAMILY_NAME_MAX_LENGTH
+ #define PACKAGE_FAMILY_NAME_MAX_LENGTH 65
++#endif
+ LONG WINAPI GetCurrentPackagePath( UINT32 *length, WCHAR *path );
+ 
+ /* ms-appx:///dir/file and ms-appdata:///local|roaming|temp/dir/file */
+@@ -2138,6 +2140,56 @@ static HRESULT app_uri_path( const WCHAR *uri, WCHAR **path )
+     return S_OK;
+ }
+ 
++/* A package file as the resource index has it: ms-appx:///Assets/x.rtf is the named resource
++ * Files/Assets/x.rtf, whose candidate for the user's languages (and scale and the like) may be
++ * Assets\x.language-en-US.rtf. NULL when the index has no such file. */
++static WCHAR *indexed_package_file( const WCHAR *uri )
++{
++    static const WCHAR class[] = L"Windows.ApplicationModel.Resources.Core.ResourceManager";
++    IResourceManagerStatics *statics = NULL;
++    IResourceCandidate *candidate = NULL;
++    IResourceManager *manager = NULL;
++    IResourceMap *map = NULL;
++    HSTRING name = NULL, key = NULL, value = NULL;
++    WCHAR base[MAX_PATH], *resource, *path = NULL, *p;
++    const WCHAR *file;
++    UINT32 len = ARRAY_SIZE(base);
++    size_t size;
++
++    if (wcsnicmp( uri, L"ms-appx:///", 11 )) return NULL;
++    if (GetCurrentPackagePath( &len, base ) != ERROR_SUCCESS) return NULL;
++    size = wcslen( uri + 11 ) + 7;
++    if (!(resource = malloc( size * sizeof(WCHAR) ))) return NULL;
++    swprintf( resource, size, L"Files/%ls", uri + 11 );
++    for (p = resource; *p; p++) if (*p == '\\') *p = '/';
++
++    if (SUCCEEDED(WindowsCreateString( class, wcslen( class ), &name ))
++            && SUCCEEDED(RoGetActivationFactory( name, &IID_IResourceManagerStatics, (void **)&statics ))
++            && SUCCEEDED(IResourceManagerStatics_get_Current( statics, &manager ))
++            && SUCCEEDED(IResourceManager_get_MainResourceMap( manager, &map ))
++            && SUCCEEDED(WindowsCreateString( resource, wcslen( resource ), &key ))
++            && SUCCEEDED(IResourceMap_GetValue( map, key, &candidate ))
++            && SUCCEEDED(IResourceCandidate_ValueAsString( candidate, &value ))
++            && (file = WindowsGetStringRawBuffer( value, NULL ))[0])
++    {
++        /* a candidate's file is below the package, or already a full path */
++        if (file[0] && file[1] == ':') path = wcsdup( file );
++        else path = path_join( base, file );
++        if (path) for (p = path; *p; p++) if (*p == '/') *p = '\\';
++    }
++
++    WindowsDeleteString( value );
++    WindowsDeleteString( key );
++    WindowsDeleteString( name );
++    if (candidate) IResourceCandidate_Release( candidate );
++    if (map) IResourceMap_Release( map );
++    if (manager) IResourceManager_Release( manager );
++    if (statics) IResourceManagerStatics_Release( statics );
++    free( resource );
++    TRACE( "%s -> %s\n", debugstr_w( uri ), debugstr_w( path ) );
++    return path;
++}
++
+ static HRESULT WINAPI file_statics_GetFileFromApplicationUriAsync( IStorageFileStatics *iface, IUriRuntimeClass *uri,
+                                                                     IAsyncOperation_StorageFile **operation )
+ {
+@@ -2152,7 +2204,20 @@ static HRESULT WINAPI file_statics_GetFileFromApplicationUriAsync( IStorageFileS
+     if (!uri) return E_INVALIDARG;
+     if (SUCCEEDED(hr = IUriRuntimeClass_get_AbsoluteUri( uri, &str )))
+     {
+-        if (SUCCEEDED(hr = app_uri_path( WindowsGetStringRawBuffer( str, NULL ), &path )))
++        WCHAR *indexed = indexed_package_file( WindowsGetStringRawBuffer( str, NULL ) );
++
++        /* the resource index first, as on Windows; then the file itself */
++        if (indexed && GetFileAttributesW( indexed ) != INVALID_FILE_ATTRIBUTES)
++        {
++            path = indexed;
++            hr = S_OK;
++        }
++        else
++        {
++            free( indexed );
++            hr = app_uri_path( WindowsGetStringRawBuffer( str, NULL ), &path );
++        }
++        if (SUCCEEDED(hr))
+         {
+             DWORD attr = GetFileAttributesW( path );
+ 
+diff --git a/dlls/windows.storage/private.h b/dlls/windows.storage/private.h
+index a008534..7391e84 100644
+--- a/dlls/windows.storage/private.h
++++ b/dlls/windows.storage/private.h
+@@ -45,6 +45,8 @@
+ #define WIDL_using_Windows_System
+ #include "windows.system.h"
+ #include "windows.storage.h"
++#define WIDL_using_Windows_ApplicationModel_Resources_Core
++#include "windows.applicationmodel.resources.core.h"
+ #define WIDL_using_Windows_Storage_Provider
+ #include "windows.storage.provider.h"
+ 
