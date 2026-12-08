@@ -1,0 +1,258 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Merge thread UI language lists with their parents as Windows does.
+
+GetThreadPreferredUILanguages without MUI_MERGE_SYSTEM_FALLBACK returned only
+the thread, process and user languages, and with it each language's
+primary-language neutral form (zh-TW gave zh-Hans, sr-Latn-RS gave hr).
+
+Windows, measured on Windows 11:
+- Flags 0 and MUI_MERGE_USER_FALLBACK give the same list: the thread's, the
+  process's, the user's and the system's languages, then the parents of the
+  user's and the system's languages (en-US, en).
+- MUI_MERGE_SYSTEM_FALLBACK follows every language with its locale parents,
+  nearest first: zh-TW, zh-Hant, zh; sr-Latn-RS, sr-Latn, sr;
+  ca-ES-valencia, ca-ES, ca.
+- GetProcessPreferredUILanguages with no process languages leaves the count
+  as it was.
+
+The new kernel32 locale test passes on Windows 11 and on Wine; the old
+todo_wine on the size answer for no format flag now passes.
+---
+diff --git a/dlls/kernel32/tests/locale.c b/dlls/kernel32/tests/locale.c
+index 207e2de..f399f44 100644
+--- a/dlls/kernel32/tests/locale.c
++++ b/dlls/kernel32/tests/locale.c
+@@ -6873,12 +6873,125 @@ static void test_GetThreadPreferredUILanguages(void)
+     ok(!ret, "Expected GetThreadPreferredUILanguages to fail\n");
+     ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+        "Expected error ERROR_INSUFFICIENT_BUFFER, got %ld\n", GetLastError());
+-    todo_wine
+     ok(size == size_id || size == size_id - 1 /* before win10 1809 */, "expected %lu, got %lu\n", size_id, size);
+ 
+     HeapFree(GetProcessHeap(), 0, buf);
+ }
+ 
++/* builds what the merged thread list should hold: the given lists, the user's (or else the
++ * system's) and the system's languages, then the neutral forms (all, or only the user's and the
++ * system's) */
++static void add_name( WCHAR *list, ULONG *len, const WCHAR *name )
++{
++    const WCHAR *p;
++    for (p = list; *p; p += wcslen( p ) + 1) if (!wcsicmp( p, name )) return;
++    wcscpy( list + *len, name );
++    *len += wcslen( name ) + 1;
++    list[*len] = 0;
++}
++
++/* a language's parents, nearest first */
++static void add_neutral( WCHAR *list, ULONG *len, const WCHAR *name )
++{
++    WCHAR parent[LOCALE_NAME_MAX_LENGTH], current[LOCALE_NAME_MAX_LENGTH];
++    int depth;
++
++    wcscpy( current, name );
++    for (depth = 0; depth < 8; depth++)
++    {
++        if (!GetLocaleInfoEx( current, LOCALE_SPARENT, parent, ARRAY_SIZE(parent) ) || !parent[0]) break;
++        add_name( list, len, parent );
++        wcscpy( current, parent );
++    }
++}
++
++static void expected_merge( const WCHAR *thread, const WCHAR *process, BOOL all_neutral, WCHAR *out )
++{
++    WCHAR user[256], system[256], tail[512];
++    const WCHAR *p;
++    ULONG count, size, len = 0, tail_len = 0;
++
++    out[0] = tail[0] = 0;
++    size = ARRAY_SIZE(user);
++    if (!GetUserPreferredUILanguages( MUI_LANGUAGE_NAME, &count, user, &size ) || !user[0]) user[0] = user[1] = 0;
++    size = ARRAY_SIZE(system);
++    GetSystemPreferredUILanguages( MUI_LANGUAGE_NAME, &count, system, &size );
++    if (!user[0]) memcpy( user, system, sizeof(system) );
++    for (p = thread; *p; p += wcslen( p ) + 1) add_name( out, &len, p );
++    for (p = process; *p; p += wcslen( p ) + 1) add_name( out, &len, p );
++    for (p = user; *p; p += wcslen( p ) + 1) { add_name( out, &len, p ); add_name( tail, &tail_len, p ); }
++    for (p = system; *p; p += wcslen( p ) + 1) { add_name( out, &len, p ); add_name( tail, &tail_len, p ); }
++    if (all_neutral)
++    {
++        WCHAR copy[512];
++        memcpy( copy, out, (len + 1) * sizeof(WCHAR) );
++        len = 0; out[0] = 0;
++        for (p = copy; *p; p += wcslen( p ) + 1) { add_name( out, &len, p ); add_neutral( out, &len, p ); }
++    }
++    else for (p = tail; *p; p += wcslen( p ) + 1) add_neutral( out, &len, p );
++}
++
++static void check_merge( const char *what, const WCHAR *thread, const WCHAR *process )
++{
++    static const DWORD flags[] = { 0, MUI_MERGE_USER_FALLBACK, MUI_MERGE_USER_FALLBACK | MUI_MERGE_SYSTEM_FALLBACK };
++    WCHAR expect[512], buf[512];
++    ULONG count, size, expect_count, len, i;
++    const WCHAR *p;
++    BOOL ret;
++
++    for (i = 0; i < ARRAY_SIZE(flags); i++)
++    {
++        expected_merge( thread, process, !!(flags[i] & MUI_MERGE_SYSTEM_FALLBACK), expect );
++        for (p = expect, expect_count = 0; *p; p += wcslen( p ) + 1) expect_count++;
++        len = p - expect + 1;
++        count = 0xdead;
++        size = ARRAY_SIZE(buf);
++        ret = GetThreadPreferredUILanguages( MUI_LANGUAGE_NAME | flags[i], &count, buf, &size );
++        ok( ret, "%s %#lx: got error %lu\n", what, flags[i], GetLastError() );
++        ok( count == expect_count, "%s %#lx: got count %lu, expected %lu\n", what, flags[i], count, expect_count );
++        ok( size == len && !memcmp( buf, expect, len * sizeof(WCHAR) ), "%s %#lx: got %s (%lu), expected %s (%lu)\n",
++            what, flags[i], debugstr_wn( buf, size ), size, debugstr_wn( expect, len ), len );
++    }
++    count = 0xdead;
++    size = ARRAY_SIZE(buf);
++    ret = GetThreadPreferredUILanguages( MUI_LANGUAGE_NAME | MUI_THREAD_LANGUAGES, &count, buf, &size );
++    for (p = thread, expect_count = 0; *p; p += wcslen( p ) + 1) expect_count++;
++    ok( ret && count == expect_count, "%s thread only: got %d count %lu\n", what, ret, count );
++}
++
++static void test_thread_ui_languages_merge(void)
++{
++    WCHAR buf[64];
++    ULONG count, size;
++    BOOL ret;
++
++    check_merge( "initial", L"", L"" );
++
++    /* no process languages: two nulls, and the count is not written */
++    count = 0xdead;
++    size = ARRAY_SIZE(buf);
++    ret = GetProcessPreferredUILanguages( MUI_LANGUAGE_NAME, &count, buf, &size );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( count == 0xdead, "got count %lu\n", count );
++    ok( size == 2 && !buf[0] && !buf[1], "got size %lu\n", size );
++
++    ret = SetThreadPreferredUILanguages( MUI_LANGUAGE_NAME, L"fr-CA\0", &count );
++    ok( ret, "got error %lu\n", GetLastError() );
++    check_merge( "thread", L"fr-CA\0", L"" );
++    ret = SetProcessPreferredUILanguages( MUI_LANGUAGE_NAME, L"de-CH\0es-ES\0", &count );
++    ok( ret, "got error %lu\n", GetLastError() );
++    check_merge( "thread and process", L"fr-CA\0", L"de-CH\0es-ES\0" );
++    SetThreadPreferredUILanguages( MUI_LANGUAGE_NAME, L"fr\0", &count );
++    check_merge( "neutral thread and process", L"fr\0", L"de-CH\0es-ES\0" );
++    SetThreadPreferredUILanguages( MUI_LANGUAGE_NAME, NULL, &count );
++    check_merge( "process", L"", L"de-CH\0es-ES\0" );
++    SetProcessPreferredUILanguages( MUI_LANGUAGE_NAME, NULL, &count );
++    SetThreadPreferredUILanguages( MUI_LANGUAGE_NAME, L"zh-TW\0sr-Latn-RS\0ca-ES-valencia\0", &count );
++    check_merge( "parents", L"zh-TW\0sr-Latn-RS\0ca-ES-valencia\0", L"" );
++    SetThreadPreferredUILanguages( MUI_LANGUAGE_NAME, NULL, &count );
++    check_merge( "reset", L"", L"" );
++}
++
+ static void test_GetUserPreferredUILanguages(void)
+ {
+     BOOL ret;
+@@ -8728,6 +8841,7 @@ START_TEST(locale)
+   test_invariant();
+   test_GetSystemPreferredUILanguages();
+   test_GetThreadPreferredUILanguages();
++  test_thread_ui_languages_merge();
+   test_GetUserPreferredUILanguages();
+   test_FindNLSStringEx();
+   test_FindStringOrdinal();
+diff --git a/dlls/ntdll/locale.c b/dlls/ntdll/locale.c
+index 81ac157..6c42bea 100644
+--- a/dlls/ntdll/locale.c
++++ b/dlls/ntdll/locale.c
+@@ -402,8 +402,28 @@ static NTSTATUS put_languages( DWORD flags, const LANGID *list, ULONG count, ULO
+     return STATUS_SUCCESS;
+ }
+ 
+-/* the neutral languages after each specific one, as the resource loader
+- * falls back (MUI_MERGE_SYSTEM_FALLBACK) */
++/* a language's parents, nearest first (zh-TW: zh-Hant, zh), as the resource loader falls back */
++static ULONG add_parents( LANGID *list, ULONG count, ULONG max, LANGID lang )
++{
++    const NLS_LOCALE_LCID_INDEX *entry = find_lcid_entry( locale_table, MAKELCID( lang, SORT_DEFAULT ) );
++    const NLS_LOCALE_LCNAME_INDEX *name_entry;
++    unsigned int depth;
++
++    if (!entry) return count;
++    for (depth = 0; depth < 8; depth++)
++    {
++        const WCHAR *parent = locale_strings + get_locale_data( locale_table, entry->idx )->sparent;
++        LCID lcid;
++
++        if (!*parent || !(name_entry = find_lcname_entry( locale_table, parent + 1 ))) break;
++        lcid = get_locale_data( locale_table, name_entry->idx )->unique_lcid;
++        count = add_language( list, count, max, LANGIDFROMLCID( lcid ) );
++        if (!(entry = find_lcid_entry( locale_table, lcid ))) break;
++    }
++    return count;
++}
++
++/* every language followed by its parents (MUI_MERGE_SYSTEM_FALLBACK) */
+ static ULONG add_fallbacks( LANGID *list, ULONG count, ULONG max )
+ {
+     LANGID merged[MAX_MERGED_LANGS];
+@@ -412,7 +432,7 @@ static ULONG add_fallbacks( LANGID *list, ULONG count, ULONG max )
+     for (i = 0; i < count; i++)
+     {
+         n = add_language( merged, n, ARRAY_SIZE(merged), list[i] );
+-        if (SUBLANGID( list[i] )) n = add_language( merged, n, ARRAY_SIZE(merged), MAKELANGID( PRIMARYLANGID( list[i] ), SUBLANG_NEUTRAL ));
++        n = add_parents( merged, n, ARRAY_SIZE(merged), list[i] );
+     }
+     n = min( n, max );
+     memcpy( list, merged, n * sizeof(*list) );
+@@ -469,6 +489,12 @@ NTSTATUS WINAPI RtlGetProcessPreferredUILanguages( DWORD flags, ULONG *count, WC
+     if (flags & ~(MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)) return STATUS_INVALID_PARAMETER;
+     if (check_format_flags( flags ) || !count || !size || (*size && !buffer)) return STATUS_INVALID_PARAMETER;
+     n = get_process_languages( list, ARRAY_SIZE(list) );
++    if (!n)
++    {
++        /* no process languages: two nulls, and the count is left as it was */
++        ULONG unused;
++        return put_languages( flags, list, 0, &unused, buffer, size );
++    }
+     return put_languages( flags, list, n, count, buffer, size );
+ }
+ 
+@@ -512,28 +538,26 @@ NTSTATUS WINAPI RtlGetThreadPreferredUILanguages( DWORD flags, ULONG *count, WCH
+ #else
+     if (flags & MUI_THREAD_LANGUAGES)
+         n = get_thread_languages( list, ARRAY_SIZE(list) );   /* may be none */
+-    else if (flags & MUI_MERGE_USER_FALLBACK)
++    else
+     {
+-        /* thread, process, user (or else system) languages, then the system's */
+-        LANGID more[MAX_MERGED_LANGS];
+-        ULONG i, m;
++        /* the thread's, the process's, the user's (or else the system's) and the system's languages;
++         * with or without MUI_MERGE_USER_FALLBACK, the parents of the user's and the system's languages
++         * after them, and with MUI_MERGE_SYSTEM_FALLBACK every language's parents after it */
++        LANGID more[MAX_MERGED_LANGS], user[MAX_MERGED_LANGS];
++        ULONG i, m, u;
+ 
+         n = get_thread_languages( list, ARRAY_SIZE(list) );
+         m = get_process_languages( more, ARRAY_SIZE(more) );
+         for (i = 0; i < m; i++) n = add_language( list, n, ARRAY_SIZE(list), more[i] );
+-        if (!(m = get_user_languages( more, ARRAY_SIZE(more) ))) m = get_system_languages( more, ARRAY_SIZE(more) );
+-        for (i = 0; i < m; i++) n = add_language( list, n, ARRAY_SIZE(list), more[i] );
++        if (!(u = get_user_languages( user, ARRAY_SIZE(user) ))) u = get_system_languages( user, ARRAY_SIZE(user) );
+         m = get_system_languages( more, ARRAY_SIZE(more) );
+-        for (i = 0; i < m; i++) n = add_language( list, n, ARRAY_SIZE(list), more[i] );
++        for (i = 0; i < m; i++) u = add_language( user, u, ARRAY_SIZE(user), more[i] );
++        for (i = 0; i < u; i++) n = add_language( list, n, ARRAY_SIZE(list), user[i] );
+         if (flags & MUI_MERGE_SYSTEM_FALLBACK) n = add_fallbacks( list, n, ARRAY_SIZE(list) );
+-    }
+-    else
+-    {
+-        /* the first list that is set: the thread's, the process's, the user's, the system's */
+-        if (!(n = get_thread_languages( list, ARRAY_SIZE(list) )) &&
+-            !(n = get_process_languages( list, ARRAY_SIZE(list) )) &&
+-            !(n = get_user_languages( list, ARRAY_SIZE(list) )))
+-            n = get_system_languages( list, ARRAY_SIZE(list) );
++        else
++        {
++            for (i = 0; i < u; i++) n = add_parents( list, n, ARRAY_SIZE(list), user[i] );
++        }
+     }
+ #endif
+     return put_languages( flags, list, n, count, buffer, size );
