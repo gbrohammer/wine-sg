@@ -1,0 +1,77 @@
+#!/bin/sh
+# wine-sg-install: install a Windows application into the wine-sg prefix,
+# downloading it from its publisher.
+#
+#   wine-sg-install teams     Microsoft Teams (and the WebView2 runtime it needs)
+#
+# The prefix is WINEPREFIX, by default ~/.local/share/wine-sg/prefix. Downloads go to
+# ~/.cache/wine-sg and are deleted once installed.
+set -eu
+ROOT=$(dirname "$(dirname "$(readlink -f "$0")")")
+. "$ROOT/lib/wine-sg/prefix-setup.sh"
+
+usage() {
+    echo "usage: wine-sg-install teams" >&2
+    exit 2
+}
+
+say() { echo "wine-sg-install: $*" >&2; }
+
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/wine-sg"
+
+# download URL FILE: fetch into the cache, resuming a partial download
+download() {
+    mkdir -p "$CACHE"
+    say "downloading $2"
+    curl -fL --retry 3 --retry-delay 5 -C - -o "$CACHE/$2.part" "$1"
+    mv "$CACHE/$2.part" "$CACHE/$2"
+}
+
+# Microsoft's links to its current x64 installers
+WEBVIEW2_URL="https://go.microsoft.com/fwlink/?linkid=2124701"
+TEAMS_URL="https://go.microsoft.com/fwlink/?linkid=2196106"
+
+install_teams() {
+    command -v curl >/dev/null || { say "curl is needed"; exit 1; }
+    ensure_prefix
+    c="$WINEPREFIX/drive_c"
+
+    # WebView2, Microsoft's Evergreen runtime (it updates itself)
+    if ls "$c/Program Files (x86)/Microsoft/EdgeWebView/Application/"*/msedgewebview2.exe >/dev/null 2>&1; then
+        say "WebView2 is installed"
+    else
+        download "$WEBVIEW2_URL" MicrosoftEdgeWebView2RuntimeInstallerX64.exe
+        say "installing WebView2 (takes a minute or two)"
+        WINEDEBUG=-all "$WINE" "$CACHE/MicrosoftEdgeWebView2RuntimeInstallerX64.exe" /silent /install ||
+            { say "the WebView2 installer failed"; exit 1; }
+        rm -f "$CACHE/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    fi
+
+    # Teams, Microsoft's MSIX package, added through PackageManager as Windows does
+    alias=$(find "$c/users" -path '*/AppData/Local/Microsoft/WindowsApps/ms-teams.exe' -print -quit 2>/dev/null)
+    if [ -n "$alias" ]; then
+        say "Teams is installed"
+    else
+        download "$TEAMS_URL" MSTeams-x64.msix
+        say "installing Teams"
+        msix=$(WINEDEBUG=-all "$WINE" winepath -w "$CACHE/MSTeams-x64.msix")
+        out=$(WINEDEBUG=-all "$WINE" "$ROOT/lib/wine-sg/msix-install.exe" add "$msix" 2>&1) || true
+        case $out in
+        *AddStatus=1*) ;;
+        *) printf '%s\n' "$out" >&2; say "adding the Teams package failed"; exit 1 ;;
+        esac
+        rm -f "$CACHE/MSTeams-x64.msix"
+        alias=$(find "$c/users" -path '*/AppData/Local/Microsoft/WindowsApps/ms-teams.exe' -print -quit 2>/dev/null)
+        [ -n "$alias" ] || { say "the Teams package has no ms-teams.exe alias"; exit 1; }
+    fi
+
+    say "starting Teams; from now on start it from the application menu (Microsoft Teams)"
+    win=$(WINEDEBUG=-all "$WINE" winepath -w "$alias")
+    WINEDEBUG=-all setsid "$WINE" "$win" >/dev/null 2>&1 < /dev/null &
+}
+
+[ $# -eq 1 ] || usage
+case $1 in
+teams) install_teams ;;
+*) usage ;;
+esac
