@@ -1,0 +1,739 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.ui: Add the ApplicationView statics.
+
+Windows' twinapi.appcore serves Windows.UI.ViewManagement.ApplicationView
+with the statics, Statics2, Statics3, Statics4 and fullscreen statics
+interfaces. Without the class, activating it failed with
+REGDB_E_CLASSNOTREG and the caller aborted.
+
+Answer as Windows 11 does in a process without a CoreWindow:
+GetForCurrentView fails with HRESULT_FROM_WIN32(ERROR_NOT_FOUND) after
+originating E_ILLEGAL_METHOD_CALL, TerminateAppOnFinalViewClose returns
+RPC_E_WRONG_THREAD, Value is ApplicationViewState_FullScreenLandscape (0),
+TryUnsnap returns FALSE, the preferred launch size and windowing mode
+puts succeed while the gets keep their defaults, and ActivateInstance
+returns E_NOTIMPL. The new test passes on Windows 11 and Wine.
+---
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index 36ad696..60ed865 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -4,6 +4,7 @@ DELAYIMPORTS = shell32 shlwapi version windowscodecs
+ 
+ SOURCES = \
+ 	accessibility.c \
++	application_view.c \
+ 	badge.c \
+ 	classes.idl \
+ 	colors.c \
+diff --git a/dlls/windows.ui/application_view.c b/dlls/windows.ui/application_view.c
+new file mode 100644
+index 0000000..18765ab
+--- /dev/null
++++ b/dlls/windows.ui/application_view.c
+@@ -0,0 +1,315 @@
++/* WinRT Windows.UI.ViewManagement.ApplicationView statics
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "roerrorapi.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++/* Application views belong to CoreWindow threads. A desktop process has
++ * none, and Windows answers its statics as below whatever the apartment:
++ * GetForCurrentView fails with ERROR_NOT_FOUND, the per-view setting
++ * TerminateAppOnFinalViewClose with RPC_E_WRONG_THREAD, and the launch
++ * preferences accept any value but keep their defaults. */
++
++struct factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IApplicationViewStatics IApplicationViewStatics_iface;
++    IApplicationViewStatics2 IApplicationViewStatics2_iface;
++    IApplicationViewStatics3 IApplicationViewStatics3_iface;
++    IApplicationViewStatics4 IApplicationViewStatics4_iface;
++    IApplicationViewFullscreenStatics IApplicationViewFullscreenStatics_iface;
++    LONG ref;
++};
++
++static inline struct factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI activation_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IApplicationViewStatics ))
++        *out = &impl->IApplicationViewStatics_iface;
++    else if (IsEqualGUID( iid, &IID_IApplicationViewStatics2 ))
++        *out = &impl->IApplicationViewStatics2_iface;
++    else if (IsEqualGUID( iid, &IID_IApplicationViewStatics3 ))
++        *out = &impl->IApplicationViewStatics3_iface;
++    else if (IsEqualGUID( iid, &IID_IApplicationViewStatics4 ))
++        *out = &impl->IApplicationViewStatics4_iface;
++    else if (IsEqualGUID( iid, &IID_IApplicationViewFullscreenStatics ))
++        *out = &impl->IApplicationViewFullscreenStatics_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI activation_factory_AddRef( IActivationFactory *iface )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI activation_factory_Release( IActivationFactory *iface )
++{
++    struct factory *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static HRESULT WINAPI activation_factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    INSPECTABLE_IIDS( iid_count, iids, &IID_IActivationFactory, &IID_IApplicationViewStatics,
++                      &IID_IApplicationViewStatics2, &IID_IApplicationViewStatics3,
++                      &IID_IApplicationViewStatics4, &IID_IApplicationViewFullscreenStatics );
++}
++
++static HRESULT WINAPI activation_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    return inspectable_name( RuntimeClass_Windows_UI_ViewManagement_ApplicationView, class_name );
++}
++
++static HRESULT WINAPI activation_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI activation_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    if (instance) *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl activation_factory_vtbl =
++{
++    activation_factory_QueryInterface,
++    activation_factory_AddRef,
++    activation_factory_Release,
++    /* IInspectable methods */
++    activation_factory_GetIids,
++    activation_factory_GetRuntimeClassName,
++    activation_factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    activation_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IApplicationViewStatics, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_get_Value( IApplicationViewStatics *iface, ApplicationViewState *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = ApplicationViewState_FullScreenLandscape;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_TryUnsnap( IApplicationViewStatics *iface, boolean *success )
++{
++    TRACE( "iface %p, success %p.\n", iface, success );
++    if (!success) return E_POINTER;
++    *success = FALSE;
++    return S_OK;
++}
++
++static const struct IApplicationViewStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IApplicationViewStatics methods */
++    statics_get_Value,
++    statics_TryUnsnap,
++};
++
++DEFINE_IINSPECTABLE( statics2, IApplicationViewStatics2, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI statics2_GetForCurrentView( IApplicationViewStatics2 *iface, IApplicationView **current )
++{
++    TRACE( "iface %p, current %p.\n", iface, current );
++    if (!current) return E_POINTER;
++    *current = NULL;
++    /* no CoreWindow on this thread: Windows records E_ILLEGAL_METHOD_CALL
++     * in the error info and returns ERROR_NOT_FOUND */
++    RoOriginateError( E_ILLEGAL_METHOD_CALL, NULL );
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static HRESULT WINAPI statics2_get_TerminateAppOnFinalViewClose( IApplicationViewStatics2 *iface, boolean *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = FALSE;
++    return RPC_E_WRONG_THREAD;
++}
++
++static HRESULT WINAPI statics2_put_TerminateAppOnFinalViewClose( IApplicationViewStatics2 *iface, boolean value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    return RPC_E_WRONG_THREAD;
++}
++
++static const struct IApplicationViewStatics2Vtbl statics2_vtbl =
++{
++    statics2_QueryInterface,
++    statics2_AddRef,
++    statics2_Release,
++    /* IInspectable methods */
++    statics2_GetIids,
++    statics2_GetRuntimeClassName,
++    statics2_GetTrustLevel,
++    /* IApplicationViewStatics2 methods */
++    statics2_GetForCurrentView,
++    statics2_get_TerminateAppOnFinalViewClose,
++    statics2_put_TerminateAppOnFinalViewClose,
++};
++
++DEFINE_IINSPECTABLE( statics3, IApplicationViewStatics3, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI statics3_get_PreferredLaunchWindowingMode( IApplicationViewStatics3 *iface, ApplicationViewWindowingMode *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = ApplicationViewWindowingMode_Auto;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics3_put_PreferredLaunchWindowingMode( IApplicationViewStatics3 *iface, ApplicationViewWindowingMode value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    return S_OK;
++}
++
++static HRESULT WINAPI statics3_get_PreferredLaunchViewSize( IApplicationViewStatics3 *iface, Size *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    value->Width = value->Height = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics3_put_PreferredLaunchViewSize( IApplicationViewStatics3 *iface, Size value )
++{
++    TRACE( "iface %p, value %fx%f.\n", iface, value.Width, value.Height );
++    return S_OK;
++}
++
++static const struct IApplicationViewStatics3Vtbl statics3_vtbl =
++{
++    statics3_QueryInterface,
++    statics3_AddRef,
++    statics3_Release,
++    /* IInspectable methods */
++    statics3_GetIids,
++    statics3_GetRuntimeClassName,
++    statics3_GetTrustLevel,
++    /* IApplicationViewStatics3 methods */
++    statics3_get_PreferredLaunchWindowingMode,
++    statics3_put_PreferredLaunchWindowingMode,
++    statics3_get_PreferredLaunchViewSize,
++    statics3_put_PreferredLaunchViewSize,
++};
++
++DEFINE_IINSPECTABLE( statics4, IApplicationViewStatics4, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI statics4_ClearAllPersistedState( IApplicationViewStatics4 *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI statics4_ClearPersistedState( IApplicationViewStatics4 *iface, HSTRING key )
++{
++    TRACE( "iface %p, key %s.\n", iface, debugstr_hstring( key ) );
++    return S_OK;
++}
++
++static const struct IApplicationViewStatics4Vtbl statics4_vtbl =
++{
++    statics4_QueryInterface,
++    statics4_AddRef,
++    statics4_Release,
++    /* IInspectable methods */
++    statics4_GetIids,
++    statics4_GetRuntimeClassName,
++    statics4_GetTrustLevel,
++    /* IApplicationViewStatics4 methods */
++    statics4_ClearAllPersistedState,
++    statics4_ClearPersistedState,
++};
++
++DEFINE_IINSPECTABLE( fullscreen_statics, IApplicationViewFullscreenStatics, struct factory, IActivationFactory_iface )
++
++static HRESULT WINAPI fullscreen_statics_TryUnsnapToFullscreen( IApplicationViewFullscreenStatics *iface, boolean *success )
++{
++    TRACE( "iface %p, success %p.\n", iface, success );
++    if (!success) return E_POINTER;
++    *success = FALSE;
++    return S_OK;
++}
++
++static const struct IApplicationViewFullscreenStaticsVtbl fullscreen_statics_vtbl =
++{
++    fullscreen_statics_QueryInterface,
++    fullscreen_statics_AddRef,
++    fullscreen_statics_Release,
++    /* IInspectable methods */
++    fullscreen_statics_GetIids,
++    fullscreen_statics_GetRuntimeClassName,
++    fullscreen_statics_GetTrustLevel,
++    /* IApplicationViewFullscreenStatics methods */
++    fullscreen_statics_TryUnsnapToFullscreen,
++};
++
++static struct factory factory =
++{
++    {&activation_factory_vtbl},
++    {&statics_vtbl},
++    {&statics2_vtbl},
++    {&statics3_vtbl},
++    {&statics4_vtbl},
++    {&fullscreen_statics_vtbl},
++    1,
++};
++
++IActivationFactory *application_view_factory = &factory.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index 3054323..743bff0 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -64,6 +64,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_ViewManagement_UISettings ))
+         IActivationFactory_QueryInterface( uisettings_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_ViewManagement_ApplicationView ))
++        IActivationFactory_QueryInterface( application_view_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (!wcscmp( buffer, L"Windows.UI.ViewManagement.AccessibilitySettings" ))
+         IActivationFactory_QueryInterface( accessibility_settings_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index 2f2229f..c84f99a 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -51,6 +51,7 @@
+ extern IActivationFactory *uisettings_factory;
+ extern IActivationFactory *corewindow_factory;
+ extern IActivationFactory *uiviewsettings_factory;
++extern IActivationFactory *application_view_factory;
+ extern IActivationFactory *inputpane_factory;
+ extern IActivationFactory *display_information_factory;
+ extern IActivationFactory *pen_device_factory;
+diff --git a/dlls/windows.ui/tests/Makefile.in b/dlls/windows.ui/tests/Makefile.in
+index de70ff5..e3096e6 100644
+--- a/dlls/windows.ui/tests/Makefile.in
++++ b/dlls/windows.ui/tests/Makefile.in
+@@ -2,5 +2,6 @@ TESTDLL = windows.ui.dll
+ IMPORTS = combase advapi32
+ 
+ SOURCES = \
++	applicationview.c \
+ 	uisettings.c \
+ 	xmldom.c
+diff --git a/dlls/windows.ui/tests/applicationview.c b/dlls/windows.ui/tests/applicationview.c
+new file mode 100644
+index 0000000..ea086c2
+--- /dev/null
++++ b/dlls/windows.ui/tests/applicationview.c
+@@ -0,0 +1,135 @@
++/*
++ * Copyright 2026 the Wine project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "initguid.h"
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_UI_ViewManagement
++#include "windows.foundation.h"
++#include "windows.ui.viewmanagement.h"
++
++#include "wine/test.h"
++
++/* a desktop process has no CoreWindow, so no application view */
++static void test_ApplicationView_statics(void)
++{
++    static const WCHAR *class_name = RuntimeClass_Windows_UI_ViewManagement_ApplicationView;
++    IApplicationViewFullscreenStatics *fullscreen;
++    ApplicationViewWindowingMode mode;
++    IApplicationViewStatics2 *statics2;
++    IApplicationViewStatics3 *statics3;
++    IApplicationViewStatics4 *statics4;
++    IApplicationViewStatics *statics;
++    IActivationFactory *factory;
++    IInspectable *instance;
++    ApplicationViewState state;
++    IApplicationView *view;
++    boolean value;
++    HSTRING str;
++    HRESULT hr;
++    Size size;
++
++    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr != S_OK) return;
++
++    hr = IActivationFactory_ActivateInstance( factory, &instance );
++    ok( hr == E_NOTIMPL, "got hr %#lx.\n", hr );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IApplicationViewStatics, (void **)&statics );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    state = 0xdead;
++    hr = IApplicationViewStatics_get_Value( statics, &state );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( state == ApplicationViewState_FullScreenLandscape, "got %d.\n", state );
++    value = 0xde;
++    hr = IApplicationViewStatics_TryUnsnap( statics, &value );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !value, "got %d.\n", value );
++    IApplicationViewStatics_Release( statics );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IApplicationViewStatics2, (void **)&statics2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    view = (void *)0xdeadbeef;
++    hr = IApplicationViewStatics2_GetForCurrentView( statics2, &view );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
++    ok( !view, "got view %p.\n", view );
++    hr = IApplicationViewStatics2_get_TerminateAppOnFinalViewClose( statics2, &value );
++    ok( hr == RPC_E_WRONG_THREAD, "got hr %#lx.\n", hr );
++    hr = IApplicationViewStatics2_put_TerminateAppOnFinalViewClose( statics2, TRUE );
++    ok( hr == RPC_E_WRONG_THREAD, "got hr %#lx.\n", hr );
++    IApplicationViewStatics2_Release( statics2 );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IApplicationViewStatics3, (void **)&statics3 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IApplicationViewStatics3_put_PreferredLaunchWindowingMode( statics3, ApplicationViewWindowingMode_PreferredLaunchViewSize );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    mode = 0xdead;
++    hr = IApplicationViewStatics3_get_PreferredLaunchWindowingMode( statics3, &mode );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( mode == ApplicationViewWindowingMode_Auto, "got %d.\n", mode );
++    size.Width = 500;
++    size.Height = 400;
++    hr = IApplicationViewStatics3_put_PreferredLaunchViewSize( statics3, size );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    size.Width = size.Height = -1;
++    hr = IApplicationViewStatics3_get_PreferredLaunchViewSize( statics3, &size );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( size.Width == 0 && size.Height == 0, "got %fx%f.\n", size.Width, size.Height );
++    IApplicationViewStatics3_Release( statics3 );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IApplicationViewStatics4, (void **)&statics4 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* clearing persisted state crashes on Windows in a process without package identity */
++    IApplicationViewStatics4_Release( statics4 );
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IApplicationViewFullscreenStatics, (void **)&fullscreen );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    value = 0xde;
++    hr = IApplicationViewFullscreenStatics_TryUnsnapToFullscreen( fullscreen, &value );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !value, "got %d.\n", value );
++    IApplicationViewFullscreenStatics_Release( fullscreen );
++
++    IActivationFactory_Release( factory );
++}
++
++START_TEST(applicationview)
++{
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_SINGLETHREADED );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_ApplicationView_statics();
++    RoUninitialize();
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_ApplicationView_statics();
++    RoUninitialize();
++}
+diff --git a/include/windows.ui.viewmanagement.idl b/include/windows.ui.viewmanagement.idl
+index 37be595..0fe475c 100644
+--- a/include/windows.ui.viewmanagement.idl
++++ b/include/windows.ui.viewmanagement.idl
+@@ -36,11 +36,22 @@ import "windows.ui.core.idl";
+ 
+ namespace Windows.UI.ViewManagement
+ {
++    typedef enum ApplicationViewOrientation ApplicationViewOrientation;
++    typedef enum ApplicationViewState ApplicationViewState;
++    typedef enum ApplicationViewWindowingMode ApplicationViewWindowingMode;
+     typedef enum HandPreference HandPreference;
+     typedef enum UIColorType UIColorType;
+     typedef enum UIElementType UIElementType;
+     typedef enum UserInteractionMode UserInteractionMode;
+ 
++    interface IApplicationView;
++    interface IApplicationViewConsolidatedEventArgs;
++    interface IApplicationViewStatics;
++    interface IApplicationViewStatics2;
++    interface IApplicationViewStatics3;
++    interface IApplicationViewStatics4;
++    interface IApplicationViewFullscreenStatics;
++
+     interface IUISettings;
+     interface IUISettings2;
+     interface IUISettings3;
+@@ -61,6 +72,8 @@ namespace Windows.UI.ViewManagement
+     interface IInputPaneStatics;
+     interface IInputPaneStatics2;
+ 
++    runtimeclass ApplicationView;
++    runtimeclass ApplicationViewConsolidatedEventArgs;
+     runtimeclass UISettings;
+     runtimeclass UISettingsAnimationsEnabledChangedEventArgs;
+     runtimeclass UISettingsAutoHideScrollBarsChangedEventArgs;
+@@ -70,6 +83,7 @@ namespace Windows.UI.ViewManagement
+     runtimeclass InputPaneVisibilityEventArgs;
+ 
+     declare {
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.ViewManagement.ApplicationView *, Windows.UI.ViewManagement.ApplicationViewConsolidatedEventArgs *>;
+         interface Windows.Foundation.TypedEventHandler<Windows.UI.ViewManagement.UISettings *, IInspectable *>;
+         interface Windows.Foundation.TypedEventHandler<Windows.UI.ViewManagement.UISettings *, Windows.UI.ViewManagement.UISettingsAnimationsEnabledChangedEventArgs *>;
+         interface Windows.Foundation.TypedEventHandler<Windows.UI.ViewManagement.UISettings *, Windows.UI.ViewManagement.UISettingsAutoHideScrollBarsChangedEventArgs *>;
+@@ -77,6 +91,40 @@ namespace Windows.UI.ViewManagement
+         interface Windows.Foundation.TypedEventHandler<Windows.UI.ViewManagement.InputPane*, Windows.UI.ViewManagement.InputPaneVisibilityEventArgs*>;
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum ApplicationViewOrientation
++    {
++        Landscape = 0,
++        Portrait  = 1,
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum ApplicationViewState
++    {
++        FullScreenLandscape = 0,
++        Filled              = 1,
++        Snapped             = 2,
++        FullScreenPortrait  = 3,
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum ApplicationViewWindowingMode
++    {
++        Auto                    = 0,
++        PreferredLaunchViewSize = 1,
++        FullScreen              = 2,
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)]
++        CompactOverlay          = 3,
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)]
++        Maximized               = 4,
++    };
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0)
+     ]
+@@ -278,6 +326,96 @@ namespace Windows.UI.ViewManagement
+     {
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.ViewManagement.ApplicationView),
++        uuid(d222d519-4361-451e-96c4-60f4f9742db0)
++    ]
++    interface IApplicationView : IInspectable
++    {
++        [propget] HRESULT Orientation([out, retval] Windows.UI.ViewManagement.ApplicationViewOrientation *value);
++        [propget] HRESULT AdjacentToLeftDisplayEdge([out, retval] boolean *value);
++        [propget] HRESULT AdjacentToRightDisplayEdge([out, retval] boolean *value);
++        [propget] HRESULT IsFullScreen([out, retval] boolean *value);
++        [propget] HRESULT IsOnLockScreen([out, retval] boolean *value);
++        [propget] HRESULT IsScreenCaptureEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsScreenCaptureEnabled([in] boolean value);
++        [propput] HRESULT Title([in] HSTRING value);
++        [propget] HRESULT Title([out, retval] HSTRING *value);
++        [propget] HRESULT Id([out, retval] INT32 *value);
++        [eventadd] HRESULT Consolidated(
++            [in] Windows.Foundation.TypedEventHandler<Windows.UI.ViewManagement.ApplicationView *, Windows.UI.ViewManagement.ApplicationViewConsolidatedEventArgs *> *handler,
++            [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT Consolidated([in] EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.ViewManagement.ApplicationViewConsolidatedEventArgs),
++        uuid(514449ec-7ea2-4de7-a6a6-7dfbaaebb6fb)
++    ]
++    interface IApplicationViewConsolidatedEventArgs : IInspectable
++    {
++        [propget] HRESULT IsUserInitiated([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.ViewManagement.ApplicationView),
++        uuid(010a6306-c433-44e5-a9f2-bd84d4030a95)
++    ]
++    interface IApplicationViewStatics : IInspectable
++    {
++        [propget] HRESULT Value([out, retval] Windows.UI.ViewManagement.ApplicationViewState *value);
++        HRESULT TryUnsnap([out, retval] boolean *success);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.ViewManagement.ApplicationView),
++        uuid(af338ae5-cf64-423c-85e5-f3e72448fb23)
++    ]
++    interface IApplicationViewStatics2 : IInspectable
++    {
++        HRESULT GetForCurrentView([out, retval] Windows.UI.ViewManagement.ApplicationView **current);
++        [propget] HRESULT TerminateAppOnFinalViewClose([out, retval] boolean *value);
++        [propput] HRESULT TerminateAppOnFinalViewClose([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.ViewManagement.ApplicationView),
++        uuid(a28d7594-8c41-4e13-9719-5164796fe4c7)
++    ]
++    interface IApplicationViewStatics3 : IInspectable
++    {
++        [propget] HRESULT PreferredLaunchWindowingMode([out, retval] Windows.UI.ViewManagement.ApplicationViewWindowingMode *value);
++        [propput] HRESULT PreferredLaunchWindowingMode([in] Windows.UI.ViewManagement.ApplicationViewWindowingMode value);
++        [propget] HRESULT PreferredLaunchViewSize([out, retval] Windows.Foundation.Size *value);
++        [propput] HRESULT PreferredLaunchViewSize([in] Windows.Foundation.Size value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.ViewManagement.ApplicationView),
++        uuid(08fd8d33-2611-5336-a315-d98e6366c9db)
++    ]
++    interface IApplicationViewStatics4 : IInspectable
++    {
++        HRESULT ClearAllPersistedState();
++        HRESULT ClearPersistedState([in] HSTRING key);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.ViewManagement.ApplicationView),
++        uuid(bc792ebd-64fe-4b65-a0c0-901ce2b68636)
++    ]
++    interface IApplicationViewFullscreenStatics : IInspectable
++    {
++        HRESULT TryUnsnapToFullscreen([out, retval] boolean *success);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.UI.ViewManagement.UIViewSettings),
+@@ -431,6 +569,29 @@ namespace Windows.UI.ViewManagement
+         [default] interface Windows.UI.ViewManagement.IUISettingsMessageDurationChangedEventArgs;
+     }
+ 
++    [
++        static(Windows.UI.ViewManagement.IApplicationViewStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.ViewManagement.IApplicationViewStatics2, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.ViewManagement.IApplicationViewStatics3, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.ViewManagement.IApplicationViewStatics4, Windows.Foundation.UniversalApiContract, 4.0),
++        static(Windows.UI.ViewManagement.IApplicationViewFullscreenStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(standard)
++    ]
++    runtimeclass ApplicationView
++    {
++        [default] interface Windows.UI.ViewManagement.IApplicationView;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass ApplicationViewConsolidatedEventArgs
++    {
++        [default] interface Windows.UI.ViewManagement.IApplicationViewConsolidatedEventArgs;
++    }
++
+     [
+         static(Windows.UI.ViewManagement.IUIViewSettingsStatics, Windows.Foundation.UniversalApiContract, 1.0),
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
