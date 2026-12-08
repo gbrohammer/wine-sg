@@ -1,0 +1,240 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Add ICompositor3 with CreateHostBackdropBrush.
+
+Windows' Windows.UI.Composition.Compositor answers ICompositor3, whose
+one method creates a host backdrop brush. Querying for it failed with
+E_NOINTERFACE.
+
+Return a backdrop brush, as Windows does, which answers
+ICompositionBackdropBrush and ICompositionBrush and has the class name
+Windows.UI.Composition.CompositionBackdropBrush. The new test passes on
+Windows 11 and Wine.
+---
+diff --git a/dlls/dcomp/composition.c b/dlls/dcomp/composition.c
+index ea61576..8b857c1 100644
+--- a/dlls/dcomp/composition.c
++++ b/dlls/dcomp/composition.c
+@@ -2885,6 +2885,7 @@ struct compositor
+     ICompositorDesktopInterop ICompositorDesktopInterop_iface;
+     IClosable IClosable_iface;
+     struct { const void * const *lpVtbl; } ICompositor2_iface;
++    struct { const void * const *lpVtbl; } ICompositor3_iface;
+     struct { const void * const *lpVtbl; } ICompositor5_iface;
+     struct { const void * const *lpVtbl; } ICompositor6_iface;
+     LONG ref;
+@@ -4089,6 +4090,8 @@ static const void * const compositor6_vtbl[];
+ /* ICompositor2 (Windows 10 1511): identity per windows-rs (MIT); its classes are not all in our idl */
+ static const GUID IID_ICompositor2_sg = { 0x735081dc, 0x5e24, 0x45da, { 0xa3, 0x8f, 0xe3, 0x2c, 0xc3, 0x49, 0xa9, 0xa0 } };
+ static const void * const compositor2_vtbl[];
++static const GUID IID_ICompositor3_sg = { 0xc9dd8ef0, 0x6eb1, 0x4e3c, { 0xa6, 0x58, 0x67, 0x5d, 0x9c, 0x64, 0xd4, 0xab } };
++static const void * const compositor3_vtbl[];
+ 
+ static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid, void **out )
+ {
+@@ -4115,6 +4118,8 @@ static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid,
+ #endif
+     else if (IsEqualGUID( iid, &IID_ICompositor6_sg ))
+         *out = &impl->ICompositor6_iface;
++    else if (IsEqualGUID( iid, &IID_ICompositor3_sg ))
++        *out = &impl->ICompositor3_iface;
+     else
+     {
+         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -4679,6 +4684,7 @@ static HRESULT compositor_create( struct compositor **out )
+     impl->ICompositor5_iface.lpVtbl = compositor5_vtbl;
+     impl->ICompositor6_iface.lpVtbl = compositor6_vtbl;
+     impl->ICompositor2_iface.lpVtbl = compositor2_vtbl;
++    impl->ICompositor3_iface.lpVtbl = compositor3_vtbl;
+     impl->playback_rate = 1.0f;
+     impl->ICompositorInterop_iface.lpVtbl = &compositor_interop_vtbl;
+     impl->ICompositorDesktopInterop_iface.lpVtbl = &desktop_interop_vtbl;
+@@ -5734,3 +5740,61 @@ static const void * const compositor2_vtbl[] =
+     compositor2_CreateStepEasingFunction,
+     compositor2_CreateStepEasingFunctionWithStepCount,
+ };
++
++/* ---- ICompositor3: a host backdrop brush (what lies behind the window) is a
++ * CompositionBackdropBrush on Windows too, and is drawn as one */
++
++static struct compositor *impl_from_compositor3( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct compositor, ICompositor3_iface );
++}
++
++static HRESULT WINAPI compositor3_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return compositor_QueryInterface( &impl_from_compositor3( iface )->ICompositor_iface, iid, out );
++}
++
++static ULONG WINAPI compositor3_AddRef( void *iface )
++{
++    return compositor_AddRef( &impl_from_compositor3( iface )->ICompositor_iface );
++}
++
++static ULONG WINAPI compositor3_Release( void *iface )
++{
++    return compositor_Release( &impl_from_compositor3( iface )->ICompositor_iface );
++}
++
++static HRESULT WINAPI compositor3_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    return compositor_GetIids( &impl_from_compositor3( iface )->ICompositor_iface, count, iids );
++}
++
++static HRESULT WINAPI compositor3_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return compositor_GetRuntimeClassName( &impl_from_compositor3( iface )->ICompositor_iface, name );
++}
++
++static HRESULT WINAPI compositor3_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    return compositor_GetTrustLevel( &impl_from_compositor3( iface )->ICompositor_iface, level );
++}
++
++static HRESULT WINAPI compositor3_CreateHostBackdropBrush( void *iface, void **out )
++{
++    struct brush *brush;
++    HRESULT hr;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++    if (!out) return E_POINTER;
++    if (FAILED(hr = brush_create( impl_from_compositor3( iface ), FALSE, &brush ))) return hr;
++    brush->backdrop = TRUE;
++    *out = &brush->ICompositionBackdropBrush_iface;
++    return S_OK;
++}
++
++static const void * const compositor3_vtbl[] =
++{
++    compositor3_QueryInterface, compositor3_AddRef, compositor3_Release, compositor3_GetIids,
++    compositor3_GetRuntimeClassName, compositor3_GetTrustLevel,
++    compositor3_CreateHostBackdropBrush,
++};
+diff --git a/dlls/dcomp/tests/Makefile.in b/dlls/dcomp/tests/Makefile.in
+index d97e6bd..c479126 100644
+--- a/dlls/dcomp/tests/Makefile.in
++++ b/dlls/dcomp/tests/Makefile.in
+@@ -1,5 +1,6 @@
+ TESTDLL   = dcomp.dll
+-IMPORTS   = dcomp d3d11 dxgi dxguid uuid user32 gdi32
++IMPORTS   = dcomp d3d11 dxgi dxguid uuid user32 gdi32 combase coremessaging
+ 
+ SOURCES = \
++	composition.c \
+ 	dcomp.c
+diff --git a/dlls/dcomp/tests/composition.c b/dlls/dcomp/tests/composition.c
+new file mode 100644
+index 0000000..df3cc93
+--- /dev/null
++++ b/dlls/dcomp/tests/composition.c
+@@ -0,0 +1,110 @@
++/*
++ * Copyright 2026 the Wine project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "initguid.h"
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_System
++#include "windows.foundation.h"
++#include "windows.system.h"
++#include "dispatcherqueue.h"
++
++#include "wine/test.h"
++
++/* ICompositor3 has one method, CreateHostBackdropBrush */
++DEFINE_GUID(IID_ICompositor3_test, 0xc9dd8ef0, 0x6eb1, 0x4e3c, 0xa6, 0x58, 0x67, 0x5d, 0x9c, 0x64, 0xd4, 0xab);
++DEFINE_GUID(IID_ICompositionBackdropBrush_test, 0xc5acae58, 0x3898, 0x499e, 0x8d, 0x7f, 0x22, 0x4e, 0x91, 0x28, 0x6a, 0x5d);
++DEFINE_GUID(IID_ICompositionBrush_test, 0xab0d7608, 0x30c0, 0x40e9, 0xb5, 0x68, 0xb6, 0x0a, 0x6b, 0xd1, 0xfb, 0x46);
++
++typedef struct compositor3 compositor3;
++struct compositor3_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( compositor3 *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( compositor3 *iface );
++    ULONG (WINAPI *Release)( compositor3 *iface );
++    HRESULT (WINAPI *GetIids)( compositor3 *iface, ULONG *count, IID **iids );
++    HRESULT (WINAPI *GetRuntimeClassName)( compositor3 *iface, HSTRING *name );
++    HRESULT (WINAPI *GetTrustLevel)( compositor3 *iface, TrustLevel *level );
++    HRESULT (WINAPI *CreateHostBackdropBrush)( compositor3 *iface, IInspectable **brush );
++};
++struct compositor3 { const struct compositor3_vtbl *lpVtbl; };
++
++static void test_CreateHostBackdropBrush(void)
++{
++    static const WCHAR *class_name = L"Windows.UI.Composition.Compositor";
++    DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_STA };
++    IDispatcherQueueController *controller;
++    IInspectable *compositor, *brush;
++    IActivationFactory *factory;
++    compositor3 *compositor3;
++    IUnknown *unk;
++    HSTRING str;
++    HRESULT hr;
++
++    hr = CreateDispatcherQueueController( options, (PDISPATCHERQUEUECONTROLLER *)&controller );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    WindowsCreateString( class_name, wcslen( class_name ), &str );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IActivationFactory_ActivateInstance( factory, &compositor );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IActivationFactory_Release( factory );
++
++    hr = IInspectable_QueryInterface( compositor, &IID_ICompositor3_test, (void **)&compositor3 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = compositor3->lpVtbl->CreateHostBackdropBrush( compositor3, &brush );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = IInspectable_GetRuntimeClassName( brush, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Windows.UI.Composition.CompositionBackdropBrush" ),
++        "got %s.\n", debugstr_w( WindowsGetStringRawBuffer( str, NULL ) ) );
++    WindowsDeleteString( str );
++
++    hr = IInspectable_QueryInterface( brush, &IID_ICompositionBackdropBrush_test, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IUnknown_Release( unk );
++    hr = IInspectable_QueryInterface( brush, &IID_ICompositionBrush_test, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IUnknown_Release( unk );
++
++    IInspectable_Release( brush );
++    compositor3->lpVtbl->Release( compositor3 );
++    IInspectable_Release( compositor );
++    IDispatcherQueueController_Release( controller );
++}
++
++START_TEST(composition)
++{
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_SINGLETHREADED );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    test_CreateHostBackdropBrush();
++    RoUninitialize();
++}
