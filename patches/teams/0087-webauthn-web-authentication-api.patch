@@ -1,0 +1,652 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] webauthn: Add the Web Authentication API.
+
+webauthn.dll did not exist, so a program importing it, even for a function it
+only calls on demand, failed to load. Windows has had it since Windows 10
+version 1903.
+
+This adds the module, its documented API at the level of Windows 10 version
+22H2 (API version 2, the version Windows 10 22H2's webauthn.dll reports) and
+webauthn.h:
+- WebAuthNGetErrorName and WebAuthNGetW3CExceptionDOMError map errors to DOM
+  exceptions as Windows does (NotAllowedError, ConstraintError,
+  InvalidStateError, NotSupportedError, Success, otherwise UnknownError).
+  The table was taken from Windows 10 22H2's and Windows 11's webauthn.dll by
+  scanning the NTE, Win32 and other ranges; both map identically.
+- WebAuthNGetCancellationId gives a new id; WebAuthNCancelCurrentOperation
+  succeeds for an id nothing waits on, as on Windows.
+- There is no authenticator: no platform authenticator is reported, and
+  WebAuthNAuthenticatorMakeCredential and WebAuthNAuthenticatorGetAssertion
+  fail with NTE_DEVICE_NOT_FOUND (NotAllowedError, as for a missing device).
+
+The new webauthn:webauthn test passes on Windows 11 and Wine (48 tests).
+---
+diff --git a/configure b/configure
+index 097d0fd..b3b1385 100755
+--- a/configure
++++ b/configure
+@@ -1513,6 +1513,7 @@ enable_vulkan_1
+ enable_wbemdisp
+ enable_wbemprox
+ enable_wdscore
++enable_webauthn
+ enable_webservices
+ enable_websocket
+ enable_wer
+@@ -23056,6 +23057,8 @@ wine_fn_config_makefile dlls/wbemdisp/tests enable_tests
+ wine_fn_config_makefile dlls/wbemprox enable_wbemprox
+ wine_fn_config_makefile dlls/wbemprox/tests enable_tests
+ wine_fn_config_makefile dlls/wdscore enable_wdscore
++wine_fn_config_makefile dlls/webauthn enable_webauthn
++wine_fn_config_makefile dlls/webauthn/tests enable_tests
+ wine_fn_config_makefile dlls/webservices enable_webservices
+ wine_fn_config_makefile dlls/webservices/tests enable_tests
+ wine_fn_config_makefile dlls/websocket enable_websocket
+diff --git a/configure.ac b/configure.ac
+index 8046ef1..280a78e 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3240,6 +3240,8 @@ WINE_CONFIG_MAKEFILE(dlls/wbemdisp/tests)
+ WINE_CONFIG_MAKEFILE(dlls/wbemprox)
+ WINE_CONFIG_MAKEFILE(dlls/wbemprox/tests)
+ WINE_CONFIG_MAKEFILE(dlls/wdscore)
++WINE_CONFIG_MAKEFILE(dlls/webauthn)
++WINE_CONFIG_MAKEFILE(dlls/webauthn/tests)
+ WINE_CONFIG_MAKEFILE(dlls/webservices)
+ WINE_CONFIG_MAKEFILE(dlls/webservices/tests)
+ WINE_CONFIG_MAKEFILE(dlls/websocket)
+diff --git a/dlls/webauthn/Makefile.in b/dlls/webauthn/Makefile.in
+new file mode 100644
+index 0000000..30b7a05
+--- /dev/null
++++ b/dlls/webauthn/Makefile.in
+@@ -0,0 +1,6 @@
++MODULE    = webauthn.dll
++IMPORTLIB = webauthn
++IMPORTS   = rpcrt4
++
++SOURCES = \
++	main.c
+diff --git a/dlls/webauthn/main.c b/dlls/webauthn/main.c
+new file mode 100644
+index 0000000..0577583
+--- /dev/null
++++ b/dlls/webauthn/main.c
+@@ -0,0 +1,183 @@
++/*
++ * Web Authentication API
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "rpc.h"
++#include "webauthn.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(webauthn);
++
++/* the DOM exceptions of WebIDL, as HRESULTs of facility 0x70 */
++#define DOM_E_UNKNOWN                0x80700000
++#define DOM_E_NOT_SUPPORTED          0x80700009
++#define DOM_E_INVALID_STATE          0x8070000b
++#define DOM_E_CONSTRAINT             0x8070001a
++#define DOM_E_NOT_ALLOWED            0x80700023
++
++/***********************************************************************
++ *      WebAuthNGetApiVersionNumber (webauthn.@)
++ */
++DWORD WINAPI WebAuthNGetApiVersionNumber(void)
++{
++    TRACE("\n");
++
++    /* the version of Windows 10 version 22H2, whose structures and functions this module has */
++    return WEBAUTHN_API_VERSION_2;
++}
++
++/***********************************************************************
++ *      WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable (webauthn.@)
++ */
++HRESULT WINAPI WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(BOOL *available)
++{
++    TRACE("available %p.\n", available);
++
++    /* there is no platform authenticator (such as Windows Hello) */
++    *available = FALSE;
++    return S_OK;
++}
++
++/***********************************************************************
++ *      WebAuthNAuthenticatorMakeCredential (webauthn.@)
++ */
++HRESULT WINAPI WebAuthNAuthenticatorMakeCredential(HWND hwnd, PCWEBAUTHN_RP_ENTITY_INFORMATION rp,
++        PCWEBAUTHN_USER_ENTITY_INFORMATION user, PCWEBAUTHN_COSE_CREDENTIAL_PARAMETERS params,
++        PCWEBAUTHN_CLIENT_DATA client_data, PCWEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS options,
++        PWEBAUTHN_CREDENTIAL_ATTESTATION *attestation)
++{
++    FIXME("hwnd %p, rp %p, user %p, params %p, client_data %p, options %p, attestation %p: no authenticator.\n",
++          hwnd, rp, user, params, client_data, options, attestation);
++
++    if (attestation) *attestation = NULL;
++    return NTE_DEVICE_NOT_FOUND;
++}
++
++/***********************************************************************
++ *      WebAuthNAuthenticatorGetAssertion (webauthn.@)
++ */
++HRESULT WINAPI WebAuthNAuthenticatorGetAssertion(HWND hwnd, LPCWSTR rp_id, PCWEBAUTHN_CLIENT_DATA client_data,
++        PCWEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS options, PWEBAUTHN_ASSERTION *assertion)
++{
++    FIXME("hwnd %p, rp_id %s, client_data %p, options %p, assertion %p: no authenticator.\n",
++          hwnd, debugstr_w(rp_id), client_data, options, assertion);
++
++    if (assertion) *assertion = NULL;
++    return NTE_DEVICE_NOT_FOUND;
++}
++
++/***********************************************************************
++ *      WebAuthNFreeCredentialAttestation (webauthn.@)
++ */
++void WINAPI WebAuthNFreeCredentialAttestation(PWEBAUTHN_CREDENTIAL_ATTESTATION attestation)
++{
++    TRACE("attestation %p.\n", attestation);
++
++    /* nothing is ever allocated */
++    if (attestation) ERR("unknown attestation %p\n", attestation);
++}
++
++/***********************************************************************
++ *      WebAuthNFreeAssertion (webauthn.@)
++ */
++void WINAPI WebAuthNFreeAssertion(PWEBAUTHN_ASSERTION assertion)
++{
++    TRACE("assertion %p.\n", assertion);
++
++    /* nothing is ever allocated */
++    if (assertion) ERR("unknown assertion %p\n", assertion);
++}
++
++/***********************************************************************
++ *      WebAuthNGetCancellationId (webauthn.@)
++ */
++HRESULT WINAPI WebAuthNGetCancellationId(GUID *id)
++{
++    TRACE("id %p.\n", id);
++
++    UuidCreate(id);
++    return S_OK;
++}
++
++/***********************************************************************
++ *      WebAuthNCancelCurrentOperation (webauthn.@)
++ */
++HRESULT WINAPI WebAuthNCancelCurrentOperation(const GUID *id)
++{
++    TRACE("id %s.\n", debugstr_guid(id));
++
++    /* no operation waits for an authenticator; Windows succeeds for an id it does not know */
++    return S_OK;
++}
++
++/* the errors that map to a DOM exception; Windows reports anything else as UnknownError */
++static const struct
++{
++    HRESULT hr;
++    const WCHAR *name;
++    HRESULT dom_error;
++}
++errors[] =
++{
++    { S_OK, L"Success", S_OK },
++    { NTE_EXISTS, L"InvalidStateError", DOM_E_INVALID_STATE },
++    { NTE_NOT_FOUND, L"NotAllowedError", DOM_E_NOT_ALLOWED },
++    { NTE_TOKEN_KEYSET_STORAGE_FULL, L"ConstraintError", DOM_E_CONSTRAINT },
++    { NTE_INVALID_PARAMETER, L"NotSupportedError", DOM_E_NOT_SUPPORTED },
++    { NTE_NOT_SUPPORTED, L"ConstraintError", DOM_E_CONSTRAINT },
++    { NTE_DEVICE_NOT_FOUND, L"NotAllowedError", DOM_E_NOT_ALLOWED },
++    { NTE_USER_CANCELLED, L"NotAllowedError", DOM_E_NOT_ALLOWED },
++    { __HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), L"ConstraintError", DOM_E_CONSTRAINT },
++    { __HRESULT_FROM_WIN32(ERROR_CANCELLED), L"NotAllowedError", DOM_E_NOT_ALLOWED },
++    { __HRESULT_FROM_WIN32(ERROR_TIMEOUT), L"NotAllowedError", DOM_E_NOT_ALLOWED },
++};
++
++/***********************************************************************
++ *      WebAuthNGetErrorName (webauthn.@)
++ */
++PCWSTR WINAPI WebAuthNGetErrorName(HRESULT hr)
++{
++    unsigned int i;
++
++    TRACE("hr %#lx.\n", hr);
++
++    for (i = 0; i < ARRAY_SIZE(errors); i++)
++        if (errors[i].hr == hr) return errors[i].name;
++    return L"UnknownError";
++}
++
++/***********************************************************************
++ *      WebAuthNGetW3CExceptionDOMError (webauthn.@)
++ */
++HRESULT WINAPI WebAuthNGetW3CExceptionDOMError(HRESULT hr)
++{
++    unsigned int i;
++
++    TRACE("hr %#lx.\n", hr);
++
++    for (i = 0; i < ARRAY_SIZE(errors); i++)
++        if (errors[i].hr == hr) return errors[i].dom_error;
++    return DOM_E_UNKNOWN;
++}
+diff --git a/dlls/webauthn/tests/Makefile.in b/dlls/webauthn/tests/Makefile.in
+new file mode 100644
+index 0000000..b392b1e
+--- /dev/null
++++ b/dlls/webauthn/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = webauthn.dll
++IMPORTS   = webauthn uuid
++
++SOURCES = \
++	webauthn.c
+diff --git a/dlls/webauthn/tests/webauthn.c b/dlls/webauthn/tests/webauthn.c
+new file mode 100644
+index 0000000..01f48db
+--- /dev/null
++++ b/dlls/webauthn/tests/webauthn.c
+@@ -0,0 +1,125 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "cguid.h"
++#include "webauthn.h"
++
++#include "wine/test.h"
++
++static void test_version(void)
++{
++    DWORD version = WebAuthNGetApiVersionNumber();
++
++    /* 2 on Windows 10 version 22H2, 9 on Windows 11 build 26300 */
++    ok(version >= WEBAUTHN_API_VERSION_2, "got version %lu\n", version);
++}
++
++static void test_platform_authenticator(void)
++{
++    BOOL available = 0xcc;
++    HRESULT hr;
++
++    hr = WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(&available);
++    ok(hr == S_OK, "got hr %#lx\n", hr);
++    ok(available == TRUE || available == FALSE, "got %d\n", available);
++}
++
++static void test_cancellation(void)
++{
++    GUID id = {0}, id2 = {0};
++    HRESULT hr;
++
++    hr = WebAuthNGetCancellationId(&id);
++    ok(hr == S_OK, "got hr %#lx\n", hr);
++    ok(!IsEqualGUID(&id, &GUID_NULL), "got a null id\n");
++    hr = WebAuthNGetCancellationId(&id2);
++    ok(hr == S_OK, "got hr %#lx\n", hr);
++    ok(!IsEqualGUID(&id, &id2), "got the same id twice\n");
++
++    /* nothing waits on these ids */
++    hr = WebAuthNCancelCurrentOperation(&id);
++    ok(hr == S_OK, "got hr %#lx\n", hr);
++    hr = WebAuthNCancelCurrentOperation(&GUID_NULL);
++    ok(hr == S_OK, "got hr %#lx\n", hr);
++}
++
++static void test_errors(void)
++{
++    static const struct
++    {
++        HRESULT hr;
++        const WCHAR *name;
++        HRESULT dom_error;
++    }
++    tests[] =
++    {
++        { S_OK, L"Success", S_OK },
++        { NTE_EXISTS, L"InvalidStateError", 0x8070000b },
++        { NTE_NOT_FOUND, L"NotAllowedError", 0x80700023 },
++        { NTE_TOKEN_KEYSET_STORAGE_FULL, L"ConstraintError", 0x8070001a },
++        { NTE_INVALID_PARAMETER, L"NotSupportedError", 0x80700009 },
++        { NTE_NOT_SUPPORTED, L"ConstraintError", 0x8070001a },
++        { NTE_DEVICE_NOT_FOUND, L"NotAllowedError", 0x80700023 },
++        { NTE_USER_CANCELLED, L"NotAllowedError", 0x80700023 },
++        { __HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), L"ConstraintError", 0x8070001a },
++        { __HRESULT_FROM_WIN32(ERROR_CANCELLED), L"NotAllowedError", 0x80700023 },
++        { __HRESULT_FROM_WIN32(ERROR_TIMEOUT), L"NotAllowedError", 0x80700023 },
++        { E_FAIL, L"UnknownError", 0x80700000 },
++        { E_INVALIDARG, L"UnknownError", 0x80700000 },
++        { E_OUTOFMEMORY, L"UnknownError", 0x80700000 },
++        { NTE_FAIL, L"UnknownError", 0x80700000 },
++        { NTE_DEVICE_NOT_READY, L"UnknownError", 0x80700000 },
++        { __HRESULT_FROM_WIN32(ERROR_NOT_FOUND), L"UnknownError", 0x80700000 },
++        { 0x80700023, L"UnknownError", 0x80700000 },
++        { 0x1234, L"UnknownError", 0x80700000 },
++    };
++    unsigned int i;
++    HRESULT hr;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("%#lx", tests[i].hr);
++        ok(!wcscmp(WebAuthNGetErrorName(tests[i].hr), tests[i].name), "got %s\n",
++           wine_dbgstr_w(WebAuthNGetErrorName(tests[i].hr)));
++        hr = WebAuthNGetW3CExceptionDOMError(tests[i].hr);
++        ok(hr == tests[i].dom_error, "got %#lx\n", hr);
++        winetest_pop_context();
++    }
++
++    /* no other NTE error maps to a DOM error */
++    for (hr = 0x80090000; hr < 0x80091000; hr++)
++    {
++        for (i = 0; i < ARRAY_SIZE(tests); i++) if (tests[i].hr == hr) break;
++        if (i < ARRAY_SIZE(tests)) continue;
++        if (WebAuthNGetW3CExceptionDOMError(hr) != 0x80700000) break;
++    }
++    ok(hr == 0x80091000, "%#lx maps to %#lx\n", hr, WebAuthNGetW3CExceptionDOMError(hr));
++}
++
++START_TEST(webauthn)
++{
++    test_version();
++    test_platform_authenticator();
++    test_cancellation();
++    test_errors();
++}
+diff --git a/dlls/webauthn/webauthn.spec b/dlls/webauthn/webauthn.spec
+new file mode 100644
+index 0000000..e9eed57
+--- /dev/null
++++ b/dlls/webauthn/webauthn.spec
+@@ -0,0 +1,10 @@
++@ stdcall WebAuthNAuthenticatorGetAssertion(long wstr ptr ptr ptr)
++@ stdcall WebAuthNAuthenticatorMakeCredential(long ptr ptr ptr ptr ptr ptr)
++@ stdcall WebAuthNCancelCurrentOperation(ptr)
++@ stdcall WebAuthNFreeAssertion(ptr)
++@ stdcall WebAuthNFreeCredentialAttestation(ptr)
++@ stdcall WebAuthNGetApiVersionNumber()
++@ stdcall WebAuthNGetCancellationId(ptr)
++@ stdcall WebAuthNGetErrorName(long)
++@ stdcall WebAuthNGetW3CExceptionDOMError(long)
++@ stdcall WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(ptr)
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 44a3b26..9309df4 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -826,6 +826,7 @@ SOURCES = \
+ 	wct.h \
+ 	wdbgexts.h \
+ 	weakreference.idl \
++	webauthn.h \
+ 	webservices.h \
+ 	websocket.h \
+ 	werapi.h \
+diff --git a/include/webauthn.h b/include/webauthn.h
+new file mode 100644
+index 0000000..356ffff
+--- /dev/null
++++ b/include/webauthn.h
+@@ -0,0 +1,218 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WEBAUTHN_H
++#define __WINE_WEBAUTHN_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define WEBAUTHN_API_VERSION_1  1
++#define WEBAUTHN_API_VERSION_2  2
++#define WEBAUTHN_API_VERSION_3  3
++#define WEBAUTHN_API_VERSION_4  4
++
++#define WEBAUTHN_HASH_ALGORITHM_SHA_256  L"SHA-256"
++#define WEBAUTHN_HASH_ALGORITHM_SHA_384  L"SHA-384"
++#define WEBAUTHN_HASH_ALGORITHM_SHA_512  L"SHA-512"
++
++#define WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY  L"public-key"
++
++#define WEBAUTHN_COSE_ALGORITHM_ECDSA_P256_WITH_SHA256  -7
++#define WEBAUTHN_COSE_ALGORITHM_ECDSA_P384_WITH_SHA384  -35
++#define WEBAUTHN_COSE_ALGORITHM_ECDSA_P521_WITH_SHA512  -36
++#define WEBAUTHN_COSE_ALGORITHM_RSASSA_PKCS1_V1_5_WITH_SHA256  -257
++#define WEBAUTHN_COSE_ALGORITHM_RSASSA_PKCS1_V1_5_WITH_SHA384  -258
++#define WEBAUTHN_COSE_ALGORITHM_RSASSA_PKCS1_V1_5_WITH_SHA512  -259
++#define WEBAUTHN_COSE_ALGORITHM_RSA_PSS_WITH_SHA256  -37
++#define WEBAUTHN_COSE_ALGORITHM_RSA_PSS_WITH_SHA384  -38
++#define WEBAUTHN_COSE_ALGORITHM_RSA_PSS_WITH_SHA512  -39
++
++#define WEBAUTHN_AUTHENTICATOR_ATTACHMENT_ANY  0
++#define WEBAUTHN_AUTHENTICATOR_ATTACHMENT_PLATFORM  1
++#define WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM  2
++#define WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM_U2F_V2  3
++
++#define WEBAUTHN_USER_VERIFICATION_REQUIREMENT_ANY  0
++#define WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED  1
++#define WEBAUTHN_USER_VERIFICATION_REQUIREMENT_PREFERRED  2
++#define WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED  3
++
++#define WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_ANY  0
++#define WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE  1
++#define WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_INDIRECT  2
++#define WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_DIRECT  3
++
++typedef struct _WEBAUTHN_RP_ENTITY_INFORMATION
++{
++    DWORD dwVersion;
++    PCWSTR pwszId;
++    PCWSTR pwszName;
++    PCWSTR pwszIcon;
++} WEBAUTHN_RP_ENTITY_INFORMATION, *PWEBAUTHN_RP_ENTITY_INFORMATION;
++typedef const WEBAUTHN_RP_ENTITY_INFORMATION *PCWEBAUTHN_RP_ENTITY_INFORMATION;
++
++typedef struct _WEBAUTHN_USER_ENTITY_INFORMATION
++{
++    DWORD dwVersion;
++    DWORD cbId;
++    PBYTE pbId;
++    PCWSTR pwszName;
++    PCWSTR pwszIcon;
++    PCWSTR pwszDisplayName;
++} WEBAUTHN_USER_ENTITY_INFORMATION, *PWEBAUTHN_USER_ENTITY_INFORMATION;
++typedef const WEBAUTHN_USER_ENTITY_INFORMATION *PCWEBAUTHN_USER_ENTITY_INFORMATION;
++
++typedef struct _WEBAUTHN_CLIENT_DATA
++{
++    DWORD dwVersion;
++    DWORD cbClientDataJSON;
++    PBYTE pbClientDataJSON;
++    LPCWSTR pwszHashAlgId;
++} WEBAUTHN_CLIENT_DATA, *PWEBAUTHN_CLIENT_DATA;
++typedef const WEBAUTHN_CLIENT_DATA *PCWEBAUTHN_CLIENT_DATA;
++
++typedef struct _WEBAUTHN_COSE_CREDENTIAL_PARAMETER
++{
++    DWORD dwVersion;
++    LPCWSTR pwszCredentialType;
++    LONG lAlg;
++} WEBAUTHN_COSE_CREDENTIAL_PARAMETER, *PWEBAUTHN_COSE_CREDENTIAL_PARAMETER;
++typedef const WEBAUTHN_COSE_CREDENTIAL_PARAMETER *PCWEBAUTHN_COSE_CREDENTIAL_PARAMETER;
++
++typedef struct _WEBAUTHN_COSE_CREDENTIAL_PARAMETERS
++{
++    DWORD cCredentialParameters;
++    PWEBAUTHN_COSE_CREDENTIAL_PARAMETER pCredentialParameters;
++} WEBAUTHN_COSE_CREDENTIAL_PARAMETERS, *PWEBAUTHN_COSE_CREDENTIAL_PARAMETERS;
++typedef const WEBAUTHN_COSE_CREDENTIAL_PARAMETERS *PCWEBAUTHN_COSE_CREDENTIAL_PARAMETERS;
++
++typedef struct _WEBAUTHN_CREDENTIAL
++{
++    DWORD dwVersion;
++    DWORD cbId;
++    PBYTE pbId;
++    LPCWSTR pwszCredentialType;
++} WEBAUTHN_CREDENTIAL, *PWEBAUTHN_CREDENTIAL;
++typedef const WEBAUTHN_CREDENTIAL *PCWEBAUTHN_CREDENTIAL;
++
++typedef struct _WEBAUTHN_CREDENTIALS
++{
++    DWORD cCredentials;
++    PWEBAUTHN_CREDENTIAL pCredentials;
++} WEBAUTHN_CREDENTIALS, *PWEBAUTHN_CREDENTIALS;
++typedef const WEBAUTHN_CREDENTIALS *PCWEBAUTHN_CREDENTIALS;
++
++typedef struct _WEBAUTHN_EXTENSION
++{
++    LPCWSTR pwszExtensionIdentifier;
++    DWORD cbExtension;
++    PVOID pvExtension;
++} WEBAUTHN_EXTENSION, *PWEBAUTHN_EXTENSION;
++typedef const WEBAUTHN_EXTENSION *PCWEBAUTHN_EXTENSION;
++
++typedef struct _WEBAUTHN_EXTENSIONS
++{
++    DWORD cExtensions;
++    PWEBAUTHN_EXTENSION pExtensions;
++} WEBAUTHN_EXTENSIONS, *PWEBAUTHN_EXTENSIONS;
++typedef const WEBAUTHN_EXTENSIONS *PCWEBAUTHN_EXTENSIONS;
++
++/* later versions of the structures below add fields at their end */
++
++typedef struct _WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS
++{
++    DWORD dwVersion;
++    DWORD dwTimeoutMilliseconds;
++    WEBAUTHN_CREDENTIALS CredentialList;
++    WEBAUTHN_EXTENSIONS Extensions;
++    DWORD dwAuthenticatorAttachment;
++    BOOL bRequireResidentKey;
++    DWORD dwUserVerificationRequirement;
++    DWORD dwAttestationConveyancePreference;
++    DWORD dwFlags;
++    GUID *pCancellationId;      /* version 2 */
++} WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS, *PWEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS;
++typedef const WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS *PCWEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS;
++
++typedef struct _WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS
++{
++    DWORD dwVersion;
++    DWORD dwTimeoutMilliseconds;
++    WEBAUTHN_CREDENTIALS CredentialList;
++    WEBAUTHN_EXTENSIONS Extensions;
++    DWORD dwAuthenticatorAttachment;
++    DWORD dwUserVerificationRequirement;
++    DWORD dwFlags;
++    PCWSTR pwszU2fAppId;        /* version 2 */
++    BOOL *pbU2fAppId;           /* version 2 */
++} WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS, *PWEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS;
++typedef const WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS *PCWEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS;
++
++typedef struct _WEBAUTHN_CREDENTIAL_ATTESTATION
++{
++    DWORD dwVersion;
++    PCWSTR pwszFormatType;
++    DWORD cbAuthenticatorData;
++    PBYTE pbAuthenticatorData;
++    DWORD cbAttestation;
++    PBYTE pbAttestation;
++    DWORD dwAttestationDecodeType;
++    PVOID pvAttestationDecode;
++    DWORD cbAttestationObject;
++    PBYTE pbAttestationObject;
++    DWORD cbCredentialId;
++    PBYTE pbCredentialId;
++    WEBAUTHN_EXTENSIONS Extensions;     /* version 2 */
++} WEBAUTHN_CREDENTIAL_ATTESTATION, *PWEBAUTHN_CREDENTIAL_ATTESTATION;
++typedef const WEBAUTHN_CREDENTIAL_ATTESTATION *PCWEBAUTHN_CREDENTIAL_ATTESTATION;
++
++typedef struct _WEBAUTHN_ASSERTION
++{
++    DWORD dwVersion;
++    DWORD cbAuthenticatorData;
++    PBYTE pbAuthenticatorData;
++    DWORD cbSignature;
++    PBYTE pbSignature;
++    WEBAUTHN_CREDENTIAL Credential;
++    DWORD cbUserId;
++    PBYTE pbUserId;
++} WEBAUTHN_ASSERTION, *PWEBAUTHN_ASSERTION;
++typedef const WEBAUTHN_ASSERTION *PCWEBAUTHN_ASSERTION;
++
++DWORD WINAPI WebAuthNGetApiVersionNumber(void);
++HRESULT WINAPI WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable(BOOL *available);
++HRESULT WINAPI WebAuthNAuthenticatorMakeCredential(HWND hwnd, PCWEBAUTHN_RP_ENTITY_INFORMATION rp,
++        PCWEBAUTHN_USER_ENTITY_INFORMATION user, PCWEBAUTHN_COSE_CREDENTIAL_PARAMETERS params,
++        PCWEBAUTHN_CLIENT_DATA client_data, PCWEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS options,
++        PWEBAUTHN_CREDENTIAL_ATTESTATION *attestation);
++HRESULT WINAPI WebAuthNAuthenticatorGetAssertion(HWND hwnd, LPCWSTR rp_id, PCWEBAUTHN_CLIENT_DATA client_data,
++        PCWEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS options, PWEBAUTHN_ASSERTION *assertion);
++void WINAPI WebAuthNFreeCredentialAttestation(PWEBAUTHN_CREDENTIAL_ATTESTATION attestation);
++void WINAPI WebAuthNFreeAssertion(PWEBAUTHN_ASSERTION assertion);
++HRESULT WINAPI WebAuthNGetCancellationId(GUID *id);
++HRESULT WINAPI WebAuthNCancelCurrentOperation(const GUID *id);
++PCWSTR WINAPI WebAuthNGetErrorName(HRESULT hr);
++HRESULT WINAPI WebAuthNGetW3CExceptionDOMError(HRESULT hr);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_WEBAUTHN_H */
