@@ -1,0 +1,144 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] user32: Implement IsImmersiveProcess.
+
+It was an unimplemented stub, so a program calling it aborted.
+
+On Windows 11, run in the user's session over every process it could open,
+it returns TRUE only for the immersive shell's processes (explorer,
+ShellExperienceHost, StartMenuExperienceHost, SearchHost, ApplicationFrameHost,
+RuntimeBroker and their WebView2 helpers); ordinary programs, packaged ones
+and a UWP app (the calculator) included, get FALSE with the last error left
+alone. A handle that is not a process handle with query access (NULL, a
+thread or event handle, a process handle opened for SYNCHRONIZE only) gives
+FALSE and ERROR_INVALID_PARAMETER. Nothing here belongs to an immersive
+shell, so every process is FALSE.
+
+The new user32 test passes on Windows 11 and Wine.
+---
+diff --git a/dlls/user32/misc.c b/dlls/user32/misc.c
+index c959cb9..bb24adc 100644
+--- a/dlls/user32/misc.c
++++ b/dlls/user32/misc.c
+@@ -1508,6 +1508,27 @@ BOOL WINAPI IsWindowArranged(HWND hwnd)
+     return FALSE;
+ }
+ 
++/**********************************************************************
++ * IsImmersiveProcess [USER32.@]
++ *
++ * Whether a process belongs to the immersive shell. On Windows that is the
++ * shell's own processes (explorer, ShellExperienceHost, ApplicationFrameHost
++ * and the like); ordinary programs, packaged or UWP, are not, so none is
++ * here. A handle that is not a process handle with query access fails with
++ * ERROR_INVALID_PARAMETER.
++ */
++BOOL WINAPI IsImmersiveProcess(HANDLE process)
++{
++    TRACE("(%p)\n", process);
++
++    if (!GetProcessId(process))
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    return FALSE;
++}
++
+ LRESULT WINAPI ImeWndProcA( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam )
+ {
+     if (!imm_ime_wnd_proc) return DefWindowProcA(hwnd, msg, wParam, lParam);
+diff --git a/dlls/user32/tests/win.c b/dlls/user32/tests/win.c
+index 8e0430e..cc802dd 100644
+--- a/dlls/user32/tests/win.c
++++ b/dlls/user32/tests/win.c
+@@ -13561,6 +13561,58 @@ static void test_window_band(void)
+     UnregisterClassA("window_band_class", GetModuleHandleA(NULL));
+ }
+ 
++static void test_IsImmersiveProcess(void)
++{
++    BOOL (WINAPI *pIsImmersiveProcess)(HANDLE);
++    HANDLE handle;
++    BOOL ret;
++
++    pIsImmersiveProcess = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "IsImmersiveProcess");
++    if (!pIsImmersiveProcess)
++    {
++        win_skip("IsImmersiveProcess is not available.\n");
++        return;
++    }
++
++    /* An ordinary program is not part of the immersive shell. */
++    SetLastError(0xdeadbeef);
++    ret = pIsImmersiveProcess(GetCurrentProcess());
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == 0xdeadbeef, "got error %lu.\n", GetLastError());
++
++    handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
++    SetLastError(0xdeadbeef);
++    ret = pIsImmersiveProcess(handle);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == 0xdeadbeef, "got error %lu.\n", GetLastError());
++    CloseHandle(handle);
++
++    /* Anything but a process handle with query access. */
++    SetLastError(0xdeadbeef);
++    ret = pIsImmersiveProcess(NULL);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++
++    SetLastError(0xdeadbeef);
++    ret = pIsImmersiveProcess(GetCurrentThread());
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++
++    handle = CreateEventA(NULL, FALSE, FALSE, NULL);
++    SetLastError(0xdeadbeef);
++    ret = pIsImmersiveProcess(handle);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++    CloseHandle(handle);
++
++    handle = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
++    SetLastError(0xdeadbeef);
++    ret = pIsImmersiveProcess(handle);
++    ok(!ret, "got %d.\n", ret);
++    ok(GetLastError() == ERROR_INVALID_PARAMETER, "got error %lu.\n", GetLastError());
++    CloseHandle(handle);
++}
++
+ START_TEST(win)
+ {
+     char **argv;
+@@ -13761,5 +13813,6 @@ START_TEST(win)
+     test_shell_window();
+     test_shell_tray();
+     test_window_in_destroy();
++    test_IsImmersiveProcess();
+     test_window_band();
+ }
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index d786639..b66e4a7 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -785,7 +785,7 @@
+ @ stdcall IsGUIThread(long)
+ @ stdcall IsHungAppWindow(long)
+ @ stdcall IsIconic(long)
+-# @ stub IsImmersiveProcess
++@ stdcall IsImmersiveProcess(long)
+ # @ stub IsInDesktopWindowBand
+ @ stdcall IsMenu(long)
+ @ stdcall IsMouseInPointerEnabled() NtUserIsMouseInPointerEnabled
+diff --git a/include/winuser.h b/include/winuser.h
+index 88de908..50337fc 100644
+--- a/include/winuser.h
++++ b/include/winuser.h
+@@ -4423,6 +4423,7 @@ WINUSERAPI UINT        WINAPI IsDlgButtonChecked(HWND,int);
+ WINUSERAPI BOOL        WINAPI IsGUIThread(BOOL);
+ WINUSERAPI BOOL        WINAPI IsHungAppWindow(HWND);
+ WINUSERAPI BOOL        WINAPI IsIconic(HWND);
++WINUSERAPI BOOL        WINAPI IsImmersiveProcess(HANDLE);
+ WINUSERAPI BOOL        WINAPI IsMenu(HMENU);
+ WINUSERAPI BOOL        WINAPI IsMouseInPointerEnabled(void);
+ WINUSERAPI BOOL        WINAPI IsProcessDPIAware(void);
