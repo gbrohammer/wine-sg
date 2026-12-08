@@ -1,0 +1,552 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.applicationmodel: Add the CoreApplication factory's private statics interface.
+
+The CoreApplication activation factory answers an undocumented interface,
+{17b0e613-942a-422d-904c-f90dc71a7dae}. C++/WinRT asks for it for
+winrt::static_lifetime factories: its get_PrivateProperties gives a
+process-wide PropertySet in which those factories are kept. Frameworks use
+more of it, such as add_FinalUnhandledErrorDetected. Wine did not answer the
+interface, so C++/WinRT threw hresult_no_interface; a caller that assumed more
+of the interface would call past the end of a short vtable.
+
+The interface now has the full layout of Windows' CoreApplicationFactory (19
+slots): get_Properties and get_PrivateProperties give the same collection, a
+PropertySet separate from CoreApplication.Properties; FinalUnhandledErrorDetected
+handlers are kept (referenced and released on removal) and never raised, like
+the module's other CoreApplication events; GetCurrentView gives the current
+view. The rest are stubs.
+
+The new windows.applicationmodel:core test passes on Windows 11 and Wine (44
+tests).
+---
+diff --git a/dlls/windows.applicationmodel/core_application.c b/dlls/windows.applicationmodel/core_application.c
+index 98a82cf..095ee44 100644
+--- a/dlls/windows.applicationmodel/core_application.c
++++ b/dlls/windows.applicationmodel/core_application.c
+@@ -20,16 +20,67 @@
+ #include "private.h"
+ #include "weakreference.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(model);
+ 
++/* An undocumented interface of the CoreApplication factory. C++/WinRT calls it
++ * IStaticLifetime and uses its collection (winrt::static_lifetime) to keep activation
++ * factories alive for the life of the process; Windows' own frameworks use more of it.
++ * The layout follows twinapi.appcore's CoreApplicationFactory. */
++#include "initguid.h"
++DEFINE_GUID( IID_IStaticLifetime, 0x17b0e613, 0x942a, 0x422d, 0x90, 0x4c, 0xf9, 0x0d, 0xc7, 0x1a, 0x7d, 0xae );
++
++typedef struct IStaticLifetime IStaticLifetime;
++
++struct IStaticLifetimeVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IStaticLifetime *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IStaticLifetime *iface );
++    ULONG (WINAPI *Release)( IStaticLifetime *iface );
++    HRESULT (WINAPI *GetIids)( IStaticLifetime *iface, ULONG *iid_count, IID **iids );
++    HRESULT (WINAPI *GetRuntimeClassName)( IStaticLifetime *iface, HSTRING *class_name );
++    HRESULT (WINAPI *GetTrustLevel)( IStaticLifetime *iface, TrustLevel *trust_level );
++    /* Windows forwards it to get_PrivateProperties */
++    HRESULT (WINAPI *get_Properties)( IStaticLifetime *iface, IUnknown **value );
++    HRESULT (WINAPI *get_PrivateProperties)( IStaticLifetime *iface, IUnknown **value );
++    HRESULT (WINAPI *GetWindowFromThreadId)( IStaticLifetime *iface, DWORD thread_id, IUnknown **window );
++    HRESULT (WINAPI *GetViewFromThreadId)( IStaticLifetime *iface, DWORD thread_id, ICoreApplicationView **view );
++    HRESULT (WINAPI *GetAppDisplayName)( IStaticLifetime *iface, HSTRING *name );
++    HRESULT (WINAPI *add_FinalUnhandledErrorDetected)( IStaticLifetime *iface, IUnknown *handler, EventRegistrationToken *token );
++    HRESULT (WINAPI *remove_FinalUnhandledErrorDetected)( IStaticLifetime *iface, EventRegistrationToken token );
++    HRESULT (WINAPI *GetDispatcherFromHwnd)( IStaticLifetime *iface, HWND hwnd, IUnknown **dispatcher );
++    HRESULT (WINAPI *IsMainWindowCreated)( IStaticLifetime *iface, boolean *created );
++    HRESULT (WINAPI *GetComponentSiteFromSiteId)( IStaticLifetime *iface, UINT64 site_id, IUnknown **site );
++    HRESULT (WINAPI *GetCurrentView)( IStaticLifetime *iface, ICoreApplicationView **view );
++    HRESULT (WINAPI *GetHwndFromViewOnASTA)( IStaticLifetime *iface, IUnknown *view, HWND *hwnd );
++    HRESULT (WINAPI *GetComponentSiteByViewInstanceId)( IStaticLifetime *iface, UINT64 instance_id, IUnknown **site );
++};
++
++struct IStaticLifetime
++{
++    const struct IStaticLifetimeVtbl *lpVtbl;
++};
++
++/* a registered FinalUnhandledErrorDetected handler; nothing raises the event */
++struct final_error_handler
++{
++    struct list entry;
++    IUnknown *handler;
++    EventRegistrationToken token;
++};
++
+ struct core_application_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+     ICoreApplication ICoreApplication_iface;
++    IStaticLifetime IStaticLifetime_iface;
+     LONG ref;
+     IPropertySet *properties;   /* the process-wide property bag, created lazily */
++    IPropertySet *lifetime;     /* the static lifetime collection, created lazily */
+     CRITICAL_SECTION cs;
++    struct list final_error_handlers;
++    INT64 next_token;
+ };
+ 
+ static inline struct core_application_statics *impl_from_IActivationFactory( IActivationFactory *iface )
+@@ -60,6 +111,13 @@ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID( iid, &IID_IStaticLifetime ))
++    {
++        *out = &impl->IStaticLifetime_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -641,13 +699,211 @@ static const struct ICoreApplicationVtbl core_application_vtbl =
+     core_application_RunWithActivationFactories,
+ };
+ 
++static inline struct core_application_statics *impl_from_IStaticLifetime( IStaticLifetime *iface )
++{
++    return CONTAINING_RECORD( iface, struct core_application_statics, IStaticLifetime_iface );
++}
++
++static HRESULT WINAPI static_lifetime_QueryInterface( IStaticLifetime *iface, REFIID iid, void **out )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    return IActivationFactory_QueryInterface( &impl->IActivationFactory_iface, iid, out );
++}
++
++static ULONG WINAPI static_lifetime_AddRef( IStaticLifetime *iface )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    return IActivationFactory_AddRef( &impl->IActivationFactory_iface );
++}
++
++static ULONG WINAPI static_lifetime_Release( IStaticLifetime *iface )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    return IActivationFactory_Release( &impl->IActivationFactory_iface );
++}
++
++static HRESULT WINAPI static_lifetime_GetIids( IStaticLifetime *iface, ULONG *iid_count, IID **iids )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    return IActivationFactory_GetIids( &impl->IActivationFactory_iface, iid_count, iids );
++}
++
++static HRESULT WINAPI static_lifetime_GetRuntimeClassName( IStaticLifetime *iface, HSTRING *class_name )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    return IActivationFactory_GetRuntimeClassName( &impl->IActivationFactory_iface, class_name );
++}
++
++static HRESULT WINAPI static_lifetime_GetTrustLevel( IStaticLifetime *iface, TrustLevel *trust_level )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    return IActivationFactory_GetTrustLevel( &impl->IActivationFactory_iface, trust_level );
++}
++
++static HRESULT WINAPI static_lifetime_get_Properties( IStaticLifetime *iface, IUnknown **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return iface->lpVtbl->get_PrivateProperties( iface, value );
++}
++
++static HRESULT WINAPI static_lifetime_get_PrivateProperties( IStaticLifetime *iface, IUnknown **value )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++
++    /* one collection for the process, kept until it exits */
++    EnterCriticalSection( &impl->cs );
++    if (!impl->lifetime) hr = property_set_create( &impl->lifetime );
++    if (SUCCEEDED( hr ))
++    {
++        *value = (IUnknown *)impl->lifetime;
++        IUnknown_AddRef( *value );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI static_lifetime_GetWindowFromThreadId( IStaticLifetime *iface, DWORD thread_id, IUnknown **window )
++{
++    FIXME( "iface %p, thread_id %#lx, window %p stub!\n", iface, thread_id, window );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_GetViewFromThreadId( IStaticLifetime *iface, DWORD thread_id, ICoreApplicationView **view )
++{
++    FIXME( "iface %p, thread_id %#lx, view %p stub!\n", iface, thread_id, view );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_GetAppDisplayName( IStaticLifetime *iface, HSTRING *name )
++{
++    FIXME( "iface %p, name %p stub!\n", iface, name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_add_FinalUnhandledErrorDetected( IStaticLifetime *iface, IUnknown *handler,
++                                                                       EventRegistrationToken *token )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    struct final_error_handler *entry;
++
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++
++    if (!handler || !token) return E_INVALIDARG;
++    if (!(entry = calloc( 1, sizeof(*entry) ))) return E_OUTOFMEMORY;
++    entry->handler = handler;
++    IUnknown_AddRef( handler );
++
++    EnterCriticalSection( &impl->cs );
++    entry->token.value = ++impl->next_token;
++    list_add_tail( &impl->final_error_handlers, &entry->entry );
++    LeaveCriticalSection( &impl->cs );
++
++    *token = entry->token;
++    return S_OK;
++}
++
++static HRESULT WINAPI static_lifetime_remove_FinalUnhandledErrorDetected( IStaticLifetime *iface, EventRegistrationToken token )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    struct final_error_handler *entry, *found = NULL;
++
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++
++    EnterCriticalSection( &impl->cs );
++    LIST_FOR_EACH_ENTRY( entry, &impl->final_error_handlers, struct final_error_handler, entry )
++    {
++        if (entry->token.value != token.value) continue;
++        list_remove( &entry->entry );
++        found = entry;
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    if (found)
++    {
++        IUnknown_Release( found->handler );
++        free( found );
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI static_lifetime_GetDispatcherFromHwnd( IStaticLifetime *iface, HWND hwnd, IUnknown **dispatcher )
++{
++    FIXME( "iface %p, hwnd %p, dispatcher %p stub!\n", iface, hwnd, dispatcher );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_IsMainWindowCreated( IStaticLifetime *iface, boolean *created )
++{
++    FIXME( "iface %p, created %p stub!\n", iface, created );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_GetComponentSiteFromSiteId( IStaticLifetime *iface, UINT64 site_id, IUnknown **site )
++{
++    FIXME( "iface %p, site_id %#I64x, site %p stub!\n", iface, site_id, site );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_GetCurrentView( IStaticLifetime *iface, ICoreApplicationView **view )
++{
++    struct core_application_statics *impl = impl_from_IStaticLifetime( iface );
++    TRACE( "iface %p, view %p.\n", iface, view );
++    return ICoreApplication_GetCurrentView( &impl->ICoreApplication_iface, view );
++}
++
++static HRESULT WINAPI static_lifetime_GetHwndFromViewOnASTA( IStaticLifetime *iface, IUnknown *view, HWND *hwnd )
++{
++    FIXME( "iface %p, view %p, hwnd %p stub!\n", iface, view, hwnd );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI static_lifetime_GetComponentSiteByViewInstanceId( IStaticLifetime *iface, UINT64 instance_id, IUnknown **site )
++{
++    FIXME( "iface %p, instance_id %#I64x, site %p stub!\n", iface, instance_id, site );
++    return E_NOTIMPL;
++}
++
++static const struct IStaticLifetimeVtbl static_lifetime_vtbl =
++{
++    static_lifetime_QueryInterface,
++    static_lifetime_AddRef,
++    static_lifetime_Release,
++    /* IInspectable methods */
++    static_lifetime_GetIids,
++    static_lifetime_GetRuntimeClassName,
++    static_lifetime_GetTrustLevel,
++    /* IStaticLifetime methods */
++    static_lifetime_get_Properties,
++    static_lifetime_get_PrivateProperties,
++    static_lifetime_GetWindowFromThreadId,
++    static_lifetime_GetViewFromThreadId,
++    static_lifetime_GetAppDisplayName,
++    static_lifetime_add_FinalUnhandledErrorDetected,
++    static_lifetime_remove_FinalUnhandledErrorDetected,
++    static_lifetime_GetDispatcherFromHwnd,
++    static_lifetime_IsMainWindowCreated,
++    static_lifetime_GetComponentSiteFromSiteId,
++    static_lifetime_GetCurrentView,
++    static_lifetime_GetHwndFromViewOnASTA,
++    static_lifetime_GetComponentSiteByViewInstanceId,
++};
++
+ static struct core_application_statics core_application_statics =
+ {
+     {&factory_vtbl},
+     {&core_application_vtbl},
++    {&static_lifetime_vtbl},
+     1,
+     NULL,
++    NULL,
+     {NULL, -1, 0, 0, 0, 0},
++    LIST_INIT( core_application_statics.final_error_handlers ),
+ };
+ 
+ IActivationFactory *core_application_factory = &core_application_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.applicationmodel/tests/Makefile.in b/dlls/windows.applicationmodel/tests/Makefile.in
+index 3987f62..3e607a8 100644
+--- a/dlls/windows.applicationmodel/tests/Makefile.in
++++ b/dlls/windows.applicationmodel/tests/Makefile.in
+@@ -5,5 +5,6 @@ application_EXTRADLLFLAGS = -mconsole
+ 
+ SOURCES = \
+ 	application.c \
++	core.c \
+ 	model.c \
+ 	resource.rc
+diff --git a/dlls/windows.applicationmodel/tests/core.c b/dlls/windows.applicationmodel/tests/core.c
+new file mode 100644
+index 0000000..18063ce
+--- /dev/null
++++ b/dlls/windows.applicationmodel/tests/core.c
+@@ -0,0 +1,216 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include "initguid.h"
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_ApplicationModel_Core
++#include "windows.applicationmodel.core.h"
++
++#include "wine/test.h"
++
++/* the undocumented interface C++/WinRT uses for winrt::static_lifetime */
++DEFINE_GUID( IID_IStaticLifetime, 0x17b0e613, 0x942a, 0x422d, 0x90, 0x4c, 0xf9, 0x0d, 0xc7, 0x1a, 0x7d, 0xae );
++
++typedef struct IStaticLifetime { const struct IStaticLifetimeVtbl *lpVtbl; } IStaticLifetime;
++
++struct IStaticLifetimeVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IStaticLifetime *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IStaticLifetime *iface );
++    ULONG (WINAPI *Release)( IStaticLifetime *iface );
++    HRESULT (WINAPI *GetIids)( IStaticLifetime *iface, ULONG *iid_count, IID **iids );
++    HRESULT (WINAPI *GetRuntimeClassName)( IStaticLifetime *iface, HSTRING *class_name );
++    HRESULT (WINAPI *GetTrustLevel)( IStaticLifetime *iface, TrustLevel *trust_level );
++    HRESULT (WINAPI *get_Properties)( IStaticLifetime *iface, IUnknown **value );
++    HRESULT (WINAPI *get_PrivateProperties)( IStaticLifetime *iface, IUnknown **value );
++    HRESULT (WINAPI *GetWindowFromThreadId)( IStaticLifetime *iface, DWORD thread_id, IUnknown **window );
++    HRESULT (WINAPI *GetViewFromThreadId)( IStaticLifetime *iface, DWORD thread_id, IUnknown **view );
++    HRESULT (WINAPI *GetAppDisplayName)( IStaticLifetime *iface, HSTRING *name );
++    HRESULT (WINAPI *add_FinalUnhandledErrorDetected)( IStaticLifetime *iface, IUnknown *handler, EventRegistrationToken *token );
++    HRESULT (WINAPI *remove_FinalUnhandledErrorDetected)( IStaticLifetime *iface, EventRegistrationToken token );
++};
++
++static LONG handler_refs = 1;
++
++static HRESULT WINAPI handler_QueryInterface( IUnknown *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ))
++    {
++        *out = iface;
++        IUnknown_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI handler_AddRef( IUnknown *iface ) { return InterlockedIncrement( &handler_refs ); }
++static ULONG WINAPI handler_Release( IUnknown *iface ) { return InterlockedDecrement( &handler_refs ); }
++
++static const IUnknownVtbl handler_vtbl = { handler_QueryInterface, handler_AddRef, handler_Release };
++static IUnknown handler = { &handler_vtbl };
++
++static void test_static_lifetime(void)
++{
++    static const WCHAR *class_name = RuntimeClass_Windows_ApplicationModel_Core_CoreApplication;
++    IMap_HSTRING_IInspectable *map;
++    IUnknown *collection, *collection2, *unk;
++    IInspectable *value, *inspectable;
++    IActivationFactory *factory;
++    ICoreApplication *statics;
++    IPropertySet *properties;
++    IStaticLifetime *lifetime;
++    HSTRING str, key;
++    boolean replaced, found;
++    UINT32 size;
++    HRESULT hr;
++
++    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (FAILED(hr)) return;
++
++    hr = IActivationFactory_QueryInterface( factory, &IID_IStaticLifetime, (void **)&lifetime );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (FAILED(hr))
++    {
++        IActivationFactory_Release( factory );
++        return;
++    }
++
++    hr = lifetime->lpVtbl->get_PrivateProperties( lifetime, &collection );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = lifetime->lpVtbl->get_PrivateProperties( lifetime, &collection2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( collection == collection2, "got a new collection\n" );
++    IUnknown_Release( collection2 );
++    hr = lifetime->lpVtbl->get_Properties( lifetime, &collection2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( collection == collection2, "got another collection\n" );
++    IUnknown_Release( collection2 );
++
++    hr = IUnknown_QueryInterface( collection, &IID_IInspectable, (void **)&inspectable );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IInspectable_GetRuntimeClassName( inspectable, &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Windows.Foundation.Collections.PropertySet" ),
++        "got class %s\n", wine_dbgstr_hstring( str ) );
++    WindowsDeleteString( str );
++    IInspectable_Release( inspectable );
++
++    hr = IUnknown_QueryInterface( collection, &IID_IPropertySet, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++    hr = IUnknown_QueryInterface( collection, &IID_IObservableMap_HSTRING_IInspectable, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++
++    /* it is not the bag behind CoreApplication.Properties */
++    hr = IActivationFactory_QueryInterface( factory, &IID_ICoreApplication, (void **)&statics );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = ICoreApplication_get_Properties( statics, &properties );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( (IUnknown *)properties != collection, "got the same bag\n" );
++    IPropertySet_Release( properties );
++    ICoreApplication_Release( statics );
++
++    hr = IUnknown_QueryInterface( collection, &IID_IMap_HSTRING_IInspectable, (void **)&map );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    /* how winrt::static_lifetime uses it */
++    hr = WindowsCreateString( L"wine.test.key", 13, &key );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    value = (IInspectable *)0xdeadbeef;
++    hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
++    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
++    ok( !value, "got value %p\n", value );
++    found = TRUE;
++    hr = IMap_HSTRING_IInspectable_HasKey( map, key, &found );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !found, "got found %d\n", found );
++    replaced = TRUE;
++    hr = IMap_HSTRING_IInspectable_Insert( map, key, (IInspectable *)factory, &replaced );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !replaced, "got replaced %d\n", replaced );
++    hr = IMap_HSTRING_IInspectable_Lookup( map, key, &value );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( value == (IInspectable *)factory, "got value %p\n", value );
++    if (value) IInspectable_Release( value );
++    replaced = FALSE;
++    hr = IMap_HSTRING_IInspectable_Insert( map, key, NULL, &replaced );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( replaced, "got replaced %d\n", replaced );
++    hr = IMap_HSTRING_IInspectable_Remove( map, key );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMap_HSTRING_IInspectable_Remove( map, key );
++    ok( hr == E_BOUNDS, "got hr %#lx.\n", hr );
++    hr = IMap_HSTRING_IInspectable_get_Size( map, &size );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !size, "got size %u\n", size );
++    WindowsDeleteString( key );
++
++    IMap_HSTRING_IInspectable_Release( map );
++    IUnknown_Release( collection );
++
++    {
++        EventRegistrationToken token = { 0 }, token2 = { 0 };
++
++        hr = lifetime->lpVtbl->add_FinalUnhandledErrorDetected( lifetime, &handler, &token );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( token.value, "got token %#I64x\n", token.value );
++        ok( handler_refs == 2, "got refs %ld\n", handler_refs );
++        hr = lifetime->lpVtbl->add_FinalUnhandledErrorDetected( lifetime, &handler, &token2 );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( token2.value != token.value, "got the same token\n" );
++        ok( handler_refs == 3, "got refs %ld\n", handler_refs );
++        hr = lifetime->lpVtbl->remove_FinalUnhandledErrorDetected( lifetime, token );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( handler_refs == 2, "got refs %ld\n", handler_refs );
++        hr = lifetime->lpVtbl->remove_FinalUnhandledErrorDetected( lifetime, token );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = lifetime->lpVtbl->remove_FinalUnhandledErrorDetected( lifetime, token2 );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( handler_refs == 1, "got refs %ld\n", handler_refs );
++    }
++    lifetime->lpVtbl->Release( lifetime );
++    IActivationFactory_Release( factory );
++}
++
++START_TEST(core)
++{
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
++
++    test_static_lifetime();
++
++    RoUninitialize();
++}
