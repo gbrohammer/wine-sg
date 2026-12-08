@@ -1,0 +1,111 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] combase: Add RoFailFastWithErrorContextInternal and RoFailFastWithErrorContextInternal2.
+
+C++/WinRT and WIL end a process on a fatal error through
+RoFailFastWithErrorContextInternal2, passing the error and its stowed
+exception records (STOWED_EXCEPTION_INFORMATION_V2). Both were stubs, so such
+a program stopped at an unimplemented function and the error it reported was
+lost.
+
+As on Windows, they raise a non-continuable STATUS_STOWED_EXCEPTION fail-fast
+exception with the records and their count as parameters, and the process
+exits with that code. Before that, the HRESULT, thread and address or text of
+each record are written to the error log.
+
+Checked with a probe calling both with one record: on Windows 11 and Wine the
+child process ends with exit code 0xc000027b.
+---
+diff --git a/dlls/combase/combase.spec b/dlls/combase/combase.spec
+index cb172a7..798b85b 100644
+--- a/dlls/combase/combase.spec
++++ b/dlls/combase/combase.spec
+@@ -59,8 +59,8 @@
+ @ stub NdrProxyForwardingFunction31
+ @ stub NdrProxyForwardingFunction32
+ @ stub NdrOleInitializeExtension
+-@ stub RoFailFastWithErrorContextInternal2
+-@ stub RoFailFastWithErrorContextInternal
++@ stdcall RoFailFastWithErrorContextInternal2(long long ptr)
++@ stdcall RoFailFastWithErrorContextInternal(long long ptr)
+ @ stub UpdateProcessTracing
+ @ stdcall CLIPFORMAT_UserFree(ptr ptr)
+ @ stdcall CLIPFORMAT_UserMarshal(ptr ptr ptr)
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+index 9ae9dd1..8761657 100644
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -1993,6 +1993,74 @@ void WINAPI RoFailFastWithErrorContext(HRESULT hr)
+     TerminateProcess(GetCurrentProcess(), hr);
+ }
+ 
++/* the stowed exception records of Windows' crash reporting (STOWED_EXCEPTION_INFORMATION_V1/V2) */
++struct stowed_exception
++{
++    ULONG size;
++    ULONG signature;            /* 'SE01' or 'SE02' */
++    HRESULT result;
++    ULONG form : 2;             /* 1: an address and a stack trace, 2: an error text */
++    ULONG thread_id : 30;       /* the thread id divided by 4 */
++    union
++    {
++        struct
++        {
++            void *address;
++            ULONG stack_word_size;
++            ULONG stack_words;
++            void *stack;
++        } trace;
++        const WCHAR *text;
++    };
++};
++
++static void fail_fast_stowed(HRESULT hr, ULONG count, struct stowed_exception **exceptions)
++{
++    EXCEPTION_RECORD record = { 0 };
++    ULONG i;
++
++    /* the program ends here; report what made it fail first */
++    for (i = 0; exceptions && i < count; i++)
++    {
++        struct stowed_exception *exception = exceptions[i];
++
++        if (!exception) continue;
++        if (exception->form == 2)
++            ERR("stowed exception %lu: %#lx, thread %04x, %s\n", i, exception->result,
++                exception->thread_id << 2, debugstr_w(exception->text));
++        else
++            ERR("stowed exception %lu: %#lx, thread %04x, at %p\n", i, exception->result,
++                exception->thread_id << 2, exception->trace.address);
++    }
++    ERR("failing fast, %#lx\n", hr);
++
++    record.ExceptionCode = 0xc000027b /* STATUS_STOWED_EXCEPTION */;
++    record.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
++    record.NumberParameters = 2;
++    record.ExceptionInformation[0] = (ULONG_PTR)exceptions;
++    record.ExceptionInformation[1] = count;
++    RaiseFailFastException(&record, NULL, 0);
++    TerminateProcess(GetCurrentProcess(), hr);
++}
++
++/***********************************************************************
++ *      RoFailFastWithErrorContextInternal (combase.@)
++ */
++void WINAPI RoFailFastWithErrorContextInternal(HRESULT hr, ULONG count, void **exceptions)
++{
++    TRACE("(%#lx, %lu, %p)\n", hr, count, exceptions);
++    fail_fast_stowed(hr, count, (struct stowed_exception **)exceptions);
++}
++
++/***********************************************************************
++ *      RoFailFastWithErrorContextInternal2 (combase.@)
++ */
++void WINAPI RoFailFastWithErrorContextInternal2(HRESULT hr, ULONG count, void **exceptions)
++{
++    TRACE("(%#lx, %lu, %p)\n", hr, count, exceptions);
++    fail_fast_stowed(hr, count, (struct stowed_exception **)exceptions);
++}
++
+ /***********************************************************************
+  *      IsErrorPropagationEnabled (combase.@)
+  *
