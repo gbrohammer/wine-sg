@@ -1,0 +1,1216 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] elscore: Add Extended Linguistic Services with script detection.
+
+elscore.dll did not exist, so a program importing it (MappingGetServices,
+MappingRecognizeText, MappingFreePropertyBag, MappingFreeServices,
+MappingDoAction) could not load. Windows' text controls use its script
+detection service to split text into runs of one script.
+
+The new DLL offers the script detection service as Windows 11 describes it
+(category, description, copyright, version 1.0.0.0, text/plain in and out, a
+low-level offline service) and filters it as Windows does: by GUID,
+case-insensitive category and content type, and by languages or scripts only
+where a service lists any. Nothing found gives HRESULT_FROM_WIN32(ERROR_NO_DATA)
+and leaves the outputs alone; option and bag sizes must match exactly.
+
+MappingRecognizeText returns one range per run of a script, with the
+ISO 15924 code plus its terminator as the data, text/plain as content type and
+an empty description. Common and inherited characters join the run before them,
+or the first run when they lead; text made only of them is one range with an
+empty script. Unassigned and private-use code points and lone surrogates are
+Zzzz. The script of each code point was read from Windows 11 by recognizing
+every code point (it uses Unicode 6.0 script data), and is kept as a table of
+ranges. With a callback the call returns at once and the bag is filled on a
+thread pool thread before the callback gets the caller data. Freeing a bag
+clears it, and a second free fails; MappingDoAction checks the range and
+action and reports that the service has no actions.
+
+The transliteration and language detection services Windows also offers are
+not implemented.
+
+The new elscore:elscore test passes on Windows 11 (669 tests) and Wine (653;
+Windows checks its other eight services too).
+---
+diff --git a/configure b/configure
+index 2b9031f..e38c13b 100755
+--- a/configure
++++ b/configure
+@@ -1151,6 +1151,7 @@ enable_dxdiagn
+ enable_dxgi
+ enable_dxtrans
+ enable_dxva2
++enable_elscore
+ enable_esent
+ enable_evr
+ enable_explorerframe
+@@ -22497,6 +22498,8 @@ wine_fn_config_makefile dlls/dxgi/tests enable_tests
+ wine_fn_config_makefile dlls/dxtrans enable_dxtrans
+ wine_fn_config_makefile dlls/dxva2 enable_dxva2
+ wine_fn_config_makefile dlls/dxva2/tests enable_tests
++wine_fn_config_makefile dlls/elscore enable_elscore
++wine_fn_config_makefile dlls/elscore/tests enable_tests
+ wine_fn_config_makefile dlls/esent enable_esent
+ wine_fn_config_makefile dlls/evr enable_evr
+ wine_fn_config_makefile dlls/evr/tests enable_tests
+diff --git a/configure.ac b/configure.ac
+index d9db61d..3ede140 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2677,6 +2677,8 @@ WINE_CONFIG_MAKEFILE(dlls/dxgi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dxtrans)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2/tests)
++WINE_CONFIG_MAKEFILE(dlls/elscore)
++WINE_CONFIG_MAKEFILE(dlls/elscore/tests)
+ WINE_CONFIG_MAKEFILE(dlls/esent)
+ WINE_CONFIG_MAKEFILE(dlls/evr)
+ WINE_CONFIG_MAKEFILE(dlls/evr/tests)
+diff --git a/dlls/elscore/Makefile.in b/dlls/elscore/Makefile.in
+new file mode 100644
+index 0000000..aa00f9f
+--- /dev/null
++++ b/dlls/elscore/Makefile.in
+@@ -0,0 +1,5 @@
++MODULE    = elscore.dll
++IMPORTLIB = elscore
++
++SOURCES = \
++	main.c
+diff --git a/dlls/elscore/elscore.spec b/dlls/elscore/elscore.spec
+new file mode 100644
+index 0000000..842f531
+--- /dev/null
++++ b/dlls/elscore/elscore.spec
+@@ -0,0 +1,5 @@
++@ stdcall MappingDoAction(ptr long wstr)
++@ stdcall MappingFreePropertyBag(ptr)
++@ stdcall MappingFreeServices(ptr)
++@ stdcall MappingGetServices(ptr ptr ptr)
++@ stdcall MappingRecognizeText(ptr wstr long long ptr ptr)
+diff --git a/dlls/elscore/main.c b/dlls/elscore/main.c
+new file mode 100644
+index 0000000..abe6444
+--- /dev/null
++++ b/dlls/elscore/main.c
+@@ -0,0 +1,311 @@
++/*
++ * Extended Linguistic Services
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "winnls.h"
++#include "initguid.h"
++#define _ELSCORE_
++#include "elscore.h"
++
++#include "wine/debug.h"
++
++#include "scripts.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(elscore);
++
++static WCHAR text_plain[] = L"text/plain";
++static WCHAR *content_types[] = { text_plain };
++static WCHAR copyright[] = L"Copyright (c) Microsoft Corporation. All rights reserved.";
++static WCHAR script_category[] = L"Script Detection";
++static WCHAR script_description[] = L"Microsoft Script Detection";
++
++/* Marks the services and property bags this library handed out. */
++static const char service_context[] = "script detection";
++static const char bag_context[] = "script detection results";
++
++static const MAPPING_SERVICE_INFO script_service =
++{
++    .Size = sizeof(MAPPING_SERVICE_INFO),
++    .pszCopyright = copyright,
++    .wMajorVersion = 1,
++    .dwInputContentTypesCount = ARRAY_SIZE(content_types),
++    .prgInputContentTypes = content_types,
++    .dwOutputContentTypesCount = ARRAY_SIZE(content_types),
++    .prgOutputContentTypes = content_types,
++    .guid = { 0x2d64b439, 0x6caf, 0x4f6b, { 0xb6, 0x88, 0xe5, 0xd0, 0xf4, 0xfa, 0xa7, 0xd7 } },
++    .pszCategory = script_category,
++    .pszDescription = script_description,
++    .pContext = (void *)service_context,
++    .ServiceType = LOWLEVEL_SERVICE_TYPES,
++};
++
++/* An empty list accepts any value. */
++static BOOL list_matches(WCHAR **list, DWORD count, const WCHAR *value)
++{
++    DWORD i;
++
++    if (!value || !count) return TRUE;
++    for (i = 0; i < count; i++)
++        if (!wcsicmp(list[i], value)) return TRUE;
++    return FALSE;
++}
++
++static BOOL service_matches(const MAPPING_SERVICE_INFO *service, const MAPPING_ENUM_OPTIONS *options)
++{
++    if (!options) return TRUE;
++    if (options->pGuid && !IsEqualGUID(options->pGuid, &service->guid)) return FALSE;
++    if (options->pszCategory && wcsicmp(options->pszCategory, service->pszCategory)) return FALSE;
++    if (!list_matches(service->prgInputLanguages, service->dwInputLanguagesCount, options->pszInputLanguage)) return FALSE;
++    if (!list_matches(service->prgOutputLanguages, service->dwOutputLanguagesCount, options->pszOutputLanguage)) return FALSE;
++    if (!list_matches(service->prgInputScripts, service->dwInputScriptsCount, options->pszInputScript)) return FALSE;
++    if (!list_matches(service->prgOutputScripts, service->dwOutputScriptsCount, options->pszOutputScript)) return FALSE;
++    if (!list_matches(service->prgInputContentTypes, service->dwInputContentTypesCount, options->pszInputContentType)) return FALSE;
++    if (!list_matches(service->prgOutputContentTypes, service->dwOutputContentTypesCount, options->pszOutputContentType)) return FALSE;
++    if (options->OnlineService == ONLINE_SERVICES && !service->OnlineOnly) return FALSE;
++    if (options->ServiceType == HIGHLEVEL_SERVICE_TYPES && service->ServiceType == LOWLEVEL_SERVICE_TYPES) return FALSE;
++    return TRUE;
++}
++
++/***********************************************************************
++ *      MappingGetServices (elscore.@)
++ */
++HRESULT WINAPI MappingGetServices(PMAPPING_ENUM_OPTIONS options, PMAPPING_SERVICE_INFO *services, DWORD *count)
++{
++    MAPPING_SERVICE_INFO *ret;
++
++    TRACE("%p, %p, %p.\n", options, services, count);
++
++    if (!services || !count) return E_INVALIDARG;
++    if (options && options->Size != sizeof(*options)) return E_INVALIDARG;
++
++    if (!service_matches(&script_service, options)) return HRESULT_FROM_WIN32(ERROR_NO_DATA);
++
++    if (!(ret = HeapAlloc(GetProcessHeap(), 0, sizeof(*ret)))) return E_OUTOFMEMORY;
++    *ret = script_service;
++    *services = ret;
++    *count = 1;
++    return S_OK;
++}
++
++/***********************************************************************
++ *      MappingFreeServices (elscore.@)
++ */
++HRESULT WINAPI MappingFreeServices(PMAPPING_SERVICE_INFO services)
++{
++    TRACE("%p.\n", services);
++
++    if (!services || services->pContext != service_context) return E_INVALIDARG;
++    services->pContext = NULL;
++    HeapFree(GetProcessHeap(), 0, services);
++    return S_OK;
++}
++
++static const char *script_of(unsigned int ch)
++{
++    unsigned int low = 0, high = ARRAY_SIZE(script_ranges);
++
++    while (high - low > 1)
++    {
++        unsigned int mid = (low + high) / 2;
++        if (script_ranges[mid].first <= ch) low = mid;
++        else high = mid;
++    }
++    return script_ranges[low].script;
++}
++
++struct run
++{
++    DWORD start, end;
++    const char *script;
++};
++
++/* Splits text into runs of one script. Common and inherited characters belong to the run before
++ * them, or to the first run when they lead; text made only of them is one run without a script. */
++static HRESULT recognize_scripts(const WCHAR *text, DWORD length, DWORD index, MAPPING_PROPERTY_BAG *bag)
++{
++    struct run *runs;
++    DWORD count = 0, i = index, j, size;
++    MAPPING_DATA_RANGE *ranges;
++    WCHAR *strings;
++
++    if (!(runs = HeapAlloc(GetProcessHeap(), 0, (length - index) * sizeof(*runs)))) return E_OUTOFMEMORY;
++
++    while (i < length)
++    {
++        unsigned int ch = text[i];
++        DWORD width = 1;
++        const char *script;
++
++        if (IS_HIGH_SURROGATE(ch) && i + 1 < length && IS_LOW_SURROGATE(text[i + 1]))
++        {
++            ch = 0x10000 + ((ch - 0xd800) << 10) + (text[i + 1] - 0xdc00);
++            width = 2;
++        }
++        if (ch >= 0xd800 && ch <= 0xdfff) script = "Zzzz";
++        else script = script_of(ch);
++
++        if (!*script)
++        {
++            if (count) runs[count - 1].end = i + width - 1;
++        }
++        else if (count && !strcmp(runs[count - 1].script, script))
++            runs[count - 1].end = i + width - 1;
++        else
++        {
++            runs[count].start = count ? i : index;
++            runs[count].end = i + width - 1;
++            runs[count].script = script;
++            count++;
++        }
++        i += width;
++    }
++    if (!count)
++    {
++        runs[0].start = index;
++        runs[0].end = length - 1;
++        runs[0].script = "";
++        count = 1;
++    }
++
++    /* The ranges, then for each one its script, then the shared description and content type. */
++    size = count * (sizeof(*ranges) + 5 * sizeof(WCHAR)) + (1 + ARRAY_SIZE(text_plain)) * sizeof(WCHAR);
++    if (!(ranges = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size)))
++    {
++        HeapFree(GetProcessHeap(), 0, runs);
++        return E_OUTOFMEMORY;
++    }
++    strings = (WCHAR *)(ranges + count);
++    wcscpy(strings + count * 5 + 1, text_plain);
++    for (i = 0; i < count; i++)
++    {
++        WCHAR *script = strings + i * 5;
++
++        for (j = 0; runs[i].script[j]; j++) script[j] = runs[i].script[j];
++        ranges[i].dwStartIndex = runs[i].start;
++        ranges[i].dwEndIndex = runs[i].end;
++        ranges[i].pszDescription = strings + count * 5;
++        ranges[i].pData = script;
++        ranges[i].dwDataSize = (j + 1) * sizeof(WCHAR);
++        ranges[i].pszContentType = strings + count * 5 + 1;
++    }
++    HeapFree(GetProcessHeap(), 0, runs);
++
++    bag->prgResultRanges = ranges;
++    bag->dwRangesCount = count;
++    return S_OK;
++}
++
++struct recognize_work
++{
++    MAPPING_PROPERTY_BAG *bag;
++    PFN_MAPPINGCALLBACKPROC callback;
++    void *data;
++    DWORD data_size;
++    DWORD length;
++    DWORD index;
++    WCHAR text[];
++};
++
++static void CALLBACK recognize_callback(TP_CALLBACK_INSTANCE *instance, void *context)
++{
++    struct recognize_work *work = context;
++    HRESULT hr;
++
++    hr = recognize_scripts(work->text, work->length, work->index, work->bag);
++    work->callback(work->bag, work->data, work->data_size, hr);
++    HeapFree(GetProcessHeap(), 0, work);
++}
++
++/***********************************************************************
++ *      MappingRecognizeText (elscore.@)
++ */
++HRESULT WINAPI MappingRecognizeText(PMAPPING_SERVICE_INFO service, LPCWSTR text, DWORD length, DWORD index,
++                                    PMAPPING_OPTIONS options, PMAPPING_PROPERTY_BAG bag)
++{
++    struct recognize_work *work;
++
++    TRACE("%p, %s, %lu, %lu, %p, %p.\n", service, debugstr_wn(text, length), length, index, options, bag);
++
++    if (!service || !service->pContext || !IsEqualGUID(&service->guid, &script_service.guid)) return E_INVALIDARG;
++    if (!text || !length || index >= length) return E_INVALIDARG;
++    if (!bag || bag->Size != sizeof(*bag)) return E_INVALIDARG;
++    if (options)
++    {
++        if (options->Size != sizeof(*options)) return E_INVALIDARG;
++        if (options->pszInputContentType && wcsicmp(options->pszInputContentType, text_plain)) return E_INVALIDARG;
++    }
++
++    bag->prgResultRanges = NULL;
++    bag->dwRangesCount = 0;
++    bag->pServiceData = NULL;
++    bag->dwServiceDataSize = 0;
++    bag->pContext = (void *)bag_context;
++
++    if (!options || !options->pfnRecognizeCallback)
++        return recognize_scripts(text, length, index, bag);
++
++    if (!(work = HeapAlloc(GetProcessHeap(), 0, offsetof(struct recognize_work, text[length])))) return E_OUTOFMEMORY;
++    work->bag = bag;
++    work->callback = options->pfnRecognizeCallback;
++    work->data = options->pRecognizeCallerData;
++    work->data_size = options->dwRecognizeCallerDataSize;
++    work->length = length;
++    work->index = index;
++    memcpy(work->text, text, length * sizeof(WCHAR));
++    if (!TrySubmitThreadpoolCallback(recognize_callback, work, NULL))
++    {
++        HeapFree(GetProcessHeap(), 0, work);
++        return HRESULT_FROM_WIN32(GetLastError());
++    }
++    return S_OK;
++}
++
++/***********************************************************************
++ *      MappingFreePropertyBag (elscore.@)
++ */
++HRESULT WINAPI MappingFreePropertyBag(PMAPPING_PROPERTY_BAG bag)
++{
++    TRACE("%p.\n", bag);
++
++    if (!bag || bag->Size != sizeof(*bag) || bag->pContext != bag_context) return E_INVALIDARG;
++    HeapFree(GetProcessHeap(), 0, bag->prgResultRanges);
++    bag->prgResultRanges = NULL;
++    bag->dwRangesCount = 0;
++    bag->pContext = NULL;
++    return S_OK;
++}
++
++/***********************************************************************
++ *      MappingDoAction (elscore.@)
++ */
++HRESULT WINAPI MappingDoAction(PMAPPING_PROPERTY_BAG bag, DWORD range_index, LPCWSTR action_id)
++{
++    TRACE("%p, %lu, %s.\n", bag, range_index, debugstr_w(action_id));
++
++    if (!bag || bag->Size != sizeof(*bag) || bag->pContext != bag_context) return E_INVALIDARG;
++    if (range_index >= bag->dwRangesCount || !action_id) return E_INVALIDARG;
++    /* Script detection offers no actions. */
++    return HRESULT_FROM_WIN32(ERROR_CALL_NOT_IMPLEMENTED);
++}
+diff --git a/dlls/elscore/scripts.h b/dlls/elscore/scripts.h
+new file mode 100644
+index 0000000..a0e8073
+--- /dev/null
++++ b/dlls/elscore/scripts.h
+@@ -0,0 +1,233 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Script of each code point as Windows' script detection gives it (Unicode 6.0 scripts);
++ * an empty script for Common and Inherited characters, Zzzz for unassigned ones. */
++static const struct script_range { unsigned int first; char script[5]; } script_ranges[] =
++{
++    { 0x0, "" }, { 0x41, "Latn" }, { 0x5b, "" }, { 0x61, "Latn" }, { 0x7b, "" }, { 0xaa, "Latn" }, { 0xab, "" },
++    { 0xba, "Latn" }, { 0xbb, "" }, { 0xc0, "Latn" }, { 0xd7, "" }, { 0xd8, "Latn" }, { 0xf7, "" }, { 0xf8, "Latn" },
++    { 0x2b9, "" }, { 0x2e0, "Latn" }, { 0x2e5, "" }, { 0x2ea, "Bopo" }, { 0x2ec, "" }, { 0x370, "Grek" },
++    { 0x374, "" }, { 0x375, "Grek" }, { 0x378, "Zzzz" }, { 0x37a, "Grek" }, { 0x37e, "" }, { 0x37f, "Zzzz" },
++    { 0x384, "Grek" }, { 0x385, "" }, { 0x386, "Grek" }, { 0x387, "" }, { 0x388, "Grek" }, { 0x38b, "Zzzz" },
++    { 0x38c, "Grek" }, { 0x38d, "Zzzz" }, { 0x38e, "Grek" }, { 0x3a2, "Zzzz" }, { 0x3a3, "Grek" }, { 0x3e2, "Copt" },
++    { 0x3f0, "Grek" }, { 0x400, "Cyrl" }, { 0x485, "" }, { 0x487, "Cyrl" }, { 0x528, "Zzzz" }, { 0x531, "Armn" },
++    { 0x557, "Zzzz" }, { 0x559, "Armn" }, { 0x560, "Zzzz" }, { 0x561, "Armn" }, { 0x588, "Zzzz" }, { 0x589, "" },
++    { 0x58a, "Armn" }, { 0x58b, "Zzzz" }, { 0x591, "Hebr" }, { 0x5c8, "Zzzz" }, { 0x5d0, "Hebr" }, { 0x5eb, "Zzzz" },
++    { 0x5f0, "Hebr" }, { 0x5f5, "Zzzz" }, { 0x600, "Arab" }, { 0x604, "Zzzz" }, { 0x606, "Arab" }, { 0x60c, "" },
++    { 0x60d, "Arab" }, { 0x61b, "" }, { 0x61c, "Zzzz" }, { 0x61e, "Arab" }, { 0x61f, "" }, { 0x620, "Arab" },
++    { 0x640, "" }, { 0x641, "Arab" }, { 0x64b, "" }, { 0x656, "Arab" }, { 0x65f, "" }, { 0x66a, "Arab" },
++    { 0x670, "" }, { 0x671, "Arab" }, { 0x6dd, "" }, { 0x6de, "Arab" }, { 0x700, "Syrc" }, { 0x70e, "Zzzz" },
++    { 0x70f, "Syrc" }, { 0x74b, "Zzzz" }, { 0x74d, "Syrc" }, { 0x750, "Arab" }, { 0x780, "Thaa" }, { 0x7b2, "Zzzz" },
++    { 0x7c0, "Nkoo" }, { 0x7fb, "Zzzz" }, { 0x800, "Samr" }, { 0x82e, "Zzzz" }, { 0x830, "Samr" }, { 0x83f, "Zzzz" },
++    { 0x840, "Mand" }, { 0x85c, "Zzzz" }, { 0x85e, "Mand" }, { 0x85f, "Zzzz" }, { 0x900, "Deva" }, { 0x951, "" },
++    { 0x953, "Deva" }, { 0x964, "" }, { 0x966, "Deva" }, { 0x970, "" }, { 0x971, "Deva" }, { 0x978, "Zzzz" },
++    { 0x979, "Deva" }, { 0x980, "Zzzz" }, { 0x981, "Beng" }, { 0x984, "Zzzz" }, { 0x985, "Beng" }, { 0x98d, "Zzzz" },
++    { 0x98f, "Beng" }, { 0x991, "Zzzz" }, { 0x993, "Beng" }, { 0x9a9, "Zzzz" }, { 0x9aa, "Beng" }, { 0x9b1, "Zzzz" },
++    { 0x9b2, "Beng" }, { 0x9b3, "Zzzz" }, { 0x9b6, "Beng" }, { 0x9ba, "Zzzz" }, { 0x9bc, "Beng" }, { 0x9c5, "Zzzz" },
++    { 0x9c7, "Beng" }, { 0x9c9, "Zzzz" }, { 0x9cb, "Beng" }, { 0x9cf, "Zzzz" }, { 0x9d7, "Beng" }, { 0x9d8, "Zzzz" },
++    { 0x9dc, "Beng" }, { 0x9de, "Zzzz" }, { 0x9df, "Beng" }, { 0x9e4, "Zzzz" }, { 0x9e6, "Beng" }, { 0x9fc, "Zzzz" },
++    { 0xa01, "Guru" }, { 0xa04, "Zzzz" }, { 0xa05, "Guru" }, { 0xa0b, "Zzzz" }, { 0xa0f, "Guru" }, { 0xa11, "Zzzz" },
++    { 0xa13, "Guru" }, { 0xa29, "Zzzz" }, { 0xa2a, "Guru" }, { 0xa31, "Zzzz" }, { 0xa32, "Guru" }, { 0xa34, "Zzzz" },
++    { 0xa35, "Guru" }, { 0xa37, "Zzzz" }, { 0xa38, "Guru" }, { 0xa3a, "Zzzz" }, { 0xa3c, "Guru" }, { 0xa3d, "Zzzz" },
++    { 0xa3e, "Guru" }, { 0xa43, "Zzzz" }, { 0xa47, "Guru" }, { 0xa49, "Zzzz" }, { 0xa4b, "Guru" }, { 0xa4e, "Zzzz" },
++    { 0xa51, "Guru" }, { 0xa52, "Zzzz" }, { 0xa59, "Guru" }, { 0xa5d, "Zzzz" }, { 0xa5e, "Guru" }, { 0xa5f, "Zzzz" },
++    { 0xa66, "Guru" }, { 0xa76, "Zzzz" }, { 0xa81, "Gujr" }, { 0xa84, "Zzzz" }, { 0xa85, "Gujr" }, { 0xa8e, "Zzzz" },
++    { 0xa8f, "Gujr" }, { 0xa92, "Zzzz" }, { 0xa93, "Gujr" }, { 0xaa9, "Zzzz" }, { 0xaaa, "Gujr" }, { 0xab1, "Zzzz" },
++    { 0xab2, "Gujr" }, { 0xab4, "Zzzz" }, { 0xab5, "Gujr" }, { 0xaba, "Zzzz" }, { 0xabc, "Gujr" }, { 0xac6, "Zzzz" },
++    { 0xac7, "Gujr" }, { 0xaca, "Zzzz" }, { 0xacb, "Gujr" }, { 0xace, "Zzzz" }, { 0xad0, "Gujr" }, { 0xad1, "Zzzz" },
++    { 0xae0, "Gujr" }, { 0xae4, "Zzzz" }, { 0xae6, "Gujr" }, { 0xaf0, "Zzzz" }, { 0xaf1, "Gujr" }, { 0xaf2, "Zzzz" },
++    { 0xb01, "Orya" }, { 0xb04, "Zzzz" }, { 0xb05, "Orya" }, { 0xb0d, "Zzzz" }, { 0xb0f, "Orya" }, { 0xb11, "Zzzz" },
++    { 0xb13, "Orya" }, { 0xb29, "Zzzz" }, { 0xb2a, "Orya" }, { 0xb31, "Zzzz" }, { 0xb32, "Orya" }, { 0xb34, "Zzzz" },
++    { 0xb35, "Orya" }, { 0xb3a, "Zzzz" }, { 0xb3c, "Orya" }, { 0xb45, "Zzzz" }, { 0xb47, "Orya" }, { 0xb49, "Zzzz" },
++    { 0xb4b, "Orya" }, { 0xb4e, "Zzzz" }, { 0xb56, "Orya" }, { 0xb58, "Zzzz" }, { 0xb5c, "Orya" }, { 0xb5e, "Zzzz" },
++    { 0xb5f, "Orya" }, { 0xb64, "Zzzz" }, { 0xb66, "Orya" }, { 0xb78, "Zzzz" }, { 0xb82, "Taml" }, { 0xb84, "Zzzz" },
++    { 0xb85, "Taml" }, { 0xb8b, "Zzzz" }, { 0xb8e, "Taml" }, { 0xb91, "Zzzz" }, { 0xb92, "Taml" }, { 0xb96, "Zzzz" },
++    { 0xb99, "Taml" }, { 0xb9b, "Zzzz" }, { 0xb9c, "Taml" }, { 0xb9d, "Zzzz" }, { 0xb9e, "Taml" }, { 0xba0, "Zzzz" },
++    { 0xba3, "Taml" }, { 0xba5, "Zzzz" }, { 0xba8, "Taml" }, { 0xbab, "Zzzz" }, { 0xbae, "Taml" }, { 0xbba, "Zzzz" },
++    { 0xbbe, "Taml" }, { 0xbc3, "Zzzz" }, { 0xbc6, "Taml" }, { 0xbc9, "Zzzz" }, { 0xbca, "Taml" }, { 0xbce, "Zzzz" },
++    { 0xbd0, "Taml" }, { 0xbd1, "Zzzz" }, { 0xbd7, "Taml" }, { 0xbd8, "Zzzz" }, { 0xbe6, "Taml" }, { 0xbfb, "Zzzz" },
++    { 0xc01, "Telu" }, { 0xc04, "Zzzz" }, { 0xc05, "Telu" }, { 0xc0d, "Zzzz" }, { 0xc0e, "Telu" }, { 0xc11, "Zzzz" },
++    { 0xc12, "Telu" }, { 0xc29, "Zzzz" }, { 0xc2a, "Telu" }, { 0xc34, "Zzzz" }, { 0xc35, "Telu" }, { 0xc3a, "Zzzz" },
++    { 0xc3d, "Telu" }, { 0xc45, "Zzzz" }, { 0xc46, "Telu" }, { 0xc49, "Zzzz" }, { 0xc4a, "Telu" }, { 0xc4e, "Zzzz" },
++    { 0xc55, "Telu" }, { 0xc57, "Zzzz" }, { 0xc58, "Telu" }, { 0xc5a, "Zzzz" }, { 0xc60, "Telu" }, { 0xc64, "Zzzz" },
++    { 0xc66, "Telu" }, { 0xc70, "Zzzz" }, { 0xc78, "Telu" }, { 0xc80, "Zzzz" }, { 0xc82, "Knda" }, { 0xc84, "Zzzz" },
++    { 0xc85, "Knda" }, { 0xc8d, "Zzzz" }, { 0xc8e, "Knda" }, { 0xc91, "Zzzz" }, { 0xc92, "Knda" }, { 0xca9, "Zzzz" },
++    { 0xcaa, "Knda" }, { 0xcb4, "Zzzz" }, { 0xcb5, "Knda" }, { 0xcba, "Zzzz" }, { 0xcbc, "Knda" }, { 0xcc5, "Zzzz" },
++    { 0xcc6, "Knda" }, { 0xcc9, "Zzzz" }, { 0xcca, "Knda" }, { 0xcce, "Zzzz" }, { 0xcd5, "Knda" }, { 0xcd7, "Zzzz" },
++    { 0xcde, "Knda" }, { 0xcdf, "Zzzz" }, { 0xce0, "Knda" }, { 0xce4, "Zzzz" }, { 0xce6, "Knda" }, { 0xcf0, "Zzzz" },
++    { 0xcf1, "Knda" }, { 0xcf3, "Zzzz" }, { 0xd02, "Mlym" }, { 0xd04, "Zzzz" }, { 0xd05, "Mlym" }, { 0xd0d, "Zzzz" },
++    { 0xd0e, "Mlym" }, { 0xd11, "Zzzz" }, { 0xd12, "Mlym" }, { 0xd3b, "Zzzz" }, { 0xd3d, "Mlym" }, { 0xd45, "Zzzz" },
++    { 0xd46, "Mlym" }, { 0xd49, "Zzzz" }, { 0xd4a, "Mlym" }, { 0xd4f, "Zzzz" }, { 0xd57, "Mlym" }, { 0xd58, "Zzzz" },
++    { 0xd60, "Mlym" }, { 0xd64, "Zzzz" }, { 0xd66, "Mlym" }, { 0xd76, "Zzzz" }, { 0xd79, "Mlym" }, { 0xd80, "Zzzz" },
++    { 0xd82, "Sinh" }, { 0xd84, "Zzzz" }, { 0xd85, "Sinh" }, { 0xd97, "Zzzz" }, { 0xd9a, "Sinh" }, { 0xdb2, "Zzzz" },
++    { 0xdb3, "Sinh" }, { 0xdbc, "Zzzz" }, { 0xdbd, "Sinh" }, { 0xdbe, "Zzzz" }, { 0xdc0, "Sinh" }, { 0xdc7, "Zzzz" },
++    { 0xdca, "Sinh" }, { 0xdcb, "Zzzz" }, { 0xdcf, "Sinh" }, { 0xdd5, "Zzzz" }, { 0xdd6, "Sinh" }, { 0xdd7, "Zzzz" },
++    { 0xdd8, "Sinh" }, { 0xde0, "Zzzz" }, { 0xdf2, "Sinh" }, { 0xdf5, "Zzzz" }, { 0xe01, "Thai" }, { 0xe3b, "Zzzz" },
++    { 0xe3f, "" }, { 0xe40, "Thai" }, { 0xe5c, "Zzzz" }, { 0xe81, "Laoo" }, { 0xe83, "Zzzz" }, { 0xe84, "Laoo" },
++    { 0xe85, "Zzzz" }, { 0xe87, "Laoo" }, { 0xe89, "Zzzz" }, { 0xe8a, "Laoo" }, { 0xe8b, "Zzzz" }, { 0xe8d, "Laoo" },
++    { 0xe8e, "Zzzz" }, { 0xe94, "Laoo" }, { 0xe98, "Zzzz" }, { 0xe99, "Laoo" }, { 0xea0, "Zzzz" }, { 0xea1, "Laoo" },
++    { 0xea4, "Zzzz" }, { 0xea5, "Laoo" }, { 0xea6, "Zzzz" }, { 0xea7, "Laoo" }, { 0xea8, "Zzzz" }, { 0xeaa, "Laoo" },
++    { 0xeac, "Zzzz" }, { 0xead, "Laoo" }, { 0xeba, "Zzzz" }, { 0xebb, "Laoo" }, { 0xebe, "Zzzz" }, { 0xec0, "Laoo" },
++    { 0xec5, "Zzzz" }, { 0xec6, "Laoo" }, { 0xec7, "Zzzz" }, { 0xec8, "Laoo" }, { 0xece, "Zzzz" }, { 0xed0, "Laoo" },
++    { 0xeda, "Zzzz" }, { 0xedc, "Laoo" }, { 0xede, "Zzzz" }, { 0xf00, "Tibt" }, { 0xf48, "Zzzz" }, { 0xf49, "Tibt" },
++    { 0xf6d, "Zzzz" }, { 0xf71, "Tibt" }, { 0xf98, "Zzzz" }, { 0xf99, "Tibt" }, { 0xfbd, "Zzzz" }, { 0xfbe, "Tibt" },
++    { 0xfcd, "Zzzz" }, { 0xfce, "Tibt" }, { 0xfd5, "" }, { 0xfd9, "Tibt" }, { 0xfdb, "Zzzz" }, { 0x1000, "Mymr" },
++    { 0x10a0, "Geor" }, { 0x10c6, "Zzzz" }, { 0x10d0, "Geor" }, { 0x10fb, "" }, { 0x10fc, "Geor" },
++    { 0x10fd, "Zzzz" }, { 0x1100, "Hang" }, { 0x1200, "Ethi" }, { 0x1249, "Zzzz" }, { 0x124a, "Ethi" },
++    { 0x124e, "Zzzz" }, { 0x1250, "Ethi" }, { 0x1257, "Zzzz" }, { 0x1258, "Ethi" }, { 0x1259, "Zzzz" },
++    { 0x125a, "Ethi" }, { 0x125e, "Zzzz" }, { 0x1260, "Ethi" }, { 0x1289, "Zzzz" }, { 0x128a, "Ethi" },
++    { 0x128e, "Zzzz" }, { 0x1290, "Ethi" }, { 0x12b1, "Zzzz" }, { 0x12b2, "Ethi" }, { 0x12b6, "Zzzz" },
++    { 0x12b8, "Ethi" }, { 0x12bf, "Zzzz" }, { 0x12c0, "Ethi" }, { 0x12c1, "Zzzz" }, { 0x12c2, "Ethi" },
++    { 0x12c6, "Zzzz" }, { 0x12c8, "Ethi" }, { 0x12d7, "Zzzz" }, { 0x12d8, "Ethi" }, { 0x1311, "Zzzz" },
++    { 0x1312, "Ethi" }, { 0x1316, "Zzzz" }, { 0x1318, "Ethi" }, { 0x135b, "Zzzz" }, { 0x135d, "Ethi" },
++    { 0x137d, "Zzzz" }, { 0x1380, "Ethi" }, { 0x139a, "Zzzz" }, { 0x13a0, "Cher" }, { 0x13f5, "Zzzz" },
++    { 0x1400, "Cans" }, { 0x1680, "Ogam" }, { 0x169d, "Zzzz" }, { 0x16a0, "Runr" }, { 0x16eb, "" },
++    { 0x16ee, "Runr" }, { 0x16f1, "Zzzz" }, { 0x1700, "Tglg" }, { 0x170d, "Zzzz" }, { 0x170e, "Tglg" },
++    { 0x1715, "Zzzz" }, { 0x1720, "Hano" }, { 0x1735, "" }, { 0x1737, "Zzzz" }, { 0x1740, "Buhd" },
++    { 0x1754, "Zzzz" }, { 0x1760, "Tagb" }, { 0x176d, "Zzzz" }, { 0x176e, "Tagb" }, { 0x1771, "Zzzz" },
++    { 0x1772, "Tagb" }, { 0x1774, "Zzzz" }, { 0x1780, "Khmr" }, { 0x17de, "Zzzz" }, { 0x17e0, "Khmr" },
++    { 0x17ea, "Zzzz" }, { 0x17f0, "Khmr" }, { 0x17fa, "Zzzz" }, { 0x1800, "Mong" }, { 0x1802, "" },
++    { 0x1804, "Mong" }, { 0x1805, "" }, { 0x1806, "Mong" }, { 0x180f, "Zzzz" }, { 0x1810, "Mong" },
++    { 0x181a, "Zzzz" }, { 0x1820, "Mong" }, { 0x1878, "Zzzz" }, { 0x1880, "Mong" }, { 0x18ab, "Zzzz" },
++    { 0x18b0, "Cans" }, { 0x18f6, "Zzzz" }, { 0x1900, "Limb" }, { 0x191d, "Zzzz" }, { 0x1920, "Limb" },
++    { 0x192c, "Zzzz" }, { 0x1930, "Limb" }, { 0x193c, "Zzzz" }, { 0x1940, "Limb" }, { 0x1941, "Zzzz" },
++    { 0x1944, "Limb" }, { 0x1950, "Tale" }, { 0x196e, "Zzzz" }, { 0x1970, "Tale" }, { 0x1975, "Zzzz" },
++    { 0x1980, "Talu" }, { 0x19ac, "Zzzz" }, { 0x19b0, "Talu" }, { 0x19ca, "Zzzz" }, { 0x19d0, "Talu" },
++    { 0x19db, "Zzzz" }, { 0x19de, "Talu" }, { 0x19e0, "Khmr" }, { 0x1a00, "Bugi" }, { 0x1a1c, "Zzzz" },
++    { 0x1a1e, "Bugi" }, { 0x1a20, "Lana" }, { 0x1a5f, "Zzzz" }, { 0x1a60, "Lana" }, { 0x1a7d, "Zzzz" },
++    { 0x1a7f, "Lana" }, { 0x1a8a, "Zzzz" }, { 0x1a90, "Lana" }, { 0x1a9a, "Zzzz" }, { 0x1aa0, "Lana" },
++    { 0x1aae, "Zzzz" }, { 0x1b00, "Bali" }, { 0x1b4c, "Zzzz" }, { 0x1b50, "Bali" }, { 0x1b7d, "Zzzz" },
++    { 0x1b80, "Sund" }, { 0x1bab, "Zzzz" }, { 0x1bae, "Sund" }, { 0x1bba, "Zzzz" }, { 0x1bc0, "Batk" },
++    { 0x1bf4, "Zzzz" }, { 0x1bfc, "Batk" }, { 0x1c00, "Lepc" }, { 0x1c38, "Zzzz" }, { 0x1c3b, "Lepc" },
++    { 0x1c4a, "Zzzz" }, { 0x1c4d, "Lepc" }, { 0x1c50, "Olck" }, { 0x1c80, "Zzzz" }, { 0x1cd0, "" },
++    { 0x1cf3, "Zzzz" }, { 0x1d00, "Latn" }, { 0x1d26, "Grek" }, { 0x1d2b, "Cyrl" }, { 0x1d2c, "Latn" },
++    { 0x1d5d, "Grek" }, { 0x1d62, "Latn" }, { 0x1d66, "Grek" }, { 0x1d6b, "Latn" }, { 0x1d78, "Cyrl" },
++    { 0x1d79, "Latn" }, { 0x1dbf, "Grek" }, { 0x1dc0, "" }, { 0x1de7, "Zzzz" }, { 0x1dfc, "" }, { 0x1e00, "Latn" },
++    { 0x1f00, "Grek" }, { 0x1f16, "Zzzz" }, { 0x1f18, "Grek" }, { 0x1f1e, "Zzzz" }, { 0x1f20, "Grek" },
++    { 0x1f46, "Zzzz" }, { 0x1f48, "Grek" }, { 0x1f4e, "Zzzz" }, { 0x1f50, "Grek" }, { 0x1f58, "Zzzz" },
++    { 0x1f59, "Grek" }, { 0x1f5a, "Zzzz" }, { 0x1f5b, "Grek" }, { 0x1f5c, "Zzzz" }, { 0x1f5d, "Grek" },
++    { 0x1f5e, "Zzzz" }, { 0x1f5f, "Grek" }, { 0x1f7e, "Zzzz" }, { 0x1f80, "Grek" }, { 0x1fb5, "Zzzz" },
++    { 0x1fb6, "Grek" }, { 0x1fc5, "Zzzz" }, { 0x1fc6, "Grek" }, { 0x1fd4, "Zzzz" }, { 0x1fd6, "Grek" },
++    { 0x1fdc, "Zzzz" }, { 0x1fdd, "Grek" }, { 0x1ff0, "Zzzz" }, { 0x1ff2, "Grek" }, { 0x1ff5, "Zzzz" },
++    { 0x1ff6, "Grek" }, { 0x1fff, "Zzzz" }, { 0x2000, "" }, { 0x2065, "Zzzz" }, { 0x206a, "" }, { 0x2071, "Latn" },
++    { 0x2072, "Zzzz" }, { 0x2074, "" }, { 0x207f, "Latn" }, { 0x2080, "" }, { 0x208f, "Zzzz" }, { 0x2090, "Latn" },
++    { 0x209d, "Zzzz" }, { 0x20a0, "" }, { 0x20ba, "Zzzz" }, { 0x20d0, "" }, { 0x20f1, "Zzzz" }, { 0x2100, "" },
++    { 0x2126, "Grek" }, { 0x2127, "" }, { 0x212a, "Latn" }, { 0x212c, "" }, { 0x2132, "Latn" }, { 0x2133, "" },
++    { 0x214e, "Latn" }, { 0x214f, "" }, { 0x2160, "Latn" }, { 0x2189, "" }, { 0x218a, "Zzzz" }, { 0x2190, "" },
++    { 0x23f4, "Zzzz" }, { 0x2400, "" }, { 0x2427, "Zzzz" }, { 0x2440, "" }, { 0x244b, "Zzzz" }, { 0x2460, "" },
++    { 0x2700, "Zzzz" }, { 0x2701, "" }, { 0x27cb, "Zzzz" }, { 0x27cc, "" }, { 0x27cd, "Zzzz" }, { 0x27ce, "" },
++    { 0x2800, "Brai" }, { 0x2900, "" }, { 0x2b4d, "Zzzz" }, { 0x2b50, "" }, { 0x2b5a, "Zzzz" }, { 0x2c00, "Glag" },
++    { 0x2c2f, "Zzzz" }, { 0x2c30, "Glag" }, { 0x2c5f, "Zzzz" }, { 0x2c60, "Latn" }, { 0x2c80, "Copt" },
++    { 0x2cf2, "Zzzz" }, { 0x2cf9, "Copt" }, { 0x2d00, "Geor" }, { 0x2d26, "Zzzz" }, { 0x2d30, "Tfng" },
++    { 0x2d66, "Zzzz" }, { 0x2d6f, "Tfng" }, { 0x2d71, "Zzzz" }, { 0x2d7f, "Tfng" }, { 0x2d80, "Ethi" },
++    { 0x2d97, "Zzzz" }, { 0x2da0, "Ethi" }, { 0x2da7, "Zzzz" }, { 0x2da8, "Ethi" }, { 0x2daf, "Zzzz" },
++    { 0x2db0, "Ethi" }, { 0x2db7, "Zzzz" }, { 0x2db8, "Ethi" }, { 0x2dbf, "Zzzz" }, { 0x2dc0, "Ethi" },
++    { 0x2dc7, "Zzzz" }, { 0x2dc8, "Ethi" }, { 0x2dcf, "Zzzz" }, { 0x2dd0, "Ethi" }, { 0x2dd7, "Zzzz" },
++    { 0x2dd8, "Ethi" }, { 0x2ddf, "Zzzz" }, { 0x2de0, "Cyrl" }, { 0x2e00, "" }, { 0x2e32, "Zzzz" },
++    { 0x2e80, "Hani" }, { 0x2e9a, "Zzzz" }, { 0x2e9b, "Hani" }, { 0x2ef4, "Zzzz" }, { 0x2f00, "Hani" },
++    { 0x2fd6, "Zzzz" }, { 0x2ff0, "" }, { 0x2ffc, "Zzzz" }, { 0x3000, "" }, { 0x3005, "Hani" }, { 0x3006, "" },
++    { 0x3007, "Hani" }, { 0x3008, "" }, { 0x3021, "Hani" }, { 0x302a, "" }, { 0x302e, "Hang" }, { 0x3030, "" },
++    { 0x3038, "Hani" }, { 0x303c, "" }, { 0x3040, "Zzzz" }, { 0x3041, "Hira" }, { 0x3097, "Zzzz" }, { 0x3099, "" },
++    { 0x309d, "Hira" }, { 0x30a0, "" }, { 0x30a1, "Kana" }, { 0x30fb, "" }, { 0x30fd, "Kana" }, { 0x3100, "Zzzz" },
++    { 0x3105, "Bopo" }, { 0x312e, "Zzzz" }, { 0x3131, "Hang" }, { 0x318f, "Zzzz" }, { 0x3190, "" },
++    { 0x31a0, "Bopo" }, { 0x31bb, "Zzzz" }, { 0x31c0, "" }, { 0x31e4, "Zzzz" }, { 0x31f0, "Kana" },
++    { 0x3200, "Hang" }, { 0x321f, "Zzzz" }, { 0x3220, "" }, { 0x3260, "Hang" }, { 0x327f, "" }, { 0x32d0, "Kana" },
++    { 0x32ff, "Zzzz" }, { 0x3300, "Kana" }, { 0x3358, "" }, { 0x3400, "Hani" }, { 0x4db6, "Zzzz" }, { 0x4dc0, "" },
++    { 0x4e00, "Hani" }, { 0x9fcc, "Zzzz" }, { 0xa000, "Yiii" }, { 0xa48d, "Zzzz" }, { 0xa490, "Yiii" },
++    { 0xa4c7, "Zzzz" }, { 0xa4d0, "Lisu" }, { 0xa500, "Vaii" }, { 0xa62c, "Zzzz" }, { 0xa640, "Cyrl" },
++    { 0xa674, "Zzzz" }, { 0xa67c, "Cyrl" }, { 0xa698, "Zzzz" }, { 0xa6a0, "Bamu" }, { 0xa6f8, "Zzzz" },
++    { 0xa700, "" }, { 0xa722, "Latn" }, { 0xa788, "" }, { 0xa78b, "Latn" }, { 0xa78f, "Zzzz" }, { 0xa790, "Latn" },
++    { 0xa792, "Zzzz" }, { 0xa7a0, "Latn" }, { 0xa7aa, "Zzzz" }, { 0xa7fa, "Latn" }, { 0xa800, "Sylo" },
++    { 0xa82c, "Zzzz" }, { 0xa830, "" }, { 0xa83a, "Zzzz" }, { 0xa840, "Phag" }, { 0xa878, "Zzzz" },
++    { 0xa880, "Saur" }, { 0xa8c5, "Zzzz" }, { 0xa8ce, "Saur" }, { 0xa8da, "Zzzz" }, { 0xa8e0, "Deva" },
++    { 0xa8fc, "Zzzz" }, { 0xa900, "Kali" }, { 0xa930, "Rjng" }, { 0xa954, "Zzzz" }, { 0xa95f, "Rjng" },
++    { 0xa960, "Hang" }, { 0xa97d, "Zzzz" }, { 0xa980, "Java" }, { 0xa9ce, "Zzzz" }, { 0xa9cf, "Java" },
++    { 0xa9da, "Zzzz" }, { 0xa9de, "Java" }, { 0xa9e0, "Zzzz" }, { 0xaa00, "Cham" }, { 0xaa37, "Zzzz" },
++    { 0xaa40, "Cham" }, { 0xaa4e, "Zzzz" }, { 0xaa50, "Cham" }, { 0xaa5a, "Zzzz" }, { 0xaa5c, "Cham" },
++    { 0xaa60, "Mymr" }, { 0xaa7c, "Zzzz" }, { 0xaa80, "Tavt" }, { 0xaac3, "Zzzz" }, { 0xaadb, "Tavt" },
++    { 0xaae0, "Zzzz" }, { 0xab01, "Ethi" }, { 0xab07, "Zzzz" }, { 0xab09, "Ethi" }, { 0xab0f, "Zzzz" },
++    { 0xab11, "Ethi" }, { 0xab17, "Zzzz" }, { 0xab20, "Ethi" }, { 0xab27, "Zzzz" }, { 0xab28, "Ethi" },
++    { 0xab2f, "Zzzz" }, { 0xabc0, "Mtei" }, { 0xabee, "Zzzz" }, { 0xabf0, "Mtei" }, { 0xabfa, "Zzzz" },
++    { 0xac00, "Hang" }, { 0xd7a4, "Zzzz" }, { 0xd7b0, "Hang" }, { 0xd7c7, "Zzzz" }, { 0xd7cb, "Hang" },
++    { 0xd7fc, "Zzzz" }, { 0xf900, "Hani" }, { 0xfa2e, "Zzzz" }, { 0xfa30, "Hani" }, { 0xfa6e, "Zzzz" },
++    { 0xfa70, "Hani" }, { 0xfada, "Zzzz" }, { 0xfb00, "Latn" }, { 0xfb07, "Zzzz" }, { 0xfb13, "Armn" },
++    { 0xfb18, "Zzzz" }, { 0xfb1d, "Hebr" }, { 0xfb37, "Zzzz" }, { 0xfb38, "Hebr" }, { 0xfb3d, "Zzzz" },
++    { 0xfb3e, "Hebr" }, { 0xfb3f, "Zzzz" }, { 0xfb40, "Hebr" }, { 0xfb42, "Zzzz" }, { 0xfb43, "Hebr" },
++    { 0xfb45, "Zzzz" }, { 0xfb46, "Hebr" }, { 0xfb50, "Arab" }, { 0xfbc2, "Zzzz" }, { 0xfbd3, "Arab" },
++    { 0xfd3e, "" }, { 0xfd40, "Zzzz" }, { 0xfd50, "Arab" }, { 0xfd90, "Zzzz" }, { 0xfd92, "Arab" },
++    { 0xfdc8, "Zzzz" }, { 0xfdf0, "Arab" }, { 0xfdfd, "" }, { 0xfdfe, "Zzzz" }, { 0xfe00, "" }, { 0xfe1a, "Zzzz" },
++    { 0xfe20, "" }, { 0xfe27, "Zzzz" }, { 0xfe30, "" }, { 0xfe53, "Zzzz" }, { 0xfe54, "" }, { 0xfe67, "Zzzz" },
++    { 0xfe68, "" }, { 0xfe6c, "Zzzz" }, { 0xfe70, "Arab" }, { 0xfe75, "Zzzz" }, { 0xfe76, "Arab" },
++    { 0xfefd, "Zzzz" }, { 0xfeff, "" }, { 0xff00, "Zzzz" }, { 0xff01, "" }, { 0xff21, "Latn" }, { 0xff3b, "" },
++    { 0xff41, "Latn" }, { 0xff5b, "" }, { 0xff66, "Kana" }, { 0xff70, "" }, { 0xff71, "Kana" }, { 0xff9e, "" },
++    { 0xffa0, "Hang" }, { 0xffbf, "Zzzz" }, { 0xffc2, "Hang" }, { 0xffc8, "Zzzz" }, { 0xffca, "Hang" },
++    { 0xffd0, "Zzzz" }, { 0xffd2, "Hang" }, { 0xffd8, "Zzzz" }, { 0xffda, "Hang" }, { 0xffdd, "Zzzz" },
++    { 0xffe0, "" }, { 0xffe7, "Zzzz" }, { 0xffe8, "" }, { 0xffef, "Zzzz" }, { 0xfff9, "" }, { 0xfffe, "Zzzz" },
++    { 0x10000, "Linb" }, { 0x1000c, "Zzzz" }, { 0x1000d, "Linb" }, { 0x10027, "Zzzz" }, { 0x10028, "Linb" },
++    { 0x1003b, "Zzzz" }, { 0x1003c, "Linb" }, { 0x1003e, "Zzzz" }, { 0x1003f, "Linb" }, { 0x1004e, "Zzzz" },
++    { 0x10050, "Linb" }, { 0x1005e, "Zzzz" }, { 0x10080, "Linb" }, { 0x100fb, "Zzzz" }, { 0x10100, "" },
++    { 0x10103, "Zzzz" }, { 0x10107, "" }, { 0x10134, "Zzzz" }, { 0x10137, "" }, { 0x10140, "Grek" },
++    { 0x1018b, "Zzzz" }, { 0x10190, "" }, { 0x1019c, "Zzzz" }, { 0x101d0, "" }, { 0x101fe, "Zzzz" },
++    { 0x10280, "Lyci" }, { 0x1029d, "Zzzz" }, { 0x102a0, "Cari" }, { 0x102d1, "Zzzz" }, { 0x10300, "Ital" },
++    { 0x1031f, "Zzzz" }, { 0x10320, "Ital" }, { 0x10324, "Zzzz" }, { 0x10330, "Goth" }, { 0x1034b, "Zzzz" },
++    { 0x10380, "Ugar" }, { 0x1039e, "Zzzz" }, { 0x1039f, "Ugar" }, { 0x103a0, "Xpeo" }, { 0x103c4, "Zzzz" },
++    { 0x103c8, "Xpeo" }, { 0x103d6, "Zzzz" }, { 0x10400, "Dsrt" }, { 0x10450, "Shaw" }, { 0x10480, "Osma" },
++    { 0x1049e, "Zzzz" }, { 0x104a0, "Osma" }, { 0x104aa, "Zzzz" }, { 0x10800, "Cprt" }, { 0x10806, "Zzzz" },
++    { 0x10808, "Cprt" }, { 0x10809, "Zzzz" }, { 0x1080a, "Cprt" }, { 0x10836, "Zzzz" }, { 0x10837, "Cprt" },
++    { 0x10839, "Zzzz" }, { 0x1083c, "Cprt" }, { 0x1083d, "Zzzz" }, { 0x1083f, "Cprt" }, { 0x10840, "Armi" },
++    { 0x10856, "Zzzz" }, { 0x10857, "Armi" }, { 0x10860, "Zzzz" }, { 0x10900, "Phnx" }, { 0x1091c, "Zzzz" },
++    { 0x1091f, "Phnx" }, { 0x10920, "Lydi" }, { 0x1093a, "Zzzz" }, { 0x1093f, "Lydi" }, { 0x10940, "Zzzz" },
++    { 0x10a00, "Khar" }, { 0x10a04, "Zzzz" }, { 0x10a05, "Khar" }, { 0x10a07, "Zzzz" }, { 0x10a0c, "Khar" },
++    { 0x10a14, "Zzzz" }, { 0x10a15, "Khar" }, { 0x10a18, "Zzzz" }, { 0x10a19, "Khar" }, { 0x10a34, "Zzzz" },
++    { 0x10a38, "Khar" }, { 0x10a3b, "Zzzz" }, { 0x10a3f, "Khar" }, { 0x10a48, "Zzzz" }, { 0x10a50, "Khar" },
++    { 0x10a59, "Zzzz" }, { 0x10a60, "Sarb" }, { 0x10a80, "Zzzz" }, { 0x10b00, "Avst" }, { 0x10b36, "Zzzz" },
++    { 0x10b39, "Avst" }, { 0x10b40, "Prti" }, { 0x10b56, "Zzzz" }, { 0x10b58, "Prti" }, { 0x10b60, "Phli" },
++    { 0x10b73, "Zzzz" }, { 0x10b78, "Phli" }, { 0x10b80, "Zzzz" }, { 0x10c00, "Orkh" }, { 0x10c49, "Zzzz" },
++    { 0x10e60, "Arab" }, { 0x10e7f, "Zzzz" }, { 0x11000, "Brah" }, { 0x1104e, "Zzzz" }, { 0x11052, "Brah" },
++    { 0x11070, "Zzzz" }, { 0x11080, "Kthi" }, { 0x110c2, "Zzzz" }, { 0x12000, "Xsux" }, { 0x1236f, "Zzzz" },
++    { 0x12400, "Xsux" }, { 0x12463, "Zzzz" }, { 0x12470, "Xsux" }, { 0x12474, "Zzzz" }, { 0x13000, "Egyp" },
++    { 0x1342f, "Zzzz" }, { 0x16800, "Bamu" }, { 0x16a39, "Zzzz" }, { 0x1b000, "Kana" }, { 0x1b001, "Hira" },
++    { 0x1b002, "Zzzz" }, { 0x1d000, "" }, { 0x1d0f6, "Zzzz" }, { 0x1d100, "" }, { 0x1d127, "Zzzz" }, { 0x1d129, "" },
++    { 0x1d1de, "Zzzz" }, { 0x1d200, "Grek" }, { 0x1d246, "Zzzz" }, { 0x1d300, "" }, { 0x1d357, "Zzzz" },
++    { 0x1d360, "" }, { 0x1d372, "Zzzz" }, { 0x1d400, "" }, { 0x1d455, "Zzzz" }, { 0x1d456, "" }, { 0x1d49d, "Zzzz" },
++    { 0x1d49e, "" }, { 0x1d4a0, "Zzzz" }, { 0x1d4a2, "" }, { 0x1d4a3, "Zzzz" }, { 0x1d4a5, "" }, { 0x1d4a7, "Zzzz" },
++    { 0x1d4a9, "" }, { 0x1d4ad, "Zzzz" }, { 0x1d4ae, "" }, { 0x1d4ba, "Zzzz" }, { 0x1d4bb, "" }, { 0x1d4bc, "Zzzz" },
++    { 0x1d4bd, "" }, { 0x1d4c4, "Zzzz" }, { 0x1d4c5, "" }, { 0x1d506, "Zzzz" }, { 0x1d507, "" }, { 0x1d50b, "Zzzz" },
++    { 0x1d50d, "" }, { 0x1d515, "Zzzz" }, { 0x1d516, "" }, { 0x1d51d, "Zzzz" }, { 0x1d51e, "" }, { 0x1d53a, "Zzzz" },
++    { 0x1d53b, "" }, { 0x1d53f, "Zzzz" }, { 0x1d540, "" }, { 0x1d545, "Zzzz" }, { 0x1d546, "" }, { 0x1d547, "Zzzz" },
++    { 0x1d54a, "" }, { 0x1d551, "Zzzz" }, { 0x1d552, "" }, { 0x1d6a6, "Zzzz" }, { 0x1d6a8, "" }, { 0x1d7cc, "Zzzz" },
++    { 0x1d7ce, "" }, { 0x1d800, "Zzzz" }, { 0x1f000, "" }, { 0x1f02c, "Zzzz" }, { 0x1f030, "" }, { 0x1f094, "Zzzz" },
++    { 0x1f0a0, "" }, { 0x1f0af, "Zzzz" }, { 0x1f0b1, "" }, { 0x1f0bf, "Zzzz" }, { 0x1f0c1, "" }, { 0x1f0d0, "Zzzz" },
++    { 0x1f0d1, "" }, { 0x1f0e0, "Zzzz" }, { 0x1f100, "" }, { 0x1f10b, "Zzzz" }, { 0x1f110, "" }, { 0x1f12f, "Zzzz" },
++    { 0x1f130, "" }, { 0x1f16a, "Zzzz" }, { 0x1f170, "" }, { 0x1f19b, "Zzzz" }, { 0x1f1e6, "" }, { 0x1f200, "Hira" },
++    { 0x1f201, "" }, { 0x1f203, "Zzzz" }, { 0x1f210, "" }, { 0x1f23b, "Zzzz" }, { 0x1f240, "" }, { 0x1f249, "Zzzz" },
++    { 0x1f250, "" }, { 0x1f252, "Zzzz" }, { 0x1f300, "" }, { 0x1f321, "Zzzz" }, { 0x1f330, "" }, { 0x1f336, "Zzzz" },
++    { 0x1f337, "" }, { 0x1f37d, "Zzzz" }, { 0x1f380, "" }, { 0x1f394, "Zzzz" }, { 0x1f3a0, "" }, { 0x1f3c5, "Zzzz" },
++    { 0x1f3c6, "" }, { 0x1f3cb, "Zzzz" }, { 0x1f3e0, "" }, { 0x1f3f1, "Zzzz" }, { 0x1f400, "" }, { 0x1f43f, "Zzzz" },
++    { 0x1f440, "" }, { 0x1f441, "Zzzz" }, { 0x1f442, "" }, { 0x1f4f8, "Zzzz" }, { 0x1f4f9, "" }, { 0x1f4fd, "Zzzz" },
++    { 0x1f500, "" }, { 0x1f53e, "Zzzz" }, { 0x1f550, "" }, { 0x1f568, "Zzzz" }, { 0x1f5fb, "" }, { 0x1f600, "Zzzz" },
++    { 0x1f601, "" }, { 0x1f611, "Zzzz" }, { 0x1f612, "" }, { 0x1f615, "Zzzz" }, { 0x1f616, "" }, { 0x1f617, "Zzzz" },
++    { 0x1f618, "" }, { 0x1f619, "Zzzz" }, { 0x1f61a, "" }, { 0x1f61b, "Zzzz" }, { 0x1f61c, "" }, { 0x1f61f, "Zzzz" },
++    { 0x1f620, "" }, { 0x1f626, "Zzzz" }, { 0x1f628, "" }, { 0x1f62c, "Zzzz" }, { 0x1f62d, "" }, { 0x1f62e, "Zzzz" },
++    { 0x1f630, "" }, { 0x1f634, "Zzzz" }, { 0x1f635, "" }, { 0x1f641, "Zzzz" }, { 0x1f645, "" }, { 0x1f650, "Zzzz" },
++    { 0x1f680, "" }, { 0x1f6c6, "Zzzz" }, { 0x1f700, "" }, { 0x1f774, "Zzzz" }, { 0x20000, "Hani" },
++    { 0x2a6d7, "Zzzz" }, { 0x2a700, "Hani" }, { 0x2b735, "Zzzz" }, { 0x2b740, "Hani" }, { 0x2b81e, "Zzzz" },
++    { 0x2f800, "Hani" }, { 0x2fa1e, "Zzzz" }, { 0xe0001, "" }, { 0xe0002, "Zzzz" }, { 0xe0020, "" },
++    { 0xe0080, "Zzzz" }, { 0xe0100, "" }, { 0xe01f0, "Zzzz" },
++};
+diff --git a/dlls/elscore/tests/Makefile.in b/dlls/elscore/tests/Makefile.in
+new file mode 100644
+index 0000000..e99d176
+--- /dev/null
++++ b/dlls/elscore/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = elscore.dll
++IMPORTS   = elscore
++
++SOURCES = \
++	elscore.c
+diff --git a/dlls/elscore/tests/elscore.c b/dlls/elscore/tests/elscore.c
+new file mode 100644
+index 0000000..6b13bc5
+--- /dev/null
++++ b/dlls/elscore/tests/elscore.c
+@@ -0,0 +1,376 @@
++/*
++ * Extended Linguistic Services tests
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "initguid.h"
++#include "elscore.h"
++
++#include "wine/test.h"
++
++static MAPPING_SERVICE_INFO *get_script_service(void)
++{
++    MAPPING_ENUM_OPTIONS options = { sizeof(options) };
++    MAPPING_SERVICE_INFO *services;
++    DWORD count;
++    HRESULT hr;
++
++    options.pGuid = (GUID *)&ELS_GUID_SCRIPT_DETECTION;
++    hr = MappingGetServices(&options, &services, &count);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    if (FAILED(hr)) return NULL;
++    ok(count == 1, "got %lu.\n", count);
++    return services;
++}
++
++static void test_MappingGetServices(void)
++{
++    static const GUID unknown = { 1 };
++    MAPPING_ENUM_OPTIONS options = { sizeof(options) };
++    MAPPING_SERVICE_INFO *services, *service = NULL;
++    DWORD count, i;
++    HRESULT hr;
++
++    hr = MappingGetServices(NULL, &services, &count);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(count >= 1, "got %lu.\n", count);
++    for (i = 0; i < count; i++)
++    {
++        ok(services[i].Size == sizeof(services[i]), "got %Iu.\n", services[i].Size);
++        ok(!!services[i].pContext, "got no context.\n");
++        if (IsEqualGUID(&services[i].guid, &ELS_GUID_SCRIPT_DETECTION)) service = &services[i];
++    }
++    ok(!!service, "no script detection service.\n");
++    if (service)
++    {
++        ok(!wcscmp(service->pszCategory, L"Script Detection"), "got %s.\n", debugstr_w(service->pszCategory));
++        ok(!wcscmp(service->pszDescription, L"Microsoft Script Detection"), "got %s.\n", debugstr_w(service->pszDescription));
++        ok(!wcscmp(service->pszCopyright, L"Copyright (c) Microsoft Corporation. All rights reserved."),
++           "got %s.\n", debugstr_w(service->pszCopyright));
++        ok(service->wMajorVersion == 1 && !service->wMinorVersion && !service->wBuildVersion && !service->wStepVersion,
++           "got %u.%u.%u.%u.\n", service->wMajorVersion, service->wMinorVersion, service->wBuildVersion, service->wStepVersion);
++        ok(service->dwInputContentTypesCount == 1 && !wcscmp(service->prgInputContentTypes[0], L"text/plain"),
++           "got %lu.\n", service->dwInputContentTypesCount);
++        ok(service->dwOutputContentTypesCount == 1 && !wcscmp(service->prgOutputContentTypes[0], L"text/plain"),
++           "got %lu.\n", service->dwOutputContentTypesCount);
++        ok(!service->dwInputLanguagesCount && !service->dwOutputLanguagesCount, "got languages.\n");
++        ok(!service->dwInputScriptsCount && !service->dwOutputScriptsCount, "got scripts.\n");
++        ok(!service->dwPrivateDataSize && !service->pPrivateData, "got private data.\n");
++        ok(!service->IsOneToOneLanguageMapping && !service->HasSubservices && !service->OnlineOnly, "got flags.\n");
++        ok(service->ServiceType == LOWLEVEL_SERVICE_TYPES, "got %u.\n", service->ServiceType);
++    }
++    hr = MappingFreeServices(services);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++
++    hr = MappingGetServices(&options, NULL, &count);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = MappingGetServices(&options, &services, NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    options.Size = 0;
++    hr = MappingGetServices(&options, &services, &count);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    options.Size = sizeof(options) + 8;
++    hr = MappingGetServices(&options, &services, &count);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    options.Size = sizeof(options);
++
++    services = (void *)0xdeadbeef;
++    count = 0xdeadbeef;
++    options.pszCategory = (WCHAR *)L"No such category";
++    hr = MappingGetServices(&options, &services, &count);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_NO_DATA), "got %#lx.\n", hr);
++    ok(services == (void *)0xdeadbeef, "got %p.\n", services);
++    ok(count == 0xdeadbeef, "got %lu.\n", count);
++    options.pszCategory = NULL;
++
++    options.pGuid = (GUID *)&unknown;
++    hr = MappingGetServices(&options, &services, &count);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_NO_DATA), "got %#lx.\n", hr);
++
++#define check_found(expect) \
++    do { \
++        BOOL found = FALSE; \
++        options.pGuid = NULL; \
++        hr = MappingGetServices(&options, &services, &count); \
++        ok(hr == S_OK || hr == HRESULT_FROM_WIN32(ERROR_NO_DATA), "got %#lx.\n", hr); \
++        if (hr == S_OK) \
++        { \
++            for (i = 0; i < count; i++) \
++                if (IsEqualGUID(&services[i].guid, &ELS_GUID_SCRIPT_DETECTION)) found = TRUE; \
++            MappingFreeServices(services); \
++        } \
++        ok(found == (expect), "got found %d.\n", found); \
++    } while (0)
++
++    options.pszCategory = (WCHAR *)L"script detection";
++    check_found(TRUE);
++    options.pszCategory = (WCHAR *)L"Transliteration";
++    check_found(FALSE);
++    options.pszCategory = NULL;
++    options.pszInputScript = (WCHAR *)L"Cyrl";
++    check_found(TRUE);
++    options.pszInputScript = NULL;
++    options.pszOutputScript = (WCHAR *)L"Latn";
++    check_found(TRUE);
++    options.pszOutputScript = NULL;
++    options.pszInputLanguage = (WCHAR *)L"en";
++    check_found(TRUE);
++    options.pszInputLanguage = NULL;
++    options.pszInputContentType = (WCHAR *)L"TEXT/PLAIN";
++    check_found(TRUE);
++    options.pszInputContentType = (WCHAR *)L"text/html";
++    check_found(FALSE);
++    options.pszInputContentType = NULL;
++    options.ServiceType = HIGHLEVEL_SERVICE_TYPES;
++    check_found(FALSE);
++    options.ServiceType = LOWLEVEL_SERVICE_TYPES;
++    check_found(TRUE);
++    options.ServiceType = 3;
++    check_found(TRUE);
++    options.ServiceType = ALL_SERVICE_TYPES;
++    options.OnlineService = ONLINE_SERVICES;
++    check_found(FALSE);
++    options.OnlineService = OFFLINE_SERVICES;
++    check_found(TRUE);
++    options.OnlineService = 3;
++    check_found(TRUE);
++#undef check_found
++
++    hr = MappingFreeServices(NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++}
++
++struct expect_range
++{
++    DWORD start, end;
++    const WCHAR *script;
++};
++
++static void check_ranges_(int line, const MAPPING_PROPERTY_BAG *bag, const struct expect_range *expect, DWORD count)
++{
++    DWORD i;
++
++    ok_(__FILE__, line)(bag->dwRangesCount == count, "got %lu ranges.\n", bag->dwRangesCount);
++    ok_(__FILE__, line)(!bag->pServiceData && !bag->dwServiceDataSize, "got service data.\n");
++    ok_(__FILE__, line)(!bag->pCallerData && !bag->dwCallerDataSize, "got caller data.\n");
++    ok_(__FILE__, line)(!!bag->pContext, "got no context.\n");
++    for (i = 0; i < count && i < bag->dwRangesCount; i++)
++    {
++        const MAPPING_DATA_RANGE *range = &bag->prgResultRanges[i];
++
++        winetest_push_context("range %lu", i);
++        ok_(__FILE__, line)(range->dwStartIndex == expect[i].start && range->dwEndIndex == expect[i].end,
++                            "got %lu-%lu.\n", range->dwStartIndex, range->dwEndIndex);
++        ok_(__FILE__, line)(!wcscmp(range->pData, expect[i].script), "got %s.\n", debugstr_w(range->pData));
++        ok_(__FILE__, line)(range->dwDataSize == (wcslen(expect[i].script) + 1) * sizeof(WCHAR), "got %lu.\n", range->dwDataSize);
++        ok_(__FILE__, line)(!wcscmp(range->pszContentType, L"text/plain"), "got %s.\n", debugstr_w(range->pszContentType));
++        ok_(__FILE__, line)(range->pszDescription && !*range->pszDescription, "got %s.\n", debugstr_w(range->pszDescription));
++        ok_(__FILE__, line)(!range->dwDescriptionLength, "got %lu.\n", range->dwDescriptionLength);
++        ok_(__FILE__, line)(!range->dwActionsCount && !range->prgActionIds && !range->prgActionDisplayNames, "got actions.\n");
++        winetest_pop_context();
++    }
++}
++#define check_ranges(a, b) check_ranges_(__LINE__, a, b, ARRAY_SIZE(b))
++
++static const struct
++{
++    const WCHAR *text;
++    DWORD index;
++    struct expect_range ranges[3];
++    DWORD count;
++}
++recognize_tests[] =
++{
++    { L"Hello world", 0, { { 0, 10, L"Latn" } }, 1 },
++    { L"Hello, мир!", 0, { { 0, 6, L"Latn" }, { 7, 10, L"Cyrl" } }, 2 },
++    { L"日本語ひカタカナ", 0, { { 0, 2, L"Hani" }, { 3, 3, L"Hira" }, { 4, 7, L"Kana" } }, 3 },
++    { L"ひらがなカタカナ漢字", 0, { { 0, 3, L"Hira" }, { 4, 7, L"Kana" }, { 8, 9, L"Hani" } }, 3 },
++    { L"中文 English عربي", 0, { { 0, 2, L"Hani" }, { 3, 10, L"Latn" }, { 11, 14, L"Arab" } }, 3 },
++    { L"한국어 abc", 0, { { 0, 3, L"Hang" }, { 4, 6, L"Latn" } }, 2 },
++    { L"לוםabc", 0, { { 0, 2, L"Hebr" }, { 3, 5, L"Latn" } }, 2 },
++    { L"ไทย", 0, { { 0, 2, L"Thai" } }, 1 },
++    { L"नमस्ते", 0, { { 0, 5, L"Deva" } }, 1 },
++    { L"αβγδ εζη", 0, { { 0, 7, L"Grek" } }, 1 },
++    { L"\xd835\xdc00" L"abc", 0, { { 0, 4, L"Latn" } }, 1 },
++    { L"\xd83d\xde00" L"abc", 0, { { 0, 1, L"Zzzz" }, { 2, 4, L"Latn" } }, 2 },
++    { L"\xd800\xdc00" L"abc", 0, { { 0, 1, L"Linb" }, { 2, 4, L"Latn" } }, 2 },
++    { L"\xe000" L"ab", 0, { { 0, 0, L"Zzzz" }, { 1, 2, L"Latn" } }, 2 },
++    { L"a\xd800", 0, { { 0, 0, L"Latn" }, { 1, 1, L"Zzzz" } }, 2 },
++    { L"\xdc00" L"a", 0, { { 0, 0, L"Zzzz" }, { 1, 1, L"Latn" } }, 2 },
++    { L"123", 0, { { 0, 2, L"" } }, 1 },
++    { L" ", 0, { { 0, 0, L"" } }, 1 },
++    { L"\x0301", 0, { { 0, 0, L"" } }, 1 },
++    { L"\x30fc", 0, { { 0, 0, L"" } }, 1 },
++    { L" abc", 0, { { 0, 3, L"Latn" } }, 1 },
++    { L"123abc", 0, { { 0, 5, L"Latn" } }, 1 },
++    { L"1 мир abc", 0, { { 0, 5, L"Cyrl" }, { 6, 8, L"Latn" } }, 2 },
++    { L"..мир", 0, { { 0, 4, L"Cyrl" } }, 1 },
++    { L"abc\x0301", 0, { { 0, 3, L"Latn" } }, 1 },
++    { L"\x3000日本", 0, { { 0, 2, L"Hani" } }, 1 },
++    { L"アー", 0, { { 0, 1, L"Kana" } }, 1 },
++    { L"abc ー", 0, { { 0, 4, L"Latn" } }, 1 },
++    { L"abc мир", 4, { { 4, 6, L"Cyrl" } }, 1 },
++    { L"abc мир", 2, { { 2, 3, L"Latn" }, { 4, 6, L"Cyrl" } }, 2 },
++    { L"ⴰⵣ", 0, { { 0, 1, L"Tfng" } }, 1 },
++};
++
++static HANDLE callback_event;
++static DWORD main_thread;
++static MAPPING_PROPERTY_BAG *callback_bag;
++static HRESULT callback_result;
++
++static void CALLBACK recognize_callback(MAPPING_PROPERTY_BAG *bag, void *data, DWORD size, HRESULT result)
++{
++    ok(GetCurrentThreadId() != main_thread, "callback on the calling thread.\n");
++    ok(data && !strcmp(data, "caller"), "got %s.\n", debugstr_a(data));
++    ok(size == 7, "got %lu.\n", size);
++    callback_bag = bag;
++    callback_result = result;
++    SetEvent(callback_event);
++}
++
++static void test_MappingRecognizeText(void)
++{
++    static const struct expect_range two[] = { { 0, 3, L"Latn" }, { 4, 6, L"Cyrl" } };
++    static const struct expect_range one[] = { { 0, 2, L"Latn" } };
++    MAPPING_SERVICE_INFO *service, copy;
++    MAPPING_OPTIONS options = { sizeof(options) };
++    MAPPING_PROPERTY_BAG bag;
++    HRESULT hr;
++    DWORD i, ret;
++
++    if (!(service = get_script_service())) return;
++
++    for (i = 0; i < ARRAY_SIZE(recognize_tests); i++)
++    {
++        winetest_push_context("test %lu", i);
++        memset(&bag, 0, sizeof(bag));
++        bag.Size = sizeof(bag);
++        hr = MappingRecognizeText(service, recognize_tests[i].text, wcslen(recognize_tests[i].text),
++                                  recognize_tests[i].index, NULL, &bag);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        if (SUCCEEDED(hr))
++        {
++            check_ranges_(__LINE__, &bag, recognize_tests[i].ranges, recognize_tests[i].count);
++            hr = MappingFreePropertyBag(&bag);
++            ok(hr == S_OK, "got %#lx.\n", hr);
++        }
++        winetest_pop_context();
++    }
++
++    memset(&bag, 0, sizeof(bag));
++    bag.Size = sizeof(bag);
++    hr = MappingRecognizeText(service, L"abc", 0, 0, NULL, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    ok(!bag.pContext, "got context.\n");
++    hr = MappingRecognizeText(service, L"abc", 3, 3, NULL, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = MappingRecognizeText(service, NULL, 3, 0, NULL, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = MappingRecognizeText(NULL, L"abc", 3, 0, NULL, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = MappingRecognizeText(service, L"abc", 3, 0, NULL, NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    bag.Size = 0;
++    hr = MappingRecognizeText(service, L"abc", 3, 0, NULL, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    bag.Size = sizeof(bag);
++    options.Size = 0;
++    hr = MappingRecognizeText(service, L"abc", 3, 0, &options, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    options.Size = sizeof(options);
++    options.pszInputContentType = (WCHAR *)L"text/html";
++    hr = MappingRecognizeText(service, L"abc", 3, 0, &options, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    ok(!bag.pContext, "got context.\n");
++    options.pszInputContentType = (WCHAR *)L"text/plain";
++    hr = MappingRecognizeText(service, L"abc", 3, 0, &options, &bag);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    check_ranges(&bag, one);
++    MappingFreePropertyBag(&bag);
++    options.pszInputContentType = NULL;
++
++    /* A copy of the service works; one without its context does not. */
++    copy = *service;
++    hr = MappingRecognizeText(&copy, L"abc", 3, 0, NULL, &bag);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    check_ranges(&bag, one);
++    MappingFreePropertyBag(&bag);
++    copy.pContext = NULL;
++    hr = MappingRecognizeText(&copy, L"abc", 3, 0, NULL, &bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++
++    /* Caller data is only passed to a callback. */
++    options.pRecognizeCallerData = (void *)"caller";
++    options.dwRecognizeCallerDataSize = 7;
++    hr = MappingRecognizeText(service, L"abc", 3, 0, &options, &bag);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    check_ranges(&bag, one);
++
++    hr = MappingDoAction(&bag, 0, L"x");
++    ok(hr == HRESULT_FROM_WIN32(ERROR_CALL_NOT_IMPLEMENTED), "got %#lx.\n", hr);
++    hr = MappingDoAction(&bag, 1, L"x");
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = MappingDoAction(&bag, 0, NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++
++    hr = MappingFreePropertyBag(&bag);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(!bag.prgResultRanges && !bag.dwRangesCount && !bag.pContext, "bag not cleared.\n");
++    hr = MappingFreePropertyBag(&bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = MappingFreePropertyBag(NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    bag.Size = 0;
++    hr = MappingDoAction(&bag, 0, L"x");
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = MappingFreePropertyBag(&bag);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++
++    /* With a callback the results come on another thread, in the same bag. */
++    callback_event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    main_thread = GetCurrentThreadId();
++    memset(&bag, 0, sizeof(bag));
++    bag.Size = sizeof(bag);
++    options.pfnRecognizeCallback = recognize_callback;
++    hr = MappingRecognizeText(service, L"abc мир", 7, 0, &options, &bag);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(!!bag.pContext, "got no context.\n");
++    ret = WaitForSingleObject(callback_event, 5000);
++    ok(!ret, "got %lu.\n", ret);
++    ok(callback_bag == &bag, "got %p.\n", callback_bag);
++    ok(callback_result == S_OK, "got %#lx.\n", callback_result);
++    check_ranges(&bag, two);
++    hr = MappingFreePropertyBag(&bag);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    CloseHandle(callback_event);
++
++    hr = MappingFreeServices(service);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++}
++
++START_TEST(elscore)
++{
++    test_MappingGetServices();
++    test_MappingRecognizeText();
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 819e5c5..e69a9fc 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -313,6 +313,7 @@ SOURCES = \
+ 	dxva2api.idl \
+ 	dxvahd.idl \
+ 	dyngraph.idl \
++	elscore.h \
+ 	endpointvolume.idl \
+ 	errorrep.h \
+ 	errors.h \
+diff --git a/include/elscore.h b/include/elscore.h
+new file mode 100644
+index 0000000..9cee07a
+--- /dev/null
++++ b/include/elscore.h
+@@ -0,0 +1,160 @@
++/*
++ * Extended Linguistic Services
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_ELSCORE_H
++#define __WINE_ELSCORE_H
++
++#include <guiddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#ifdef _ELSCORE_
++#define ELSCOREAPI
++#else
++#define ELSCOREAPI DECLSPEC_IMPORT
++#endif
++
++DEFINE_GUID(ELS_GUID_LANGUAGE_DETECTION, 0xcf7e00b1, 0x909b, 0x4d95, 0xa8, 0xf4, 0x61, 0x1f, 0x7c, 0x37, 0x77, 0x02);
++DEFINE_GUID(ELS_GUID_SCRIPT_DETECTION, 0x2d64b439, 0x6caf, 0x4f6b, 0xb6, 0x88, 0xe5, 0xd0, 0xf4, 0xfa, 0xa7, 0xd7);
++DEFINE_GUID(ELS_GUID_TRANSLITERATION_HANT_TO_HANS, 0xa3a8333b, 0xf4fc, 0x42f6, 0xa0, 0xc4, 0x04, 0x62, 0xfe, 0x73, 0x17, 0xcb);
++DEFINE_GUID(ELS_GUID_TRANSLITERATION_HANS_TO_HANT, 0x3caccdc8, 0x5590, 0x42dc, 0x9a, 0x7b, 0xb5, 0xa6, 0xb5, 0xb3, 0xb6, 0x3b);
++DEFINE_GUID(ELS_GUID_TRANSLITERATION_MALAYALAM_TO_LATIN, 0xd8b983b1, 0xf8bf, 0x4a2b, 0xbc, 0xd5, 0x5b, 0x5e, 0xa2, 0x06, 0x13, 0xe1);
++DEFINE_GUID(ELS_GUID_TRANSLITERATION_DEVANAGARI_TO_LATIN, 0xc4a4dcfe, 0x2661, 0x4d02, 0x98, 0x35, 0xf4, 0x81, 0x87, 0x10, 0x98, 0x03);
++DEFINE_GUID(ELS_GUID_TRANSLITERATION_CYRILLIC_TO_LATIN, 0x3dd12a98, 0x5afd, 0x4903, 0xa1, 0x3f, 0xe1, 0x7e, 0x6c, 0x0b, 0xfe, 0x01);
++DEFINE_GUID(ELS_GUID_TRANSLITERATION_BENGALI_TO_LATIN, 0xf4dfd825, 0x91a4, 0x489f, 0x85, 0x5e, 0x9a, 0xd9, 0xbe, 0xe5, 0x57, 0x27);
++DEFINE_GUID(ELS_GUID_TRANSLITERATION_HANGUL_DECOMPOSITION, 0x4ba2a721, 0xe43d, 0x41b7, 0xb3, 0x30, 0x53, 0x6a, 0xe1, 0xe4, 0x88, 0x63);
++
++#define ALL_SERVICE_TYPES       0
++#define HIGHLEVEL_SERVICE_TYPES 1
++#define LOWLEVEL_SERVICE_TYPES  2
++
++#define ALL_SERVICES     0
++#define ONLINE_SERVICES  1
++#define OFFLINE_SERVICES 2
++
++typedef struct _MAPPING_DATA_RANGE
++{
++    DWORD dwStartIndex;
++    DWORD dwEndIndex;
++    LPWSTR pszDescription;
++    DWORD dwDescriptionLength;
++    LPVOID pData;
++    DWORD dwDataSize;
++    LPWSTR pszContentType;
++    LPWSTR *prgActionIds;
++    DWORD dwActionsCount;
++    LPWSTR *prgActionDisplayNames;
++} MAPPING_DATA_RANGE, *PMAPPING_DATA_RANGE;
++
++typedef struct _MAPPING_ENUM_OPTIONS
++{
++    size_t Size;
++    LPWSTR pszCategory;
++    LPWSTR pszInputLanguage;
++    LPWSTR pszOutputLanguage;
++    LPWSTR pszInputScript;
++    LPWSTR pszOutputScript;
++    LPWSTR pszInputContentType;
++    LPWSTR pszOutputContentType;
++    GUID *pGuid;
++    unsigned OnlineService : 2;
++    unsigned ServiceType : 2;
++} MAPPING_ENUM_OPTIONS, *PMAPPING_ENUM_OPTIONS;
++
++typedef struct _MAPPING_PROPERTY_BAG
++{
++    size_t Size;
++    PMAPPING_DATA_RANGE prgResultRanges;
++    DWORD dwRangesCount;
++    LPVOID pServiceData;
++    DWORD dwServiceDataSize;
++    LPVOID pCallerData;
++    DWORD dwCallerDataSize;
++    LPVOID pContext;
++} MAPPING_PROPERTY_BAG, *PMAPPING_PROPERTY_BAG;
++
++typedef void (CALLBACK *PFN_MAPPINGCALLBACKPROC)(MAPPING_PROPERTY_BAG *bag, LPVOID data, DWORD data_size, HRESULT result);
++
++typedef struct _MAPPING_OPTIONS
++{
++    size_t Size;
++    LPWSTR pszInputLanguage;
++    LPWSTR pszOutputLanguage;
++    LPWSTR pszInputScript;
++    LPWSTR pszOutputScript;
++    LPWSTR pszInputContentType;
++    LPWSTR pszOutputContentType;
++    LPWSTR pszUILanguage;
++    PFN_MAPPINGCALLBACKPROC pfnRecognizeCallback;
++    LPVOID pRecognizeCallerData;
++    DWORD dwRecognizeCallerDataSize;
++    PFN_MAPPINGCALLBACKPROC pfnActionCallback;
++    LPVOID pActionCallerData;
++    DWORD dwActionCallerDataSize;
++    DWORD dwServiceFlag;
++    unsigned GetActionDisplayName : 1;
++} MAPPING_OPTIONS, *PMAPPING_OPTIONS;
++
++typedef struct _MAPPING_SERVICE_INFO
++{
++    size_t Size;
++    LPWSTR pszCopyright;
++    WORD wMajorVersion;
++    WORD wMinorVersion;
++    WORD wBuildVersion;
++    WORD wStepVersion;
++    DWORD dwInputContentTypesCount;
++    LPWSTR *prgInputContentTypes;
++    DWORD dwOutputContentTypesCount;
++    LPWSTR *prgOutputContentTypes;
++    DWORD dwInputLanguagesCount;
++    LPWSTR *prgInputLanguages;
++    DWORD dwOutputLanguagesCount;
++    LPWSTR *prgOutputLanguages;
++    DWORD dwInputScriptsCount;
++    LPWSTR *prgInputScripts;
++    DWORD dwOutputScriptsCount;
++    LPWSTR *prgOutputScripts;
++    GUID guid;
++    LPWSTR pszCategory;
++    LPWSTR pszDescription;
++    DWORD dwPrivateDataSize;
++    LPVOID pPrivateData;
++    LPVOID pContext;
++    unsigned IsOneToOneLanguageMapping : 1;
++    unsigned HasSubservices : 1;
++    unsigned OnlineOnly : 1;
++    unsigned ServiceType : 2;
++} MAPPING_SERVICE_INFO, *PMAPPING_SERVICE_INFO;
++
++ELSCOREAPI HRESULT WINAPI MappingDoAction(PMAPPING_PROPERTY_BAG bag, DWORD range_index, LPCWSTR action_id);
++ELSCOREAPI HRESULT WINAPI MappingFreePropertyBag(PMAPPING_PROPERTY_BAG bag);
++ELSCOREAPI HRESULT WINAPI MappingFreeServices(PMAPPING_SERVICE_INFO services);
++ELSCOREAPI HRESULT WINAPI MappingGetServices(PMAPPING_ENUM_OPTIONS options, PMAPPING_SERVICE_INFO *services, DWORD *count);
++ELSCOREAPI HRESULT WINAPI MappingRecognizeText(PMAPPING_SERVICE_INFO service, LPCWSTR text, DWORD length, DWORD index,
++                                               PMAPPING_OPTIONS options, PMAPPING_PROPERTY_BAG bag);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_ELSCORE_H */
