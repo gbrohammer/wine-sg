@@ -1,0 +1,846 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: Add NtUserScheduleDispatchNotification and point CLIENTINFO at the queue's bits.
+
+User32's ordinal 2582 forwards to win32u's NtUserScheduleDispatchNotification
+(HWND), which message frameworks call to have their window procedure run
+from the window's message loop. As probed on Windows 11: it returns 2 and
+queues message 0x60 (wparam 0, lparam 0) for the window, even from the
+window's own thread. The message wakes QS_SENDMESSAGE and reaches the window
+procedure whatever the filter, like a SendNotifyMessage, but only after the
+posted messages and before the timers; InSendMessage is FALSE in it; each
+call gives one message; it is dropped with the window. A NULL or invalid
+window fails with ERROR_INVALID_WINDOW_HANDLE, another process's window
+(such as the desktop) with ERROR_ACCESS_DENIED. The server keeps these in a
+list of their own (message type MSG_DISPATCH_NOTIFICATION).
+
+The same frameworks read the queue status without calling GetQueueStatus:
+CLIENTINFO in TEB->Win32ClientInfo has, at 0x60 on 64-bit Windows, a pointer
+to the thread's CLIENTTHREADINFO, whose changed and wake bits are DWORDs at
+4 and 8 (since Windows 10 version 2004). The queue's shared memory now
+starts with that layout, and win32u points the slot at it once the thread
+has a queue. Wine left another field there, so such a read crashed.
+
+The new user32 msg tests test_dispatch_notification and
+test_client_thread_info pass on Windows 11 and Wine. Server protocol 889.
+---
+diff --git a/dlls/user32/tests/msg.c b/dlls/user32/tests/msg.c
+index e2a51ad..ad65321 100644
+--- a/dlls/user32/tests/msg.c
++++ b/dlls/user32/tests/msg.c
+@@ -20818,6 +20818,184 @@ static void test_hook_cleanup(void)
+     DestroyWindow( d.hwnd );
+ }
+ 
++static unsigned int dispatch_notification_count;
++static BOOL dispatch_notification_seen_user;
++
++static LRESULT CALLBACK dispatch_notification_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    if (msg == 0x60)
++    {
++        ok( !wparam, "got wparam %Ix\n", wparam );
++        ok( !lparam, "got lparam %Ix\n", lparam );
++        ok( !InSendMessage(), "InSendMessage returned TRUE\n" );
++        dispatch_notification_count++;
++        return 0;
++    }
++    if (msg == WM_USER)
++    {
++        ok( !dispatch_notification_count, "notification before the posted message\n" );
++        dispatch_notification_seen_user = TRUE;
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static DWORD WINAPI dispatch_notification_thread( void *arg )
++{
++    BOOL (WINAPI *pScheduleDispatchNotification)( HWND ) = (void *)GetProcAddress( GetModuleHandleA( "user32.dll" ), (const char *)2582 );
++    BOOL ret = pScheduleDispatchNotification( arg );
++    ok( ret == 2, "got %d\n", ret );
++    return 0;
++}
++
++static void test_dispatch_notification(void)
++{
++    BOOL (WINAPI *pScheduleDispatchNotification)( HWND );
++    WNDCLASSW cls = {0};
++    HWND hwnd, hwnd2;
++    HANDLE thread;
++    MSG msg;
++    DWORD status;
++    BOOL ret;
++
++    pScheduleDispatchNotification = (void *)GetProcAddress( GetModuleHandleA( "user32.dll" ), (const char *)2582 );
++    if (!pScheduleDispatchNotification)
++    {
++        win_skip( "user32 ordinal 2582 not available\n" );
++        return;
++    }
++
++    cls.lpfnWndProc = dispatch_notification_proc;
++    cls.hInstance = GetModuleHandleW( NULL );
++    cls.lpszClassName = L"dispatch_notification";
++    RegisterClassW( &cls );
++    hwnd = CreateWindowW( L"dispatch_notification", NULL, WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL );
++    ok( hwnd != NULL, "CreateWindow failed\n" );
++    hwnd2 = CreateWindowW( L"dispatch_notification", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL );
++    ok( hwnd2 != NULL, "CreateWindow failed\n" );
++    flush_events();
++
++    SetLastError( 0xdeadbeef );
++    ret = pScheduleDispatchNotification( NULL );
++    ok( !ret, "got %d\n", ret );
++    ok( GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu\n", GetLastError() );
++    SetLastError( 0xdeadbeef );
++    ret = pScheduleDispatchNotification( (HWND)0xdead0 );
++    ok( !ret, "got %d\n", ret );
++    ok( GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "got error %lu\n", GetLastError() );
++    /* a window of another process */
++    SetLastError( 0xdeadbeef );
++    ret = pScheduleDispatchNotification( GetDesktopWindow() );
++    ok( !ret, "got %d\n", ret );
++    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
++
++    /* queued even on the window's own thread, as a sent message */
++    dispatch_notification_count = 0;
++    SetLastError( 0xdeadbeef );
++    ret = pScheduleDispatchNotification( hwnd );
++    ok( ret == 2, "got %d\n", ret );
++    ok( GetLastError() == 0xdeadbeef, "got error %lu\n", GetLastError() );
++    ok( !dispatch_notification_count, "called %u times\n", dispatch_notification_count );
++    status = GetQueueStatus( QS_SENDMESSAGE );
++    ok( status == MAKELONG( QS_SENDMESSAGE, QS_SENDMESSAGE ), "got status %#lx\n", status );
++    status = GetQueueStatus( QS_POSTMESSAGE );
++    ok( !status, "got status %#lx\n", status );
++    /* delivered whatever the filter, without being returned */
++    ret = PeekMessageW( &msg, NULL, WM_USER, WM_USER, PM_NOREMOVE );
++    ok( !ret, "got message %04x\n", msg.message );
++    ok( dispatch_notification_count == 1, "called %u times\n", dispatch_notification_count );
++
++    /* not merged */
++    dispatch_notification_count = 0;
++    pScheduleDispatchNotification( hwnd );
++    pScheduleDispatchNotification( hwnd );
++    pScheduleDispatchNotification( hwnd2 );
++    while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++    ok( dispatch_notification_count == 3, "called %u times\n", dispatch_notification_count );
++
++    /* after the posted messages, whether they came first or not */
++    dispatch_notification_count = 0;
++    dispatch_notification_seen_user = FALSE;
++    pScheduleDispatchNotification( hwnd );
++    PostMessageW( hwnd, WM_USER, 0, 0 );
++    while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++    ok( dispatch_notification_seen_user, "posted message not seen\n" );
++    ok( dispatch_notification_count == 1, "called %u times\n", dispatch_notification_count );
++
++    /* before the timers */
++    dispatch_notification_count = 0;
++    SetTimer( hwnd, 1, 1, NULL );
++    Sleep( 20 );
++    pScheduleDispatchNotification( hwnd );
++    ret = PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE );
++    ok( ret && msg.message == WM_TIMER, "got %d message %04x\n", ret, msg.message );
++    ok( dispatch_notification_count == 1, "called %u times\n", dispatch_notification_count );
++    KillTimer( hwnd, 1 );
++    while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++
++    /* from another thread, for this one */
++    dispatch_notification_count = 0;
++    thread = CreateThread( NULL, 0, dispatch_notification_thread, hwnd, 0, NULL );
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++    ok( !dispatch_notification_count, "called %u times\n", dispatch_notification_count );
++    ok( MsgWaitForMultipleObjects( 0, NULL, FALSE, 0, QS_SENDMESSAGE ) == WAIT_OBJECT_0, "not signalled\n" );
++    ok( MsgWaitForMultipleObjects( 0, NULL, FALSE, 0, QS_POSTMESSAGE ) == WAIT_TIMEOUT, "signalled\n" );
++    while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++    ok( dispatch_notification_count == 1, "called %u times\n", dispatch_notification_count );
++
++    /* dropped with the window */
++    dispatch_notification_count = 0;
++    pScheduleDispatchNotification( hwnd );
++    DestroyWindow( hwnd );
++    while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++    ok( !dispatch_notification_count, "called %u times\n", dispatch_notification_count );
++
++    DestroyWindow( hwnd2 );
++    UnregisterClassW( L"dispatch_notification", GetModuleHandleW( NULL ) );
++}
++
++#ifdef _WIN64
++/* Windows' CLIENTINFO in TEB->Win32ClientInfo points to the thread's CLIENTTHREADINFO,
++ * whose changed and wake bits (at 4 and 8 since Windows 10 version 2004) programs read
++ * instead of calling GetQueueStatus */
++static void test_client_thread_info(void)
++{
++    volatile const DWORD *cti;
++    DWORD status;
++    HWND hwnd;
++    MSG msg;
++
++    hwnd = CreateWindowA( "static", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL );
++    ok( hwnd != NULL, "CreateWindow failed\n" );
++    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
++
++    cti = *(const DWORD **)((BYTE *)NtCurrentTeb() + 0x800 /* Win32ClientInfo */ + 0x60);
++    ok( cti != NULL, "no CLIENTTHREADINFO\n" );
++    if (!cti) return;
++    ok( !cti[1], "got changed bits %#lx\n", cti[1] );
++    ok( !cti[2], "got wake bits %#lx\n", cti[2] );
++
++    PostMessageA( hwnd, WM_USER, 0, 0 );
++    ok( cti[1] == (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE), "got changed bits %#lx\n", cti[1] );
++    ok( cti[2] == (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE), "got wake bits %#lx\n", cti[2] );
++    status = GetQueueStatus( QS_ALLINPUT );
++    ok( status == MAKELONG( QS_POSTMESSAGE, QS_POSTMESSAGE ), "got status %#lx\n", status );
++    ok( !(cti[1] & QS_POSTMESSAGE), "got changed bits %#lx\n", cti[1] );
++    ok( cti[2] == (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE), "got wake bits %#lx\n", cti[2] );
++
++    SetTimer( hwnd, 1, 1, NULL );
++    Sleep( 20 );
++    ok( cti[2] & QS_TIMER, "got wake bits %#lx\n", cti[2] );
++    ok( cti[1] & QS_TIMER, "got changed bits %#lx\n", cti[1] );
++    KillTimer( hwnd, 1 );
++    while (PeekMessageA( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageA( &msg );
++    ok( !cti[2], "got wake bits %#lx\n", cti[2] );
++
++    DestroyWindow( hwnd );
++}
++#endif
++
+ START_TEST(msg)
+ {
+     char **test_argv;
+@@ -20912,6 +21090,10 @@ START_TEST(msg)
+     test_edit_messages();
+     test_quit_message();
+     test_notify_message();
++    test_dispatch_notification();
++#ifdef _WIN64
++    test_client_thread_info();
++#endif
+     test_SendMessageCallback_notify();
+     test_SetActiveWindow();
+     test_restore_messages();
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index cd4fa5a..c3b6c9d 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -93,7 +93,7 @@
+ 2579 stub @
+ 
+ 2581 stub @
+-2582 stub @
++2582 stdcall -noname ScheduleDispatchNotification(long) NtUserScheduleDispatchNotification
+ 
+ 2584 stub @
+ 2585 stub @
+diff --git a/dlls/win32u/main.c b/dlls/win32u/main.c
+index abf95b6..2845ee2 100644
+--- a/dlls/win32u/main.c
++++ b/dlls/win32u/main.c
+@@ -1977,6 +1977,11 @@ BOOL SYSCALL_API NtUserRegisterTouchPadCapable( BOOL capable )
+     SYSCALL_FUNC( NtUserRegisterTouchPadCapable );
+ }
+ 
++BOOL SYSCALL_API NtUserScheduleDispatchNotification( HWND hwnd )
++{
++    SYSCALL_FUNC( NtUserScheduleDispatchNotification );
++}
++
+ INT SYSCALL_API NtUserReleaseDC( HWND hwnd, HDC hdc )
+ {
+     SYSCALL_FUNC( NtUserReleaseDC );
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index ae52bfe..b529616 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2009,7 +2009,8 @@ static void reply_message( struct received_message_info *info, LRESULT result, M
+     int i, replied = info->flags & ISMEX_REPLIED;
+     BOOL remove = msg != NULL;
+ 
+-    if (info->type == MSG_NOTIFY) return;  /* notify messages don't get replies */
++    /* notify messages don't get replies */
++    if (info->type == MSG_NOTIFY || info->type == MSG_DISPATCH_NOTIFICATION) return;
+     if (!remove && replied) return;  /* replied already */
+ 
+     memset( &data, 0, sizeof(data) );
+@@ -3015,6 +3016,9 @@ int peek_message( MSG *msg, const struct peek_message_filter *filter )
+                                  &info.msg.lParam, &buffer, size, &buffer_size ))
+                 continue;
+             break;
++        case MSG_DISPATCH_NOTIFICATION:
++            info.flags = ISMEX_NOSEND;  /* not a sent message for InSendMessage */
++            break;
+         case MSG_CALLBACK:
+             /* without a callback, the receiver sees a notification */
+             if (size >= sizeof(msg_data->callback) && !msg_data->callback.callback)
+@@ -4777,6 +4781,54 @@ BOOL WINAPI NtUserPostThreadMessage( DWORD thread, UINT msg, WPARAM wparam, LPAR
+     return put_message_in_queue( &info, NULL );
+ }
+ 
++/**********************************************************************
++ *           NtUserScheduleDispatchNotification  (win32u.@)
++ *
++ * Queues message 0x60 (wparam 0, lparam 0) for a window of the calling process. Like a
++ * message from SendNotifyMessage it wakes QS_SENDMESSAGE and goes to the window procedure
++ * whatever the filter, even on the window's own thread, but only once no posted message
++ * is left, and InSendMessage is FALSE in it. Windows returns 2 on success.
++ */
++BOOL WINAPI NtUserScheduleDispatchNotification( HWND hwnd )
++{
++    DWORD tid, pid;
++    unsigned int status;
++
++    TRACE( "hwnd %p\n", hwnd );
++
++    if (!hwnd || !(tid = get_window_thread( hwnd, &pid )))
++    {
++        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
++        return FALSE;
++    }
++    if (pid != GetCurrentProcessId())
++    {
++        RtlSetLastWin32Error( ERROR_ACCESS_DENIED );
++        return FALSE;
++    }
++
++    SERVER_START_REQ( send_message )
++    {
++        req->id      = tid;
++        req->type    = MSG_DISPATCH_NOTIFICATION;
++        req->flags   = 0;
++        req->win     = wine_server_user_handle( hwnd );
++        req->msg     = 0x60;
++        req->wparam  = 0;
++        req->lparam  = 0;
++        req->timeout = TIMEOUT_INFINITE;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++
++    if (status)
++    {
++        RtlSetLastWin32Error( RtlNtStatusToDosError( status ) );
++        return FALSE;
++    }
++    return 2;
++}
++
+ LRESULT WINAPI NtUserMessageCall( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                                   void *result_info, DWORD type, BOOL ansi )
+ {
+diff --git a/dlls/win32u/win32syscalls.h b/dlls/win32u/win32syscalls.h
+index 71cdda6..2cafd18 100644
+--- a/dlls/win32u/win32syscalls.h
++++ b/dlls/win32u/win32syscalls.h
+@@ -373,76 +373,77 @@
+     SYSCALL_ENTRY( 0x0171, NtUserRemoveClipboardFormatListener, 4 ) \
+     SYSCALL_ENTRY( 0x0172, NtUserRemoveMenu, 12 ) \
+     SYSCALL_ENTRY( 0x0173, NtUserRemoveProp, 8 ) \
+-    SYSCALL_ENTRY( 0x0174, NtUserScrollDC, 28 ) \
+-    SYSCALL_ENTRY( 0x0175, NtUserScrollWindowEx, 32 ) \
+-    SYSCALL_ENTRY( 0x0176, NtUserSelectPalette, 12 ) \
+-    SYSCALL_ENTRY( 0x0177, NtUserSendInput, 12 ) \
+-    SYSCALL_ENTRY( 0x0178, NtUserSetActiveWindow, 4 ) \
+-    SYSCALL_ENTRY( 0x0179, NtUserSetCapture, 4 ) \
+-    SYSCALL_ENTRY( 0x017a, NtUserSetClassLong, 16 ) \
+-    SYSCALL_ENTRY( 0x017b, NtUserSetClassLongPtr, 16 ) \
+-    SYSCALL_ENTRY( 0x017c, NtUserSetClassWord, 12 ) \
+-    SYSCALL_ENTRY( 0x017d, NtUserSetClipboardData, 12 ) \
+-    SYSCALL_ENTRY( 0x017e, NtUserSetClipboardViewer, 4 ) \
+-    SYSCALL_ENTRY( 0x017f, NtUserSetCursor, 4 ) \
+-    SYSCALL_ENTRY( 0x0180, NtUserSetCursorIconData, 16 ) \
+-    SYSCALL_ENTRY( 0x0181, NtUserSetCursorPos, 8 ) \
+-    SYSCALL_ENTRY( 0x0182, NtUserSetFocus, 4 ) \
+-    SYSCALL_ENTRY( 0x0183, NtUserSetInternalWindowPos, 16 ) \
+-    SYSCALL_ENTRY( 0x0184, NtUserSetKeyboardState, 4 ) \
+-    SYSCALL_ENTRY( 0x0185, NtUserSetLayeredWindowAttributes, 16 ) \
+-    SYSCALL_ENTRY( 0x0186, NtUserSetMenu, 8 ) \
+-    SYSCALL_ENTRY( 0x0187, NtUserSetMenuContextHelpId, 8 ) \
+-    SYSCALL_ENTRY( 0x0188, NtUserSetMenuDefaultItem, 12 ) \
+-    SYSCALL_ENTRY( 0x0189, NtUserSetObjectInformation, 16 ) \
+-    SYSCALL_ENTRY( 0x018a, NtUserSetParent, 8 ) \
+-    SYSCALL_ENTRY( 0x018b, NtUserSetProcessDpiAwarenessContext, 8 ) \
+-    SYSCALL_ENTRY( 0x018c, NtUserSetProcessWindowStation, 4 ) \
+-    SYSCALL_ENTRY( 0x018d, NtUserSetProp, 12 ) \
+-    SYSCALL_ENTRY( 0x018e, NtUserSetScrollInfo, 16 ) \
+-    SYSCALL_ENTRY( 0x018f, NtUserSetShellWindowEx, 8 ) \
+-    SYSCALL_ENTRY( 0x0190, NtUserSetSysColors, 12 ) \
+-    SYSCALL_ENTRY( 0x0191, NtUserSetSystemMenu, 8 ) \
+-    SYSCALL_ENTRY( 0x0192, NtUserSetSystemTimer, 12 ) \
+-    SYSCALL_ENTRY( 0x0193, NtUserSetThreadDesktop, 4 ) \
+-    SYSCALL_ENTRY( 0x0194, NtUserSetTimer, 20 ) \
+-    SYSCALL_ENTRY( 0x0195, NtUserSetWinEventHook, 32 ) \
+-    SYSCALL_ENTRY( 0x0196, NtUserSetWindowLong, 16 ) \
+-    SYSCALL_ENTRY( 0x0197, NtUserSetWindowLongPtr, 16 ) \
+-    SYSCALL_ENTRY( 0x0198, NtUserSetWindowPlacement, 8 ) \
+-    SYSCALL_ENTRY( 0x0199, NtUserSetWindowPos, 28 ) \
+-    SYSCALL_ENTRY( 0x019a, NtUserSetWindowRgn, 12 ) \
+-    SYSCALL_ENTRY( 0x019b, NtUserSetWindowWord, 12 ) \
+-    SYSCALL_ENTRY( 0x019c, NtUserSetWindowsHookEx, 24 ) \
+-    SYSCALL_ENTRY( 0x019d, NtUserShowCaret, 4 ) \
+-    SYSCALL_ENTRY( 0x019e, NtUserShowCursor, 4 ) \
+-    SYSCALL_ENTRY( 0x019f, NtUserShowScrollBar, 12 ) \
+-    SYSCALL_ENTRY( 0x01a0, NtUserShowWindow, 8 ) \
+-    SYSCALL_ENTRY( 0x01a1, NtUserShowWindowAsync, 8 ) \
+-    SYSCALL_ENTRY( 0x01a2, NtUserSwitchDesktop, 4 ) \
+-    SYSCALL_ENTRY( 0x01a3, NtUserSystemParametersInfo, 16 ) \
+-    SYSCALL_ENTRY( 0x01a4, NtUserSystemParametersInfoForDpi, 20 ) \
+-    SYSCALL_ENTRY( 0x01a5, NtUserThunkedMenuInfo, 8 ) \
+-    SYSCALL_ENTRY( 0x01a6, NtUserThunkedMenuItemInfo, 24 ) \
+-    SYSCALL_ENTRY( 0x01a7, NtUserToUnicodeEx, 28 ) \
+-    SYSCALL_ENTRY( 0x01a8, NtUserTrackMouseEvent, 4 ) \
+-    SYSCALL_ENTRY( 0x01a9, NtUserTrackPopupMenuEx, 24 ) \
+-    SYSCALL_ENTRY( 0x01aa, NtUserTranslateAccelerator, 12 ) \
+-    SYSCALL_ENTRY( 0x01ab, NtUserTranslateMessage, 8 ) \
+-    SYSCALL_ENTRY( 0x01ac, NtUserUnhookWinEvent, 4 ) \
+-    SYSCALL_ENTRY( 0x01ad, NtUserUnhookWindowsHookEx, 4 ) \
+-    SYSCALL_ENTRY( 0x01ae, NtUserUnregisterClass, 12 ) \
+-    SYSCALL_ENTRY( 0x01af, NtUserUnregisterHotKey, 8 ) \
+-    SYSCALL_ENTRY( 0x01b0, NtUserUpdateInputContext, 12 ) \
+-    SYSCALL_ENTRY( 0x01b1, NtUserUpdateLayeredWindow, 40 ) \
+-    SYSCALL_ENTRY( 0x01b2, NtUserValidateRect, 8 ) \
+-    SYSCALL_ENTRY( 0x01b3, NtUserVkKeyScanEx, 8 ) \
+-    SYSCALL_ENTRY( 0x01b4, NtUserWaitForInputIdle, 12 ) \
+-    SYSCALL_ENTRY( 0x01b5, NtUserWaitMessage, 0 ) \
+-    SYSCALL_ENTRY( 0x01b6, NtUserWindowFromDC, 4 ) \
+-    SYSCALL_ENTRY( 0x01b7, NtUserWindowFromPoint, 8 ) \
+-    SYSCALL_ENTRY( 0x01b8, __wine_get_file_outline_text_metric, 16 ) \
+-    SYSCALL_ENTRY( 0x01b9, __wine_get_icm_profile, 16 )
++    SYSCALL_ENTRY( 0x0174, NtUserScheduleDispatchNotification, 4 ) \
++    SYSCALL_ENTRY( 0x0175, NtUserScrollDC, 28 ) \
++    SYSCALL_ENTRY( 0x0176, NtUserScrollWindowEx, 32 ) \
++    SYSCALL_ENTRY( 0x0177, NtUserSelectPalette, 12 ) \
++    SYSCALL_ENTRY( 0x0178, NtUserSendInput, 12 ) \
++    SYSCALL_ENTRY( 0x0179, NtUserSetActiveWindow, 4 ) \
++    SYSCALL_ENTRY( 0x017a, NtUserSetCapture, 4 ) \
++    SYSCALL_ENTRY( 0x017b, NtUserSetClassLong, 16 ) \
++    SYSCALL_ENTRY( 0x017c, NtUserSetClassLongPtr, 16 ) \
++    SYSCALL_ENTRY( 0x017d, NtUserSetClassWord, 12 ) \
++    SYSCALL_ENTRY( 0x017e, NtUserSetClipboardData, 12 ) \
++    SYSCALL_ENTRY( 0x017f, NtUserSetClipboardViewer, 4 ) \
++    SYSCALL_ENTRY( 0x0180, NtUserSetCursor, 4 ) \
++    SYSCALL_ENTRY( 0x0181, NtUserSetCursorIconData, 16 ) \
++    SYSCALL_ENTRY( 0x0182, NtUserSetCursorPos, 8 ) \
++    SYSCALL_ENTRY( 0x0183, NtUserSetFocus, 4 ) \
++    SYSCALL_ENTRY( 0x0184, NtUserSetInternalWindowPos, 16 ) \
++    SYSCALL_ENTRY( 0x0185, NtUserSetKeyboardState, 4 ) \
++    SYSCALL_ENTRY( 0x0186, NtUserSetLayeredWindowAttributes, 16 ) \
++    SYSCALL_ENTRY( 0x0187, NtUserSetMenu, 8 ) \
++    SYSCALL_ENTRY( 0x0188, NtUserSetMenuContextHelpId, 8 ) \
++    SYSCALL_ENTRY( 0x0189, NtUserSetMenuDefaultItem, 12 ) \
++    SYSCALL_ENTRY( 0x018a, NtUserSetObjectInformation, 16 ) \
++    SYSCALL_ENTRY( 0x018b, NtUserSetParent, 8 ) \
++    SYSCALL_ENTRY( 0x018c, NtUserSetProcessDpiAwarenessContext, 8 ) \
++    SYSCALL_ENTRY( 0x018d, NtUserSetProcessWindowStation, 4 ) \
++    SYSCALL_ENTRY( 0x018e, NtUserSetProp, 12 ) \
++    SYSCALL_ENTRY( 0x018f, NtUserSetScrollInfo, 16 ) \
++    SYSCALL_ENTRY( 0x0190, NtUserSetShellWindowEx, 8 ) \
++    SYSCALL_ENTRY( 0x0191, NtUserSetSysColors, 12 ) \
++    SYSCALL_ENTRY( 0x0192, NtUserSetSystemMenu, 8 ) \
++    SYSCALL_ENTRY( 0x0193, NtUserSetSystemTimer, 12 ) \
++    SYSCALL_ENTRY( 0x0194, NtUserSetThreadDesktop, 4 ) \
++    SYSCALL_ENTRY( 0x0195, NtUserSetTimer, 20 ) \
++    SYSCALL_ENTRY( 0x0196, NtUserSetWinEventHook, 32 ) \
++    SYSCALL_ENTRY( 0x0197, NtUserSetWindowLong, 16 ) \
++    SYSCALL_ENTRY( 0x0198, NtUserSetWindowLongPtr, 16 ) \
++    SYSCALL_ENTRY( 0x0199, NtUserSetWindowPlacement, 8 ) \
++    SYSCALL_ENTRY( 0x019a, NtUserSetWindowPos, 28 ) \
++    SYSCALL_ENTRY( 0x019b, NtUserSetWindowRgn, 12 ) \
++    SYSCALL_ENTRY( 0x019c, NtUserSetWindowWord, 12 ) \
++    SYSCALL_ENTRY( 0x019d, NtUserSetWindowsHookEx, 24 ) \
++    SYSCALL_ENTRY( 0x019e, NtUserShowCaret, 4 ) \
++    SYSCALL_ENTRY( 0x019f, NtUserShowCursor, 4 ) \
++    SYSCALL_ENTRY( 0x01a0, NtUserShowScrollBar, 12 ) \
++    SYSCALL_ENTRY( 0x01a1, NtUserShowWindow, 8 ) \
++    SYSCALL_ENTRY( 0x01a2, NtUserShowWindowAsync, 8 ) \
++    SYSCALL_ENTRY( 0x01a3, NtUserSwitchDesktop, 4 ) \
++    SYSCALL_ENTRY( 0x01a4, NtUserSystemParametersInfo, 16 ) \
++    SYSCALL_ENTRY( 0x01a5, NtUserSystemParametersInfoForDpi, 20 ) \
++    SYSCALL_ENTRY( 0x01a6, NtUserThunkedMenuInfo, 8 ) \
++    SYSCALL_ENTRY( 0x01a7, NtUserThunkedMenuItemInfo, 24 ) \
++    SYSCALL_ENTRY( 0x01a8, NtUserToUnicodeEx, 28 ) \
++    SYSCALL_ENTRY( 0x01a9, NtUserTrackMouseEvent, 4 ) \
++    SYSCALL_ENTRY( 0x01aa, NtUserTrackPopupMenuEx, 24 ) \
++    SYSCALL_ENTRY( 0x01ab, NtUserTranslateAccelerator, 12 ) \
++    SYSCALL_ENTRY( 0x01ac, NtUserTranslateMessage, 8 ) \
++    SYSCALL_ENTRY( 0x01ad, NtUserUnhookWinEvent, 4 ) \
++    SYSCALL_ENTRY( 0x01ae, NtUserUnhookWindowsHookEx, 4 ) \
++    SYSCALL_ENTRY( 0x01af, NtUserUnregisterClass, 12 ) \
++    SYSCALL_ENTRY( 0x01b0, NtUserUnregisterHotKey, 8 ) \
++    SYSCALL_ENTRY( 0x01b1, NtUserUpdateInputContext, 12 ) \
++    SYSCALL_ENTRY( 0x01b2, NtUserUpdateLayeredWindow, 40 ) \
++    SYSCALL_ENTRY( 0x01b3, NtUserValidateRect, 8 ) \
++    SYSCALL_ENTRY( 0x01b4, NtUserVkKeyScanEx, 8 ) \
++    SYSCALL_ENTRY( 0x01b5, NtUserWaitForInputIdle, 12 ) \
++    SYSCALL_ENTRY( 0x01b6, NtUserWaitMessage, 0 ) \
++    SYSCALL_ENTRY( 0x01b7, NtUserWindowFromDC, 4 ) \
++    SYSCALL_ENTRY( 0x01b8, NtUserWindowFromPoint, 8 ) \
++    SYSCALL_ENTRY( 0x01b9, __wine_get_file_outline_text_metric, 16 ) \
++    SYSCALL_ENTRY( 0x01ba, __wine_get_icm_profile, 16 )
+ 
+ #define ALL_SYSCALLS64 \
+     SYSCALL_ENTRY( 0x0000, NtGdiAbortDoc, 8 ) \
+@@ -817,73 +818,74 @@
+     SYSCALL_ENTRY( 0x0171, NtUserRemoveClipboardFormatListener, 8 ) \
+     SYSCALL_ENTRY( 0x0172, NtUserRemoveMenu, 24 ) \
+     SYSCALL_ENTRY( 0x0173, NtUserRemoveProp, 16 ) \
+-    SYSCALL_ENTRY( 0x0174, NtUserScrollDC, 56 ) \
+-    SYSCALL_ENTRY( 0x0175, NtUserScrollWindowEx, 64 ) \
+-    SYSCALL_ENTRY( 0x0176, NtUserSelectPalette, 24 ) \
+-    SYSCALL_ENTRY( 0x0177, NtUserSendInput, 24 ) \
+-    SYSCALL_ENTRY( 0x0178, NtUserSetActiveWindow, 8 ) \
+-    SYSCALL_ENTRY( 0x0179, NtUserSetCapture, 8 ) \
+-    SYSCALL_ENTRY( 0x017a, NtUserSetClassLong, 32 ) \
+-    SYSCALL_ENTRY( 0x017b, NtUserSetClassLongPtr, 32 ) \
+-    SYSCALL_ENTRY( 0x017c, NtUserSetClassWord, 24 ) \
+-    SYSCALL_ENTRY( 0x017d, NtUserSetClipboardData, 24 ) \
+-    SYSCALL_ENTRY( 0x017e, NtUserSetClipboardViewer, 8 ) \
+-    SYSCALL_ENTRY( 0x017f, NtUserSetCursor, 8 ) \
+-    SYSCALL_ENTRY( 0x0180, NtUserSetCursorIconData, 32 ) \
+-    SYSCALL_ENTRY( 0x0181, NtUserSetCursorPos, 16 ) \
+-    SYSCALL_ENTRY( 0x0182, NtUserSetFocus, 8 ) \
+-    SYSCALL_ENTRY( 0x0183, NtUserSetInternalWindowPos, 32 ) \
+-    SYSCALL_ENTRY( 0x0184, NtUserSetKeyboardState, 8 ) \
+-    SYSCALL_ENTRY( 0x0185, NtUserSetLayeredWindowAttributes, 32 ) \
+-    SYSCALL_ENTRY( 0x0186, NtUserSetMenu, 16 ) \
+-    SYSCALL_ENTRY( 0x0187, NtUserSetMenuContextHelpId, 16 ) \
+-    SYSCALL_ENTRY( 0x0188, NtUserSetMenuDefaultItem, 24 ) \
+-    SYSCALL_ENTRY( 0x0189, NtUserSetObjectInformation, 32 ) \
+-    SYSCALL_ENTRY( 0x018a, NtUserSetParent, 16 ) \
+-    SYSCALL_ENTRY( 0x018b, NtUserSetProcessDpiAwarenessContext, 16 ) \
+-    SYSCALL_ENTRY( 0x018c, NtUserSetProcessWindowStation, 8 ) \
+-    SYSCALL_ENTRY( 0x018d, NtUserSetProp, 24 ) \
+-    SYSCALL_ENTRY( 0x018e, NtUserSetScrollInfo, 32 ) \
+-    SYSCALL_ENTRY( 0x018f, NtUserSetShellWindowEx, 16 ) \
+-    SYSCALL_ENTRY( 0x0190, NtUserSetSysColors, 24 ) \
+-    SYSCALL_ENTRY( 0x0191, NtUserSetSystemMenu, 16 ) \
+-    SYSCALL_ENTRY( 0x0192, NtUserSetSystemTimer, 24 ) \
+-    SYSCALL_ENTRY( 0x0193, NtUserSetThreadDesktop, 8 ) \
+-    SYSCALL_ENTRY( 0x0194, NtUserSetTimer, 40 ) \
+-    SYSCALL_ENTRY( 0x0195, NtUserSetWinEventHook, 64 ) \
+-    SYSCALL_ENTRY( 0x0196, NtUserSetWindowLong, 32 ) \
+-    SYSCALL_ENTRY( 0x0197, NtUserSetWindowLongPtr, 32 ) \
+-    SYSCALL_ENTRY( 0x0198, NtUserSetWindowPlacement, 16 ) \
+-    SYSCALL_ENTRY( 0x0199, NtUserSetWindowPos, 56 ) \
+-    SYSCALL_ENTRY( 0x019a, NtUserSetWindowRgn, 24 ) \
+-    SYSCALL_ENTRY( 0x019b, NtUserSetWindowWord, 24 ) \
+-    SYSCALL_ENTRY( 0x019c, NtUserSetWindowsHookEx, 48 ) \
+-    SYSCALL_ENTRY( 0x019d, NtUserShowCaret, 8 ) \
+-    SYSCALL_ENTRY( 0x019e, NtUserShowCursor, 8 ) \
+-    SYSCALL_ENTRY( 0x019f, NtUserShowScrollBar, 24 ) \
+-    SYSCALL_ENTRY( 0x01a0, NtUserShowWindow, 16 ) \
+-    SYSCALL_ENTRY( 0x01a1, NtUserShowWindowAsync, 16 ) \
+-    SYSCALL_ENTRY( 0x01a2, NtUserSwitchDesktop, 8 ) \
+-    SYSCALL_ENTRY( 0x01a3, NtUserSystemParametersInfo, 32 ) \
+-    SYSCALL_ENTRY( 0x01a4, NtUserSystemParametersInfoForDpi, 40 ) \
+-    SYSCALL_ENTRY( 0x01a5, NtUserThunkedMenuInfo, 16 ) \
+-    SYSCALL_ENTRY( 0x01a6, NtUserThunkedMenuItemInfo, 48 ) \
+-    SYSCALL_ENTRY( 0x01a7, NtUserToUnicodeEx, 56 ) \
+-    SYSCALL_ENTRY( 0x01a8, NtUserTrackMouseEvent, 8 ) \
+-    SYSCALL_ENTRY( 0x01a9, NtUserTrackPopupMenuEx, 48 ) \
+-    SYSCALL_ENTRY( 0x01aa, NtUserTranslateAccelerator, 24 ) \
+-    SYSCALL_ENTRY( 0x01ab, NtUserTranslateMessage, 16 ) \
+-    SYSCALL_ENTRY( 0x01ac, NtUserUnhookWinEvent, 8 ) \
+-    SYSCALL_ENTRY( 0x01ad, NtUserUnhookWindowsHookEx, 8 ) \
+-    SYSCALL_ENTRY( 0x01ae, NtUserUnregisterClass, 24 ) \
+-    SYSCALL_ENTRY( 0x01af, NtUserUnregisterHotKey, 16 ) \
+-    SYSCALL_ENTRY( 0x01b0, NtUserUpdateInputContext, 24 ) \
+-    SYSCALL_ENTRY( 0x01b1, NtUserUpdateLayeredWindow, 80 ) \
+-    SYSCALL_ENTRY( 0x01b2, NtUserValidateRect, 16 ) \
+-    SYSCALL_ENTRY( 0x01b3, NtUserVkKeyScanEx, 16 ) \
+-    SYSCALL_ENTRY( 0x01b4, NtUserWaitForInputIdle, 24 ) \
+-    SYSCALL_ENTRY( 0x01b5, NtUserWaitMessage, 0 ) \
+-    SYSCALL_ENTRY( 0x01b6, NtUserWindowFromDC, 8 ) \
+-    SYSCALL_ENTRY( 0x01b7, NtUserWindowFromPoint, 16 ) \
+-    SYSCALL_ENTRY( 0x01b8, __wine_get_file_outline_text_metric, 32 ) \
+-    SYSCALL_ENTRY( 0x01b9, __wine_get_icm_profile, 32 )
++    SYSCALL_ENTRY( 0x0174, NtUserScheduleDispatchNotification, 8 ) \
++    SYSCALL_ENTRY( 0x0175, NtUserScrollDC, 56 ) \
++    SYSCALL_ENTRY( 0x0176, NtUserScrollWindowEx, 64 ) \
++    SYSCALL_ENTRY( 0x0177, NtUserSelectPalette, 24 ) \
++    SYSCALL_ENTRY( 0x0178, NtUserSendInput, 24 ) \
++    SYSCALL_ENTRY( 0x0179, NtUserSetActiveWindow, 8 ) \
++    SYSCALL_ENTRY( 0x017a, NtUserSetCapture, 8 ) \
++    SYSCALL_ENTRY( 0x017b, NtUserSetClassLong, 32 ) \
++    SYSCALL_ENTRY( 0x017c, NtUserSetClassLongPtr, 32 ) \
++    SYSCALL_ENTRY( 0x017d, NtUserSetClassWord, 24 ) \
++    SYSCALL_ENTRY( 0x017e, NtUserSetClipboardData, 24 ) \
++    SYSCALL_ENTRY( 0x017f, NtUserSetClipboardViewer, 8 ) \
++    SYSCALL_ENTRY( 0x0180, NtUserSetCursor, 8 ) \
++    SYSCALL_ENTRY( 0x0181, NtUserSetCursorIconData, 32 ) \
++    SYSCALL_ENTRY( 0x0182, NtUserSetCursorPos, 16 ) \
++    SYSCALL_ENTRY( 0x0183, NtUserSetFocus, 8 ) \
++    SYSCALL_ENTRY( 0x0184, NtUserSetInternalWindowPos, 32 ) \
++    SYSCALL_ENTRY( 0x0185, NtUserSetKeyboardState, 8 ) \
++    SYSCALL_ENTRY( 0x0186, NtUserSetLayeredWindowAttributes, 32 ) \
++    SYSCALL_ENTRY( 0x0187, NtUserSetMenu, 16 ) \
++    SYSCALL_ENTRY( 0x0188, NtUserSetMenuContextHelpId, 16 ) \
++    SYSCALL_ENTRY( 0x0189, NtUserSetMenuDefaultItem, 24 ) \
++    SYSCALL_ENTRY( 0x018a, NtUserSetObjectInformation, 32 ) \
++    SYSCALL_ENTRY( 0x018b, NtUserSetParent, 16 ) \
++    SYSCALL_ENTRY( 0x018c, NtUserSetProcessDpiAwarenessContext, 16 ) \
++    SYSCALL_ENTRY( 0x018d, NtUserSetProcessWindowStation, 8 ) \
++    SYSCALL_ENTRY( 0x018e, NtUserSetProp, 24 ) \
++    SYSCALL_ENTRY( 0x018f, NtUserSetScrollInfo, 32 ) \
++    SYSCALL_ENTRY( 0x0190, NtUserSetShellWindowEx, 16 ) \
++    SYSCALL_ENTRY( 0x0191, NtUserSetSysColors, 24 ) \
++    SYSCALL_ENTRY( 0x0192, NtUserSetSystemMenu, 16 ) \
++    SYSCALL_ENTRY( 0x0193, NtUserSetSystemTimer, 24 ) \
++    SYSCALL_ENTRY( 0x0194, NtUserSetThreadDesktop, 8 ) \
++    SYSCALL_ENTRY( 0x0195, NtUserSetTimer, 40 ) \
++    SYSCALL_ENTRY( 0x0196, NtUserSetWinEventHook, 64 ) \
++    SYSCALL_ENTRY( 0x0197, NtUserSetWindowLong, 32 ) \
++    SYSCALL_ENTRY( 0x0198, NtUserSetWindowLongPtr, 32 ) \
++    SYSCALL_ENTRY( 0x0199, NtUserSetWindowPlacement, 16 ) \
++    SYSCALL_ENTRY( 0x019a, NtUserSetWindowPos, 56 ) \
++    SYSCALL_ENTRY( 0x019b, NtUserSetWindowRgn, 24 ) \
++    SYSCALL_ENTRY( 0x019c, NtUserSetWindowWord, 24 ) \
++    SYSCALL_ENTRY( 0x019d, NtUserSetWindowsHookEx, 48 ) \
++    SYSCALL_ENTRY( 0x019e, NtUserShowCaret, 8 ) \
++    SYSCALL_ENTRY( 0x019f, NtUserShowCursor, 8 ) \
++    SYSCALL_ENTRY( 0x01a0, NtUserShowScrollBar, 24 ) \
++    SYSCALL_ENTRY( 0x01a1, NtUserShowWindow, 16 ) \
++    SYSCALL_ENTRY( 0x01a2, NtUserShowWindowAsync, 16 ) \
++    SYSCALL_ENTRY( 0x01a3, NtUserSwitchDesktop, 8 ) \
++    SYSCALL_ENTRY( 0x01a4, NtUserSystemParametersInfo, 32 ) \
++    SYSCALL_ENTRY( 0x01a5, NtUserSystemParametersInfoForDpi, 40 ) \
++    SYSCALL_ENTRY( 0x01a6, NtUserThunkedMenuInfo, 16 ) \
++    SYSCALL_ENTRY( 0x01a7, NtUserThunkedMenuItemInfo, 48 ) \
++    SYSCALL_ENTRY( 0x01a8, NtUserToUnicodeEx, 56 ) \
++    SYSCALL_ENTRY( 0x01a9, NtUserTrackMouseEvent, 8 ) \
++    SYSCALL_ENTRY( 0x01aa, NtUserTrackPopupMenuEx, 48 ) \
++    SYSCALL_ENTRY( 0x01ab, NtUserTranslateAccelerator, 24 ) \
++    SYSCALL_ENTRY( 0x01ac, NtUserTranslateMessage, 16 ) \
++    SYSCALL_ENTRY( 0x01ad, NtUserUnhookWinEvent, 8 ) \
++    SYSCALL_ENTRY( 0x01ae, NtUserUnhookWindowsHookEx, 8 ) \
++    SYSCALL_ENTRY( 0x01af, NtUserUnregisterClass, 24 ) \
++    SYSCALL_ENTRY( 0x01b0, NtUserUnregisterHotKey, 16 ) \
++    SYSCALL_ENTRY( 0x01b1, NtUserUpdateInputContext, 24 ) \
++    SYSCALL_ENTRY( 0x01b2, NtUserUpdateLayeredWindow, 80 ) \
++    SYSCALL_ENTRY( 0x01b3, NtUserValidateRect, 16 ) \
++    SYSCALL_ENTRY( 0x01b4, NtUserVkKeyScanEx, 16 ) \
++    SYSCALL_ENTRY( 0x01b5, NtUserWaitForInputIdle, 24 ) \
++    SYSCALL_ENTRY( 0x01b6, NtUserWaitMessage, 0 ) \
++    SYSCALL_ENTRY( 0x01b7, NtUserWindowFromDC, 8 ) \
++    SYSCALL_ENTRY( 0x01b8, NtUserWindowFromPoint, 16 ) \
++    SYSCALL_ENTRY( 0x01b9, __wine_get_file_outline_text_metric, 32 ) \
++    SYSCALL_ENTRY( 0x01ba, __wine_get_icm_profile, 32 )
+diff --git a/dlls/win32u/win32u.spec b/dlls/win32u/win32u.spec
+index 2ef86a2..54615b2 100644
+--- a/dlls/win32u/win32u.spec
++++ b/dlls/win32u/win32u.spec
+@@ -1321,7 +1321,7 @@
+ @ stub NtUserRestoreWindowDpiChanges
+ @ stub NtUserSBGetParms
+ @ stub NtUserScaleSystemMetricForDPIWithoutCache
+-@ stub NtUserScheduleDispatchNotification
++@ stdcall -syscall NtUserScheduleDispatchNotification(long)
+ @ stdcall -syscall NtUserScrollDC(long long long ptr ptr long ptr)
+ @ stdcall -syscall NtUserScrollWindowEx(long long long ptr ptr long ptr long)
+ @ stdcall -syscall NtUserSelectPalette(long long long)
+diff --git a/dlls/win32u/winstation.c b/dlls/win32u/winstation.c
+index 9773382..01ee53e 100644
+--- a/dlls/win32u/winstation.c
++++ b/dlls/win32u/winstation.c
+@@ -251,6 +251,8 @@ NTSTATUS get_shared_queue( struct object_lock *lock, const queue_shm_t **queue_s
+ 
+         data->shared_queue = find_shared_session_object( locator );
+         if (!(object = data->shared_queue)) return STATUS_INVALID_HANDLE;
++        /* programs read the wake and changed bits as Windows' CLIENTTHREADINFO */
++        NtUserGetThreadInfo()->client_thread_info = (UINT_PTR)&object->shm.queue;
+         memset( lock, 0, sizeof(*lock) );
+     }
+ 
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index c17ed4f..de5ad7d 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -3933,6 +3933,13 @@ NTSTATUS WINAPI wow64_NtUserRegisterTouchPadCapable( UINT *args )
+     return NtUserRegisterTouchPadCapable( capable );
+ }
+ 
++NTSTATUS WINAPI wow64_NtUserScheduleDispatchNotification( UINT *args )
++{
++    HWND hwnd = get_handle( &args );
++
++    return NtUserScheduleDispatchNotification( hwnd );
++}
++
+ NTSTATUS WINAPI wow64_NtUserReleaseDC( UINT *args )
+ {
+     HWND hwnd = get_handle( &args );
+diff --git a/include/ntuser.h b/include/ntuser.h
+index abfa727..4f7c810 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -111,8 +111,12 @@ struct ntuser_thread_info
+     UINT64         client_imm;        /* client IMM thread info */
+     UINT64         wmchar_data;       /* client data for WM_CHAR mappings */
+     UINT           dpi_hosting;       /* DPI_HOSTING_BEHAVIOR of windows created by the thread */
++    UINT           unused[5];
++    UINT64         client_thread_info; /* the queue's bits, at the offset of CLIENTINFO.pClientThreadInfo */
+ };
+ 
++C_ASSERT( offsetof(struct ntuser_thread_info, client_thread_info) == 0x60 );
++
+ static inline struct ntuser_thread_info *NtUserGetThreadInfo(void)
+ {
+ #ifndef _WIN64
+@@ -896,6 +900,7 @@ W32KAPI ATOM    WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_
+ W32KAPI BOOL    WINAPI NtUserRegisterHotKey( HWND hwnd, INT id, UINT modifiers, UINT vk );
+ W32KAPI BOOL    WINAPI NtUserRegisterRawInputDevices( const RAWINPUTDEVICE *devices, UINT device_count, UINT size );
+ W32KAPI BOOL    WINAPI NtUserRegisterTouchPadCapable( BOOL capable );
++W32KAPI BOOL    WINAPI NtUserScheduleDispatchNotification( HWND hwnd );
+ W32KAPI INT     WINAPI NtUserReleaseDC( HWND hwnd, HDC hdc );
+ W32KAPI BOOL    WINAPI NtUserRemoveClipboardFormatListener( HWND hwnd );
+ W32KAPI BOOL    WINAPI NtUserRemoveMenu( HMENU menu, UINT id, UINT flags );
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 2f05c0c..c7d18cf 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1002,13 +1002,16 @@ typedef volatile struct
+     unsigned __int64     monitor_serial;
+ } desktop_shm_t;
+ 
++/* the bits start as Windows' CLIENTTHREADINFO does (flags, changed bits, wake bits), which
++ * the thread's CLIENTINFO points to and programs read directly */
+ typedef volatile struct
+ {
+-    int                  hooks_count[WH_MAX - WH_MIN + 2];
+-    unsigned int         wake_mask;
++    unsigned int         flags;
++    unsigned int         changed_bits;
+     unsigned int         wake_bits;
++    unsigned int         wake_mask;
+     unsigned int         changed_mask;
+-    unsigned int         changed_bits;
++    int                  hooks_count[WH_MAX - WH_MIN + 2];
+ } queue_shm_t;
+ 
+ typedef volatile struct
+@@ -3161,7 +3164,8 @@ enum message_type
+     MSG_POSTED,
+     MSG_HARDWARE,
+     MSG_WINEVENT,
+-    MSG_HOOK_LL
++    MSG_HOOK_LL,
++    MSG_DISPATCH_NOTIFICATION
+ };
+ #define SEND_MSG_ABORT_IF_HUNG  0x01
+ 
+@@ -7608,6 +7612,6 @@ union generic_reply
+     struct get_hive_file_reply get_hive_file_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 888
++#define SERVER_PROTOCOL_VERSION 889
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index 8ba59c1..a97aa17 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1018,13 +1018,16 @@ typedef volatile struct
+     unsigned __int64     monitor_serial;   /* winstation monitor update counter */
+ } desktop_shm_t;
+ 
++/* the bits start as Windows' CLIENTTHREADINFO does (flags, changed bits, wake bits), which
++ * the thread's CLIENTINFO points to and programs read directly */
+ typedef volatile struct
+ {
+-    int                  hooks_count[WH_MAX - WH_MIN + 2]; /* active hooks count */
+-    unsigned int         wake_mask;        /* wakeup mask */
++    unsigned int         flags;            /* unused, CLIENTTHREADINFO flags */
++    unsigned int         changed_bits;     /* changed wakeup bits */
+     unsigned int         wake_bits;        /* wakeup bits */
++    unsigned int         wake_mask;        /* wakeup mask */
+     unsigned int         changed_mask;     /* changed wakeup mask */
+-    unsigned int         changed_bits;     /* changed wakeup bits */
++    int                  hooks_count[WH_MAX - WH_MIN + 2]; /* active hooks count */
+ } queue_shm_t;
+ 
+ typedef volatile struct
+@@ -2394,7 +2397,8 @@ enum message_type
+     MSG_POSTED,         /* posted message (from PostMessageW), always Unicode */
+     MSG_HARDWARE,       /* hardware message */
+     MSG_WINEVENT,       /* winevent message */
+-    MSG_HOOK_LL         /* low-level hardware hook */
++    MSG_HOOK_LL,        /* low-level hardware hook */
++    MSG_DISPATCH_NOTIFICATION /* from NtUserScheduleDispatchNotification, after the posted messages */
+ };
+ #define SEND_MSG_ABORT_IF_HUNG  0x01
+ 
+diff --git a/server/queue.c b/server/queue.c
+index 1bcd7d7..90d81c9 100644
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -49,8 +49,9 @@
+ #define WM_NCMOUSEFIRST WM_NCMOUSEMOVE
+ #define WM_NCMOUSELAST  (WM_NCMOUSEFIRST+(WM_MOUSELAST-WM_MOUSEFIRST))
+ 
+-enum message_kind { SEND_MESSAGE, POST_MESSAGE };
+-#define NB_MSG_KINDS (POST_MESSAGE+1)
++/* dispatch notifications are sent messages that are only received after the posted messages */
++enum message_kind { SEND_MESSAGE, POST_MESSAGE, DISPATCH_NOTIFICATION };
++#define NB_MSG_KINDS (DISPATCH_NOTIFICATION+1)
+ 
+ /* list of processes registered for rawinput in the input desktop */
+ static struct list rawinput_processes = LIST_INIT(rawinput_processes);
+@@ -442,6 +443,7 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
+         SHARED_WRITE_BEGIN( queue->shared, queue_shm_t )
+         {
+             memset( (void *)shared->hooks_count, 0, sizeof(shared->hooks_count) );
++            shared->flags = 0;
+             shared->wake_mask = 0;
+             shared->wake_bits = 0;
+             shared->changed_mask = 0;
+@@ -1089,7 +1091,9 @@ static void remove_queue_message( struct msg_queue *queue, struct message *msg,
+     switch(kind)
+     {
+     case SEND_MESSAGE:
+-        if (list_empty( &queue->msg_list[kind] )) clear_queue_bits( queue, QS_SENDMESSAGE );
++    case DISPATCH_NOTIFICATION:
++        if (list_empty( &queue->msg_list[SEND_MESSAGE] ) && list_empty( &queue->msg_list[DISPATCH_NOTIFICATION] ))
++            clear_queue_bits( queue, QS_SENDMESSAGE );
+         break;
+     case POST_MESSAGE:
+         if (list_empty( &queue->msg_list[kind] ) && !queue->quit_message)
+@@ -1215,7 +1219,8 @@ static void receive_message( struct msg_queue *queue, struct message *msg,
+         queue->recv_result = result;
+     }
+     free( msg );
+-    if (list_empty( &queue->msg_list[SEND_MESSAGE] )) clear_queue_bits( queue, QS_SENDMESSAGE );
++    if (list_empty( &queue->msg_list[SEND_MESSAGE] ) && list_empty( &queue->msg_list[DISPATCH_NOTIFICATION] ))
++        clear_queue_bits( queue, QS_SENDMESSAGE );
+ }
+ 
+ /* set the result of the current received message */
+@@ -3766,6 +3771,10 @@ DECL_HANDLER(send_message)
+             list_add_tail( &recv_queue->msg_list[SEND_MESSAGE], &msg->entry );
+             set_queue_bits( recv_queue, QS_SENDMESSAGE );
+             break;
++        case MSG_DISPATCH_NOTIFICATION:
++            list_add_tail( &recv_queue->msg_list[DISPATCH_NOTIFICATION], &msg->entry );
++            set_queue_bits( recv_queue, QS_SENDMESSAGE );
++            break;
+         case MSG_POSTED:
+             list_add_tail( &recv_queue->msg_list[POST_MESSAGE], &msg->entry );
+             set_queue_bits( recv_queue, QS_POSTMESSAGE|QS_ALLPOSTMESSAGE );
+@@ -3959,6 +3968,14 @@ DECL_HANDLER(get_message)
+     if ((filter & QS_POSTMESSAGE) && get_quit_message( queue, req->flags, reply ))
+         return;
+ 
++    /* then for dispatch notifications, which like sent messages ignore the filter */
++    if ((ptr = list_head( &queue->msg_list[DISPATCH_NOTIFICATION] )))
++    {
++        struct message *msg = LIST_ENTRY( ptr, struct message, entry );
++        receive_message( queue, msg, reply );
++        return;
++    }
++
+     /* then check for any raw hardware message */
+     if ((filter & QS_INPUT) &&
+         filter_contains_hw_range( req->get_first, req->get_last ) &&
