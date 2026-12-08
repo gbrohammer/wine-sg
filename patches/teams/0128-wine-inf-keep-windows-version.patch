@@ -1,0 +1,85 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] wine.inf, wineboot: Keep the Windows version a prefix was set to.
+
+The Windows version a prefix reports is the one in HKLM\Software\Microsoft\
+Windows NT\CurrentVersion (CurrentBuildNumber and the rest), which
+winecfg or an installer may have set. wine.inf wrote CurrentBuild,
+CurrentBuildNumber, DisplayVersion, ReleaseId and UBR without
+FLG_ADDREG_NOCLOBBER, so every `wineboot -u` (and every start after
+wine.inf changed) turned a prefix set to Windows 11 back into Windows 10
+build 19045, and programs that need Windows 11 failed after an update.
+Windows keeps the version across updates, and upstream Wine writes
+these values with FLG_ADDREG_NOCLOBBER.
+
+Write them with FLG_ADDREG_NOCLOBBER again, and let wineboot move only
+a prefix that still reports build 19043, the Windows 10 an earlier Wine
+set up, on to 19045 (22H2), which the values were rewritten for.
+
+test/winver-gate.sh checks a new prefix (19045), a 19043 prefix after
+`wineboot -u` (19045) and a prefix set to Windows 11 after `wineboot -u`
+(still 26100, 24H2).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index a238807..ae2efa3 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -3113,11 +3113,11 @@ HKLM,Software\Microsoft\PowerShell\3\PowerShellEngine,"RuntimeVersion",,"v4.0.30
+ HKLM,%CurrentVersionNT%,"CurrentVersion",2,"6.3"
+ HKLM,%CurrentVersionNT%,"CurrentMajorVersionNumber",0x10003,10
+ HKLM,%CurrentVersionNT%,"CurrentMinorVersionNumber",0x10003,0
+-HKLM,%CurrentVersionNT%,"CurrentBuild",,"19045"
+-HKLM,%CurrentVersionNT%,"CurrentBuildNumber",,"19045"
+-HKLM,%CurrentVersionNT%,"DisplayVersion",,"22H2"
+-HKLM,%CurrentVersionNT%,"ReleaseId",,"2009"
+-HKLM,%CurrentVersionNT%,"UBR",0x10001,6456
++HKLM,%CurrentVersionNT%,"CurrentBuild",2,"19045"
++HKLM,%CurrentVersionNT%,"CurrentBuildNumber",2,"19045"
++HKLM,%CurrentVersionNT%,"DisplayVersion",2,"22H2"
++HKLM,%CurrentVersionNT%,"ReleaseId",2,"2009"
++HKLM,%CurrentVersionNT%,"UBR",0x10003,6456
+ HKLM,%CurrentVersionNT%,"CurrentType",2,"Multiprocessor Free"
+ HKLM,%CurrentVersionNT%,"DigitalProductId",1,00,00,00,00,00,00,00,00,00,00,00,\
+ 00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index a63de74..48b6d2b 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -2059,6 +2059,28 @@ static void link_system_fonts(void)
+  * there -- and installers that found the registration never ran Microsoft's, so TortoiseGit could not
+  * start (mfc140u.dll not found). A registration Microsoft's redistributable wrote stays: it is another
+  * version, or that version with its MFC in the system folder. */
++/* The version a prefix reports is the one its registry holds (winecfg's choice, or an
++ * installer's), so wine.inf keeps it.  Only a prefix that still reports build 19043, the
++ * Windows 10 an earlier Wine set up, moves on to Windows 10's last release, 22H2. */
++static void update_windows_10_build(void)
++{
++    WCHAR build[16];
++    DWORD size = sizeof(build);
++    HKEY key;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", 0,
++                       KEY_QUERY_VALUE | KEY_SET_VALUE, &key )) return;
++    if (!RegQueryValueExW( key, L"CurrentBuildNumber", NULL, NULL, (BYTE *)build, &size ) &&
++        !wcscmp( build, L"19043" ))
++    {
++        TRACE( "moving Windows 10 build 19043 to 19045\n" );
++        RegSetValueExW( key, L"CurrentBuild", 0, REG_SZ, (const BYTE *)L"19045", sizeof(L"19045") );
++        RegSetValueExW( key, L"CurrentBuildNumber", 0, REG_SZ, (const BYTE *)L"19045", sizeof(L"19045") );
++        RegSetValueExW( key, L"DisplayVersion", 0, REG_SZ, (const BYTE *)L"22H2", sizeof(L"22H2") );
++    }
++    RegCloseKey( key );
++}
++
+ static void sg_unclaim_vc_runtime(void)
+ {
+     static const struct { const WCHAR *arch; REGSAM view; BOOL wow; } keys[] =
+@@ -2152,6 +2174,7 @@ static void update_wineprefix( BOOL force )
+             }
+             DestroyWindow( hwnd );
+         }
++        update_windows_10_build();
+         sg_unclaim_vc_runtime();
+         install_root_pnp_devices();
+         update_user_profile();
