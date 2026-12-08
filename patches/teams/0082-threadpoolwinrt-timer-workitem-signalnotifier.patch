@@ -1,0 +1,2494 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] threadpoolwinrt: Add ThreadPoolTimer, PreallocatedWorkItem and SignalNotifier.
+
+Windows.System.Threading.ThreadPoolTimer was not registered, so activating it
+failed with REGDB_E_CLASSNOTREG. Windows serves it from threadpoolwinrt.dll,
+together with the two classes of Windows.System.Threading.Core.
+
+ThreadPoolTimer (CreateTimer, CreatePeriodicTimer and their destroyed-handler
+overloads) runs on thread pool timers. As on Windows, a timer keeps itself
+alive while it can still fire, Cancel stops it, and the destroyed handler runs
+once the last callback has finished: at once when the timer is idle, otherwise
+on the pool. Period and Delay report what the caller asked for.
+
+PreallocatedWorkItem runs its handler once; a second RunAsync gives
+E_ILLEGAL_METHOD_CALL. SignalNotifier waits on a named event or semaphore, or a
+handle, through a thread pool wait, with an optional timeout; Enable while
+armed or after Terminate gives E_ILLEGAL_METHOD_CALL, as on Windows.
+
+The statics answer GetRuntimeClassName with E_ILLEGAL_METHOD_CALL and list
+IActivationFactory and their statics interface in GetIids, as Windows does;
+objects list their default interface and IWeakReferenceSource, and are agile.
+
+The new checks in threadpoolwinrt:threadpool pass on Windows 11 and Wine
+(290 tests).
+---
+diff --git a/dlls/threadpoolwinrt/Makefile.in b/dlls/threadpoolwinrt/Makefile.in
+index 6181210..5616181 100644
+--- a/dlls/threadpoolwinrt/Makefile.in
++++ b/dlls/threadpoolwinrt/Makefile.in
+@@ -3,4 +3,7 @@ IMPORTS = combase uuid
+ 
+ SOURCES = \
+ 	classes.idl \
+-	main.c
++	core.c \
++	main.c \
++	timer.c \
++	weakref.c
+diff --git a/dlls/threadpoolwinrt/classes.idl b/dlls/threadpoolwinrt/classes.idl
+index 1b4a653..0ab5137 100644
+--- a/dlls/threadpoolwinrt/classes.idl
++++ b/dlls/threadpoolwinrt/classes.idl
+@@ -18,4 +18,15 @@
+ 
+ #pragma makedep register
+ 
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++
++#define DO_NO_IMPORTS
+ #include "windows.system.threading.idl"
++#include "windows.system.threading.core.idl"
+diff --git a/dlls/threadpoolwinrt/core.c b/dlls/threadpoolwinrt/core.c
+new file mode 100644
+index 0000000..75021b0
+--- /dev/null
++++ b/dlls/threadpoolwinrt/core.c
+@@ -0,0 +1,595 @@
++/*
++ * Windows.System.Threading.Core: PreallocatedWorkItem and SignalNotifier
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
++
++/* the IActivationFactory half of a factory with one other interface, which is static */
++#define DEFINE_STATIC_FACTORY( prefix, iface_type, iid )                                              \
++    static inline struct prefix *prefix##_from_IActivationFactory( IActivationFactory *iface )       \
++    {                                                                                                 \
++        return CONTAINING_RECORD( iface, struct prefix, IActivationFactory_iface );                  \
++    }                                                                                                 \
++    static HRESULT WINAPI prefix##_QueryInterface( IActivationFactory *iface, REFIID riid, void **out ) \
++    {                                                                                                 \
++        struct prefix *impl = prefix##_from_IActivationFactory( iface );                             \
++        TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( riid ), out );                    \
++        if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_IInspectable ) ||           \
++            IsEqualGUID( riid, &IID_IAgileObject ) || IsEqualGUID( riid, &IID_IActivationFactory ))   \
++            *out = &impl->IActivationFactory_iface;                                                   \
++        else if (IsEqualGUID( riid, iid ))                                                            \
++            *out = &impl->iface_type##_iface;                                                         \
++        else                                                                                          \
++        {                                                                                             \
++            FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( riid ) );         \
++            *out = NULL;                                                                              \
++            return E_NOINTERFACE;                                                                     \
++        }                                                                                             \
++        IUnknown_AddRef( (IUnknown *)*out );                                                          \
++        return S_OK;                                                                                  \
++    }                                                                                                 \
++    static ULONG WINAPI prefix##_AddRef( IActivationFactory *iface ) { return 2; }                    \
++    static ULONG WINAPI prefix##_Release( IActivationFactory *iface ) { return 1; }                   \
++    static HRESULT WINAPI prefix##_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )     \
++    {                                                                                                 \
++        return factory_get_iids( iid, count, iids );                                                  \
++    }                                                                                                 \
++    static HRESULT WINAPI prefix##_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )    \
++    {                                                                                                 \
++        return E_ILLEGAL_METHOD_CALL;                                                                 \
++    }                                                                                                 \
++    static HRESULT WINAPI prefix##_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )      \
++    {                                                                                                 \
++        *level = BaseTrust;                                                                           \
++        return S_OK;                                                                                  \
++    }                                                                                                 \
++    static HRESULT WINAPI prefix##_ActivateInstance( IActivationFactory *iface, IInspectable **out )  \
++    {                                                                                                 \
++        TRACE( "iface %p, out %p.\n", iface, out );                                                   \
++        return E_NOTIMPL;                                                                             \
++    }                                                                                                 \
++    static const struct IActivationFactoryVtbl prefix##_vtbl =                                       \
++    {                                                                                                 \
++        prefix##_QueryInterface, prefix##_AddRef, prefix##_Release,                                   \
++        prefix##_GetIids, prefix##_GetRuntimeClassName, prefix##_GetTrustLevel,                       \
++        prefix##_ActivateInstance,                                                                    \
++    };                                                                                                \
++    static inline struct prefix *prefix##_from_##iface_type( iface_type *iface )                      \
++    {                                                                                                 \
++        return CONTAINING_RECORD( iface, struct prefix, iface_type##_iface );                         \
++    }                                                                                                 \
++    static HRESULT WINAPI prefix##_##iface_type##_QueryInterface( iface_type *iface, REFIID riid, void **out ) \
++    {                                                                                                 \
++        return prefix##_QueryInterface( &prefix##_from_##iface_type( iface )->IActivationFactory_iface, riid, out ); \
++    }                                                                                                 \
++    static ULONG WINAPI prefix##_##iface_type##_AddRef( iface_type *iface ) { return 2; }             \
++    static ULONG WINAPI prefix##_##iface_type##_Release( iface_type *iface ) { return 1; }            \
++    static HRESULT WINAPI prefix##_##iface_type##_GetIids( iface_type *iface, ULONG *count, IID **iids ) \
++    {                                                                                                 \
++        return factory_get_iids( iid, count, iids );                                                  \
++    }                                                                                                 \
++    static HRESULT WINAPI prefix##_##iface_type##_GetRuntimeClassName( iface_type *iface, HSTRING *name ) \
++    {                                                                                                 \
++        return E_ILLEGAL_METHOD_CALL;                                                                 \
++    }                                                                                                 \
++    static HRESULT WINAPI prefix##_##iface_type##_GetTrustLevel( iface_type *iface, TrustLevel *level ) \
++    {                                                                                                 \
++        *level = BaseTrust;                                                                           \
++        return S_OK;                                                                                  \
++    }
++
++/*
++ * PreallocatedWorkItem: a work item made ahead of time; it runs once.
++ */
++
++struct work_item
++{
++    IPreallocatedWorkItem IPreallocatedWorkItem_iface;
++    struct weak_ref weak;
++    IUnknown *ftm;
++
++    IWorkItemHandler *handler; /* until it runs */
++    WorkItemPriority priority;
++    WorkItemOptions options;
++};
++
++static inline struct work_item *impl_from_IPreallocatedWorkItem( IPreallocatedWorkItem *iface )
++{
++    return CONTAINING_RECORD( iface, struct work_item, IPreallocatedWorkItem_iface );
++}
++
++static HRESULT WINAPI work_item_QueryInterface( IPreallocatedWorkItem *iface, REFIID iid, void **out )
++{
++    struct work_item *impl = impl_from_IPreallocatedWorkItem( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPreallocatedWorkItem ))
++        *out = &impl->IPreallocatedWorkItem_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
++    else if (IsEqualGUID( iid, &IID_IMarshal ))
++        return ftm_query( (IUnknown *)iface, &impl->ftm, iid, out );
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI work_item_AddRef( IPreallocatedWorkItem *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IPreallocatedWorkItem( iface )->weak );
++}
++
++static ULONG WINAPI work_item_Release( IPreallocatedWorkItem *iface )
++{
++    struct work_item *impl = impl_from_IPreallocatedWorkItem( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        if (impl->handler) IWorkItemHandler_Release( impl->handler );
++        if (impl->ftm) IUnknown_Release( impl->ftm );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI work_item_GetIids( IPreallocatedWorkItem *iface, ULONG *count, IID **iids )
++{
++    return object_get_iids( &IID_IPreallocatedWorkItem, count, iids );
++}
++
++static HRESULT WINAPI work_item_GetRuntimeClassName( IPreallocatedWorkItem *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_System_Threading_Core_PreallocatedWorkItem,
++                                wcslen( RuntimeClass_Windows_System_Threading_Core_PreallocatedWorkItem ), class_name );
++}
++
++static HRESULT WINAPI work_item_GetTrustLevel( IPreallocatedWorkItem *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI work_item_RunAsync( IPreallocatedWorkItem *iface, IAsyncAction **operation )
++{
++    struct work_item *impl = impl_from_IPreallocatedWorkItem( iface );
++    IWorkItemHandler *handler;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (!(handler = InterlockedExchangePointer( (void **)&impl->handler, NULL ))) return E_ILLEGAL_METHOD_CALL;
++    hr = run_async( handler, impl->priority, impl->options, operation );
++    IWorkItemHandler_Release( handler );
++    return hr;
++}
++
++static const struct IPreallocatedWorkItemVtbl work_item_vtbl =
++{
++    work_item_QueryInterface,
++    work_item_AddRef,
++    work_item_Release,
++    /* IInspectable methods */
++    work_item_GetIids,
++    work_item_GetRuntimeClassName,
++    work_item_GetTrustLevel,
++    /* IPreallocatedWorkItem methods */
++    work_item_RunAsync,
++};
++
++static void work_item_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct work_item, weak ) );
++}
++
++static HRESULT work_item_create( IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options,
++                                 IPreallocatedWorkItem **out )
++{
++    struct work_item *impl;
++
++    if (!handler) return E_INVALIDARG;
++    if (priority < WorkItemPriority_Low || priority > WorkItemPriority_High) return E_INVALIDARG;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IPreallocatedWorkItem_iface.lpVtbl = &work_item_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IPreallocatedWorkItem_iface, work_item_free );
++    IWorkItemHandler_AddRef( (impl->handler = handler) );
++    impl->priority = priority;
++    impl->options = options;
++
++    *out = &impl->IPreallocatedWorkItem_iface;
++    return S_OK;
++}
++
++struct work_item_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IPreallocatedWorkItemFactory IPreallocatedWorkItemFactory_iface;
++};
++
++DEFINE_STATIC_FACTORY( work_item_factory, IPreallocatedWorkItemFactory, &IID_IPreallocatedWorkItemFactory )
++
++static HRESULT WINAPI work_item_factory_CreateWorkItem( IPreallocatedWorkItemFactory *iface, IWorkItemHandler *handler,
++                                                        IPreallocatedWorkItem **value )
++{
++    TRACE( "iface %p, handler %p, value %p.\n", iface, handler, value );
++    return work_item_create( handler, WorkItemPriority_Normal, WorkItemOptions_None, value );
++}
++
++static HRESULT WINAPI work_item_factory_CreateWorkItemWithPriority( IPreallocatedWorkItemFactory *iface,
++        IWorkItemHandler *handler, WorkItemPriority priority, IPreallocatedWorkItem **value )
++{
++    TRACE( "iface %p, handler %p, priority %d, value %p.\n", iface, handler, priority, value );
++    return work_item_create( handler, priority, WorkItemOptions_None, value );
++}
++
++static HRESULT WINAPI work_item_factory_CreateWorkItemWithPriorityAndOptions( IPreallocatedWorkItemFactory *iface,
++        IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options, IPreallocatedWorkItem **value )
++{
++    TRACE( "iface %p, handler %p, priority %d, options %#x, value %p.\n", iface, handler, priority, options, value );
++    return work_item_create( handler, priority, options, value );
++}
++
++static const struct IPreallocatedWorkItemFactoryVtbl work_item_factory_IPreallocatedWorkItemFactory_vtbl =
++{
++    work_item_factory_IPreallocatedWorkItemFactory_QueryInterface,
++    work_item_factory_IPreallocatedWorkItemFactory_AddRef,
++    work_item_factory_IPreallocatedWorkItemFactory_Release,
++    /* IInspectable methods */
++    work_item_factory_IPreallocatedWorkItemFactory_GetIids,
++    work_item_factory_IPreallocatedWorkItemFactory_GetRuntimeClassName,
++    work_item_factory_IPreallocatedWorkItemFactory_GetTrustLevel,
++    /* IPreallocatedWorkItemFactory methods */
++    work_item_factory_CreateWorkItem,
++    work_item_factory_CreateWorkItemWithPriority,
++    work_item_factory_CreateWorkItemWithPriorityAndOptions,
++};
++
++static struct work_item_factory work_item_factory_impl =
++{
++    {&work_item_factory_vtbl},
++    {&work_item_factory_IPreallocatedWorkItemFactory_vtbl},
++};
++
++IActivationFactory *work_item_factory = &work_item_factory_impl.IActivationFactory_iface;
++
++/*
++ * SignalNotifier: calls a handler when a named event or semaphore is signalled, or a
++ * timeout passes; each Enable arms one wait, as the thread pool's wait objects do.
++ *
++ * While a wait is armed the notifier keeps itself alive. The callback drops that
++ * reference unless the handler armed it again; Terminate hands it to a thread pool
++ * callback that first drains the wait's callbacks.
++ */
++
++struct signal_notifier
++{
++    ISignalNotifier ISignalNotifier_iface;
++    struct weak_ref weak;
++    IUnknown *ftm;
++
++    CRITICAL_SECTION cs;
++    TP_WAIT *wait;
++    HANDLE object;
++    ISignalHandler *handler;
++    BOOL has_timeout;
++    TimeSpan timeout;
++    BOOL armed;      /* a wait is set and its callback hasn't started */
++    BOOL active;     /* the notifier holds its own reference */
++    BOOL terminated;
++};
++
++static inline struct signal_notifier *impl_from_ISignalNotifier( ISignalNotifier *iface )
++{
++    return CONTAINING_RECORD( iface, struct signal_notifier, ISignalNotifier_iface );
++}
++
++static void CALLBACK signal_drain( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct signal_notifier *impl = context;
++
++    WaitForThreadpoolWaitCallbacks( impl->wait, TRUE );
++    ISignalNotifier_Release( &impl->ISignalNotifier_iface );
++}
++
++static void CALLBACK signal_callback( TP_CALLBACK_INSTANCE *instance, void *context, TP_WAIT *wait, TP_WAIT_RESULT result )
++{
++    struct signal_notifier *impl = context;
++    BOOL release = FALSE;
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->terminated || !impl->armed)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return;
++    }
++    impl->armed = FALSE;
++    LeaveCriticalSection( &impl->cs );
++
++    TRACE( "notifier %p, result %#lx.\n", impl, result );
++    if (FAILED(hr = ISignalHandler_Invoke( impl->handler, &impl->ISignalNotifier_iface, result == WAIT_TIMEOUT )))
++        WARN( "handler returned %#lx.\n", hr );
++
++    EnterCriticalSection( &impl->cs );
++    if (!impl->armed && impl->active && !impl->terminated)
++    {
++        impl->active = FALSE;
++        release = TRUE;
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    if (release) ISignalNotifier_Release( &impl->ISignalNotifier_iface );
++}
++
++static HRESULT WINAPI signal_notifier_QueryInterface( ISignalNotifier *iface, REFIID iid, void **out )
++{
++    struct signal_notifier *impl = impl_from_ISignalNotifier( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISignalNotifier ))
++        *out = &impl->ISignalNotifier_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
++    else if (IsEqualGUID( iid, &IID_IMarshal ))
++        return ftm_query( (IUnknown *)iface, &impl->ftm, iid, out );
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI signal_notifier_AddRef( ISignalNotifier *iface )
++{
++    return weak_ref_strong_addref( &impl_from_ISignalNotifier( iface )->weak );
++}
++
++static ULONG WINAPI signal_notifier_Release( ISignalNotifier *iface )
++{
++    struct signal_notifier *impl = impl_from_ISignalNotifier( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    if (!ref)
++    {
++        /* no wait is armed, or the notifier would still hold itself */
++        CloseThreadpoolWait( impl->wait );
++        CloseHandle( impl->object );
++        ISignalHandler_Release( impl->handler );
++        if (impl->ftm) IUnknown_Release( impl->ftm );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI signal_notifier_GetIids( ISignalNotifier *iface, ULONG *count, IID **iids )
++{
++    return object_get_iids( &IID_ISignalNotifier, count, iids );
++}
++
++static HRESULT WINAPI signal_notifier_GetRuntimeClassName( ISignalNotifier *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_System_Threading_Core_SignalNotifier,
++                                wcslen( RuntimeClass_Windows_System_Threading_Core_SignalNotifier ), class_name );
++}
++
++static HRESULT WINAPI signal_notifier_GetTrustLevel( ISignalNotifier *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI signal_notifier_Enable( ISignalNotifier *iface )
++{
++    struct signal_notifier *impl = impl_from_ISignalNotifier( iface );
++    LARGE_INTEGER timeout;
++
++    TRACE( "iface %p.\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    /* after Terminate, or while a wait is armed */
++    if (impl->terminated || impl->armed)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_ILLEGAL_METHOD_CALL;
++    }
++    if (!impl->active)
++    {
++        ISignalNotifier_AddRef( iface );
++        impl->active = TRUE;
++    }
++    impl->armed = TRUE;
++    timeout.QuadPart = timespan_to_filetime_due( impl->timeout );
++    SetThreadpoolWait( impl->wait, impl->object, impl->has_timeout ? (FILETIME *)&timeout : NULL );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI signal_notifier_Terminate( ISignalNotifier *iface )
++{
++    struct signal_notifier *impl = impl_from_ISignalNotifier( iface );
++    BOOL drain = FALSE;
++
++    TRACE( "iface %p.\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (!impl->terminated)
++    {
++        impl->terminated = TRUE;
++        impl->armed = FALSE;
++        SetThreadpoolWait( impl->wait, NULL, NULL );
++        drain = impl->active;
++        impl->active = FALSE;
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    if (drain && !TrySubmitThreadpoolCallback( signal_drain, impl, NULL ))
++    {
++        ERR( "failed to submit, error %lu.\n", GetLastError() );
++        ISignalNotifier_Release( iface );
++    }
++    return S_OK;
++}
++
++static const struct ISignalNotifierVtbl signal_notifier_vtbl =
++{
++    signal_notifier_QueryInterface,
++    signal_notifier_AddRef,
++    signal_notifier_Release,
++    /* IInspectable methods */
++    signal_notifier_GetIids,
++    signal_notifier_GetRuntimeClassName,
++    signal_notifier_GetTrustLevel,
++    /* ISignalNotifier methods */
++    signal_notifier_Enable,
++    signal_notifier_Terminate,
++};
++
++static void signal_notifier_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct signal_notifier, weak ) );
++}
++
++static HRESULT signal_notifier_create( HSTRING name, BOOL semaphore, ISignalHandler *handler, const TimeSpan *timeout,
++                                       ISignalNotifier **out )
++{
++    struct signal_notifier *impl;
++    const WCHAR *str;
++    HANDLE object;
++    HRESULT hr;
++
++    if (!handler) return E_INVALIDARG;
++    if (timeout && timeout->Duration < 0) return E_INVALIDARG;
++
++    /* a missing name opens nothing, as Windows' Open* do with an empty name */
++    str = WindowsGetStringRawBuffer( name, NULL );
++    if (!*str) return HRESULT_FROM_WIN32( ERROR_INVALID_HANDLE );
++    if (semaphore) object = OpenSemaphoreW( SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, str );
++    else object = OpenEventW( SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, str );
++    if (!object)
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        TRACE( "%s %s not opened, hr %#lx.\n", semaphore ? "semaphore" : "event", debugstr_hstring( name ), hr );
++        return hr;
++    }
++
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        CloseHandle( object );
++        return E_OUTOFMEMORY;
++    }
++    if (!(impl->wait = CreateThreadpoolWait( signal_callback, impl, NULL )))
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        CloseHandle( object );
++        free( impl );
++        return hr;
++    }
++    impl->ISignalNotifier_iface.lpVtbl = &signal_notifier_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->ISignalNotifier_iface, signal_notifier_free );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": signal_notifier.cs");
++    impl->object = object;
++    ISignalHandler_AddRef( (impl->handler = handler) );
++    if ((impl->has_timeout = !!timeout)) impl->timeout = *timeout;
++
++    TRACE( "created notifier %p for %s %s.\n", impl, semaphore ? "semaphore" : "event", debugstr_hstring( name ) );
++    *out = &impl->ISignalNotifier_iface;
++    return S_OK;
++}
++
++struct signal_notifier_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    ISignalNotifierStatics ISignalNotifierStatics_iface;
++};
++
++DEFINE_STATIC_FACTORY( signal_notifier_statics, ISignalNotifierStatics, &IID_ISignalNotifierStatics )
++
++static HRESULT WINAPI signal_notifier_statics_AttachToEvent( ISignalNotifierStatics *iface, HSTRING name,
++        ISignalHandler *handler, ISignalNotifier **result )
++{
++    TRACE( "iface %p, name %s, handler %p, result %p.\n", iface, debugstr_hstring( name ), handler, result );
++    return signal_notifier_create( name, FALSE, handler, NULL, result );
++}
++
++static HRESULT WINAPI signal_notifier_statics_AttachToEventWithTimeout( ISignalNotifierStatics *iface, HSTRING name,
++        ISignalHandler *handler, TimeSpan timeout, ISignalNotifier **result )
++{
++    TRACE( "iface %p, name %s, handler %p, timeout %I64d, result %p.\n", iface, debugstr_hstring( name ), handler,
++           timeout.Duration, result );
++    return signal_notifier_create( name, FALSE, handler, &timeout, result );
++}
++
++static HRESULT WINAPI signal_notifier_statics_AttachToSemaphore( ISignalNotifierStatics *iface, HSTRING name,
++        ISignalHandler *handler, ISignalNotifier **result )
++{
++    TRACE( "iface %p, name %s, handler %p, result %p.\n", iface, debugstr_hstring( name ), handler, result );
++    return signal_notifier_create( name, TRUE, handler, NULL, result );
++}
++
++static HRESULT WINAPI signal_notifier_statics_AttachToSemaphoreWithTimeout( ISignalNotifierStatics *iface,
++        HSTRING name, ISignalHandler *handler, TimeSpan timeout, ISignalNotifier **result )
++{
++    TRACE( "iface %p, name %s, handler %p, timeout %I64d, result %p.\n", iface, debugstr_hstring( name ), handler,
++           timeout.Duration, result );
++    return signal_notifier_create( name, TRUE, handler, &timeout, result );
++}
++
++static const struct ISignalNotifierStaticsVtbl signal_notifier_statics_ISignalNotifierStatics_vtbl =
++{
++    signal_notifier_statics_ISignalNotifierStatics_QueryInterface,
++    signal_notifier_statics_ISignalNotifierStatics_AddRef,
++    signal_notifier_statics_ISignalNotifierStatics_Release,
++    /* IInspectable methods */
++    signal_notifier_statics_ISignalNotifierStatics_GetIids,
++    signal_notifier_statics_ISignalNotifierStatics_GetRuntimeClassName,
++    signal_notifier_statics_ISignalNotifierStatics_GetTrustLevel,
++    /* ISignalNotifierStatics methods */
++    signal_notifier_statics_AttachToEvent,
++    signal_notifier_statics_AttachToEventWithTimeout,
++    signal_notifier_statics_AttachToSemaphore,
++    signal_notifier_statics_AttachToSemaphoreWithTimeout,
++};
++
++static struct signal_notifier_statics signal_notifier_statics_impl =
++{
++    {&signal_notifier_statics_vtbl},
++    {&signal_notifier_statics_ISignalNotifierStatics_vtbl},
++};
++
++IActivationFactory *signal_notifier_factory = &signal_notifier_statics_impl.IActivationFactory_iface;
+diff --git a/dlls/threadpoolwinrt/main.c b/dlls/threadpoolwinrt/main.c
+index a22e7eb..c1aa782 100644
+--- a/dlls/threadpoolwinrt/main.c
++++ b/dlls/threadpoolwinrt/main.c
+@@ -16,24 +16,11 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <stdarg.h>
+ #include <assert.h>
+ 
+-#define COBJMACROS
+-#include "windef.h"
+-#include "winbase.h"
+-#include "winstring.h"
+-#include "wine/debug.h"
+-#include "objbase.h"
+-
+ #include "initguid.h"
+-#include "activation.h"
+-
+-#define WIDL_using_Windows_Foundation
+-#define WIDL_using_Windows_Foundation_Collections
+-#include "windows.foundation.h"
+-#define WIDL_using_Windows_System_Threading
+-#include "windows.system.threading.h"
++#include "private.h"
++#include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
+ 
+@@ -48,7 +35,7 @@ struct async_action
+ {
+     IAsyncAction IAsyncAction_iface;
+     IAsyncInfo IAsyncInfo_iface;
+-    LONG refcount;
++    struct weak_ref weak;
+     CRITICAL_SECTION cs;
+     UINT32 id;
+     AsyncStatus status;
+@@ -95,6 +82,10 @@ static HRESULT STDMETHODCALLTYPE async_action_QueryInterface(IAsyncAction *iface
+     {
+         *out = &action->IAsyncInfo_iface;
+     }
++    else if (IsEqualIID(iid, &IID_IWeakReferenceSource))
++    {
++        *out = &action->weak.IWeakReferenceSource_iface;
++    }
+     else
+     {
+         *out = NULL;
+@@ -109,7 +100,7 @@ static HRESULT STDMETHODCALLTYPE async_action_QueryInterface(IAsyncAction *iface
+ static ULONG STDMETHODCALLTYPE async_action_AddRef(IAsyncAction *iface)
+ {
+     struct async_action *action = impl_from_IAsyncAction(iface);
+-    ULONG refcount = InterlockedIncrement(&action->refcount);
++    ULONG refcount = weak_ref_strong_addref(&action->weak);
+ 
+     TRACE("iface %p, refcount %lu.\n", iface, refcount);
+ 
+@@ -119,7 +110,7 @@ static ULONG STDMETHODCALLTYPE async_action_AddRef(IAsyncAction *iface)
+ static ULONG STDMETHODCALLTYPE async_action_Release(IAsyncAction *iface)
+ {
+     struct async_action *action = impl_from_IAsyncAction(iface);
+-    ULONG refcount = InterlockedDecrement(&action->refcount);
++    ULONG refcount = weak_ref_strong_release(&action->weak);
+ 
+     TRACE("iface %p, refcount %lu.\n", iface, refcount);
+ 
+@@ -129,7 +120,7 @@ static ULONG STDMETHODCALLTYPE async_action_Release(IAsyncAction *iface)
+             IAsyncActionCompletedHandler_Release(action->handler);
+         action->cs.DebugInfo->Spare[0] = 0;
+         DeleteCriticalSection(&action->cs);
+-        free(action);
++        weak_ref_drop(&action->weak);
+     }
+ 
+     return refcount;
+@@ -142,11 +133,12 @@ static HRESULT STDMETHODCALLTYPE async_action_GetIids(
+ 
+     TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
+ 
+-    if (!(list = CoTaskMemAlloc(2 * sizeof(*list))))
++    if (!(list = CoTaskMemAlloc(3 * sizeof(*list))))
+         return E_OUTOFMEMORY;
+     list[0] = IID_IAsyncAction;
+-    list[1] = IID_IAsyncInfo;
+-    *iid_count = 2;
++    list[1] = IID_IWeakReferenceSource;
++    list[2] = IID_IAsyncInfo;
++    *iid_count = 3;
+     *iids = list;
+     return S_OK;
+ }
+@@ -393,6 +385,11 @@ static const IAsyncInfoVtbl async_info_vtbl =
+     async_info_Close,
+ };
+ 
++static void async_action_free(struct weak_ref *weak)
++{
++    free(CONTAINING_RECORD(weak, struct async_action, weak));
++}
++
+ static HRESULT async_action_create(IAsyncAction **ret)
+ {
+     struct async_action *object;
+@@ -404,7 +401,7 @@ static HRESULT async_action_create(IAsyncAction **ret)
+ 
+     object->IAsyncAction_iface.lpVtbl = &async_action_vtbl;
+     object->IAsyncInfo_iface.lpVtbl = &async_info_vtbl;
+-    object->refcount = 1;
++    weak_ref_init(&object->weak, (IInspectable *)&object->IAsyncAction_iface, async_action_free);
+     object->id = InterlockedIncrement(&next_async_id);
+     object->status = Started;
+     InitializeCriticalSectionEx(&object->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+@@ -557,7 +554,7 @@ static HRESULT submit_standalone_thread_work(struct work_item *item, WorkItemPri
+     return S_OK;
+ }
+ 
+-static HRESULT run_async(IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options,
++HRESULT run_async(IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options,
+         IAsyncAction **action)
+ {
+     struct work_item *item;
+@@ -636,14 +633,7 @@ static ULONG STDMETHODCALLTYPE threadpool_factory_Release(IActivationFactory *if
+ 
+ static HRESULT statics_get_iids(ULONG *iid_count, IID **iids)
+ {
+-    IID *list;
+-
+-    if (!(list = CoTaskMemAlloc(sizeof(*list))))
+-        return E_OUTOFMEMORY;
+-    *list = IID_IThreadPoolStatics;
+-    *iid_count = 1;
+-    *iids = list;
+-    return S_OK;
++    return factory_get_iids(&IID_IThreadPoolStatics, iid_count, iids);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE threadpool_factory_GetIids(
+@@ -657,8 +647,8 @@ static HRESULT STDMETHODCALLTYPE threadpool_factory_GetRuntimeClassName(
+         IActivationFactory *iface, HSTRING *class_name)
+ {
+     TRACE("iface %p, class_name %p.\n", iface, class_name);
+-    return WindowsCreateString(RuntimeClass_Windows_System_Threading_ThreadPool,
+-            wcslen(RuntimeClass_Windows_System_Threading_ThreadPool), class_name);
++    /* a static class's factory has no class name on Windows */
++    return E_ILLEGAL_METHOD_CALL;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE threadpool_factory_GetTrustLevel(
+@@ -721,8 +711,8 @@ static HRESULT STDMETHODCALLTYPE threadpool_statics_GetRuntimeClassName(
+         IThreadPoolStatics *iface, HSTRING *class_name)
+ {
+     TRACE("iface %p, class_name %p.\n", iface, class_name);
+-    return WindowsCreateString(RuntimeClass_Windows_System_Threading_ThreadPool,
+-            wcslen(RuntimeClass_Windows_System_Threading_ThreadPool), class_name);
++    /* a static class's factory has no class name on Windows */
++    return E_ILLEGAL_METHOD_CALL;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE threadpool_statics_GetTrustLevel(
+@@ -780,6 +770,42 @@ static struct threadpool_factory threadpool_factory =
+     .refcount = 1,
+ };
+ 
++HRESULT ftm_query(IUnknown *outer, IUnknown **ftm, REFIID iid, void **out)
++{
++    IUnknown *created;
++    HRESULT hr;
++
++    if (!*ftm)
++    {
++        if (FAILED(hr = CoCreateFreeThreadedMarshaler(outer, &created))) return hr;
++        if (InterlockedCompareExchangePointer((void **)ftm, created, NULL)) IUnknown_Release(created);
++    }
++    return IUnknown_QueryInterface(*ftm, iid, out);
++}
++
++static HRESULT get_iids(const IID *first, const IID *second, ULONG *count, IID **iids)
++{
++    IID *list;
++
++    if (!(list = CoTaskMemAlloc(2 * sizeof(*list))))
++        return E_OUTOFMEMORY;
++    list[0] = *first;
++    list[1] = *second;
++    *count = 2;
++    *iids = list;
++    return S_OK;
++}
++
++HRESULT factory_get_iids(const IID *iid, ULONG *count, IID **iids)
++{
++    return get_iids(&IID_IActivationFactory, iid, count, iids);
++}
++
++HRESULT object_get_iids(const IID *iid, ULONG *count, IID **iids)
++{
++    return get_iids(iid, &IID_IWeakReferenceSource, count, iids);
++}
++
+ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
+ {
+     WARN("clsid %s, riid %s, out %p: no class objects.\n", debugstr_guid(clsid), debugstr_guid(riid), out);
+@@ -795,10 +821,15 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+     *factory = NULL;
+ 
+     if (!wcscmp(name, RuntimeClass_Windows_System_Threading_ThreadPool))
+-    {
+         *factory = &threadpool_factory.IActivationFactory_iface;
+-        IUnknown_AddRef(*factory);
+-    }
++    else if (!wcscmp(name, RuntimeClass_Windows_System_Threading_ThreadPoolTimer))
++        *factory = timer_factory;
++    else if (!wcscmp(name, RuntimeClass_Windows_System_Threading_Core_PreallocatedWorkItem))
++        *factory = work_item_factory;
++    else if (!wcscmp(name, RuntimeClass_Windows_System_Threading_Core_SignalNotifier))
++        *factory = signal_notifier_factory;
++
++    if (*factory) IActivationFactory_AddRef(*factory);
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/threadpoolwinrt/private.h b/dlls/threadpoolwinrt/private.h
+new file mode 100644
+index 0000000..abf3af3
+--- /dev/null
++++ b/dlls/threadpoolwinrt/private.h
+@@ -0,0 +1,74 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_THREADPOOLWINRT_PRIVATE_H
++#define __WINE_THREADPOOLWINRT_PRIVATE_H
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++#include "objbase.h"
++
++#include "activation.h"
++#include "weakreference.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_System_Threading
++#include "windows.system.threading.h"
++#define WIDL_using_Windows_System_Threading_Core
++#include "windows.system.threading.core.h"
++
++/* main.c */
++HRESULT run_async( IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options,
++                   IAsyncAction **action );
++HRESULT ftm_query( IUnknown *outer, IUnknown **ftm, REFIID iid, void **out );
++/* the IInspectable answers of a static or factory interface on Windows: no class name,
++ * the activation factory's IID and the interface's own */
++HRESULT factory_get_iids( const IID *iid, ULONG *count, IID **iids );
++HRESULT object_get_iids( const IID *iid, ULONG *count, IID **iids );
++
++extern IActivationFactory *timer_factory;
++extern IActivationFactory *work_item_factory;
++extern IActivationFactory *signal_notifier_factory;
++
++/* weakref.c: IWeakReferenceSource for an object */
++struct weak_ref
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IInspectable *outer;
++    void (*free_object)( struct weak_ref *weak );
++};
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) );
++ULONG weak_ref_strong_addref( struct weak_ref *weak );
++ULONG weak_ref_strong_release( struct weak_ref *weak );
++void weak_ref_drop( struct weak_ref *weak );
++
++static inline INT64 timespan_to_filetime_due( TimeSpan span )
++{
++    return -span.Duration; /* relative; zero or a negative span is due at once */
++}
++
++#endif
+diff --git a/dlls/threadpoolwinrt/tests/threadpool.c b/dlls/threadpoolwinrt/tests/threadpool.c
+index f344b9c..9694f42 100644
+--- a/dlls/threadpoolwinrt/tests/threadpool.c
++++ b/dlls/threadpoolwinrt/tests/threadpool.c
+@@ -31,6 +31,9 @@
+ #include "windows.foundation.h"
+ #define WIDL_using_Windows_System_Threading
+ #include "windows.system.threading.h"
++#define WIDL_using_Windows_System_Threading_Core
++#include "windows.system.threading.core.h"
++#include "weakreference.h"
+ 
+ #include "wine/test.h"
+ 
+@@ -51,6 +54,166 @@ static void check_interface_(unsigned int line, void *iface_ptr, REFIID iid, BOO
+ 
+ static const WCHAR *threadpool_class_name = L"Windows.System.Threading.ThreadPool";
+ 
++/* a static factory: no class name, and the activation factory's IID before its own */
++#define check_factory(a, b) check_factory_(__LINE__, a, b)
++static void check_factory_(unsigned int line, void *iface_ptr, const IID *iid)
++{
++    IInspectable *iface = iface_ptr;
++    TrustLevel level = -1;
++    HSTRING name = NULL;
++    ULONG count = 0;
++    IID *iids;
++    HRESULT hr;
++
++    hr = IInspectable_GetRuntimeClassName(iface, &name);
++    ok_(__FILE__, line)(hr == E_ILLEGAL_METHOD_CALL, "Got hr %#lx.\n", hr);
++    if (hr == S_OK) WindowsDeleteString(name);
++    hr = IInspectable_GetTrustLevel(iface, &level);
++    ok_(__FILE__, line)(hr == S_OK && level == BaseTrust, "Got hr %#lx, level %d.\n", hr, level);
++    hr = IInspectable_GetIids(iface, &count, &iids);
++    ok_(__FILE__, line)(hr == S_OK && count == 2, "Got hr %#lx, count %lu.\n", hr, count);
++    if (hr == S_OK && count == 2)
++    {
++        ok_(__FILE__, line)(IsEqualGUID(&iids[0], &IID_IActivationFactory), "Got iid %s.\n", debugstr_guid(&iids[0]));
++        ok_(__FILE__, line)(IsEqualGUID(&iids[1], iid), "Got iid %s.\n", debugstr_guid(&iids[1]));
++    }
++    if (hr == S_OK) CoTaskMemFree(iids);
++}
++
++/* an object: its class name, its default interface and IWeakReferenceSource */
++#define check_object(a, b, c) check_object_(__LINE__, a, b, c)
++static void check_object_(unsigned int line, void *iface_ptr, const WCHAR *class_name, const IID *iid)
++{
++    IInspectable *iface = iface_ptr;
++    TrustLevel level = -1;
++    HSTRING name = NULL;
++    ULONG count = 0;
++    IID *iids;
++    HRESULT hr;
++
++    hr = IInspectable_GetRuntimeClassName(iface, &name);
++    ok_(__FILE__, line)(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok_(__FILE__, line)(!wcscmp(WindowsGetStringRawBuffer(name, NULL), class_name), "Got name %s.\n",
++            debugstr_hstring(name));
++    WindowsDeleteString(name);
++    hr = IInspectable_GetTrustLevel(iface, &level);
++    ok_(__FILE__, line)(hr == S_OK && level == BaseTrust, "Got hr %#lx, level %d.\n", hr, level);
++    hr = IInspectable_GetIids(iface, &count, &iids);
++    ok_(__FILE__, line)(hr == S_OK && count == 2, "Got hr %#lx, count %lu.\n", hr, count);
++    if (hr == S_OK && count == 2)
++    {
++        ok_(__FILE__, line)(IsEqualGUID(&iids[0], iid), "Got iid %s.\n", debugstr_guid(&iids[0]));
++        ok_(__FILE__, line)(IsEqualGUID(&iids[1], &IID_IWeakReferenceSource), "Got iid %s.\n", debugstr_guid(&iids[1]));
++    }
++    if (hr == S_OK) CoTaskMemFree(iids);
++    check_interface_(line, iface, &IID_IAgileObject, TRUE);
++    check_interface_(line, iface, &IID_IMarshal, TRUE);
++    check_interface_(line, iface, &IID_IWeakReferenceSource, TRUE);
++    check_interface_(line, iface, &IID_IClosable, FALSE);
++}
++
++static IActivationFactory *get_factory(const WCHAR *name)
++{
++    IActivationFactory *factory = NULL;
++    HSTRING str;
++    HRESULT hr;
++
++    WindowsCreateString(name, wcslen(name), &str);
++    hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
++    ok(hr == S_OK, "RoGetActivationFactory %s returned %#lx.\n", debugstr_w(name), hr);
++    WindowsDeleteString(str);
++    return factory;
++}
++
++/* a delegate of any of the module's kinds (QueryInterface, AddRef, Release, Invoke) that
++ * counts its calls and references */
++struct handler
++{
++    IUnknown IUnknown_iface;
++    const IID *iid;
++    LONG refcount, calls;
++    void *arg;
++    BOOL flag;
++    DWORD thread;
++    HANDLE event;
++    DWORD sleep;
++    IThreadPoolTimer *cancel;
++};
++
++static inline struct handler *impl_from_IUnknown(IUnknown *iface)
++{
++    return CONTAINING_RECORD(iface, struct handler, IUnknown_iface);
++}
++
++static HRESULT WINAPI handler_QueryInterface(IUnknown *iface, REFIID iid, void **out)
++{
++    struct handler *handler = impl_from_IUnknown(iface);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IAgileObject) || IsEqualGUID(iid, handler->iid))
++    {
++        IUnknown_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI handler_AddRef(IUnknown *iface)
++{
++    return InterlockedIncrement(&impl_from_IUnknown(iface)->refcount);
++}
++
++static ULONG WINAPI handler_Release(IUnknown *iface)
++{
++    return InterlockedDecrement(&impl_from_IUnknown(iface)->refcount);
++}
++
++static HRESULT WINAPI handler_Invoke(IUnknown *iface, void *arg, boolean flag)
++{
++    struct handler *handler = impl_from_IUnknown(iface);
++
++    handler->arg = arg;
++    handler->flag = flag;
++    handler->thread = GetCurrentThreadId();
++    if (handler->sleep) Sleep(handler->sleep);
++    if (handler->cancel) IThreadPoolTimer_Cancel(handler->cancel);
++    InterlockedIncrement(&handler->calls);
++    SetEvent(handler->event);
++    return S_OK;
++}
++
++static const struct
++{
++    void *QueryInterface, *AddRef, *Release, *Invoke;
++}
++handler_vtbl = { handler_QueryInterface, handler_AddRef, handler_Release, handler_Invoke };
++
++static void init_handler(struct handler *handler, const IID *iid)
++{
++    if (handler->event) CloseHandle(handler->event);
++    memset(handler, 0, sizeof(*handler));
++    handler->IUnknown_iface.lpVtbl = (void *)&handler_vtbl;
++    handler->iid = iid;
++    handler->refcount = 1;
++    handler->event = CreateEventW(NULL, FALSE, FALSE, NULL);
++}
++
++/* waits for a handler's references to drop to one, as they do shortly after its last call */
++#define check_released(a) check_released_(__LINE__, a)
++static void check_released_(unsigned int line, struct handler *handler)
++{
++    int i;
++    for (i = 0; i < 50 && handler->refcount != 1; i++) Sleep(10);
++    ok_(__FILE__, line)(handler->refcount == 1, "Got refcount %ld.\n", handler->refcount);
++}
++
++static TimeSpan ms(INT64 value)
++{
++    TimeSpan span = { value * 10000 };
++    return span;
++}
++
+ static void test_interfaces(void)
+ {
+     IThreadPoolStatics *threadpool_statics;
+@@ -75,6 +238,7 @@ static void test_interfaces(void)
+     check_interface(factory, &IID_IInspectable, TRUE);
+     check_interface(factory, &IID_IAgileObject, TRUE);
+     check_interface(factory, &IID_IThreadPoolStatics, TRUE);
++    check_factory(factory, &IID_IThreadPoolStatics);
+ 
+     hr = IActivationFactory_QueryInterface(factory, &IID_IThreadPoolStatics, (void **)&threadpool_statics);
+     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+@@ -264,7 +428,14 @@ static void test_RunAsync(void)
+         ok(hr == E_ILLEGAL_METHOD_CALL, "Unexpected hr %#lx.\n", hr);
+ 
+         hr = IAsyncAction_GetIids(action, &count, &iids);
+-        ok(hr == S_OK && count == 2, "Unexpected hr %#lx, count %lu.\n", hr, count);
++        ok(hr == S_OK && (count == 3 || broken(count == 2) /* before Windows 11 */),
++                "Unexpected hr %#lx, count %lu.\n", hr, count);
++        if (hr == S_OK && count == 3)
++        {
++            ok(IsEqualGUID(&iids[0], &IID_IAsyncAction), "Unexpected iid %s.\n", debugstr_guid(&iids[0]));
++            ok(IsEqualGUID(&iids[1], &IID_IWeakReferenceSource), "Unexpected iid %s.\n", debugstr_guid(&iids[1]));
++            ok(IsEqualGUID(&iids[2], &IID_IAsyncInfo), "Unexpected iid %s.\n", debugstr_guid(&iids[2]));
++        }
+         if (hr == S_OK) CoTaskMemFree(iids);
+         hr = IAsyncAction_GetRuntimeClassName(action, &name);
+         ok(hr == S_OK && !wcscmp(WindowsGetStringRawBuffer(name, NULL), L"Windows.Foundation.IAsyncAction"),
+@@ -320,8 +491,414 @@ static void test_RunAsync(void)
+     RoUninitialize();
+ }
+ 
++static void test_ThreadPoolTimer(void)
++{
++    struct handler elapsed = { 0 }, destroyed = { 0 };
++    IThreadPoolTimerStatics *statics;
++    IActivationFactory *factory;
++    IThreadPoolTimer *timer;
++    IInspectable *inspectable;
++    TimeSpan span;
++    DWORD ret;
++    HRESULT hr;
++
++    RoInitialize(RO_INIT_MULTITHREADED);
++
++    factory = get_factory(RuntimeClass_Windows_System_Threading_ThreadPoolTimer);
++    check_interface(factory, &IID_IAgileObject, TRUE);
++    check_factory(factory, &IID_IThreadPoolTimerStatics);
++    hr = IActivationFactory_ActivateInstance(factory, &inspectable);
++    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
++    hr = IActivationFactory_QueryInterface(factory, &IID_IThreadPoolTimerStatics, (void **)&statics);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_factory(statics, &IID_IThreadPoolTimerStatics);
++
++    timer = (void *)0xdeadbeef;
++    hr = IThreadPoolTimerStatics_CreateTimer(statics, NULL, ms(10), &timer);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    ok(timer == (void *)0xdeadbeef, "Unexpected timer %p.\n", timer);
++    hr = IThreadPoolTimerStatics_CreatePeriodicTimer(statics, NULL, ms(10), &timer);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++
++    /* a one-shot timer fires once, on another thread, and then lets its handler go */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    hr = IThreadPoolTimerStatics_CreateTimer(statics, (void *)&elapsed, ms(0), &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(elapsed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ok(elapsed.arg == timer, "Unexpected argument %p, timer %p.\n", elapsed.arg, timer);
++    ok(elapsed.thread != GetCurrentThreadId(), "Called on the creating thread.\n");
++    check_released(&elapsed);
++    check_object(timer, RuntimeClass_Windows_System_Threading_ThreadPoolTimer, &IID_IThreadPoolTimer);
++    hr = IThreadPoolTimer_get_Delay(timer, &span);
++    ok(hr == S_OK && !span.Duration, "Unexpected hr %#lx, delay %I64d.\n", hr, span.Duration);
++    hr = IThreadPoolTimer_get_Period(timer, &span);
++    ok(hr == S_OK && !span.Duration, "Unexpected hr %#lx, period %I64d.\n", hr, span.Duration);
++    hr = IThreadPoolTimer_Cancel(timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IThreadPoolTimer_Cancel(timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(!IThreadPoolTimer_Release(timer), "Timer still referenced.\n");
++    ok(elapsed.calls == 1, "Got %ld calls.\n", elapsed.calls);
++
++    /* a negative delay is due at once */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    hr = IThreadPoolTimerStatics_CreateTimer(statics, (void *)&elapsed, ms(-10), &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(elapsed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    check_released(&elapsed);
++    IThreadPoolTimer_Release(timer);
++
++    /* cancelled before it is due: the destroyed handler runs in Cancel, the elapsed one never */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    init_handler(&destroyed, &IID_ITimerDestroyedHandler);
++    hr = IThreadPoolTimerStatics_CreateTimerWithCompletion(statics, (void *)&elapsed, ms(200), (void *)&destroyed, &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(elapsed.refcount == 2 && destroyed.refcount == 2, "Got refcounts %ld, %ld.\n", elapsed.refcount, destroyed.refcount);
++    hr = IThreadPoolTimer_get_Delay(timer, &span);
++    ok(hr == S_OK && span.Duration == 2000000, "Unexpected hr %#lx, delay %I64d.\n", hr, span.Duration);
++    hr = IThreadPoolTimer_get_Period(timer, &span);
++    ok(hr == S_OK && !span.Duration, "Unexpected hr %#lx, period %I64d.\n", hr, span.Duration);
++    hr = IThreadPoolTimer_Cancel(timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(destroyed.calls == 1, "Got %ld calls.\n", destroyed.calls);
++    ok(destroyed.arg == timer, "Unexpected argument %p, timer %p.\n", destroyed.arg, timer);
++    ok(destroyed.thread == GetCurrentThreadId(), "Not called in Cancel.\n");
++    ok(elapsed.refcount == 1 && destroyed.refcount == 1, "Got refcounts %ld, %ld.\n", elapsed.refcount, destroyed.refcount);
++    Sleep(300);
++    ok(!elapsed.calls, "Got %ld calls.\n", elapsed.calls);
++    ok(destroyed.calls == 1, "Got %ld calls.\n", destroyed.calls);
++    ok(!IThreadPoolTimer_Release(timer), "Timer still referenced.\n");
++
++    /* a one-shot timer that fires runs its destroyed handler after the elapsed one, once */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    init_handler(&destroyed, &IID_ITimerDestroyedHandler);
++    hr = IThreadPoolTimerStatics_CreateTimerWithCompletion(statics, (void *)&elapsed, ms(30), (void *)&destroyed, &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(destroyed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ok(elapsed.calls == 1, "Got %ld calls.\n", elapsed.calls);
++    ok(destroyed.thread != GetCurrentThreadId(), "Called on the creating thread.\n");
++    hr = IThreadPoolTimer_Cancel(timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(destroyed.calls == 1, "Got %ld calls.\n", destroyed.calls);
++    check_released(&elapsed);
++    check_released(&destroyed);
++    IThreadPoolTimer_Release(timer);
++
++    /* the timer keeps itself while it can fire */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    hr = IThreadPoolTimerStatics_CreateTimer(statics, (void *)&elapsed, ms(30), &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(IThreadPoolTimer_Release(timer) == 1, "Timer not referenced.\n");
++    ret = WaitForSingleObject(elapsed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    check_released(&elapsed);
++
++    /* a periodic timer repeats until it is cancelled; its delay is its period */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    init_handler(&destroyed, &IID_ITimerDestroyedHandler);
++    hr = IThreadPoolTimerStatics_CreatePeriodicTimerWithCompletion(statics, (void *)&elapsed, ms(20), (void *)&destroyed, &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IThreadPoolTimer_get_Delay(timer, &span);
++    ok(hr == S_OK && span.Duration == 200000, "Unexpected hr %#lx, delay %I64d.\n", hr, span.Duration);
++    hr = IThreadPoolTimer_get_Period(timer, &span);
++    ok(hr == S_OK && span.Duration == 200000, "Unexpected hr %#lx, period %I64d.\n", hr, span.Duration);
++    while (elapsed.calls < 3 && !WaitForSingleObject(elapsed.event, 1000));
++    ok(elapsed.calls >= 3, "Got %ld calls.\n", elapsed.calls);
++    ok(!destroyed.calls, "Got %ld calls.\n", destroyed.calls);
++    ok(elapsed.refcount >= 2, "Got refcount %ld.\n", elapsed.refcount);
++    hr = IThreadPoolTimer_Cancel(timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(destroyed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ret = elapsed.calls;
++    Sleep(100);
++    ok(elapsed.calls == ret, "Got %ld calls after Cancel.\n", elapsed.calls - ret);
++    check_released(&elapsed);
++    check_released(&destroyed);
++    ok(!IThreadPoolTimer_Release(timer), "Timer still referenced.\n");
++
++    /* a period of zero fires once; a negative one is a very long period */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    hr = IThreadPoolTimerStatics_CreatePeriodicTimer(statics, (void *)&elapsed, ms(0), &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(elapsed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    check_released(&elapsed);
++    Sleep(50);
++    ok(elapsed.calls == 1, "Got %ld calls.\n", elapsed.calls);
++    IThreadPoolTimer_Release(timer);
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    hr = IThreadPoolTimerStatics_CreatePeriodicTimer(statics, (void *)&elapsed, ms(-5), &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(elapsed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    Sleep(100);
++    ok(elapsed.calls == 1, "Got %ld calls.\n", elapsed.calls);
++    ok(elapsed.refcount == 2, "Got refcount %ld.\n", elapsed.refcount);
++    IThreadPoolTimer_Cancel(timer);
++    check_released(&elapsed);
++    IThreadPoolTimer_Release(timer);
++
++    /* Cancel inside the handler */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    init_handler(&destroyed, &IID_ITimerDestroyedHandler);
++    hr = IThreadPoolTimerStatics_CreatePeriodicTimerWithCompletion(statics, (void *)&elapsed, ms(10), (void *)&destroyed, &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    elapsed.cancel = timer;
++    ret = WaitForSingleObject(destroyed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    Sleep(100);
++    ok(elapsed.calls == 1, "Got %ld calls.\n", elapsed.calls);
++    ok(destroyed.calls == 1, "Got %ld calls.\n", destroyed.calls);
++    IThreadPoolTimer_Release(timer);
++
++    /* Cancel doesn't wait for a running handler; the destroyed one follows it */
++    init_handler(&elapsed, &IID_ITimerElapsedHandler);
++    init_handler(&destroyed, &IID_ITimerDestroyedHandler);
++    elapsed.sleep = 200;
++    hr = IThreadPoolTimerStatics_CreateTimerWithCompletion(statics, (void *)&elapsed, ms(0), (void *)&destroyed, &timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    Sleep(50);
++    ret = GetTickCount();
++    hr = IThreadPoolTimer_Cancel(timer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(GetTickCount() - ret < 100, "Cancel waited %lu ms.\n", GetTickCount() - ret);
++    ok(!destroyed.calls, "Got %ld calls.\n", destroyed.calls);
++    ret = WaitForSingleObject(destroyed.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ok(elapsed.calls == 1, "Got %ld calls.\n", elapsed.calls);
++    ok(destroyed.thread == elapsed.thread, "Destroyed handler on another thread.\n");
++    IThreadPoolTimer_Release(timer);
++
++    CloseHandle(elapsed.event);
++    CloseHandle(destroyed.event);
++    IThreadPoolTimerStatics_Release(statics);
++    IActivationFactory_Release(factory);
++    RoUninitialize();
++}
++
++static void test_PreallocatedWorkItem(void)
++{
++    IPreallocatedWorkItemFactory *item_factory;
++    IAsyncAction *action, *action2;
++    IPreallocatedWorkItem *item;
++    IActivationFactory *factory;
++    struct handler work = { 0 };
++    IInspectable *inspectable;
++    AsyncStatus status;
++    IAsyncInfo *info;
++    DWORD ret;
++    HRESULT hr;
++
++    RoInitialize(RO_INIT_MULTITHREADED);
++
++    factory = get_factory(RuntimeClass_Windows_System_Threading_Core_PreallocatedWorkItem);
++    check_interface(factory, &IID_IAgileObject, TRUE);
++    check_factory(factory, &IID_IPreallocatedWorkItemFactory);
++    hr = IActivationFactory_ActivateInstance(factory, &inspectable);
++    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
++    hr = IActivationFactory_QueryInterface(factory, &IID_IPreallocatedWorkItemFactory, (void **)&item_factory);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    item = (void *)0xdeadbeef;
++    hr = IPreallocatedWorkItemFactory_CreateWorkItem(item_factory, NULL, &item);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    ok(item == (void *)0xdeadbeef, "Unexpected item %p.\n", item);
++    init_handler(&work, &IID_IWorkItemHandler);
++    hr = IPreallocatedWorkItemFactory_CreateWorkItemWithPriority(item_factory, (void *)&work, WorkItemPriority_High + 1, &item);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    hr = IPreallocatedWorkItemFactory_CreateWorkItemWithPriorityAndOptions(item_factory, (void *)&work,
++            WorkItemPriority_Normal, 4, &item);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    IPreallocatedWorkItem_Release(item);
++    ok(work.refcount == 1, "Got refcount %ld.\n", work.refcount);
++
++    /* it runs once, when asked */
++    hr = IPreallocatedWorkItemFactory_CreateWorkItem(item_factory, (void *)&work, &item);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(work.refcount == 2, "Got refcount %ld.\n", work.refcount);
++    check_object(item, RuntimeClass_Windows_System_Threading_Core_PreallocatedWorkItem, &IID_IPreallocatedWorkItem);
++    Sleep(50);
++    ok(!work.calls, "Got %ld calls.\n", work.calls);
++    hr = IPreallocatedWorkItem_RunAsync(item, &action);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(work.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ok(work.arg == action, "Unexpected argument %p, action %p.\n", work.arg, action);
++    ok(work.thread != GetCurrentThreadId(), "Called on the creating thread.\n");
++    check_released(&work);
++    hr = IAsyncAction_QueryInterface(action, &IID_IAsyncInfo, (void **)&info);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IAsyncInfo_get_Status(info, &status);
++    ok(hr == S_OK && status == Completed, "Unexpected hr %#lx, status %d.\n", hr, status);
++    IAsyncInfo_Release(info);
++    action2 = (void *)0xdeadbeef;
++    hr = IPreallocatedWorkItem_RunAsync(item, &action2);
++    ok(hr == E_ILLEGAL_METHOD_CALL, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(work.event, 100);
++    ok(ret == WAIT_TIMEOUT, "Unexpected wait result %lu.\n", ret);
++    ok(work.calls == 1, "Got %ld calls.\n", work.calls);
++    IAsyncAction_Release(action);
++    ok(!IPreallocatedWorkItem_Release(item), "Item still referenced.\n");
++
++    CloseHandle(work.event);
++    IPreallocatedWorkItemFactory_Release(item_factory);
++    IActivationFactory_Release(factory);
++    RoUninitialize();
++}
++
++static void test_SignalNotifier(void)
++{
++    ISignalNotifierStatics *statics;
++    struct handler signal = { 0 };
++    ISignalNotifier *notifier;
++    IActivationFactory *factory;
++    IInspectable *inspectable;
++    HANDLE event, semaphore;
++    HSTRING name, str;
++    DWORD ret;
++    HRESULT hr;
++
++    RoInitialize(RO_INIT_MULTITHREADED);
++
++    factory = get_factory(RuntimeClass_Windows_System_Threading_Core_SignalNotifier);
++    check_interface(factory, &IID_IAgileObject, TRUE);
++    check_factory(factory, &IID_ISignalNotifierStatics);
++    hr = IActivationFactory_ActivateInstance(factory, &inspectable);
++    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
++    hr = IActivationFactory_QueryInterface(factory, &IID_ISignalNotifierStatics, (void **)&statics);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    check_factory(statics, &IID_ISignalNotifierStatics);
++
++    event = CreateEventW(NULL, FALSE, FALSE, L"wine_threadpoolwinrt_event");
++    semaphore = CreateSemaphoreW(NULL, 0, 10, L"wine_threadpoolwinrt_semaphore");
++    WindowsCreateString(L"wine_threadpoolwinrt_event", wcslen(L"wine_threadpoolwinrt_event"), &name);
++
++    init_handler(&signal, &IID_ISignalHandler);
++    notifier = (void *)0xdeadbeef;
++    hr = ISignalNotifierStatics_AttachToEvent(statics, name, NULL, &notifier);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    ok(notifier == (void *)0xdeadbeef, "Unexpected notifier %p.\n", notifier);
++    hr = ISignalNotifierStatics_AttachToEvent(statics, NULL, (void *)&signal, &notifier);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "Unexpected hr %#lx.\n", hr);
++    WindowsCreateString(L"wine_threadpoolwinrt_missing", wcslen(L"wine_threadpoolwinrt_missing"), &str);
++    hr = ISignalNotifierStatics_AttachToEvent(statics, str, (void *)&signal, &notifier);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "Unexpected hr %#lx.\n", hr);
++    WindowsDeleteString(str);
++    WindowsCreateString(L"wine_threadpoolwinrt_semaphore", wcslen(L"wine_threadpoolwinrt_semaphore"), &str);
++    hr = ISignalNotifierStatics_AttachToEvent(statics, str, (void *)&signal, &notifier);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "Unexpected hr %#lx.\n", hr);
++    hr = ISignalNotifierStatics_AttachToSemaphore(statics, name, (void *)&signal, &notifier);
++    ok(hr == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "Unexpected hr %#lx.\n", hr);
++    hr = ISignalNotifierStatics_AttachToEventWithTimeout(statics, name, (void *)&signal, ms(-1), &notifier);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    ok(signal.refcount == 1, "Got refcount %ld.\n", signal.refcount);
++
++    /* each Enable waits once */
++    hr = ISignalNotifierStatics_AttachToEvent(statics, name, (void *)&signal, &notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(signal.refcount == 2, "Got refcount %ld.\n", signal.refcount);
++    check_object(notifier, RuntimeClass_Windows_System_Threading_Core_SignalNotifier, &IID_ISignalNotifier);
++    SetEvent(event);
++    ret = WaitForSingleObject(signal.event, 100);
++    ok(ret == WAIT_TIMEOUT, "Unexpected wait result %lu.\n", ret);
++    ResetEvent(event);
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(signal.event, 50);
++    ok(ret == WAIT_TIMEOUT, "Unexpected wait result %lu.\n", ret);
++    SetEvent(event);
++    ret = WaitForSingleObject(signal.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ok(signal.arg == notifier, "Unexpected argument %p, notifier %p.\n", signal.arg, notifier);
++    ok(!signal.flag, "Timed out.\n");
++    ok(signal.thread != GetCurrentThreadId(), "Called on the creating thread.\n");
++    SetEvent(event);
++    ret = WaitForSingleObject(signal.event, 100);
++    ok(ret == WAIT_TIMEOUT, "Unexpected wait result %lu.\n", ret);
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(signal.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    /* not while it waits */
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == E_ILLEGAL_METHOD_CALL, "Unexpected hr %#lx.\n", hr);
++    SetEvent(event);
++    ret = WaitForSingleObject(signal.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    Sleep(50);
++    ok(signal.calls == 3, "Got %ld calls.\n", signal.calls);
++    hr = ISignalNotifier_Terminate(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = ISignalNotifier_Terminate(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == E_ILLEGAL_METHOD_CALL, "Unexpected hr %#lx.\n", hr);
++    SetEvent(event);
++    ret = WaitForSingleObject(signal.event, 100);
++    ok(ret == WAIT_TIMEOUT, "Unexpected wait result %lu.\n", ret);
++    ResetEvent(event);
++    ok(!ISignalNotifier_Release(notifier), "Notifier still referenced.\n");
++    check_released(&signal);
++
++    /* a timeout calls the handler once, timed out */
++    init_handler(&signal, &IID_ISignalHandler);
++    hr = ISignalNotifierStatics_AttachToEventWithTimeout(statics, name, (void *)&signal, ms(30), &notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ret = WaitForSingleObject(signal.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ok(signal.flag, "Not timed out.\n");
++    ret = WaitForSingleObject(signal.event, 100);
++    ok(ret == WAIT_TIMEOUT, "Unexpected wait result %lu.\n", ret);
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    SetEvent(event);
++    ret = WaitForSingleObject(signal.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ok(!signal.flag, "Timed out.\n");
++    ISignalNotifier_Terminate(notifier);
++    ISignalNotifier_Release(notifier);
++
++    /* a semaphore gives up one count per wait */
++    init_handler(&signal, &IID_ISignalHandler);
++    hr = ISignalNotifierStatics_AttachToSemaphore(statics, str, (void *)&signal, &notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = ISignalNotifier_Enable(notifier);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ReleaseSemaphore(semaphore, 2, NULL);
++    ret = WaitForSingleObject(signal.event, 1000);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    Sleep(50);
++    ok(signal.calls == 1, "Got %ld calls.\n", signal.calls);
++    ret = WaitForSingleObject(semaphore, 0);
++    ok(!ret, "Unexpected wait result %lu.\n", ret);
++    ret = WaitForSingleObject(semaphore, 0);
++    ok(ret == WAIT_TIMEOUT, "Unexpected wait result %lu.\n", ret);
++    ISignalNotifier_Terminate(notifier);
++    ISignalNotifier_Release(notifier);
++
++    WindowsDeleteString(str);
++    WindowsDeleteString(name);
++    CloseHandle(signal.event);
++    CloseHandle(event);
++    CloseHandle(semaphore);
++    ISignalNotifierStatics_Release(statics);
++    IActivationFactory_Release(factory);
++    RoUninitialize();
++}
++
+ START_TEST(threadpool)
+ {
+     test_interfaces();
+     test_RunAsync();
++    test_ThreadPoolTimer();
++    test_PreallocatedWorkItem();
++    test_SignalNotifier();
+ }
+diff --git a/dlls/threadpoolwinrt/timer.c b/dlls/threadpoolwinrt/timer.c
+new file mode 100644
+index 0000000..d9e4998
+--- /dev/null
++++ b/dlls/threadpoolwinrt/timer.c
+@@ -0,0 +1,470 @@
++/*
++ * Windows.System.Threading.ThreadPoolTimer
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
++
++/* A timer keeps itself alive while it can still fire: a reference that the thread pool's
++ * callbacks are drained of before it goes, so a timer released before it fires still fires,
++ * as on Windows. When it stops (Cancel, or a one-shot timer that fired), its destroyed
++ * handler runs once no elapsed handler is running: in Cancel itself if none is, otherwise
++ * on the thread of the last one, after it returns. Then both handlers are released. */
++struct timer
++{
++    IThreadPoolTimer IThreadPoolTimer_iface;
++    struct weak_ref weak;
++    IUnknown *ftm;
++
++    CRITICAL_SECTION cs;
++    TP_TIMER *tp_timer;
++    ITimerElapsedHandler *elapsed;
++    ITimerDestroyedHandler *destroyed;
++    TimeSpan delay, period;
++    BOOL periodic;
++    BOOL stopped;   /* cancelled, or a one-shot timer that fired */
++    BOOL finished;  /* the destroyed handler has run or is running */
++    LONG running;   /* elapsed handlers running */
++};
++
++static inline struct timer *impl_from_IThreadPoolTimer( IThreadPoolTimer *iface )
++{
++    return CONTAINING_RECORD( iface, struct timer, IThreadPoolTimer_iface );
++}
++
++static void CALLBACK timer_drain( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct timer *impl = context;
++
++    /* no callback of the thread pool's timer is left to run: drop the timer's own reference */
++    WaitForThreadpoolTimerCallbacks( impl->tp_timer, TRUE );
++    IThreadPoolTimer_Release( &impl->IThreadPoolTimer_iface );
++}
++
++/* called with the lock held and released; the caller set stopped and finished. A one-shot
++ * timer finishing in its own callback can't fire again, so it lets itself go at once;
++ * otherwise a callback may still be queued and the thread pool's are drained first. */
++static void timer_finish( struct timer *impl, BOOL drain )
++{
++    ITimerElapsedHandler *elapsed = impl->elapsed;
++    ITimerDestroyedHandler *destroyed = impl->destroyed;
++
++    impl->elapsed = NULL;
++    impl->destroyed = NULL;
++    LeaveCriticalSection( &impl->cs );
++
++    if (destroyed)
++    {
++        HRESULT hr = ITimerDestroyedHandler_Invoke( destroyed, &impl->IThreadPoolTimer_iface );
++        if (FAILED(hr)) WARN( "destroyed handler returned %#lx.\n", hr );
++        ITimerDestroyedHandler_Release( destroyed );
++    }
++    if (elapsed) ITimerElapsedHandler_Release( elapsed );
++
++    if (!drain) IThreadPoolTimer_Release( &impl->IThreadPoolTimer_iface );
++    else if (!TrySubmitThreadpoolCallback( timer_drain, impl, NULL ))
++    {
++        ERR( "failed to submit, error %lu.\n", GetLastError() );
++        WaitForThreadpoolTimerCallbacks( impl->tp_timer, TRUE );
++        IThreadPoolTimer_Release( &impl->IThreadPoolTimer_iface );
++    }
++}
++
++static void CALLBACK timer_callback( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *tp_timer )
++{
++    struct timer *impl = context;
++    ITimerElapsedHandler *elapsed;
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->stopped || !(elapsed = impl->elapsed))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return;
++    }
++    /* a one-shot timer hands its handler over: it is released once it returns, as on Windows */
++    if (!impl->periodic)
++    {
++        impl->stopped = TRUE;
++        impl->elapsed = NULL;
++    }
++    else ITimerElapsedHandler_AddRef( elapsed );
++    impl->running++;
++    LeaveCriticalSection( &impl->cs );
++
++    TRACE( "timer %p, calling %p.\n", impl, elapsed );
++    if (FAILED(hr = ITimerElapsedHandler_Invoke( elapsed, &impl->IThreadPoolTimer_iface )))
++        WARN( "elapsed handler returned %#lx.\n", hr );
++    ITimerElapsedHandler_Release( elapsed );
++
++    EnterCriticalSection( &impl->cs );
++    if (!--impl->running && impl->stopped && !impl->finished)
++    {
++        impl->finished = TRUE;
++        timer_finish( impl, impl->periodic );
++        return;
++    }
++    LeaveCriticalSection( &impl->cs );
++}
++
++static HRESULT WINAPI timer_QueryInterface( IThreadPoolTimer *iface, REFIID iid, void **out )
++{
++    struct timer *impl = impl_from_IThreadPoolTimer( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IThreadPoolTimer ))
++        *out = &impl->IThreadPoolTimer_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
++    else if (IsEqualGUID( iid, &IID_IMarshal ))
++        return ftm_query( (IUnknown *)iface, &impl->ftm, iid, out );
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI timer_AddRef( IThreadPoolTimer *iface )
++{
++    return weak_ref_strong_addref( &impl_from_IThreadPoolTimer( iface )->weak );
++}
++
++static ULONG WINAPI timer_Release( IThreadPoolTimer *iface )
++{
++    struct timer *impl = impl_from_IThreadPoolTimer( iface );
++    ULONG ref = weak_ref_strong_release( &impl->weak );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        /* the timer's own reference is gone, so it no longer fires and its callbacks are drained */
++        CloseThreadpoolTimer( impl->tp_timer );
++        if (impl->elapsed) ITimerElapsedHandler_Release( impl->elapsed );
++        if (impl->destroyed) ITimerDestroyedHandler_Release( impl->destroyed );
++        if (impl->ftm) IUnknown_Release( impl->ftm );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        weak_ref_drop( &impl->weak );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI timer_GetIids( IThreadPoolTimer *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++    return object_get_iids( &IID_IThreadPoolTimer, count, iids );
++}
++
++static HRESULT WINAPI timer_GetRuntimeClassName( IThreadPoolTimer *iface, HSTRING *class_name )
++{
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( RuntimeClass_Windows_System_Threading_ThreadPoolTimer,
++                                wcslen( RuntimeClass_Windows_System_Threading_ThreadPoolTimer ), class_name );
++}
++
++static HRESULT WINAPI timer_GetTrustLevel( IThreadPoolTimer *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_get_Period( IThreadPoolTimer *iface, TimeSpan *value )
++{
++    struct timer *impl = impl_from_IThreadPoolTimer( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    *value = impl->period;
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_get_Delay( IThreadPoolTimer *iface, TimeSpan *value )
++{
++    struct timer *impl = impl_from_IThreadPoolTimer( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    *value = impl->delay;
++    return S_OK;
++}
++
++static HRESULT WINAPI timer_Cancel( IThreadPoolTimer *iface )
++{
++    struct timer *impl = impl_from_IThreadPoolTimer( iface );
++
++    TRACE( "iface %p.\n", iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (!impl->stopped)
++    {
++        impl->stopped = TRUE;
++        SetThreadpoolTimer( impl->tp_timer, NULL, 0, 0 );
++    }
++    if (impl->stopped && !impl->running && !impl->finished)
++    {
++        impl->finished = TRUE;
++        timer_finish( impl, TRUE );
++        return S_OK;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static const struct IThreadPoolTimerVtbl timer_vtbl =
++{
++    timer_QueryInterface,
++    timer_AddRef,
++    timer_Release,
++    /* IInspectable methods */
++    timer_GetIids,
++    timer_GetRuntimeClassName,
++    timer_GetTrustLevel,
++    /* IThreadPoolTimer methods */
++    timer_get_Period,
++    timer_get_Delay,
++    timer_Cancel,
++};
++
++static void timer_free( struct weak_ref *weak )
++{
++    free( CONTAINING_RECORD( weak, struct timer, weak ) );
++}
++
++static HRESULT timer_create( ITimerElapsedHandler *elapsed, TimeSpan delay, BOOL periodic,
++                             ITimerDestroyedHandler *destroyed, IThreadPoolTimer **out )
++{
++    struct timer *impl;
++    LARGE_INTEGER due;
++    DWORD period_ms;
++
++    if (!elapsed) return E_INVALIDARG;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IThreadPoolTimer_iface.lpVtbl = &timer_vtbl;
++    weak_ref_init( &impl->weak, (IInspectable *)&impl->IThreadPoolTimer_iface, timer_free );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": timer.cs");
++
++    if (!(impl->tp_timer = CreateThreadpoolTimer( timer_callback, impl, NULL )))
++    {
++        HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++        return hr;
++    }
++
++    ITimerElapsedHandler_AddRef( (impl->elapsed = elapsed) );
++    if ((impl->destroyed = destroyed)) ITimerDestroyedHandler_AddRef( destroyed );
++    impl->delay = delay;
++    /* a periodic timer's period is its delay too; a period of zero fires once */
++    period_ms = periodic ? (DWORD)(delay.Duration / 10000) : 0;
++    impl->periodic = periodic && delay.Duration;
++    if (periodic) impl->period = delay;
++
++    /* the timer's own reference, until it can no longer fire */
++    IThreadPoolTimer_AddRef( &impl->IThreadPoolTimer_iface );
++    due.QuadPart = timespan_to_filetime_due( delay );
++    SetThreadpoolTimer( impl->tp_timer, (FILETIME *)&due, period_ms, 0 );
++
++    TRACE( "created timer %p, delay %I64d, periodic %d.\n", impl, delay.Duration, periodic );
++    *out = &impl->IThreadPoolTimer_iface;
++    return S_OK;
++}
++
++struct timer_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IThreadPoolTimerStatics IThreadPoolTimerStatics_iface;
++};
++
++static inline struct timer_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct timer_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct timer_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IThreadPoolTimerStatics ))
++        *out = &impl->IThreadPoolTimerStatics_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++    return factory_get_iids( &IID_IThreadPoolTimerStatics, count, iids );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++static inline struct timer_statics *impl_from_IThreadPoolTimerStatics( IThreadPoolTimerStatics *iface )
++{
++    return CONTAINING_RECORD( iface, struct timer_statics, IThreadPoolTimerStatics_iface );
++}
++
++static HRESULT WINAPI statics_QueryInterface( IThreadPoolTimerStatics *iface, REFIID iid, void **out )
++{
++    return factory_QueryInterface( &impl_from_IThreadPoolTimerStatics( iface )->IActivationFactory_iface, iid, out );
++}
++
++static ULONG WINAPI statics_AddRef( IThreadPoolTimerStatics *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI statics_Release( IThreadPoolTimerStatics *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI statics_GetIids( IThreadPoolTimerStatics *iface, ULONG *count, IID **iids )
++{
++    return factory_get_iids( &IID_IThreadPoolTimerStatics, count, iids );
++}
++
++static HRESULT WINAPI statics_GetRuntimeClassName( IThreadPoolTimerStatics *iface, HSTRING *class_name )
++{
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI statics_GetTrustLevel( IThreadPoolTimerStatics *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_CreatePeriodicTimer( IThreadPoolTimerStatics *iface, ITimerElapsedHandler *handler,
++                                                   TimeSpan period, IThreadPoolTimer **timer )
++{
++    TRACE( "iface %p, handler %p, period %I64d, timer %p.\n", iface, handler, period.Duration, timer );
++    return timer_create( handler, period, TRUE, NULL, timer );
++}
++
++static HRESULT WINAPI statics_CreateTimer( IThreadPoolTimerStatics *iface, ITimerElapsedHandler *handler,
++                                           TimeSpan delay, IThreadPoolTimer **timer )
++{
++    TRACE( "iface %p, handler %p, delay %I64d, timer %p.\n", iface, handler, delay.Duration, timer );
++    return timer_create( handler, delay, FALSE, NULL, timer );
++}
++
++static HRESULT WINAPI statics_CreatePeriodicTimerWithCompletion( IThreadPoolTimerStatics *iface,
++        ITimerElapsedHandler *handler, TimeSpan period, ITimerDestroyedHandler *destroyed, IThreadPoolTimer **timer )
++{
++    TRACE( "iface %p, handler %p, period %I64d, destroyed %p, timer %p.\n", iface, handler, period.Duration,
++           destroyed, timer );
++    return timer_create( handler, period, TRUE, destroyed, timer );
++}
++
++static HRESULT WINAPI statics_CreateTimerWithCompletion( IThreadPoolTimerStatics *iface,
++        ITimerElapsedHandler *handler, TimeSpan delay, ITimerDestroyedHandler *destroyed, IThreadPoolTimer **timer )
++{
++    TRACE( "iface %p, handler %p, delay %I64d, destroyed %p, timer %p.\n", iface, handler, delay.Duration,
++           destroyed, timer );
++    return timer_create( handler, delay, FALSE, destroyed, timer );
++}
++
++static const struct IThreadPoolTimerStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IThreadPoolTimerStatics methods */
++    statics_CreatePeriodicTimer,
++    statics_CreateTimer,
++    statics_CreatePeriodicTimerWithCompletion,
++    statics_CreateTimerWithCompletion,
++};
++
++static struct timer_statics timer_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++};
++
++IActivationFactory *timer_factory = &timer_statics.IActivationFactory_iface;
+diff --git a/dlls/threadpoolwinrt/weakref.c b/dlls/threadpoolwinrt/weakref.c
+new file mode 100644
+index 0000000..a926a66
+--- /dev/null
++++ b/dlls/threadpoolwinrt/weakref.c
+@@ -0,0 +1,159 @@
++/*
++ * Weak references for the logging classes (copied from voiprt)
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
++
++/* An object keeps a struct weak_ref: its strong count, and a weak count that
++ * the strong references hold one of. The memory goes when both reach zero. */
++
++static inline struct weak_ref *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_reference_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        IWeakReference_AddRef( (*out = &impl->IWeakReference_iface) );
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_reference_AddRef( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    return InterlockedIncrement( &impl->weak );
++}
++
++static ULONG WINAPI weak_reference_Release( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) impl->free_object( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_reference_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    LONG ref;
++    HRESULT hr;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = IInspectable_QueryInterface( impl->outer, iid, (void **)out );
++    IInspectable_Release( impl->outer );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_reference_vtbl =
++{
++    weak_reference_QueryInterface,
++    weak_reference_AddRef,
++    weak_reference_Release,
++    /* IWeakReference methods */
++    weak_reference_Resolve,
++};
++
++static inline struct weak_ref *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_reference_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI weak_reference_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_AddRef( impl->outer );
++}
++
++static ULONG WINAPI weak_reference_source_Release( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_Release( impl->outer );
++}
++
++static HRESULT WINAPI weak_reference_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_reference_source_vtbl =
++{
++    weak_reference_source_QueryInterface,
++    weak_reference_source_AddRef,
++    weak_reference_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_reference_source_GetWeakReference,
++};
++
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) )
++{
++    weak->IWeakReferenceSource_iface.lpVtbl = &weak_reference_source_vtbl;
++    weak->IWeakReference_iface.lpVtbl = &weak_reference_vtbl;
++    weak->strong = 1;
++    weak->weak = 1;
++    weak->outer = outer;
++    weak->free_object = free_object;
++}
++
++ULONG weak_ref_strong_addref( struct weak_ref *weak )
++{
++    return InterlockedIncrement( &weak->strong );
++}
++
++/* returns the strong count; at zero the caller frees what the object holds, then calls weak_ref_drop */
++ULONG weak_ref_strong_release( struct weak_ref *weak )
++{
++    return InterlockedDecrement( &weak->strong );
++}
++
++void weak_ref_drop( struct weak_ref *weak )
++{
++    IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index a5040a6..44a3b26 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -927,6 +927,7 @@ SOURCES = \
+ 	windows.system.profile.idl \
+ 	windows.system.remotedesktop.idl \
+ 	windows.system.profile.systemmanufacturers.idl \
++	windows.system.threading.core.idl \
+ 	windows.system.threading.idl \
+ 	windows.system.userprofile.idl \
+ 	windows.ui.composition.core.idl \
+diff --git a/include/windows.system.threading.core.idl b/include/windows.system.threading.core.idl
+new file mode 100644
+index 0000000..ab8c65b
+--- /dev/null
++++ b/include/windows.system.threading.core.idl
+@@ -0,0 +1,143 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++#ifndef DO_NO_IMPORTS
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.system.threading.idl";
++#endif
++
++namespace Windows.System.Threading.Core
++{
++    interface IPreallocatedWorkItem;
++    interface IPreallocatedWorkItemFactory;
++    interface ISignalNotifier;
++    interface ISignalNotifierStatics;
++    runtimeclass PreallocatedWorkItem;
++    runtimeclass SignalNotifier;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(923c402e-4721-440e-9dda-55b6f2e07710)
++    ]
++    delegate HRESULT SignalHandler([in] Windows.System.Threading.Core.SignalNotifier *signal_notifier, [in] boolean timed_out);
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.PreallocatedWorkItem),
++        uuid(b6daa9fc-bc5b-401a-a8b2-6e754d14daa6)
++    ]
++    interface IPreallocatedWorkItem : IInspectable
++    {
++        HRESULT RunAsync([out, retval] Windows.Foundation.IAsyncAction **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.PreallocatedWorkItem),
++        uuid(e3d32b45-dfea-469b-82c5-f6e3cefdeafb)
++    ]
++    interface IPreallocatedWorkItemFactory : IInspectable
++    {
++        HRESULT CreateWorkItem(
++                [in] Windows.System.Threading.WorkItemHandler *handler,
++                [out, retval] Windows.System.Threading.Core.PreallocatedWorkItem **value
++        );
++        HRESULT CreateWorkItemWithPriority(
++                [in] Windows.System.Threading.WorkItemHandler *handler,
++                [in] Windows.System.Threading.WorkItemPriority priority,
++                [out, retval] Windows.System.Threading.Core.PreallocatedWorkItem **value
++        );
++        HRESULT CreateWorkItemWithPriorityAndOptions(
++                [in] Windows.System.Threading.WorkItemHandler *handler,
++                [in] Windows.System.Threading.WorkItemPriority priority,
++                [in] Windows.System.Threading.WorkItemOptions options,
++                [out, retval] Windows.System.Threading.Core.PreallocatedWorkItem **value
++        );
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.SignalNotifier),
++        uuid(14285e06-63a7-4713-b6d9-62f64b56fb8b)
++    ]
++    interface ISignalNotifier : IInspectable
++    {
++        HRESULT Enable();
++        HRESULT Terminate();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.SignalNotifier),
++        uuid(1c4e4566-8400-46d3-a115-7d0c0dfc9f62)
++    ]
++    interface ISignalNotifierStatics : IInspectable
++    {
++        [overload("AttachToEvent")] HRESULT AttachToEvent(
++                [in] HSTRING name,
++                [in] Windows.System.Threading.Core.SignalHandler *handler,
++                [out, retval] Windows.System.Threading.Core.SignalNotifier **result
++        );
++        [overload("AttachToEvent")] HRESULT AttachToEventWithTimeout(
++                [in] HSTRING name,
++                [in] Windows.System.Threading.Core.SignalHandler *handler,
++                [in] Windows.Foundation.TimeSpan timeout,
++                [out, retval] Windows.System.Threading.Core.SignalNotifier **result
++        );
++        [overload("AttachToSemaphore")] HRESULT AttachToSemaphore(
++                [in] HSTRING name,
++                [in] Windows.System.Threading.Core.SignalHandler *handler,
++                [out, retval] Windows.System.Threading.Core.SignalNotifier **result
++        );
++        [overload("AttachToSemaphore")] HRESULT AttachToSemaphoreWithTimeout(
++                [in] HSTRING name,
++                [in] Windows.System.Threading.Core.SignalHandler *handler,
++                [in] Windows.Foundation.TimeSpan timeout,
++                [out, retval] Windows.System.Threading.Core.SignalNotifier **result
++        );
++    }
++
++    [
++        activatable(Windows.System.Threading.Core.IPreallocatedWorkItemFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass PreallocatedWorkItem
++    {
++        [default] interface Windows.System.Threading.Core.IPreallocatedWorkItem;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.System.Threading.Core.ISignalNotifierStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass SignalNotifier
++    {
++        [default] interface Windows.System.Threading.Core.ISignalNotifier;
++    }
++}
+diff --git a/include/windows.system.threading.idl b/include/windows.system.threading.idl
+index f1c3ade..e233f64 100644
+--- a/include/windows.system.threading.idl
++++ b/include/windows.system.threading.idl
+@@ -20,17 +20,23 @@
+ #pragma winrt ns_prefix
+ #endif
+ 
++#ifndef DO_NO_IMPORTS
+ import "inspectable.idl";
+ import "asyncinfo.idl";
+ import "windowscontracts.idl";
+ import "windows.foundation.idl";
++#endif
+ 
+ namespace Windows.System.Threading
+ {
+     typedef enum WorkItemPriority WorkItemPriority;
+     typedef enum WorkItemOptions WorkItemOptions;
+ 
++    interface IThreadPoolStatics;
++    interface IThreadPoolTimer;
++    interface IThreadPoolTimerStatics;
+     runtimeclass ThreadPool;
++    runtimeclass ThreadPoolTimer;
+ 
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0)
+@@ -58,6 +64,18 @@ namespace Windows.System.Threading
+     ]
+     delegate HRESULT WorkItemHandler([in] Windows.Foundation.IAsyncAction *operation);
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(faaea667-fbeb-49cb-adb2-71184c556e43)
++    ]
++    delegate HRESULT TimerElapsedHandler([in] Windows.System.Threading.ThreadPoolTimer *timer);
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(34ed19fa-8384-4eb9-8209-fb5094eeec35)
++    ]
++    delegate HRESULT TimerDestroyedHandler([in] Windows.System.Threading.ThreadPoolTimer *timer);
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.System.Threading.ThreadPool),
+@@ -93,4 +111,61 @@ namespace Windows.System.Threading
+     runtimeclass ThreadPool
+     {
+     }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.ThreadPoolTimer),
++        uuid(594ebe78-55ea-4a88-a50d-3402ae1f9cf2)
++    ]
++    interface IThreadPoolTimer : IInspectable
++    {
++        [propget] HRESULT Period([out, retval] Windows.Foundation.TimeSpan *value);
++        [propget] HRESULT Delay([out, retval] Windows.Foundation.TimeSpan *value);
++        HRESULT Cancel();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.ThreadPoolTimer),
++        uuid(1a8a9d02-e482-461b-b8c7-8efad1cce590)
++    ]
++    interface IThreadPoolTimerStatics : IInspectable
++    {
++        [overload("CreatePeriodicTimer")] HRESULT CreatePeriodicTimer(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan period,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++
++        [overload("CreateTimer")] HRESULT CreateTimer(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan delay,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++
++        [overload("CreatePeriodicTimer")] HRESULT CreatePeriodicTimerWithCompletion(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan period,
++                [in] Windows.System.Threading.TimerDestroyedHandler *destroyed,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++
++        [overload("CreateTimer")] HRESULT CreateTimerWithCompletion(
++                [in] Windows.System.Threading.TimerElapsedHandler *handler,
++                [in] Windows.Foundation.TimeSpan delay,
++                [in] Windows.System.Threading.TimerDestroyedHandler *destroyed,
++                [out, retval] Windows.System.Threading.ThreadPoolTimer **timer
++        );
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.System.Threading.IThreadPoolTimerStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass ThreadPoolTimer
++    {
++        [default] interface Windows.System.Threading.IThreadPoolTimer;
++    }
+ }
