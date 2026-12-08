@@ -1,0 +1,741 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] gdi32: Implement ScriptSubstituteSingleGlyph and list alternates as Windows does.
+
+usp10 forwards ScriptSubstituteSingleGlyph to gdi32, which did not export
+it, so a program importing it from usp10 could not load.
+
+Windows 11, probed with a font built for it (single and alternate
+substitutions, lookups that feed each other, a language-only feature):
+- ScriptSubstituteSingleGlyph runs the glyph through the feature's GSUB
+  lookups in order, each seeing the glyph the previous one gave. Choice 0
+  turns the feature off; a single substitution applies for any other
+  choice; an alternate substitution applies when the choice (from 1) picks
+  one of its alternates and is passed over otherwise, so a later lookup may
+  still apply. A glyph no lookup covers, an unknown feature or a script the
+  font lacks give the glyph back.
+- ScriptGetFontAlternateGlyphs lists the glyph itself, then what each choice
+  of the first lookup covering it gives once all the feature's lookups have
+  run; a single substitution is one choice. Wine listed only alternate sets,
+  without the glyph when there were none, and ignored later lookups. A list
+  too short for them all gets the glyph only and E_FAIL with a count of 1
+  (Wine gave E_OUTOFMEMORY and the full count).
+- A language the script lacks, or none, means its default language system.
+- Without an analysis, or with an undefined script, any script tag is
+  taken; with one, only that script's tag (E_INVALIDARG otherwise), and a
+  script that needs shaping fails with USP_E_SCRIPT_NOT_IN_FONT in a font
+  without its required features. A script tag of 0, no cache or no output
+  is E_INVALIDARG; no DC and no cache E_PENDING.
+
+Both are declared in usp10.h now.
+
+The new usp10 test passes on Windows 11 and Wine; the whole usp10 test has
+no failures on either.
+---
+diff --git a/dlls/gdi32/gdi32.spec b/dlls/gdi32/gdi32.spec
+index 7ce49fc..0211d8f 100644
+--- a/dlls/gdi32/gdi32.spec
++++ b/dlls/gdi32/gdi32.spec
+@@ -570,7 +570,7 @@
+ @ stdcall ScriptString_pLogAttr(ptr)
+ @ stdcall ScriptString_pSize(ptr)
+ @ stdcall ScriptString_pcOutChars(ptr)
+-# @ stub ScriptSubstituteSingleGlyph
++@ stdcall ScriptSubstituteSingleGlyph(long ptr ptr long long long long long ptr)
+ @ stdcall ScriptTextOut(ptr ptr long long long ptr ptr ptr long ptr long ptr ptr ptr)
+ @ stdcall ScriptXtoCP(long long long ptr ptr ptr ptr ptr ptr)
+ @ stub SelectBrushLocal
+diff --git a/dlls/gdi32/uniscribe/opentype.c b/dlls/gdi32/uniscribe/opentype.c
+index 99fb003..0a83320 100644
+--- a/dlls/gdi32/uniscribe/opentype.c
++++ b/dlls/gdi32/uniscribe/opentype.c
+@@ -3169,76 +3169,137 @@ static void _initialize_feature_cache(ScriptCache *psc, LoadedLanguage *language
+     language->features_initialized = TRUE;
+ }
+ 
+-/* Stained Glass OS: the alternates of a glyph in a feature's alternate substitution lookups
+- * (GSUB type 3, also through extension lookups): the glyph itself first, then every alternate,
+- * as ScriptGetFontAlternateGlyphs describes.  *count is the number of glyphs in all; E_OUTOFMEMORY
+- * (with *count set) when the list is too short. */
+-HRESULT OpenType_GetAlternateGlyphs(ScriptCache *psc, OPENTYPE_TAG script_tag, OPENTYPE_TAG language_tag,
+-        OPENTYPE_TAG feature_tag, WORD glyph, int size, WORD *list, int *count)
++/* The GSUB feature a single glyph substitution uses: a language the script lacks, or none, means
++ * the script's default language system. */
++static LoadedFeature *get_single_glyph_feature(ScriptCache *psc, OPENTYPE_TAG script_tag,
++        OPENTYPE_TAG language_tag, OPENTYPE_TAG feature_tag)
+ {
+-    const GSUB_Header *header = psc->GSUB_Table;
+-    const OT_LookupList *lookup_list;
+     LoadedFeature *feature = NULL;
++    LoadedScript *script;
+     OPENTYPE_TAG tag;
+-    int tags, i, total = 0;
++    int tags;
+ 
+-    *count = 0;
+-    if (!language_tag) language_tag = MS_MAKE_TAG('d','f','l','t');
+     _initialize_script_cache(psc);
+-    if (!header) return S_OK;
+-    if (!usp10_script_cache_get_script(psc, script_tag)) return USP_E_SCRIPT_NOT_IN_FONT;
++    if (!psc->GSUB_Table || !(script = usp10_script_cache_get_script(psc, script_tag))) return NULL;
++    _initialize_language_cache(script);
++    if (!language_tag || !usp10_script_get_language(script, language_tag))
++        language_tag = MS_MAKE_TAG('d','f','l','t');
+     if (FAILED(OpenType_GetFontFeatureTags(psc, script_tag, language_tag, FALSE, feature_tag,
+-            FEATURE_GSUB_TABLE, 1, &tag, &tags, &feature)) || !feature)
+-        return S_OK;
++            FEATURE_GSUB_TABLE, 1, &tag, &tags, &feature)))
++        return NULL;
++    return feature;
++}
+ 
+-    lookup_list = (const OT_LookupList *)((const BYTE *)header + GET_BE_WORD(header->LookupList));
+-    for (i = 0; i < feature->lookup_count; i++)
++/* Applies one lookup of a single glyph feature: a single substitution (GSUB type 1) whenever the
++ * feature is on, an alternate substitution (type 3) when index picks one of its alternates (from 1).
++ * Returns how many choices the lookup offers for the glyph, 0 when it does not cover it. */
++static unsigned int apply_single_glyph_lookup(const OT_LookupTable *look, LONG index, WORD *glyph)
++{
++    unsigned int type = GET_BE_WORD(look->LookupType), j;
++
++    for (j = 0; j < GET_BE_WORD(look->SubTableCount); j++)
+     {
+-        const OT_LookupTable *look = (const OT_LookupTable *)((const BYTE *)lookup_list +
+-                GET_BE_WORD(lookup_list->Lookup[feature->lookups[i]]));
+-        unsigned int type = GET_BE_WORD(look->LookupType), j;
++        const BYTE *subtable = (const BYTE *)look + GET_BE_WORD(look->SubTable[j]);
++        unsigned int sub_type = type;
++        int covered;
+ 
+-        for (j = 0; j < GET_BE_WORD(look->SubTableCount); j++)
++        if (type == GSUB_LOOKUP_EXTENSION)
+         {
+-            const BYTE *subtable = (const BYTE *)look + GET_BE_WORD(look->SubTable[j]);
+-            const GSUB_AlternateSubstFormat1 *asf1;
+-            const GSUB_AlternateSet *set;
+-            unsigned int sub_type = type, k, n;
+-            int index;
++            const GSUB_ExtensionPosFormat1 *ext = (const GSUB_ExtensionPosFormat1 *)subtable;
++            if (GET_BE_WORD(ext->SubstFormat) != 1) continue;
++            sub_type = GET_BE_WORD(ext->ExtensionLookupType);
++            subtable += GET_BE_DWORD(ext->ExtensionOffset);
++        }
+ 
+-            if (type == GSUB_LOOKUP_EXTENSION)
++        if (sub_type == GSUB_LOOKUP_SINGLE)
++        {
++            const GSUB_SingleSubstFormat1 *ssf1 = (const GSUB_SingleSubstFormat1 *)subtable;
++            const GSUB_SingleSubstFormat2 *ssf2 = (const GSUB_SingleSubstFormat2 *)subtable;
++
++            covered = GSUB_is_glyph_covered(subtable + GET_BE_WORD(ssf1->Coverage), *glyph);
++            if (covered == -1) continue;
++            if (GET_BE_WORD(ssf1->SubstFormat) == 1)
+             {
+-                const GSUB_ExtensionPosFormat1 *ext = (const GSUB_ExtensionPosFormat1 *)subtable;
+-                if (GET_BE_WORD(ext->SubstFormat) != 1) continue;
+-                sub_type = GET_BE_WORD(ext->ExtensionLookupType);
+-                subtable += GET_BE_DWORD(ext->ExtensionOffset);
++                if (index) *glyph += GET_BE_WORD(ssf1->DeltaGlyphID);
+             }
+-#ifdef SG_MUTANT_OT_ALT
+-            continue;
+-#endif
+-            if (sub_type != GSUB_LOOKUP_ALTERNATE) continue;
+-
+-            asf1 = (const GSUB_AlternateSubstFormat1 *)subtable;
+-            if (GET_BE_WORD(asf1->SubstFormat) != 1) continue;
+-            index = GSUB_is_glyph_covered(subtable + GET_BE_WORD(asf1->Coverage), glyph);
+-            if (index == -1 || index >= GET_BE_WORD(asf1->AlternateSetCount)) continue;
+-            set = (const GSUB_AlternateSet *)(subtable + GET_BE_WORD(asf1->AlternateSet[index]));
+-            n = GET_BE_WORD(set->GlyphCount);
+-            for (k = 0; k < n; k++)
++            else if (GET_BE_WORD(ssf1->SubstFormat) == 2)
+             {
+-                if (!total)
+-                {
+-                    if (size > 0) list[0] = glyph;
+-                    total = 1;
+-                }
+-                if (total < size) list[total] = GET_BE_WORD(set->Alternate[k]);
+-                total++;
++                if (covered >= GET_BE_WORD(ssf2->GlyphCount)) continue;
++                if (index) *glyph = GET_BE_WORD(ssf2->Substitute[covered]);
+             }
++            else continue;
++            return 1;
++        }
++        if (sub_type == GSUB_LOOKUP_ALTERNATE)
++        {
++            const GSUB_AlternateSubstFormat1 *asf1 = (const GSUB_AlternateSubstFormat1 *)subtable;
++            const GSUB_AlternateSet *set;
++            unsigned int count;
++
++            if (GET_BE_WORD(asf1->SubstFormat) != 1) continue;
++            covered = GSUB_is_glyph_covered(subtable + GET_BE_WORD(asf1->Coverage), *glyph);
++            if (covered == -1 || covered >= GET_BE_WORD(asf1->AlternateSetCount)) continue;
++            set = (const GSUB_AlternateSet *)(subtable + GET_BE_WORD(asf1->AlternateSet[covered]));
++            count = GET_BE_WORD(set->GlyphCount);
++            if (index >= 1 && index <= count) *glyph = GET_BE_WORD(set->Alternate[index - 1]);
++            return count;
+         }
+     }
++    return 0;
++}
++
++/* Runs the glyph through the feature's lookups in order, each one seeing the glyph the previous one
++ * gave; index 0 leaves it.  *choices is the number of choices of the first lookup covering the glyph. */
++static WORD apply_single_glyph_feature(ScriptCache *psc, const LoadedFeature *feature, WORD glyph,
++        LONG index, unsigned int *choices)
++{
++    const GSUB_Header *header = psc->GSUB_Table;
++    const OT_LookupList *lookup_list = (const OT_LookupList *)((const BYTE *)header + GET_BE_WORD(header->LookupList));
++    unsigned int count;
++    int i;
++
++    if (choices) *choices = 0;
++    for (i = 0; i < feature->lookup_count; i++)
++    {
++        const OT_LookupTable *look = (const OT_LookupTable *)((const BYTE *)lookup_list +
++                GET_BE_WORD(lookup_list->Lookup[feature->lookups[i]]));
++
++        count = apply_single_glyph_lookup(look, index, &glyph);
++        if (count && choices && !*choices) *choices = count;
++        if (!index && choices && *choices) break;
++    }
++    return glyph;
++}
++
++/* Stained Glass OS: as Windows lists a glyph's alternates for a feature: the glyph itself, then what
++ * each choice of the first lookup covering it gives once all the feature's lookups have run (single
++ * substitutions count as one choice).  A list too short for them all gets only the glyph, E_FAIL. */
++HRESULT OpenType_GetAlternateGlyphs(ScriptCache *psc, OPENTYPE_TAG script_tag, OPENTYPE_TAG language_tag,
++        OPENTYPE_TAG feature_tag, WORD glyph, int size, WORD *list, int *count)
++{
++    LoadedFeature *feature;
++    unsigned int choices = 0, i;
++
++    if ((feature = get_single_glyph_feature(psc, script_tag, language_tag, feature_tag)))
++        apply_single_glyph_feature(psc, feature, glyph, 0, &choices);
++
++    list[0] = glyph;
++    *count = 1;
++    if (choices + 1 > size) return E_FAIL;
++    for (i = 1; i <= choices; i++)
++        list[i] = apply_single_glyph_feature(psc, feature, glyph, i, NULL);
++    *count = choices + 1;
++    return S_OK;
++}
++
++/* Stained Glass OS: the glyph a single glyph feature gives with the choice index (0: the feature is off). */
++WORD OpenType_SubstituteSingleGlyph(ScriptCache *psc, OPENTYPE_TAG script_tag, OPENTYPE_TAG language_tag,
++        OPENTYPE_TAG feature_tag, LONG index, WORD glyph)
++{
++    LoadedFeature *feature;
+ 
+-    *count = total;
+-    return total > size ? E_OUTOFMEMORY : S_OK;
++    if (!index || !(feature = get_single_glyph_feature(psc, script_tag, language_tag, feature_tag))) return glyph;
++    return apply_single_glyph_feature(psc, feature, glyph, index, NULL);
+ }
+ 
+ HRESULT OpenType_GetFontFeatureTags(ScriptCache *psc, OPENTYPE_TAG script_tag, OPENTYPE_TAG language_tag, BOOL filtered, OPENTYPE_TAG searchingFor, char tableType, int cMaxTags, OPENTYPE_TAG *pFeatureTags, int *pcTags, LoadedFeature** feature)
+diff --git a/dlls/gdi32/uniscribe/shape.c b/dlls/gdi32/uniscribe/shape.c
+index 1070775..e4dc46a 100644
+--- a/dlls/gdi32/uniscribe/shape.c
++++ b/dlls/gdi32/uniscribe/shape.c
+@@ -3798,10 +3798,34 @@ HRESULT SHAPE_GetFontFeatureTags( HDC hdc, ScriptCache *psc,
+     return hr;
+ }
+ 
++/* Stained Glass OS: as on Windows, an analysis of a known script takes only that script's tag, and
++ * a script that needs shaping only in a font that has its required features. */
++static HRESULT check_single_glyph_script( HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *psa, OPENTYPE_TAG tagScript )
++{
++    if (!psa || !scriptInformation[psa->eScript].scriptTag) return S_OK;
++    if (scriptInformation[psa->eScript].scriptTag != tagScript) return E_INVALIDARG;
++    return SHAPE_CheckFontForRequiredFeatures(hdc, psc, psa);
++}
++
+ HRESULT SHAPE_GetFontAlternateGlyphs( HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *psa, OPENTYPE_TAG tagScript,
+                                       OPENTYPE_TAG tagLangSys, OPENTYPE_TAG tagFeature, WORD glyph, int size,
+                                       WORD *list, int *count )
+ {
++    HRESULT hr;
++
+     load_ot_tables(hdc, psc);
++    if ((hr = check_single_glyph_script(hdc, psc, psa, tagScript)) != S_OK) return hr;
+     return OpenType_GetAlternateGlyphs(psc, tagScript, tagLangSys, tagFeature, glyph, size, list, count);
+ }
++
++HRESULT SHAPE_SubstituteSingleGlyph( HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *psa, OPENTYPE_TAG tagScript,
++                                     OPENTYPE_TAG tagLangSys, OPENTYPE_TAG tagFeature, LONG index, WORD glyph,
++                                     WORD *out )
++{
++    HRESULT hr;
++
++    load_ot_tables(hdc, psc);
++    if ((hr = check_single_glyph_script(hdc, psc, psa, tagScript)) != S_OK) return hr;
++    *out = OpenType_SubstituteSingleGlyph(psc, tagScript, tagLangSys, tagFeature, index, glyph);
++    return S_OK;
++}
+diff --git a/dlls/gdi32/uniscribe/usp10.c b/dlls/gdi32/uniscribe/usp10.c
+index 6037826..6f8852c 100644
+--- a/dlls/gdi32/uniscribe/usp10.c
++++ b/dlls/gdi32/uniscribe/usp10.c
+@@ -4289,9 +4289,28 @@ HRESULT WINAPI ScriptGetFontAlternateGlyphs( HDC hdc, SCRIPT_CACHE *sc, SCRIPT_A
+     TRACE("(%p, %p, %p, %s, %s, %s, 0x%04x, %d, %p, %p)\n", hdc, sc, sa, debugstr_an((char*)&tag_script,4), debugstr_an((char*)&tag_langsys,4),
+           debugstr_an((char*)&tag_feature,4), id, size, list, count);
+ 
+-    if (!list || !count || size <= 0) return E_INVALIDARG;
+-    *count = 0;
++    if (!list || !count || size <= 0 || !tag_script) return E_INVALIDARG;
+     if ((hr = init_script_cache(hdc, sc)) != S_OK) return hr;
+ 
+     return SHAPE_GetFontAlternateGlyphs(hdc, (ScriptCache *)*sc, sa, tag_script, tag_langsys, tag_feature, id, size, list, count);
+ }
++
++/***********************************************************************
++ *      ScriptSubstituteSingleGlyph (GDI32.@)
++ *
++ * Stained Glass OS: the glyph that a single glyph feature (single or alternate substitutions) gives
++ * with the choice index; 0 turns the feature off.
++ */
++HRESULT WINAPI ScriptSubstituteSingleGlyph( HDC hdc, SCRIPT_CACHE *sc, SCRIPT_ANALYSIS *sa, OPENTYPE_TAG tag_script,
++                 OPENTYPE_TAG tag_langsys, OPENTYPE_TAG tag_feature, LONG index, WORD id, WORD *out )
++{
++    HRESULT hr;
++
++    TRACE("(%p, %p, %p, %s, %s, %s, %ld, 0x%04x, %p)\n", hdc, sc, sa, debugstr_an((char*)&tag_script,4),
++          debugstr_an((char*)&tag_langsys,4), debugstr_an((char*)&tag_feature,4), index, id, out);
++
++    if (!out || !sc || !tag_script) return E_INVALIDARG;
++    if ((hr = init_script_cache(hdc, sc)) != S_OK) return hr;
++
++    return SHAPE_SubstituteSingleGlyph(hdc, (ScriptCache *)*sc, sa, tag_script, tag_langsys, tag_feature, index, id, out);
++}
+diff --git a/dlls/gdi32/uniscribe/usp10_internal.h b/dlls/gdi32/uniscribe/usp10_internal.h
+index 723bb98..51a4594 100644
+--- a/dlls/gdi32/uniscribe/usp10_internal.h
++++ b/dlls/gdi32/uniscribe/usp10_internal.h
+@@ -289,6 +289,9 @@ HRESULT SHAPE_GetFontLanguageTags(HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *ps
+ HRESULT SHAPE_GetFontFeatureTags(HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *psa,
+                                  OPENTYPE_TAG tagScript, OPENTYPE_TAG tagLangSys,
+                                  int cMaxTags, OPENTYPE_TAG *pFeatureTags, int *pcTags);
++HRESULT SHAPE_SubstituteSingleGlyph( HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *psa, OPENTYPE_TAG tagScript,
++                                     OPENTYPE_TAG tagLangSys, OPENTYPE_TAG tagFeature, LONG index, WORD glyph,
++                                     WORD *out );
+ HRESULT SHAPE_GetFontAlternateGlyphs( HDC hdc, ScriptCache *psc, SCRIPT_ANALYSIS *psa, OPENTYPE_TAG tagScript,
+                                       OPENTYPE_TAG tagLangSys, OPENTYPE_TAG tagFeature, WORD glyph, int size,
+                                       WORD *list, int *count );
+@@ -320,5 +323,7 @@ HRESULT OpenType_GetFontFeatureTags(ScriptCache *psc, OPENTYPE_TAG script_tag, O
+                                     BOOL filtered, OPENTYPE_TAG searchingFor, char tableType,
+                                     int cMaxTags, OPENTYPE_TAG *pFeatureTags, int *pcTags,
+                                     LoadedFeature **feature);
++WORD OpenType_SubstituteSingleGlyph(ScriptCache *psc, OPENTYPE_TAG script_tag, OPENTYPE_TAG language_tag,
++        OPENTYPE_TAG feature_tag, LONG index, WORD glyph);
+ HRESULT OpenType_GetAlternateGlyphs(ScriptCache *psc, OPENTYPE_TAG script_tag, OPENTYPE_TAG language_tag,
+         OPENTYPE_TAG feature_tag, WORD glyph, int size, WORD *list, int *count);
+diff --git a/dlls/usp10/tests/usp10.c b/dlls/usp10/tests/usp10.c
+index 92b26e5..8be8e2d 100644
+--- a/dlls/usp10/tests/usp10.c
++++ b/dlls/usp10/tests/usp10.c
+@@ -4187,6 +4187,355 @@ static void test_script_cache_reuse(void)
+     DestroyWindow(hwnd2);
+ }
+ 
++/* A TrueType font, "Wine Subst Test", with the glyphs .notdef, space, a, b, c, d (1-5), a.alt1-3 (6-8),
++ * b.sc (9), c.sc (10), c.alt1 (11) and d.alt1 (12) and these GSUB features, made with fontTools from:
++ *   languagesystem DFLT dflt; languagesystem latn dflt; languagesystem latn TRK;
++ *   feature salt { sub a from [a.alt1 a.alt2 a.alt3]; sub c from [c.alt1]; } salt;
++ *   feature smcp { sub b by b.sc; sub c by c.sc; } smcp;
++ *   feature ss01 { lookup s1 { sub a by a.alt2; } s1; lookup s2 { sub c from [c.alt1 c.sc]; } s2; } ss01;
++ *   feature ss03 { lookup s3 { sub a from [a.alt2 a.alt3]; } s3; lookup s4 { sub a by a.alt1; } s4; } ss03;
++ *   feature ss04 { lookup l1 { sub b by b.sc; } l1; lookup l2 { sub b.sc by c; } l2; } ss04;
++ *   feature ss05 { lookup l3 { sub d from [d.alt1 b]; } l3; lookup l4 { sub d.alt1 by a; } l4; } ss05;
++ *   feature ss06 { lookup l5 { sub c by d; } l5; lookup l6 { sub d from [d.alt1 b]; } l6; } ss06;
++ *   feature liga { sub a b by d; } liga;
++ *   feature ss02 { script latn; language TRK exclude_dflt; sub d by d.alt1; } ss02; */
++static const BYTE single_glyph_font[] =
++{
++    0x00, 0x01, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x80, 0x00, 0x03, 0x00, 0x30,
++    0x47, 0x53, 0x55, 0x42, 0x40, 0x85, 0x43, 0xc7, 0x00, 0x00, 0x05, 0x08,
++    0x00, 0x00, 0x02, 0x08, 0x4f, 0x53, 0x2f, 0x32, 0x54, 0x07, 0x5c, 0xa4,
++    0x00, 0x00, 0x01, 0x38, 0x00, 0x00, 0x00, 0x60, 0x63, 0x6d, 0x61, 0x70,
++    0x00, 0xb7, 0x00, 0x3c, 0x00, 0x00, 0x01, 0xb4, 0x00, 0x00, 0x00, 0x3c,
++    0x67, 0x6c, 0x79, 0x66, 0x7e, 0x8e, 0x7f, 0xa1, 0x00, 0x00, 0x02, 0x0c,
++    0x00, 0x00, 0x01, 0x28, 0x68, 0x65, 0x61, 0x64, 0x30, 0x08, 0x48, 0x64,
++    0x00, 0x00, 0x00, 0xbc, 0x00, 0x00, 0x00, 0x36, 0x68, 0x68, 0x65, 0x61,
++    0x05, 0x98, 0x01, 0xa6, 0x00, 0x00, 0x00, 0xf4, 0x00, 0x00, 0x00, 0x24,
++    0x68, 0x6d, 0x74, 0x78, 0x03, 0x84, 0x01, 0x5e, 0x00, 0x00, 0x01, 0x98,
++    0x00, 0x00, 0x00, 0x1c, 0x6c, 0x6f, 0x63, 0x61, 0x01, 0xac, 0x02, 0x02,
++    0x00, 0x00, 0x01, 0xf0, 0x00, 0x00, 0x00, 0x1c, 0x6d, 0x61, 0x78, 0x70,
++    0x00, 0x0f, 0x00, 0x06, 0x00, 0x00, 0x01, 0x18, 0x00, 0x00, 0x00, 0x20,
++    0x6e, 0x61, 0x6d, 0x65, 0xf4, 0xb2, 0x94, 0xa4, 0x00, 0x00, 0x03, 0x34,
++    0x00, 0x00, 0x01, 0x65, 0x70, 0x6f, 0x73, 0x74, 0x85, 0xdf, 0xd6, 0x21,
++    0x00, 0x00, 0x04, 0x9c, 0x00, 0x00, 0x00, 0x69, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x01, 0x00, 0x00, 0xcb, 0xbc, 0x88, 0x73, 0x5f, 0x0f, 0x3c, 0xf5,
++    0x00, 0x03, 0x03, 0xe8, 0x00, 0x00, 0x00, 0x00, 0xe7, 0x3e, 0x02, 0xa0,
++    0x00, 0x00, 0x00, 0x00, 0xe7, 0x3e, 0x02, 0xa0, 0x00, 0x32, 0x00, 0x00,
++    0x02, 0x44, 0x02, 0x44, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x20, 0xff, 0x38,
++    0x00, 0x00, 0x02, 0x58, 0x00, 0x32, 0x00, 0x14, 0x02, 0x44, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x04,
++    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x03, 0x02, 0x58, 0x01, 0x90, 0x00, 0x05, 0x00, 0x04, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x57, 0x49,
++    0x4e, 0x45, 0x00, 0x40, 0x00, 0x20, 0x00, 0x64, 0x03, 0x20, 0xff, 0x38,
++    0x00, 0x00, 0x03, 0x20, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x02,
++    0x02, 0x58, 0x00, 0x32, 0x00, 0x32, 0x00, 0x32, 0x00, 0x32, 0x00, 0x32,
++    0x00, 0x32, 0x00, 0x32, 0x00, 0x32, 0x00, 0x32, 0x00, 0x32, 0x00, 0x32,
++    0x00, 0x32, 0x00, 0x32, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
++    0x00, 0x00, 0x00, 0x14, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x14,
++    0x00, 0x04, 0x00, 0x28, 0x00, 0x00, 0x00, 0x06, 0x00, 0x04, 0x00, 0x01,
++    0x00, 0x02, 0x00, 0x20, 0x00, 0x64, 0xff, 0xff, 0x00, 0x00, 0x00, 0x20,
++    0x00, 0x61, 0xff, 0xff, 0xff, 0xe1, 0xff, 0xa1, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x0b, 0x00, 0x16,
++    0x00, 0x21, 0x00, 0x2d, 0x00, 0x39, 0x00, 0x46, 0x00, 0x53, 0x00, 0x60,
++    0x00, 0x6d, 0x00, 0x7a, 0x00, 0x87, 0x00, 0x94, 0x00, 0x01, 0x00, 0x32,
++    0x00, 0x00, 0x00, 0x64, 0x00, 0x64, 0x00, 0x03, 0x00, 0x00, 0x33, 0x35,
++    0x33, 0x15, 0x32, 0x32, 0x64, 0x64, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00,
++    0x00, 0xb4, 0x00, 0xb4, 0x00, 0x03, 0x00, 0x00, 0x33, 0x35, 0x33, 0x15,
++    0x32, 0x82, 0xb4, 0xb4, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00, 0x00, 0xdc,
++    0x00, 0xdc, 0x00, 0x03, 0x00, 0x00, 0x33, 0x35, 0x33, 0x15, 0x32, 0xaa,
++    0xdc, 0xdc, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00, 0x01, 0x04, 0x01, 0x04,
++    0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x33, 0x11, 0x32, 0xd2, 0x01, 0x04,
++    0xfe, 0xfc, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00, 0x01, 0x2c, 0x01, 0x2c,
++    0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x33, 0x11, 0x32, 0xfa, 0x01, 0x2c,
++    0xfe, 0xd4, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00, 0x01, 0x54, 0x01, 0x54,
++    0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x21, 0x11, 0x32, 0x01, 0x22, 0x01,
++    0x54, 0xfe, 0xac, 0x00, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00, 0x01, 0x7c,
++    0x01, 0x7c, 0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x21, 0x11, 0x32, 0x01,
++    0x4a, 0x01, 0x7c, 0xfe, 0x84, 0x00, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00,
++    0x01, 0xa4, 0x01, 0xa4, 0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x21, 0x11,
++    0x32, 0x01, 0x72, 0x01, 0xa4, 0xfe, 0x5c, 0x00, 0x00, 0x01, 0x00, 0x32,
++    0x00, 0x00, 0x01, 0xcc, 0x01, 0xcc, 0x00, 0x03, 0x00, 0x00, 0x33, 0x11,
++    0x21, 0x11, 0x32, 0x01, 0x9a, 0x01, 0xcc, 0xfe, 0x34, 0x00, 0x00, 0x01,
++    0x00, 0x32, 0x00, 0x00, 0x01, 0xf4, 0x01, 0xf4, 0x00, 0x03, 0x00, 0x00,
++    0x33, 0x11, 0x21, 0x11, 0x32, 0x01, 0xc2, 0x01, 0xf4, 0xfe, 0x0c, 0x00,
++    0x00, 0x01, 0x00, 0x32, 0x00, 0x00, 0x02, 0x1c, 0x02, 0x1c, 0x00, 0x03,
++    0x00, 0x00, 0x33, 0x11, 0x21, 0x11, 0x32, 0x01, 0xea, 0x02, 0x1c, 0xfd,
++    0xe4, 0x00, 0x00, 0x01, 0x00, 0x32, 0x00, 0x00, 0x02, 0x44, 0x02, 0x44,
++    0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x21, 0x11, 0x32, 0x02, 0x12, 0x02,
++    0x44, 0xfd, 0xbc, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x96, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x07, 0x00, 0x0f, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x17, 0x00, 0x16, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x0b, 0x00, 0x2d, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x0d, 0x00, 0x38, 0x00, 0x03,
++    0x00, 0x01, 0x04, 0x09, 0x00, 0x01, 0x00, 0x1e, 0x00, 0x45, 0x00, 0x03,
++    0x00, 0x01, 0x04, 0x09, 0x00, 0x02, 0x00, 0x0e, 0x00, 0x63, 0x00, 0x03,
++    0x00, 0x01, 0x04, 0x09, 0x00, 0x03, 0x00, 0x2e, 0x00, 0x71, 0x00, 0x03,
++    0x00, 0x01, 0x04, 0x09, 0x00, 0x04, 0x00, 0x1e, 0x00, 0x45, 0x00, 0x03,
++    0x00, 0x01, 0x04, 0x09, 0x00, 0x05, 0x00, 0x16, 0x00, 0x9f, 0x00, 0x03,
++    0x00, 0x01, 0x04, 0x09, 0x00, 0x06, 0x00, 0x1a, 0x00, 0xb5, 0x57, 0x69,
++    0x6e, 0x65, 0x20, 0x53, 0x75, 0x62, 0x73, 0x74, 0x20, 0x54, 0x65, 0x73,
++    0x74, 0x52, 0x65, 0x67, 0x75, 0x6c, 0x61, 0x72, 0x57, 0x69, 0x6e, 0x65,
++    0x20, 0x53, 0x75, 0x62, 0x73, 0x74, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20,
++    0x52, 0x65, 0x67, 0x75, 0x6c, 0x61, 0x72, 0x56, 0x65, 0x72, 0x73, 0x69,
++    0x6f, 0x6e, 0x20, 0x31, 0x2e, 0x30, 0x57, 0x69, 0x6e, 0x65, 0x53, 0x75,
++    0x62, 0x73, 0x74, 0x54, 0x65, 0x73, 0x74, 0x00, 0x57, 0x00, 0x69, 0x00,
++    0x6e, 0x00, 0x65, 0x00, 0x20, 0x00, 0x53, 0x00, 0x75, 0x00, 0x62, 0x00,
++    0x73, 0x00, 0x74, 0x00, 0x20, 0x00, 0x54, 0x00, 0x65, 0x00, 0x73, 0x00,
++    0x74, 0x00, 0x52, 0x00, 0x65, 0x00, 0x67, 0x00, 0x75, 0x00, 0x6c, 0x00,
++    0x61, 0x00, 0x72, 0x00, 0x57, 0x00, 0x69, 0x00, 0x6e, 0x00, 0x65, 0x00,
++    0x20, 0x00, 0x53, 0x00, 0x75, 0x00, 0x62, 0x00, 0x73, 0x00, 0x74, 0x00,
++    0x20, 0x00, 0x54, 0x00, 0x65, 0x00, 0x73, 0x00, 0x74, 0x00, 0x20, 0x00,
++    0x52, 0x00, 0x65, 0x00, 0x67, 0x00, 0x75, 0x00, 0x6c, 0x00, 0x61, 0x00,
++    0x72, 0x00, 0x56, 0x00, 0x65, 0x00, 0x72, 0x00, 0x73, 0x00, 0x69, 0x00,
++    0x6f, 0x00, 0x6e, 0x00, 0x20, 0x00, 0x31, 0x00, 0x2e, 0x00, 0x30, 0x00,
++    0x57, 0x00, 0x69, 0x00, 0x6e, 0x00, 0x65, 0x00, 0x53, 0x00, 0x75, 0x00,
++    0x62, 0x00, 0x73, 0x00, 0x74, 0x00, 0x54, 0x00, 0x65, 0x00, 0x73, 0x00,
++    0x74, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x0d, 0x00, 0x00, 0x00, 0x03, 0x00, 0x44, 0x00, 0x45, 0x00, 0x46,
++    0x00, 0x47, 0x01, 0x02, 0x01, 0x03, 0x01, 0x04, 0x01, 0x05, 0x01, 0x06,
++    0x01, 0x07, 0x01, 0x08, 0x06, 0x61, 0x2e, 0x61, 0x6c, 0x74, 0x31, 0x06,
++    0x61, 0x2e, 0x61, 0x6c, 0x74, 0x32, 0x06, 0x61, 0x2e, 0x61, 0x6c, 0x74,
++    0x33, 0x04, 0x62, 0x2e, 0x73, 0x63, 0x04, 0x63, 0x2e, 0x73, 0x63, 0x06,
++    0x63, 0x2e, 0x61, 0x6c, 0x74, 0x31, 0x06, 0x64, 0x2e, 0x61, 0x6c, 0x74,
++    0x31, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x54,
++    0x00, 0xcc, 0x00, 0x02, 0x44, 0x46, 0x4c, 0x54, 0x00, 0x0e, 0x6c, 0x61,
++    0x74, 0x6e, 0x00, 0x12, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x01,
++    0x54, 0x52, 0x4b, 0x20, 0x00, 0x20, 0x00, 0x00, 0xff, 0xff, 0x00, 0x08,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x05, 0x00, 0x06,
++    0x00, 0x07, 0x00, 0x08, 0x00, 0x00, 0xff, 0xff, 0x00, 0x09, 0x00, 0x00,
++    0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00, 0x06,
++    0x00, 0x07, 0x00, 0x08, 0x00, 0x09, 0x6c, 0x69, 0x67, 0x61, 0x00, 0x38,
++    0x73, 0x61, 0x6c, 0x74, 0x00, 0x3e, 0x73, 0x6d, 0x63, 0x70, 0x00, 0x44,
++    0x73, 0x73, 0x30, 0x31, 0x00, 0x4a, 0x73, 0x73, 0x30, 0x32, 0x00, 0x52,
++    0x73, 0x73, 0x30, 0x33, 0x00, 0x58, 0x73, 0x73, 0x30, 0x34, 0x00, 0x60,
++    0x73, 0x73, 0x30, 0x35, 0x00, 0x68, 0x73, 0x73, 0x30, 0x36, 0x00, 0x70,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02,
++    0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x02,
++    0x00, 0x04, 0x00, 0x05, 0x00, 0x00, 0x00, 0x02, 0x00, 0x06, 0x00, 0x07,
++    0x00, 0x00, 0x00, 0x02, 0x00, 0x08, 0x00, 0x09, 0x00, 0x00, 0x00, 0x02,
++    0x00, 0x0a, 0x00, 0x0b, 0x00, 0x0e, 0x00, 0x1e, 0x00, 0x44, 0x00, 0x5a,
++    0x00, 0x68, 0x00, 0x7e, 0x00, 0x94, 0x00, 0xa2, 0x00, 0xb6, 0x00, 0xf2,
++    0x00, 0xca, 0x00, 0xde, 0x00, 0xf2, 0x01, 0x08, 0x01, 0x28, 0x00, 0x03,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x16, 0x00, 0x02,
++    0x00, 0x0a, 0x00, 0x12, 0x00, 0x03, 0x00, 0x06, 0x00, 0x07, 0x00, 0x08,
++    0x00, 0x01, 0x00, 0x0b, 0x00, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x04,
++    0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x06,
++    0x00, 0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0xc0, 0x00, 0x05,
++    0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x7c,
++    0x00, 0x01, 0x00, 0x08, 0x00, 0x02, 0x00, 0x0b, 0x00, 0x0a, 0x00, 0x03,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x9c, 0x00, 0x01,
++    0x00, 0x08, 0x00, 0x02, 0x00, 0x07, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x86, 0x00, 0x04, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x06, 0x00, 0x06,
++    0x00, 0x01, 0x00, 0x01, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
++    0x00, 0x08, 0x00, 0x01, 0x00, 0x06, 0xff, 0xfb, 0x00, 0x01, 0x00, 0x01,
++    0x00, 0x09, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01,
++    0x00, 0x06, 0xff, 0xf6, 0x00, 0x01, 0x00, 0x01, 0x00, 0x0c, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x06, 0x00, 0x01,
++    0x00, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
++    0x00, 0x08, 0x00, 0x01, 0x00, 0x3c, 0x00, 0x01, 0x00, 0x08, 0x00, 0x02,
++    0x00, 0x0c, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08,
++    0x00, 0x01, 0x00, 0x12, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x04,
++    0x00, 0x05, 0x00, 0x02, 0x00, 0x03, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02,
++    0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x06,
++    0x00, 0x07, 0x00, 0x01, 0x00, 0x01, 0x00, 0x05,
++};
++
++static void test_single_glyph_features(HDC hdc)
++{
++    static const struct
++    {
++        OPENTYPE_TAG feature, language;
++        WORD glyph;
++        int count;
++        WORD alternates[4];
++        WORD substitutes[6]; /* with the choice indices -1 to 4 */
++    }
++    tests[] =
++    {
++        { MS_MAKE_TAG('s','a','l','t'), 0, 2, 4, { 2, 6, 7, 8 }, { 2, 2, 6, 7, 8, 2 } },
++        { MS_MAKE_TAG('s','a','l','t'), 0, 4, 2, { 4, 11 }, { 4, 4, 11, 4, 4, 4 } },
++        { MS_MAKE_TAG('s','a','l','t'), 0, 3, 1, { 3 }, { 3, 3, 3, 3, 3, 3 } },
++        { MS_MAKE_TAG('s','a','l','t'), 0, 0xffff, 1, { 0xffff }, { 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } },
++        { MS_MAKE_TAG('s','m','c','p'), 0, 3, 2, { 3, 9 }, { 9, 3, 9, 9, 9, 9 } },
++        { MS_MAKE_TAG('s','m','c','p'), 0, 4, 2, { 4, 10 }, { 10, 4, 10, 10, 10, 10 } },
++        { MS_MAKE_TAG('s','s','0','1'), 0, 2, 2, { 2, 7 }, { 7, 2, 7, 7, 7, 7 } },
++        { MS_MAKE_TAG('s','s','0','1'), 0, 4, 3, { 4, 11, 10 }, { 4, 4, 11, 10, 4, 4 } },
++        { MS_MAKE_TAG('s','s','0','3'), 0, 2, 3, { 2, 7, 8 }, { 6, 2, 7, 8, 6, 6 } },
++        { MS_MAKE_TAG('s','s','0','4'), 0, 3, 2, { 3, 4 }, { 4, 3, 4, 4, 4, 4 } },
++        { MS_MAKE_TAG('s','s','0','4'), 0, 9, 2, { 9, 4 }, { 4, 9, 4, 4, 4, 4 } },
++        { MS_MAKE_TAG('s','s','0','5'), 0, 5, 3, { 5, 2, 3 }, { 5, 5, 2, 3, 5, 5 } },
++        { MS_MAKE_TAG('s','s','0','5'), 0, 12, 2, { 12, 2 }, { 2, 12, 2, 2, 2, 2 } },
++        { MS_MAKE_TAG('s','s','0','6'), 0, 4, 2, { 4, 12 }, { 5, 4, 12, 3, 5, 5 } },
++        { MS_MAKE_TAG('s','s','0','6'), 0, 5, 3, { 5, 12, 3 }, { 5, 5, 12, 3, 5, 5 } },
++        { MS_MAKE_TAG('l','i','g','a'), 0, 2, 1, { 2 }, { 2, 2, 2, 2, 2, 2 } },
++        { MS_MAKE_TAG('k','e','r','n'), 0, 2, 1, { 2 }, { 2, 2, 2, 2, 2, 2 } },
++        { MS_MAKE_TAG('s','s','0','2'), 0, 5, 1, { 5 }, { 5, 5, 5, 5, 5, 5 } },
++        { MS_MAKE_TAG('s','s','0','2'), MS_MAKE_TAG('T','R','K',' '), 5, 2, { 5, 12 }, { 12, 5, 12, 12, 12, 12 } },
++        { MS_MAKE_TAG('s','a','l','t'), MS_MAKE_TAG('T','R','K',' '), 2, 4, { 2, 6, 7, 8 }, { 2, 2, 6, 7, 8, 2 } },
++        { MS_MAKE_TAG('s','a','l','t'), MS_MAKE_TAG('d','f','l','t'), 2, 4, { 2, 6, 7, 8 }, { 2, 2, 6, 7, 8, 2 } },
++        { MS_MAKE_TAG('s','a','l','t'), MS_MAKE_TAG('z','z','z','z'), 2, 4, { 2, 6, 7, 8 }, { 2, 2, 6, 7, 8, 2 } },
++    };
++    static const OPENTYPE_TAG salt = MS_MAKE_TAG('s','a','l','t');
++    SCRIPT_CACHE sc = NULL, sc2 = NULL;
++    SCRIPT_ANALYSIS sa, sa2;
++    SCRIPT_ITEM items[2];
++    LOGFONTA lf = {0};
++    HFONT font, old_font;
++    WCHAR face[LF_FACESIZE];
++    WORD list[8], out;
++    HANDLE resource;
++    int i, j, count;
++    DWORD fonts;
++    HRESULT hr;
++
++    resource = AddFontMemResourceEx((void *)single_glyph_font, sizeof(single_glyph_font), NULL, &fonts);
++    ok(!!resource, "font not added.\n");
++    lf.lfHeight = -32;
++    strcpy(lf.lfFaceName, "Wine Subst Test");
++    font = CreateFontIndirectA(&lf);
++    old_font = SelectObject(hdc, font);
++    GetTextFaceW(hdc, ARRAY_SIZE(face), face);
++    if (wcscmp(face, L"Wine Subst Test"))
++    {
++        skip("font not selected, got %s.\n", wine_dbgstr_w(face));
++        DeleteObject(SelectObject(hdc, old_font));
++        RemoveFontMemResourceEx(resource);
++        return;
++    }
++    hr = ScriptItemize(L"a", 1, 2, NULL, NULL, items, &count);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    sa = items[0].a;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("test %d", i);
++        memset(list, 0xcc, sizeof(list));
++        count = -5;
++        hr = ScriptGetFontAlternateGlyphs(hdc, &sc, &sa, latn_tag, tests[i].language, tests[i].feature,
++                                          tests[i].glyph, ARRAY_SIZE(list), list, &count);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        ok(count == tests[i].count, "got %d.\n", count);
++        for (j = 0; j < count && j < tests[i].count; j++)
++            ok(list[j] == tests[i].alternates[j], "%d: got %u.\n", j, list[j]);
++        for (j = -1; j <= 4; j++)
++        {
++            out = 0xdead;
++            hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa, latn_tag, tests[i].language, tests[i].feature, j,
++                                             tests[i].glyph, &out);
++            ok(hr == S_OK, "%d: got %#lx.\n", j, hr);
++            ok(out == tests[i].substitutes[j + 1], "%d: got %u.\n", j, out);
++        }
++        winetest_pop_context();
++    }
++
++    /* A list too short for every alternate gets the glyph only. */
++    for (i = 1; i <= 3; i++)
++    {
++        memset(list, 0xcc, sizeof(list));
++        count = -5;
++        hr = ScriptGetFontAlternateGlyphs(hdc, &sc, &sa, latn_tag, 0, salt, 2, i, list, &count);
++        ok(hr == E_FAIL, "%d: got %#lx.\n", i, hr);
++        ok(count == 1, "%d: got %d.\n", i, count);
++        ok(list[0] == 2, "%d: got %u.\n", i, list[0]);
++        ok(list[1] == 0xcccc, "%d: got %u.\n", i, list[1]);
++    }
++
++    out = 0xdead;
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa, latn_tag, 0, 0, 1, 2, &out);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(out == 2, "got %u.\n", out);
++    memset(list, 0xcc, sizeof(list));
++    count = -5;
++    hr = ScriptGetFontAlternateGlyphs(hdc, &sc, &sa, latn_tag, 0, 0, 2, ARRAY_SIZE(list), list, &count);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(count == 1, "got %d.\n", count);
++    ok(list[0] == 2, "got %u.\n", list[0]);
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa, latn_tag, 0, salt, 1, 2, NULL);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    out = 0xdead;
++    hr = ScriptSubstituteSingleGlyph(hdc, NULL, &sa, latn_tag, 0, salt, 1, 2, &out);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    ok(out == 0xdead, "got %u.\n", out);
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa, 0, 0, salt, 1, 2, &out);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    hr = ScriptSubstituteSingleGlyph(NULL, &sc2, &sa, latn_tag, 0, salt, 1, 2, &out);
++    ok(hr == E_PENDING, "got %#lx.\n", hr);
++    hr = ScriptSubstituteSingleGlyph(NULL, &sc, &sa, latn_tag, 0, salt, 1, 2, &out);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    ok(out == 6, "got %u.\n", out);
++    count = -5;
++    hr = ScriptGetFontAlternateGlyphs(hdc, &sc, &sa, 0, 0, salt, 2, ARRAY_SIZE(list), list, &count);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    ok(count == -5, "got %d.\n", count);
++    hr = ScriptGetFontAlternateGlyphs(NULL, &sc2, &sa, latn_tag, 0, salt, 2, ARRAY_SIZE(list), list, &count);
++    ok(hr == E_PENDING, "got %#lx.\n", hr);
++
++    /* Any script tag without an analysis or with an undefined script; one the font lacks changes nothing. */
++    for (i = 0; i < 2; i++)
++    {
++        SCRIPT_ANALYSIS undefined = {0}, *analysis = i ? &undefined : NULL;
++
++        out = 0xdead;
++        hr = ScriptSubstituteSingleGlyph(hdc, &sc, analysis, latn_tag, 0, salt, 1, 2, &out);
++        ok(hr == S_OK && out == 6, "%d: got %#lx, %u.\n", i, hr, out);
++        out = 0xdead;
++        hr = ScriptSubstituteSingleGlyph(hdc, &sc, analysis, MS_MAKE_TAG('D','F','L','T'), 0, salt, 1, 2, &out);
++        ok(hr == S_OK && out == 6, "%d: got %#lx, %u.\n", i, hr, out);
++        out = 0xdead;
++        hr = ScriptSubstituteSingleGlyph(hdc, &sc, analysis, arab_tag, 0, salt, 1, 2, &out);
++        ok(hr == S_OK && out == 2, "%d: got %#lx, %u.\n", i, hr, out);
++        count = -5;
++        hr = ScriptGetFontAlternateGlyphs(hdc, &sc, analysis, arab_tag, 0, salt, 2, ARRAY_SIZE(list), list, &count);
++        ok(hr == S_OK && count == 1 && list[0] == 2, "%d: got %#lx, %d.\n", i, hr, count);
++    }
++
++    /* With an analysis only its script's tag. */
++    out = 0xdead;
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa, MS_MAKE_TAG('D','F','L','T'), 0, salt, 1, 2, &out);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    ok(out == 0xdead, "got %u.\n", out);
++    count = -5;
++    hr = ScriptGetFontAlternateGlyphs(hdc, &sc, &sa, MS_MAKE_TAG('c','y','r','l'), 0, salt, 2, ARRAY_SIZE(list), list, &count);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    ok(count == -5, "got %d.\n", count);
++    hr = ScriptItemize(L"\x0434", 1, 2, NULL, NULL, items, &count);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    sa2 = items[0].a;
++    out = 0xdead;
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa2, MS_MAKE_TAG('c','y','r','l'), 0, salt, 1, 2, &out);
++    ok(hr == S_OK && out == 2, "got %#lx, %u.\n", hr, out);
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa2, latn_tag, 0, salt, 1, 2, &out);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++    /* A script that needs shaping, in a font without its features. */
++    hr = ScriptItemize(L"\x0627", 1, 2, NULL, NULL, items, &count);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    sa2 = items[0].a;
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa2, arab_tag, 0, salt, 1, 2, &out);
++    ok(hr == USP_E_SCRIPT_NOT_IN_FONT, "got %#lx.\n", hr);
++    hr = ScriptGetFontAlternateGlyphs(hdc, &sc, &sa2, arab_tag, 0, salt, 2, ARRAY_SIZE(list), list, &count);
++    ok(hr == USP_E_SCRIPT_NOT_IN_FONT, "got %#lx.\n", hr);
++    hr = ScriptSubstituteSingleGlyph(hdc, &sc, &sa2, latn_tag, 0, salt, 1, 2, &out);
++    ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
++
++    ScriptFreeCache(&sc);
++    DeleteObject(SelectObject(hdc, old_font));
++    RemoveFontMemResourceEx(resource);
++}
++
+ START_TEST(usp10)
+ {
+     HWND            hwnd;
+@@ -4242,6 +4591,7 @@ START_TEST(usp10)
+     test_newlines();
+ 
+     test_ScriptGetFontFunctions(hdc);
++    test_single_glyph_features(hdc);
+     test_ScriptGetLogicalWidths();
+ 
+     test_ScriptIsComplex();
+diff --git a/dlls/usp10/usp10.spec b/dlls/usp10/usp10.spec
+index 70bce16..3e25d8b 100644
+--- a/dlls/usp10/usp10.spec
++++ b/dlls/usp10/usp10.spec
+@@ -36,7 +36,7 @@
+ @ stdcall ScriptString_pLogAttr(ptr) gdi32.ScriptString_pLogAttr
+ @ stdcall ScriptString_pSize(ptr) gdi32.ScriptString_pSize
+ @ stdcall ScriptString_pcOutChars(ptr) gdi32.ScriptString_pcOutChars
+-@ stdcall ScriptSubstituteSingleGlyph() gdi32.ScriptSubstituteSingleGlyph
++@ stdcall ScriptSubstituteSingleGlyph(long ptr ptr long long long long long ptr) gdi32.ScriptSubstituteSingleGlyph
+ @ stdcall ScriptTextOut(ptr ptr long long long ptr ptr ptr long ptr long ptr ptr ptr) gdi32.ScriptTextOut
+ @ stdcall ScriptXtoCP(long long long ptr ptr ptr ptr ptr ptr) gdi32.ScriptXtoCP
+ @ stdcall UspAllocCache() gdi32.UspAllocCache
+diff --git a/include/usp10.h b/include/usp10.h
+index 00f2fc2..3cc1dba 100644
+--- a/include/usp10.h
++++ b/include/usp10.h
+@@ -243,6 +243,9 @@ HRESULT WINAPI ScriptItemizeOpenType(const WCHAR *pwcInChars, int cInChars, int
+         OPENTYPE_TAG *pScriptTags, int *pcItems);
+ HRESULT WINAPI ScriptGetCMap(HDC hdc, SCRIPT_CACHE *psc, const WCHAR *pwcInChars, int cChars,
+                              DWORD dwFlags, WORD *pwOutGlyphs);
++HRESULT WINAPI ScriptGetFontAlternateGlyphs(HDC hdc, SCRIPT_CACHE *psc, SCRIPT_ANALYSIS *psa,
++        OPENTYPE_TAG tagScript, OPENTYPE_TAG tagLangSys, OPENTYPE_TAG tagFeature, WORD wGlyphId,
++        int cMaxAlternates, WORD *pAlternateGlyphs, int *pcAlternates);
+ HRESULT WINAPI ScriptGetFontFeatureTags(HDC hdc, SCRIPT_CACHE *psc, SCRIPT_ANALYSIS *psa,
+         OPENTYPE_TAG tagScript, OPENTYPE_TAG tagLangSys, int cMaxTags, OPENTYPE_TAG *pFeatureTags,
+         int *pcTags);
+@@ -302,6 +305,9 @@ HRESULT WINAPI ScriptStringGetLogicalWidths(SCRIPT_STRING_ANALYSIS ssa, int *piD
+ HRESULT WINAPI ScriptStringGetOrder(SCRIPT_STRING_ANALYSIS ssa, UINT *puOrder);
+ HRESULT WINAPI ScriptStringOut(SCRIPT_STRING_ANALYSIS ssa, int iX, int iY, UINT uOptions, const RECT *prc,
+                                int iMinSel, int iMaxSel, BOOL fDisabled);
++HRESULT WINAPI ScriptSubstituteSingleGlyph(HDC hdc, SCRIPT_CACHE *psc, SCRIPT_ANALYSIS *psa,
++        OPENTYPE_TAG tagScript, OPENTYPE_TAG tagLangSys, OPENTYPE_TAG tagFeature, LONG lParameter,
++        WORD wGlyphId, WORD *pwOutGlyphId);
+ HRESULT WINAPI ScriptTextOut(const HDC hdc, SCRIPT_CACHE *psc, int x, int y, UINT fuOptions, const RECT *lprc,
+                              const SCRIPT_ANALYSIS *psa, const WCHAR *pwcReserved, int iReserved, const WORD *pwGlyphs,
+                              int cGlyphs, const int *piAdvance, const int *piJustify, const GOFFSET *pGoffset);
