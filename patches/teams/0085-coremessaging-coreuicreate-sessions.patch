@@ -1,0 +1,1536 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] coremessaging: Implement CoreUICreate message sessions.
+
+CoreUICreate was a stub export, so a component calling it aborted. On Windows
+it gives the calling thread's CoreMessaging message session (IMessageSession),
+through which components create message ports, groups and endpoints and
+publish endpoints by name in the session's registrar, for other components to
+connect to.
+
+The session, its registrar, ports and groups now follow Windows' undocumented
+layouts. Windows 11 added three session methods (an OpenPort with a scope, a
+DisconnectClient with a GUID and JoinConversationAsEagerClient), which moved
+the later methods; components built for Windows 10, such as redistributable
+copies of system components, call the 40-slot Windows 10 layout. The session
+takes the layout of the Windows version reported (Windows 11 from build
+22000), as checked against both versions' CoreMessaging.dll and their public
+symbols.
+
+The parts used to set up and remove endpoints work as on Windows: one session
+per thread, a new one after the last release; CreatePort; CreateGroup (both
+overloads; a group is disabled at priority 0, keeps priorities 0 to 4 and its
+enabled flag, and does not call its callbacks); CreateEndpoint with ids made of
+a session part and a count from 2; CloseEndpoint; PublishEndpoint and
+RevokeEndpoint per name and scope, with Windows' errors for a name already
+published (0x87b20803), an unknown endpoint (0x87b20806) and a name not
+published (0x87b20809). Connecting and sending are stubs.
+
+The new coremessaging:coreui test passes on Windows 11 and on Wine reporting
+Windows 10 and Windows 11 (92 tests).
+---
+diff --git a/configure b/configure
+index 96ce753..097d0fd 100755
+--- a/configure
++++ b/configure
+@@ -22292,6 +22292,7 @@ wine_fn_config_makefile dlls/concrt140/tests enable_tests
+ wine_fn_config_makefile dlls/connect enable_connect
+ wine_fn_config_makefile dlls/conpty enable_conpty
+ wine_fn_config_makefile dlls/coremessaging enable_coremessaging
++wine_fn_config_makefile dlls/coremessaging/tests enable_tests
+ wine_fn_config_makefile dlls/credui enable_credui
+ wine_fn_config_makefile dlls/credui/tests enable_tests
+ wine_fn_config_makefile dlls/crtdll enable_crtdll
+diff --git a/configure.ac b/configure.ac
+index a81a7be..8046ef1 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2476,6 +2476,7 @@ WINE_CONFIG_MAKEFILE(dlls/concrt140/tests)
+ WINE_CONFIG_MAKEFILE(dlls/connect)
+ WINE_CONFIG_MAKEFILE(dlls/conpty)
+ WINE_CONFIG_MAKEFILE(dlls/coremessaging)
++WINE_CONFIG_MAKEFILE(dlls/coremessaging/tests)
+ WINE_CONFIG_MAKEFILE(dlls/credui)
+ WINE_CONFIG_MAKEFILE(dlls/credui/tests)
+ WINE_CONFIG_MAKEFILE(dlls/crtdll)
+diff --git a/dlls/coremessaging/Makefile.in b/dlls/coremessaging/Makefile.in
+index 24010f4..7985812 100644
+--- a/dlls/coremessaging/Makefile.in
++++ b/dlls/coremessaging/Makefile.in
+@@ -3,4 +3,5 @@ IMPORTS = combase user32
+ 
+ SOURCES = \
+ 	classes.idl \
++	coreui.c \
+ 	main.c
+diff --git a/dlls/coremessaging/coremessaging.spec b/dlls/coremessaging/coremessaging.spec
+index fb98c80..3bc2c0e 100644
+--- a/dlls/coremessaging/coremessaging.spec
++++ b/dlls/coremessaging/coremessaging.spec
+@@ -8,7 +8,7 @@
+ @ stub CoreUICallSendVaList
+ @ stub CoreUIConfigureTestHost
+ @ stub CoreUIConfigureUserIntegration
+-@ stub CoreUICreate
++@ stdcall CoreUICreate(ptr)
+ @ stub CoreUICreateAnonymousStream
+ @ stub CoreUICreateEx
+ @ stub CoreUIInitializeTestService
+diff --git a/dlls/coremessaging/coreui.c b/dlls/coremessaging/coreui.c
+new file mode 100644
+index 0000000..cc0723b
+--- /dev/null
++++ b/dlls/coremessaging/coreui.c
+@@ -0,0 +1,1124 @@
++/*
++ * CoreMessaging message sessions (CoreUICreate)
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * CoreUICreate gives the calling thread's message session, through which Windows
++ * components create message ports and endpoints and publish them by name, so that
++ * other components (such as XAML's visual diagnostics tools) can connect to them.
++ * The interfaces are undocumented; their layout follows Windows' CoreMessaging.
++ *
++ * Ports, endpoints and published names are kept, so that a component can set up
++ * its endpoints as on Windows. Nothing here connects to them or sends messages:
++ * the methods for that are stubs.
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "winternl.h"
++
++#include "wine/debug.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(messaging);
++
++#include "initguid.h"
++DEFINE_GUID( IID_IMessageSession, 0x4b2edab9, 0x129b, 0x4733, 0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce );
++DEFINE_GUID( IID_IMessageRegistrar, 0x37a94c05, 0x1aa6, 0x4cea, 0x90, 0x49, 0x08, 0x3b, 0xba, 0x05, 0x5c, 0xec );
++DEFINE_GUID( IID_IMessagePort, 0xfcd9d50d, 0x0902, 0x4a2d, 0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0 );
++
++/* the errors Windows returns */
++#define MSG_E_NAME_PUBLISHED      ((HRESULT)0x87b20803)  /* the name is published already */
++#define MSG_E_ENDPOINT_NOT_FOUND  ((HRESULT)0x87b20806)  /* no open endpoint has the id */
++#define MSG_E_NAME_NOT_PUBLISHED  ((HRESULT)0x87b20809)  /* nothing is published under the name */
++
++typedef HRESULT (__cdecl *endpoint_callback)( void *context, const void *message, int size );
++typedef HRESULT (__cdecl *group_callback)( void *context );
++typedef HRESULT (__cdecl *group_query_callback)( void *context, boolean *result );
++typedef HRESULT (__cdecl *dispatch_callback)( void *context, boolean arg, FILETIME *time );
++typedef HRESULT (__cdecl *wait_callback)( void *context, DWORD status, HANDLE handle );
++
++typedef struct IMessageSession IMessageSession;
++typedef struct IMessageRegistrar IMessageRegistrar;
++typedef struct IMessagePort IMessagePort;
++typedef struct IMessageGroup IMessageGroup;
++
++/* the Windows 11 layout; Windows 10 lacks the methods marked */
++struct IMessageSessionVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IMessageSession *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IMessageSession *iface );
++    ULONG (WINAPI *Release)( IMessageSession *iface );
++    HRESULT (WINAPI *GetMessageRegistrar)( IMessageSession *iface, IMessageRegistrar **registrar );
++    HRESULT (WINAPI *GetMessageInfo)( IMessageSession *iface, IUnknown **info );
++    HRESULT (WINAPI *GetMessageLoopExtensions)( IMessageSession *iface, IUnknown **extensions );
++    HRESULT (WINAPI *CreatePort)( IMessageSession *iface, void *security, const WCHAR *name, int kind,
++                                  const void *data, UINT size, IMessagePort **port );
++    HRESULT (WINAPI *CreatePort2)( IMessageSession *iface, void *security, const WCHAR *name, IMessagePort **port );
++    HRESULT (WINAPI *CreatePort3)( IMessageSession *iface, void *security, IMessagePort **port );
++    HRESULT (WINAPI *OpenPort)( IMessageSession *iface, const WCHAR *name, int scope, IMessagePort **port ); /* Windows 11 */
++    HRESULT (WINAPI *OpenPort2)( IMessageSession *iface, const WCHAR *name, IMessagePort **port );
++    HRESULT (WINAPI *CreateGroup)( IMessageSession *iface, group_query_callback callback1, void *context1,
++                                   group_callback callback2, void *context2, IMessageGroup **group );
++    HRESULT (WINAPI *CreateGroup2)( IMessageSession *iface, group_callback callback1, void *context1,
++                                    group_callback callback2, void *context2, IMessageGroup **group );
++    HRESULT (WINAPI *CreateEndpoint)( IMessageSession *iface, endpoint_callback callback, void *context,
++                                      IMessagePort *port, UINT64 *endpoint );
++    HRESULT (WINAPI *CreateEndpoint2)( IMessageSession *iface, endpoint_callback callback, void *context, UINT64 *endpoint );
++    HRESULT (WINAPI *OpenEndpoint)( IMessageSession *iface, const void *routing_info, UINT64 *endpoint );
++    HRESULT (WINAPI *GetMessagePort)( IMessageSession *iface, UINT64 endpoint, IMessagePort **port );
++    HRESULT (WINAPI *GetEndpointInfo)( IMessageSession *iface, UINT64 endpoint, void *routing_info );
++    HRESULT (WINAPI *CreateTimer)( IMessageSession *iface, group_callback callback, void *context, IUnknown **timer );
++    HRESULT (WINAPI *DeferInvoke)( IMessageSession *iface, group_callback callback, void *context, int priority );
++    HRESULT (WINAPI *CloseEndpoint)( IMessageSession *iface, UINT64 endpoint, int flags );
++    HRESULT (WINAPI *CloseEndpoint2)( IMessageSession *iface, UINT64 endpoint );
++    HRESULT (WINAPI *Send)( IMessageSession *iface, UINT64 endpoint, int priority, const void *message, UINT size );
++    HRESULT (WINAPI *Send2)( IMessageSession *iface, UINT64 endpoint, const void *message, UINT size );
++    HRESULT (WINAPI *SendInPlace)( IMessageSession *iface, UINT64 endpoint, int priority, UINT size, void **message );
++    HRESULT (WINAPI *SendInPlace2)( IMessageSession *iface, UINT64 endpoint, UINT size, void **message );
++    HRESULT (WINAPI *CancelSendInPlace)( IMessageSession *iface, const void *message );
++    HRESULT (WINAPI *DisconnectClient)( IMessageSession *iface, const GUID *id, UINT arg2, UINT arg3 ); /* Windows 11 */
++    HRESULT (WINAPI *DisconnectClient2)( IMessageSession *iface, UINT arg1, UINT arg2 );
++    HRESULT (WINAPI *Run)( IMessageSession *iface );
++    HRESULT (WINAPI *Exit)( IMessageSession *iface );
++    HRESULT (WINAPI *RegisterDispatchCallback)( IMessageSession *iface, dispatch_callback callback, void *context, int priority );
++    HRESULT (WINAPI *RegisterDispatchCallback2)( IMessageSession *iface, dispatch_callback callback, void *context );
++    HRESULT (WINAPI *UnregisterDispatchCallback)( IMessageSession *iface, dispatch_callback callback, void *context );
++    HRESULT (WINAPI *RegisterWait)( IMessageSession *iface, HANDLE handle, wait_callback callback, void *context );
++    HRESULT (WINAPI *UnregisterWait)( IMessageSession *iface, HANDLE handle );
++    HRESULT (WINAPI *GetPrivateInterfaceForCoreUIComponents)( IMessageSession *iface, IUnknown **out );
++    HRESULT (WINAPI *JoinConversationAsServer)( IMessageSession *iface, const WCHAR *name, const WCHAR *name2, IMessagePort *port );
++    HRESULT (WINAPI *JoinConversationAsServer2)( IMessageSession *iface, const WCHAR *name, IMessagePort *port );
++    HRESULT (WINAPI *JoinConversationAsClient)( IMessageSession *iface, const WCHAR *name, int scope );
++    HRESULT (WINAPI *JoinConversationAsManualClient)( IMessageSession *iface, const WCHAR *name, int scope );
++    HRESULT (WINAPI *ImpersonateCaller)( IMessageSession *iface );
++    HRESULT (WINAPI *JoinConversationAsEagerClient)( IMessageSession *iface, const WCHAR *name, const WCHAR *name2 ); /* Windows 11 */
++};
++
++/* the Windows 10 layout */
++struct IMessageSession10Vtbl
++{
++    void *QueryInterface, *AddRef, *Release, *GetMessageRegistrar, *GetMessageInfo, *GetMessageLoopExtensions;
++    void *CreatePort, *CreatePort2, *CreatePort3, *OpenPort2, *CreateGroup, *CreateGroup2, *CreateEndpoint;
++    void *CreateEndpoint2, *OpenEndpoint, *GetMessagePort, *GetEndpointInfo, *CreateTimer, *DeferInvoke;
++    void *CloseEndpoint, *CloseEndpoint2, *Send, *Send2, *SendInPlace, *SendInPlace2, *CancelSendInPlace;
++    void *DisconnectClient2, *Run, *Exit, *RegisterDispatchCallback, *RegisterDispatchCallback2;
++    void *UnregisterDispatchCallback, *RegisterWait, *UnregisterWait, *GetPrivateInterfaceForCoreUIComponents;
++    void *JoinConversationAsServer, *JoinConversationAsServer2, *JoinConversationAsClient;
++    void *JoinConversationAsManualClient, *ImpersonateCaller;
++};
++
++struct IMessageSession
++{
++    const struct IMessageSessionVtbl *lpVtbl;
++};
++
++struct IMessageRegistrarVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IMessageRegistrar *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IMessageRegistrar *iface );
++    ULONG (WINAPI *Release)( IMessageRegistrar *iface );
++    HRESULT (WINAPI *FindEndpoint)( IMessageRegistrar *iface, const WCHAR *name, int scope, UINT64 *endpoint );
++    HRESULT (WINAPI *FindProcessEndpoint)( IMessageRegistrar *iface, const WCHAR *name, UINT process, UINT64 *endpoint );
++    HRESULT (WINAPI *PublishEndpoint)( IMessageRegistrar *iface, const WCHAR *name, UINT64 endpoint, int scope );
++    HRESULT (WINAPI *RevokeEndpoint)( IMessageRegistrar *iface, const WCHAR *name, int scope );
++    HRESULT (WINAPI *FindEndpointInfo)( IMessageRegistrar *iface, const WCHAR *name, int scope, void *info );
++    HRESULT (WINAPI *FindProcessEndpointTimeout)( IMessageRegistrar *iface, const WCHAR *name, UINT process,
++                                                  UINT timeout, UINT64 *endpoint );
++};
++
++struct IMessageRegistrar
++{
++    const struct IMessageRegistrarVtbl *lpVtbl;
++};
++
++struct IMessagePortVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IMessagePort *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IMessagePort *iface );
++    ULONG (WINAPI *Release)( IMessagePort *iface );
++    HRESULT (WINAPI *GetReceivesHighPriorityMessages)( IMessagePort *iface, BOOL *value );
++    HRESULT (WINAPI *SetReceivesHighPriorityMessages)( IMessagePort *iface, BOOL value );
++    HRESULT (WINAPI *AddListener)( IMessagePort *iface, void *arg1, void *arg2 );
++    HRESULT (WINAPI *RemoveListener)( IMessagePort *iface, void *arg1 );
++};
++
++struct IMessagePort
++{
++    const struct IMessagePortVtbl *lpVtbl;
++};
++
++/* message priorities a group's messages are dispatched at, from Windows' MsgPriority */
++#define MSG_PRIORITY_MAX 4
++
++struct IMessageGroupVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IMessageGroup *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IMessageGroup *iface );
++    ULONG (WINAPI *Release)( IMessageGroup *iface );
++    HRESULT (WINAPI *GetPriority)( IMessageGroup *iface, int *priority );
++    HRESULT (WINAPI *SetPriority)( IMessageGroup *iface, int priority );
++    HRESULT (WINAPI *GetEnabled)( IMessageGroup *iface, boolean *enabled );
++    HRESULT (WINAPI *SetEnabled)( IMessageGroup *iface, boolean enabled );
++};
++
++struct IMessageGroup
++{
++    const struct IMessageGroupVtbl *lpVtbl;
++};
++
++#define IMessageGroup_AddRef( iface ) (iface)->lpVtbl->AddRef( iface )
++#define IMessageSession_AddRef( iface ) (iface)->lpVtbl->AddRef( iface )
++#define IMessageSession_Release( iface ) (iface)->lpVtbl->Release( iface )
++#define IMessageRegistrar_AddRef( iface ) (iface)->lpVtbl->AddRef( iface )
++#define IMessagePort_QueryInterface( iface, iid, out ) (iface)->lpVtbl->QueryInterface( iface, iid, out )
++#define IMessagePort_AddRef( iface ) (iface)->lpVtbl->AddRef( iface )
++#define IMessagePort_Release( iface ) (iface)->lpVtbl->Release( iface )
++
++struct session
++{
++    IMessageSession IMessageSession_iface;
++    LONG ref;
++    struct list entry;      /* in the sessions list */
++    DWORD thread_id;
++    UINT64 endpoint_base;   /* the session's part of its endpoint ids */
++    UINT next_endpoint;
++};
++
++struct registrar
++{
++    IMessageRegistrar IMessageRegistrar_iface;
++    LONG ref;
++    struct session *session;
++};
++
++struct port
++{
++    IMessagePort IMessagePort_iface;
++    LONG ref;
++    BOOL high_priority;
++};
++
++struct group
++{
++    IMessageGroup IMessageGroup_iface;
++    LONG ref;
++    group_callback callback1;
++    void *context1;
++    group_callback callback2;
++    void *context2;
++    int priority;
++    boolean enabled;
++};
++
++struct endpoint
++{
++    struct list entry;
++    struct session *session;
++    UINT64 id;
++    endpoint_callback callback;
++    void *context;
++    IMessagePort *port;
++};
++
++struct publication
++{
++    struct list entry;
++    WCHAR *name;
++    int scope;
++    UINT64 endpoint;
++};
++
++static CRITICAL_SECTION coreui_cs;
++static CRITICAL_SECTION_DEBUG coreui_cs_debug =
++{
++    0, 0, &coreui_cs,
++    { &coreui_cs_debug.ProcessLocksList, &coreui_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": coreui_cs") }
++};
++static CRITICAL_SECTION coreui_cs = { &coreui_cs_debug, -1, 0, 0, 0, 0 };
++
++static struct list sessions = LIST_INIT( sessions );
++static struct list endpoints = LIST_INIT( endpoints );
++static struct list publications = LIST_INIT( publications );
++static UINT session_count;
++
++static struct endpoint *find_endpoint( UINT64 id )
++{
++    struct endpoint *endpoint;
++
++    LIST_FOR_EACH_ENTRY( endpoint, &endpoints, struct endpoint, entry )
++        if (endpoint->id == id) return endpoint;
++    return NULL;
++}
++
++static struct publication *find_publication( const WCHAR *name, int scope )
++{
++    struct publication *publication;
++
++    LIST_FOR_EACH_ENTRY( publication, &publications, struct publication, entry )
++        if (publication->scope == scope && !wcscmp( publication->name, name )) return publication;
++    return NULL;
++}
++
++static void free_endpoint( struct endpoint *endpoint )
++{
++    list_remove( &endpoint->entry );
++    IMessagePort_Release( endpoint->port );
++    free( endpoint );
++}
++
++/* message ports */
++
++static inline struct port *impl_from_IMessagePort( IMessagePort *iface )
++{
++    return CONTAINING_RECORD( iface, struct port, IMessagePort_iface );
++}
++
++static HRESULT WINAPI port_QueryInterface( IMessagePort *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMessagePort ))
++    {
++        *out = iface;
++        IMessagePort_AddRef( iface );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI port_AddRef( IMessagePort *iface )
++{
++    struct port *port = impl_from_IMessagePort( iface );
++    ULONG ref = InterlockedIncrement( &port->ref );
++    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI port_Release( IMessagePort *iface )
++{
++    struct port *port = impl_from_IMessagePort( iface );
++    ULONG ref = InterlockedDecrement( &port->ref );
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++    if (!ref) free( port );
++    return ref;
++}
++
++static HRESULT WINAPI port_GetReceivesHighPriorityMessages( IMessagePort *iface, BOOL *value )
++{
++    struct port *port = impl_from_IMessagePort( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = port->high_priority;
++    return S_OK;
++}
++
++static HRESULT WINAPI port_SetReceivesHighPriorityMessages( IMessagePort *iface, BOOL value )
++{
++    struct port *port = impl_from_IMessagePort( iface );
++
++    TRACE( "iface %p, value %d.\n", iface, value );
++
++    port->high_priority = !!value;
++    return S_OK;
++}
++
++static HRESULT WINAPI port_AddListener( IMessagePort *iface, void *arg1, void *arg2 )
++{
++    FIXME( "iface %p, arg1 %p, arg2 %p stub!\n", iface, arg1, arg2 );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI port_RemoveListener( IMessagePort *iface, void *arg1 )
++{
++    FIXME( "iface %p, arg1 %p stub!\n", iface, arg1 );
++    return E_NOTIMPL;
++}
++
++static const struct IMessagePortVtbl port_vtbl =
++{
++    port_QueryInterface,
++    port_AddRef,
++    port_Release,
++    port_GetReceivesHighPriorityMessages,
++    port_SetReceivesHighPriorityMessages,
++    port_AddListener,
++    port_RemoveListener,
++};
++
++/* message groups: a priority and an enabled state for the messages of a set of endpoints */
++
++static inline struct group *impl_from_IMessageGroup( IMessageGroup *iface )
++{
++    return CONTAINING_RECORD( iface, struct group, IMessageGroup_iface );
++}
++
++static HRESULT WINAPI group_QueryInterface( IMessageGroup *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ))
++    {
++        *out = iface;
++        IMessageGroup_AddRef( iface );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI group_AddRef( IMessageGroup *iface )
++{
++    struct group *group = impl_from_IMessageGroup( iface );
++    ULONG ref = InterlockedIncrement( &group->ref );
++    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI group_Release( IMessageGroup *iface )
++{
++    struct group *group = impl_from_IMessageGroup( iface );
++    ULONG ref = InterlockedDecrement( &group->ref );
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++    if (!ref) free( group );
++    return ref;
++}
++
++static HRESULT WINAPI group_GetPriority( IMessageGroup *iface, int *priority )
++{
++    struct group *group = impl_from_IMessageGroup( iface );
++
++    TRACE( "iface %p, priority %p.\n", iface, priority );
++
++    /* Windows returns S_OK for a NULL pointer */
++    if (priority) *priority = group->priority;
++    return S_OK;
++}
++
++static HRESULT WINAPI group_SetPriority( IMessageGroup *iface, int priority )
++{
++    struct group *group = impl_from_IMessageGroup( iface );
++
++    TRACE( "iface %p, priority %d.\n", iface, priority );
++
++    /* Windows ends the process for a priority it does not know */
++    if (priority < 0 || priority > MSG_PRIORITY_MAX) return E_INVALIDARG;
++    group->priority = priority;
++    return S_OK;
++}
++
++static HRESULT WINAPI group_GetEnabled( IMessageGroup *iface, boolean *enabled )
++{
++    struct group *group = impl_from_IMessageGroup( iface );
++
++    TRACE( "iface %p, enabled %p.\n", iface, enabled );
++
++    if (enabled) *enabled = group->enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI group_SetEnabled( IMessageGroup *iface, boolean enabled )
++{
++    struct group *group = impl_from_IMessageGroup( iface );
++
++    TRACE( "iface %p, enabled %d.\n", iface, enabled );
++
++    group->enabled = !!enabled;
++    return S_OK;
++}
++
++static const struct IMessageGroupVtbl group_vtbl =
++{
++    group_QueryInterface,
++    group_AddRef,
++    group_Release,
++    group_GetPriority,
++    group_SetPriority,
++    group_GetEnabled,
++    group_SetEnabled,
++};
++
++/* the message registrar: endpoints published by name */
++
++static inline struct registrar *impl_from_IMessageRegistrar( IMessageRegistrar *iface )
++{
++    return CONTAINING_RECORD( iface, struct registrar, IMessageRegistrar_iface );
++}
++
++static HRESULT WINAPI registrar_QueryInterface( IMessageRegistrar *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMessageRegistrar ))
++    {
++        *out = iface;
++        IMessageRegistrar_AddRef( iface );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI registrar_AddRef( IMessageRegistrar *iface )
++{
++    struct registrar *registrar = impl_from_IMessageRegistrar( iface );
++    ULONG ref = InterlockedIncrement( &registrar->ref );
++    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI registrar_Release( IMessageRegistrar *iface )
++{
++    struct registrar *registrar = impl_from_IMessageRegistrar( iface );
++    ULONG ref = InterlockedDecrement( &registrar->ref );
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++    if (!ref)
++    {
++        IMessageSession_Release( &registrar->session->IMessageSession_iface );
++        free( registrar );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI registrar_FindEndpoint( IMessageRegistrar *iface, const WCHAR *name, int scope, UINT64 *endpoint )
++{
++    FIXME( "iface %p, name %s, scope %d, endpoint %p stub!\n", iface, debugstr_w( name ), scope, endpoint );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI registrar_FindProcessEndpoint( IMessageRegistrar *iface, const WCHAR *name, UINT process,
++                                                     UINT64 *endpoint )
++{
++    FIXME( "iface %p, name %s, process %#x, endpoint %p stub!\n", iface, debugstr_w( name ), process, endpoint );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI registrar_PublishEndpoint( IMessageRegistrar *iface, const WCHAR *name, UINT64 id, int scope )
++{
++    struct publication *publication;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, name %s, id %#I64x, scope %d.\n", iface, debugstr_w( name ), id, scope );
++
++    if (!name) return E_POINTER;
++
++    EnterCriticalSection( &coreui_cs );
++    if (!find_endpoint( id )) hr = MSG_E_ENDPOINT_NOT_FOUND;
++    else if (find_publication( name, scope )) hr = MSG_E_NAME_PUBLISHED;
++    else if (!(publication = calloc( 1, sizeof(*publication) )) || !(publication->name = wcsdup( name )))
++    {
++        free( publication );
++        hr = E_OUTOFMEMORY;
++    }
++    else
++    {
++        publication->scope = scope;
++        publication->endpoint = id;
++        list_add_tail( &publications, &publication->entry );
++    }
++    LeaveCriticalSection( &coreui_cs );
++    return hr;
++}
++
++static HRESULT WINAPI registrar_RevokeEndpoint( IMessageRegistrar *iface, const WCHAR *name, int scope )
++{
++    struct publication *publication;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, name %s, scope %d.\n", iface, debugstr_w( name ), scope );
++
++    if (!name) return E_POINTER;
++
++    EnterCriticalSection( &coreui_cs );
++    if (!(publication = find_publication( name, scope ))) hr = MSG_E_NAME_NOT_PUBLISHED;
++    else
++    {
++        list_remove( &publication->entry );
++        free( publication->name );
++        free( publication );
++    }
++    LeaveCriticalSection( &coreui_cs );
++    return hr;
++}
++
++static HRESULT WINAPI registrar_FindEndpointInfo( IMessageRegistrar *iface, const WCHAR *name, int scope, void *info )
++{
++    FIXME( "iface %p, name %s, scope %d, info %p stub!\n", iface, debugstr_w( name ), scope, info );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI registrar_FindProcessEndpointTimeout( IMessageRegistrar *iface, const WCHAR *name, UINT process,
++                                                            UINT timeout, UINT64 *endpoint )
++{
++    FIXME( "iface %p, name %s, process %#x, timeout %u, endpoint %p stub!\n", iface, debugstr_w( name ),
++           process, timeout, endpoint );
++    return E_NOTIMPL;
++}
++
++static const struct IMessageRegistrarVtbl registrar_vtbl =
++{
++    registrar_QueryInterface,
++    registrar_AddRef,
++    registrar_Release,
++    registrar_FindEndpoint,
++    registrar_FindProcessEndpoint,
++    registrar_PublishEndpoint,
++    registrar_RevokeEndpoint,
++    registrar_FindEndpointInfo,
++    registrar_FindProcessEndpointTimeout,
++};
++
++/* the message session */
++
++static inline struct session *impl_from_IMessageSession( IMessageSession *iface )
++{
++    return CONTAINING_RECORD( iface, struct session, IMessageSession_iface );
++}
++
++static HRESULT WINAPI session_QueryInterface( IMessageSession *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMessageSession ))
++    {
++        *out = iface;
++        IMessageSession_AddRef( iface );
++        return S_OK;
++    }
++
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI session_AddRef( IMessageSession *iface )
++{
++    struct session *session = impl_from_IMessageSession( iface );
++    ULONG ref = InterlockedIncrement( &session->ref );
++    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI session_Release( IMessageSession *iface )
++{
++    struct session *session = impl_from_IMessageSession( iface );
++    struct endpoint *endpoint, *next;
++    ULONG ref;
++
++    /* under the lock, so that CoreUICreate cannot hand out a session that is going away */
++    EnterCriticalSection( &coreui_cs );
++    ref = InterlockedDecrement( &session->ref );
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++    if (!ref)
++    {
++        list_remove( &session->entry );
++        LIST_FOR_EACH_ENTRY_SAFE( endpoint, next, &endpoints, struct endpoint, entry )
++            if (endpoint->session == session) free_endpoint( endpoint );
++    }
++    LeaveCriticalSection( &coreui_cs );
++
++    if (!ref) free( session );
++    return ref;
++}
++
++static HRESULT WINAPI session_GetMessageRegistrar( IMessageSession *iface, IMessageRegistrar **out )
++{
++    struct session *session = impl_from_IMessageSession( iface );
++    struct registrar *registrar;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    if (!(registrar = calloc( 1, sizeof(*registrar) ))) return E_OUTOFMEMORY;
++    registrar->IMessageRegistrar_iface.lpVtbl = &registrar_vtbl;
++    registrar->ref = 1;
++    registrar->session = session;
++    IMessageSession_AddRef( iface );
++    *out = &registrar->IMessageRegistrar_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI session_GetMessageInfo( IMessageSession *iface, IUnknown **info )
++{
++    FIXME( "iface %p, info %p stub!\n", iface, info );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_GetMessageLoopExtensions( IMessageSession *iface, IUnknown **extensions )
++{
++    FIXME( "iface %p, extensions %p stub!\n", iface, extensions );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_CreatePort( IMessageSession *iface, void *security, const WCHAR *name, int kind,
++                                          const void *data, UINT size, IMessagePort **port )
++{
++    FIXME( "iface %p, security %p, name %s, kind %d, data %p, size %u, port %p stub!\n",
++           iface, security, debugstr_w( name ), kind, data, size, port );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_CreatePort2( IMessageSession *iface, void *security, const WCHAR *name, IMessagePort **port )
++{
++    FIXME( "iface %p, security %p, name %s, port %p stub!\n", iface, security, debugstr_w( name ), port );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_CreatePort3( IMessageSession *iface, void *security, IMessagePort **out )
++{
++    struct port *port;
++
++    TRACE( "iface %p, security %p, out %p.\n", iface, security, out );
++
++    if (!out) return E_POINTER;
++    if (!(port = calloc( 1, sizeof(*port) ))) return E_OUTOFMEMORY;
++    port->IMessagePort_iface.lpVtbl = &port_vtbl;
++    port->ref = 1;
++    *out = &port->IMessagePort_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI session_OpenPort( IMessageSession *iface, const WCHAR *name, int scope, IMessagePort **port )
++{
++    FIXME( "iface %p, name %s, scope %d, port %p stub!\n", iface, debugstr_w( name ), scope, port );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_OpenPort2( IMessageSession *iface, const WCHAR *name, IMessagePort **port )
++{
++    FIXME( "iface %p, name %s, port %p stub!\n", iface, debugstr_w( name ), port );
++    return E_NOTIMPL;
++}
++
++static HRESULT create_group( void *callback1, void *context1, void *callback2, void *context2, IMessageGroup **out )
++{
++    struct group *group;
++
++    if (!out) return E_POINTER;
++    if (!(group = calloc( 1, sizeof(*group) ))) return E_OUTOFMEMORY;
++    group->IMessageGroup_iface.lpVtbl = &group_vtbl;
++    group->ref = 1;
++    group->callback1 = callback1;
++    group->context1 = context1;
++    group->callback2 = callback2;
++    group->context2 = context2;
++    /* a new group is disabled, at the lowest priority; its callbacks are not called */
++    *out = &group->IMessageGroup_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI session_CreateGroup( IMessageSession *iface, group_query_callback callback1, void *context1,
++                                           group_callback callback2, void *context2, IMessageGroup **out )
++{
++    TRACE( "iface %p, callback1 %p, context1 %p, callback2 %p, context2 %p, out %p.\n",
++           iface, callback1, context1, callback2, context2, out );
++    return create_group( callback1, context1, callback2, context2, out );
++}
++
++static HRESULT WINAPI session_CreateGroup2( IMessageSession *iface, group_callback callback1, void *context1,
++                                            group_callback callback2, void *context2, IMessageGroup **out )
++{
++    TRACE( "iface %p, callback1 %p, context1 %p, callback2 %p, context2 %p, out %p.\n",
++           iface, callback1, context1, callback2, context2, out );
++    return create_group( callback1, context1, callback2, context2, out );
++}
++
++static HRESULT WINAPI session_CreateEndpoint( IMessageSession *iface, endpoint_callback callback, void *context,
++                                              IMessagePort *port, UINT64 *id )
++{
++    struct session *session = impl_from_IMessageSession( iface );
++    struct endpoint *endpoint;
++    IMessagePort *message_port;
++
++    TRACE( "iface %p, callback %p, context %p, port %p, id %p.\n", iface, callback, context, port, id );
++
++    if (!port || !id) return E_POINTER;
++    if (FAILED(IMessagePort_QueryInterface( port, &IID_IMessagePort, (void **)&message_port ))) return E_INVALIDARG;
++    if (!(endpoint = calloc( 1, sizeof(*endpoint) )))
++    {
++        IMessagePort_Release( message_port );
++        return E_OUTOFMEMORY;
++    }
++    endpoint->session = session;
++    endpoint->callback = callback;
++    endpoint->context = context;
++    endpoint->port = message_port;
++
++    EnterCriticalSection( &coreui_cs );
++    endpoint->id = session->endpoint_base | session->next_endpoint++;
++    list_add_tail( &endpoints, &endpoint->entry );
++    LeaveCriticalSection( &coreui_cs );
++
++    *id = endpoint->id;
++    return S_OK;
++}
++
++static HRESULT WINAPI session_CreateEndpoint2( IMessageSession *iface, endpoint_callback callback, void *context,
++                                               UINT64 *endpoint )
++{
++    FIXME( "iface %p, callback %p, context %p, endpoint %p stub!\n", iface, callback, context, endpoint );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_OpenEndpoint( IMessageSession *iface, const void *routing_info, UINT64 *endpoint )
++{
++    FIXME( "iface %p, routing_info %p, endpoint %p stub!\n", iface, routing_info, endpoint );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_GetMessagePort( IMessageSession *iface, UINT64 endpoint, IMessagePort **port )
++{
++    FIXME( "iface %p, endpoint %#I64x, port %p stub!\n", iface, endpoint, port );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_GetEndpointInfo( IMessageSession *iface, UINT64 endpoint, void *routing_info )
++{
++    FIXME( "iface %p, endpoint %#I64x, routing_info %p stub!\n", iface, endpoint, routing_info );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_CreateTimer( IMessageSession *iface, group_callback callback, void *context, IUnknown **timer )
++{
++    FIXME( "iface %p, callback %p, context %p, timer %p stub!\n", iface, callback, context, timer );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_DeferInvoke( IMessageSession *iface, group_callback callback, void *context, int priority )
++{
++    FIXME( "iface %p, callback %p, context %p, priority %d stub!\n", iface, callback, context, priority );
++    return E_NOTIMPL;
++}
++
++static HRESULT close_endpoint( UINT64 id )
++{
++    struct endpoint *endpoint;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &coreui_cs );
++    if (!(endpoint = find_endpoint( id ))) hr = MSG_E_ENDPOINT_NOT_FOUND;
++    else free_endpoint( endpoint );
++    LeaveCriticalSection( &coreui_cs );
++    return hr;
++}
++
++static HRESULT WINAPI session_CloseEndpoint( IMessageSession *iface, UINT64 id, int flags )
++{
++    TRACE( "iface %p, id %#I64x, flags %#x.\n", iface, id, flags );
++    return close_endpoint( id );
++}
++
++static HRESULT WINAPI session_CloseEndpoint2( IMessageSession *iface, UINT64 id )
++{
++    TRACE( "iface %p, id %#I64x.\n", iface, id );
++    return close_endpoint( id );
++}
++
++static HRESULT WINAPI session_Send( IMessageSession *iface, UINT64 endpoint, int priority, const void *message, UINT size )
++{
++    FIXME( "iface %p, endpoint %#I64x, priority %d, message %p, size %u stub!\n", iface, endpoint, priority, message, size );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_Send2( IMessageSession *iface, UINT64 endpoint, const void *message, UINT size )
++{
++    FIXME( "iface %p, endpoint %#I64x, message %p, size %u stub!\n", iface, endpoint, message, size );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_SendInPlace( IMessageSession *iface, UINT64 endpoint, int priority, UINT size, void **message )
++{
++    FIXME( "iface %p, endpoint %#I64x, priority %d, size %u, message %p stub!\n", iface, endpoint, priority, size, message );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_SendInPlace2( IMessageSession *iface, UINT64 endpoint, UINT size, void **message )
++{
++    FIXME( "iface %p, endpoint %#I64x, size %u, message %p stub!\n", iface, endpoint, size, message );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_CancelSendInPlace( IMessageSession *iface, const void *message )
++{
++    FIXME( "iface %p, message %p stub!\n", iface, message );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_DisconnectClient( IMessageSession *iface, const GUID *id, UINT arg2, UINT arg3 )
++{
++    FIXME( "iface %p, id %s, arg2 %#x, arg3 %#x stub!\n", iface, debugstr_guid( id ), arg2, arg3 );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_DisconnectClient2( IMessageSession *iface, UINT arg1, UINT arg2 )
++{
++    FIXME( "iface %p, arg1 %#x, arg2 %#x stub!\n", iface, arg1, arg2 );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_Run( IMessageSession *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_Exit( IMessageSession *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_RegisterDispatchCallback( IMessageSession *iface, dispatch_callback callback,
++                                                        void *context, int priority )
++{
++    FIXME( "iface %p, callback %p, context %p, priority %d stub!\n", iface, callback, context, priority );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_RegisterDispatchCallback2( IMessageSession *iface, dispatch_callback callback, void *context )
++{
++    FIXME( "iface %p, callback %p, context %p stub!\n", iface, callback, context );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_UnregisterDispatchCallback( IMessageSession *iface, dispatch_callback callback, void *context )
++{
++    FIXME( "iface %p, callback %p, context %p stub!\n", iface, callback, context );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_RegisterWait( IMessageSession *iface, HANDLE handle, wait_callback callback, void *context )
++{
++    FIXME( "iface %p, handle %p, callback %p, context %p stub!\n", iface, handle, callback, context );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_UnregisterWait( IMessageSession *iface, HANDLE handle )
++{
++    FIXME( "iface %p, handle %p stub!\n", iface, handle );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_GetPrivateInterfaceForCoreUIComponents( IMessageSession *iface, IUnknown **out )
++{
++    FIXME( "iface %p, out %p stub!\n", iface, out );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_JoinConversationAsServer( IMessageSession *iface, const WCHAR *name, const WCHAR *name2,
++                                                        IMessagePort *port )
++{
++    FIXME( "iface %p, name %s, name2 %s, port %p stub!\n", iface, debugstr_w( name ), debugstr_w( name2 ), port );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_JoinConversationAsServer2( IMessageSession *iface, const WCHAR *name, IMessagePort *port )
++{
++    FIXME( "iface %p, name %s, port %p stub!\n", iface, debugstr_w( name ), port );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_JoinConversationAsClient( IMessageSession *iface, const WCHAR *name, int scope )
++{
++    FIXME( "iface %p, name %s, scope %d stub!\n", iface, debugstr_w( name ), scope );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_JoinConversationAsManualClient( IMessageSession *iface, const WCHAR *name, int scope )
++{
++    FIXME( "iface %p, name %s, scope %d stub!\n", iface, debugstr_w( name ), scope );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_ImpersonateCaller( IMessageSession *iface )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI session_JoinConversationAsEagerClient( IMessageSession *iface, const WCHAR *name, const WCHAR *name2 )
++{
++    FIXME( "iface %p, name %s, name2 %s stub!\n", iface, debugstr_w( name ), debugstr_w( name2 ) );
++    return E_NOTIMPL;
++}
++
++static const struct IMessageSessionVtbl session_vtbl =
++{
++    session_QueryInterface,
++    session_AddRef,
++    session_Release,
++    session_GetMessageRegistrar,
++    session_GetMessageInfo,
++    session_GetMessageLoopExtensions,
++    session_CreatePort,
++    session_CreatePort2,
++    session_CreatePort3,
++    session_OpenPort,
++    session_OpenPort2,
++    session_CreateGroup,
++    session_CreateGroup2,
++    session_CreateEndpoint,
++    session_CreateEndpoint2,
++    session_OpenEndpoint,
++    session_GetMessagePort,
++    session_GetEndpointInfo,
++    session_CreateTimer,
++    session_DeferInvoke,
++    session_CloseEndpoint,
++    session_CloseEndpoint2,
++    session_Send,
++    session_Send2,
++    session_SendInPlace,
++    session_SendInPlace2,
++    session_CancelSendInPlace,
++    session_DisconnectClient,
++    session_DisconnectClient2,
++    session_Run,
++    session_Exit,
++    session_RegisterDispatchCallback,
++    session_RegisterDispatchCallback2,
++    session_UnregisterDispatchCallback,
++    session_RegisterWait,
++    session_UnregisterWait,
++    session_GetPrivateInterfaceForCoreUIComponents,
++    session_JoinConversationAsServer,
++    session_JoinConversationAsServer2,
++    session_JoinConversationAsClient,
++    session_JoinConversationAsManualClient,
++    session_ImpersonateCaller,
++    session_JoinConversationAsEagerClient,
++};
++
++static const struct IMessageSession10Vtbl session10_vtbl =
++{
++    session_QueryInterface,
++    session_AddRef,
++    session_Release,
++    session_GetMessageRegistrar,
++    session_GetMessageInfo,
++    session_GetMessageLoopExtensions,
++    session_CreatePort,
++    session_CreatePort2,
++    session_CreatePort3,
++    session_OpenPort2,
++    session_CreateGroup,
++    session_CreateGroup2,
++    session_CreateEndpoint,
++    session_CreateEndpoint2,
++    session_OpenEndpoint,
++    session_GetMessagePort,
++    session_GetEndpointInfo,
++    session_CreateTimer,
++    session_DeferInvoke,
++    session_CloseEndpoint,
++    session_CloseEndpoint2,
++    session_Send,
++    session_Send2,
++    session_SendInPlace,
++    session_SendInPlace2,
++    session_CancelSendInPlace,
++    session_DisconnectClient2,
++    session_Run,
++    session_Exit,
++    session_RegisterDispatchCallback,
++    session_RegisterDispatchCallback2,
++    session_UnregisterDispatchCallback,
++    session_RegisterWait,
++    session_UnregisterWait,
++    session_GetPrivateInterfaceForCoreUIComponents,
++    session_JoinConversationAsServer,
++    session_JoinConversationAsServer2,
++    session_JoinConversationAsClient,
++    session_JoinConversationAsManualClient,
++    session_ImpersonateCaller,
++};
++
++/* Windows 11 added methods to the session interface, so components built for Windows 10
++ * (such as redistributable copies of system components) call it with the older layout.
++ * Each Windows version has its own layout; follow the version reported. */
++static const void *get_session_vtbl(void)
++{
++    RTL_OSVERSIONINFOEXW version = {sizeof(version)};
++
++    RtlGetVersion( &version );
++    if (version.dwMajorVersion > 10 || (version.dwMajorVersion == 10 && version.dwBuildNumber >= 22000))
++        return &session_vtbl;
++    return &session10_vtbl;
++}
++
++/***********************************************************************
++ *           CoreUICreate (coremessaging.@)
++ *
++ * Returns the calling thread's message session, creating it if it has none.
++ */
++HRESULT WINAPI CoreUICreate( IUnknown **out )
++{
++    DWORD thread_id = GetCurrentThreadId();
++    struct session *session;
++    HRESULT hr = S_OK;
++
++    TRACE( "out %p.\n", out );
++
++    if (!out) return E_POINTER;
++
++    EnterCriticalSection( &coreui_cs );
++    LIST_FOR_EACH_ENTRY( session, &sessions, struct session, entry )
++    {
++        if (session->thread_id != thread_id) continue;
++        IMessageSession_AddRef( &session->IMessageSession_iface );
++        *out = (IUnknown *)&session->IMessageSession_iface;
++        goto done;
++    }
++
++    if (!(session = calloc( 1, sizeof(*session) )))
++    {
++        *out = NULL;
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    session->IMessageSession_iface.lpVtbl = get_session_vtbl();
++    session->ref = 1;
++    session->thread_id = thread_id;
++    /* endpoint ids look as on Windows: a session part, then a count from 2 */
++    session->endpoint_base = ((UINT64)0x4000 << 32) | ((UINT64)++session_count << 21);
++    session->next_endpoint = 2;
++    list_add_tail( &sessions, &session->entry );
++    *out = (IUnknown *)&session->IMessageSession_iface;
++
++done:
++    LeaveCriticalSection( &coreui_cs );
++    return hr;
++}
+diff --git a/dlls/coremessaging/tests/Makefile.in b/dlls/coremessaging/tests/Makefile.in
+new file mode 100644
+index 0000000..847d815
+--- /dev/null
++++ b/dlls/coremessaging/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = coremessaging.dll
++IMPORTS   = ole32 combase
++
++SOURCES = \
++	coreui.c
+diff --git a/dlls/coremessaging/tests/coreui.c b/dlls/coremessaging/tests/coreui.c
+new file mode 100644
+index 0000000..c5b281e
+--- /dev/null
++++ b/dlls/coremessaging/tests/coreui.c
+@@ -0,0 +1,312 @@
++/*
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include "initguid.h"
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "inspectable.h"
++#include "winternl.h"
++
++#include "wine/test.h"
++
++/* CoreMessaging's message session interfaces are undocumented: the tests call
++ * them by vtable slot, as laid out in Windows' CoreMessaging.dll */
++DEFINE_GUID( IID_IMessageSession, 0x4b2edab9, 0x129b, 0x4733, 0xbe, 0x15, 0x35, 0x68, 0x53, 0xd5, 0x5a, 0xce );
++DEFINE_GUID( IID_IMessageRegistrar, 0x37a94c05, 0x1aa6, 0x4cea, 0x90, 0x49, 0x08, 0x3b, 0xba, 0x05, 0x5c, 0xec );
++DEFINE_GUID( IID_IMessagePort, 0xfcd9d50d, 0x0902, 0x4a2d, 0xac, 0x94, 0xb9, 0x5c, 0x33, 0x16, 0xf6, 0xa0 );
++
++#define MSG_E_NAME_PUBLISHED      ((HRESULT)0x87b20803)
++#define MSG_E_ENDPOINT_NOT_FOUND  ((HRESULT)0x87b20806)
++#define MSG_E_NAME_NOT_PUBLISHED  ((HRESULT)0x87b20809)
++
++#define SLOT_GET_MESSAGE_REGISTRAR  3
++#define SLOT_CREATE_PORT            8
++/* Windows 11 added methods before these, so they are one slot later there */
++#define SLOT_CREATE_GROUP           (11 + windows11)
++#define SLOT_CREATE_ENDPOINT        (12 + windows11)
++#define SLOT_CLOSE_ENDPOINT         (19 + windows11)
++#define SLOT_PUBLISH_ENDPOINT       5
++#define SLOT_REVOKE_ENDPOINT        6
++#define SLOT_GROUP_GET_PRIORITY     3
++#define SLOT_GROUP_SET_PRIORITY     4
++#define SLOT_GROUP_GET_ENABLED      5
++#define SLOT_GROUP_SET_ENABLED      6
++
++typedef HRESULT (WINAPI *get_registrar_fn)( IUnknown *, IUnknown ** );
++typedef HRESULT (WINAPI *create_port_fn)( IUnknown *, void *, IUnknown ** );
++typedef HRESULT (__cdecl *endpoint_callback)( void *, const void *, int );
++typedef HRESULT (WINAPI *create_endpoint_fn)( IUnknown *, endpoint_callback, void *, IUnknown *, UINT64 * );
++typedef HRESULT (__cdecl *group_callback)( void * );
++typedef HRESULT (WINAPI *create_group_fn)( IUnknown *, group_callback, void *, group_callback, void *, IUnknown ** );
++typedef HRESULT (WINAPI *group_get_fn)( IUnknown *, void * );
++typedef HRESULT (WINAPI *group_set_fn)( IUnknown *, UINT_PTR );
++typedef HRESULT (WINAPI *close_endpoint_fn)( IUnknown *, UINT64, int );
++typedef HRESULT (WINAPI *publish_fn)( IUnknown *, const WCHAR *, UINT64, int );
++typedef HRESULT (WINAPI *revoke_fn)( IUnknown *, const WCHAR *, int );
++
++#define CALL( iface, slot, type ) ((type)(*(void ***)(iface))[slot])
++
++static HRESULT (WINAPI *pCoreUICreate)( IUnknown ** );
++static BOOL windows11;
++static int callbacks;
++
++static HRESULT __cdecl endpoint_proc( void *context, const void *message, int size )
++{
++    callbacks++;
++    return S_OK;
++}
++
++#define check_interface( a, b, c ) check_interface_( __LINE__, a, b, c )
++static void check_interface_( unsigned int line, void *obj, const IID *iid, BOOL supported )
++{
++    IUnknown *iface = obj, *unk;
++    HRESULT hr;
++
++    hr = IUnknown_QueryInterface( iface, iid, (void **)&unk );
++    ok_(__FILE__, line)( hr == (supported ? S_OK : E_NOINTERFACE), "got hr %#lx.\n", hr );
++    if (SUCCEEDED(hr))
++    {
++        /* Windows answers IUnknown with a separate identity object */
++        if (!IsEqualGUID( iid, &IID_IUnknown ))
++            ok_(__FILE__, line)( unk == iface, "got another interface\n" );
++        IUnknown_Release( unk );
++    }
++}
++
++static HRESULT __cdecl group_proc( void *context )
++{
++    callbacks++;
++    return S_OK;
++}
++
++static void test_group( IUnknown *session )
++{
++    unsigned char buf[8];
++    IUnknown *group;
++    HRESULT hr;
++    ULONG ref;
++
++    group = (IUnknown *)0xdeadbeef;
++    hr = CALL( session, SLOT_CREATE_GROUP, create_group_fn )( session, group_proc, (void *)1, group_proc, (void *)2, &group );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (FAILED(hr)) return;
++    ok( !callbacks, "got %d callbacks\n", callbacks );
++    check_interface( group, &IID_IUnknown, TRUE );
++    check_interface( group, &IID_IAgileObject, TRUE );
++    check_interface( group, &IID_IInspectable, FALSE );
++    check_interface( group, &IID_IMarshal, FALSE );
++    check_interface( group, &IID_IMessageSession, FALSE );
++    check_interface( group, &IID_IMessagePort, FALSE );
++
++    /* a 32-bit priority, the lowest at first */
++    memset( buf, 0xcc, sizeof(buf) );
++    hr = CALL( group, SLOT_GROUP_GET_PRIORITY, group_get_fn )( group, buf );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( *(UINT *)buf == 0 && buf[4] == 0xcc, "got %#x.\n", *(UINT *)buf );
++    hr = CALL( group, SLOT_GROUP_GET_PRIORITY, group_get_fn )( group, NULL );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( group, SLOT_GROUP_SET_PRIORITY, group_set_fn )( group, 2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( group, SLOT_GROUP_SET_PRIORITY, group_set_fn )( group, 4 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( group, SLOT_GROUP_GET_PRIORITY, group_get_fn )( group, buf );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( *(UINT *)buf == 4, "got %#x.\n", *(UINT *)buf );
++    /* Windows ends the process for a priority above 4 */
++
++    /* a one-byte flag, disabled at first */
++    memset( buf, 0xcc, sizeof(buf) );
++    hr = CALL( group, SLOT_GROUP_GET_ENABLED, group_get_fn )( group, buf );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( buf[0] == 0 && buf[1] == 0xcc, "got %02x %02x.\n", buf[0], buf[1] );
++    hr = CALL( group, SLOT_GROUP_SET_ENABLED, group_set_fn )( group, 1 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( group, SLOT_GROUP_GET_ENABLED, group_get_fn )( group, buf );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( buf[0] == 1 && buf[1] == 0xcc, "got %02x %02x.\n", buf[0], buf[1] );
++    hr = CALL( group, SLOT_GROUP_SET_ENABLED, group_set_fn )( group, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( group, SLOT_GROUP_GET_ENABLED, group_get_fn )( group, buf );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( buf[0] == 0, "got %02x.\n", buf[0] );
++    ok( !callbacks, "got %d callbacks\n", callbacks );
++
++    ref = IUnknown_Release( group );
++    ok( !ref, "got ref %lu.\n", ref );
++}
++
++static IUnknown *thread_session;
++
++static DWORD WINAPI session_thread( void *arg )
++{
++    HRESULT hr = pCoreUICreate( &thread_session );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( thread_session != arg, "got the other thread's session\n" );
++    if (SUCCEEDED(hr)) IUnknown_Release( thread_session );
++    return 0;
++}
++
++static void test_CoreUICreate(void)
++{
++    IUnknown *unk, *unk2, *session, *registrar, *reg, *port;
++    UINT64 endpoint, endpoint2, base;
++    HANDLE thread;
++    HRESULT hr;
++    ULONG ref;
++
++    hr = pCoreUICreate( NULL );
++    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
++    hr = pCoreUICreate( &unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = pCoreUICreate( &unk2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( unk == unk2, "got a new session\n" );
++    IUnknown_Release( unk2 );
++
++    check_interface( unk, &IID_IUnknown, TRUE );
++    check_interface( unk, &IID_IAgileObject, TRUE );
++    check_interface( unk, &IID_IMessageSession, TRUE );
++    check_interface( unk, &IID_IInspectable, FALSE );
++    check_interface( unk, &IID_IMarshal, FALSE );
++    check_interface( unk, &IID_IMessageRegistrar, FALSE );
++    check_interface( unk, &IID_IMessagePort, FALSE );
++
++    /* each thread has its own session */
++    thread = CreateThread( NULL, 0, session_thread, unk, 0, NULL );
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++
++    hr = IUnknown_QueryInterface( unk, &IID_IMessageSession, (void **)&session );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = CALL( session, SLOT_GET_MESSAGE_REGISTRAR, get_registrar_fn )( session, &registrar );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_interface( registrar, &IID_IUnknown, TRUE );
++    check_interface( registrar, &IID_IAgileObject, TRUE );
++    check_interface( registrar, &IID_IMessageRegistrar, TRUE );
++    check_interface( registrar, &IID_IMessageSession, FALSE );
++    check_interface( registrar, &IID_IInspectable, FALSE );
++
++    hr = CALL( session, SLOT_CREATE_PORT, create_port_fn )( session, NULL, &port );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_interface( port, &IID_IUnknown, TRUE );
++    check_interface( port, &IID_IAgileObject, TRUE );
++    check_interface( port, &IID_IMessagePort, TRUE );
++    check_interface( port, &IID_IMessageSession, FALSE );
++    check_interface( port, &IID_IInspectable, FALSE );
++
++    test_group( session );
++
++    endpoint = endpoint2 = 0;
++    hr = CALL( session, SLOT_CREATE_ENDPOINT, create_endpoint_fn )( session, endpoint_proc, (void *)0x1234, port, &endpoint );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( session, SLOT_CREATE_ENDPOINT, create_endpoint_fn )( session, endpoint_proc, (void *)0x1234, port, &endpoint2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* a session part, then a count from 2 */
++    base = endpoint & ~(UINT64)0x1fffff;
++    ok( (base >> 32) == 0x4000, "got endpoint %#I64x\n", endpoint );
++    ok( (endpoint & 0x1fffff) == 2, "got endpoint %#I64x\n", endpoint );
++    ok( endpoint2 == endpoint + 1, "got endpoint %#I64x and %#I64x\n", endpoint, endpoint2 );
++
++    hr = IUnknown_QueryInterface( registrar, &IID_IMessageRegistrar, (void **)&reg );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_PUBLISH_ENDPOINT, publish_fn )( reg, L"WineTest.Endpoint", endpoint, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_PUBLISH_ENDPOINT, publish_fn )( reg, L"WineTest.Endpoint", endpoint, 0 );
++    ok( hr == MSG_E_NAME_PUBLISHED, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_PUBLISH_ENDPOINT, publish_fn )( reg, L"WineTest.Endpoint2", endpoint2, 1 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_PUBLISH_ENDPOINT, publish_fn )( reg, L"WineTest.Endpoint3", endpoint2, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_PUBLISH_ENDPOINT, publish_fn )( reg, L"WineTest.Endpoint4", 0x1234, 0 );
++    ok( hr == MSG_E_ENDPOINT_NOT_FOUND, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_PUBLISH_ENDPOINT, publish_fn )( reg, NULL, endpoint, 0 );
++    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
++
++    hr = CALL( reg, SLOT_REVOKE_ENDPOINT, revoke_fn )( reg, L"WineTest.Endpoint", 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_REVOKE_ENDPOINT, revoke_fn )( reg, L"WineTest.Endpoint", 0 );
++    ok( hr == MSG_E_NAME_NOT_PUBLISHED, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_REVOKE_ENDPOINT, revoke_fn )( reg, L"WineTest.Endpoint2", 0 );
++    ok( hr == MSG_E_NAME_NOT_PUBLISHED, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_REVOKE_ENDPOINT, revoke_fn )( reg, L"WineTest.Endpoint2", 1 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_REVOKE_ENDPOINT, revoke_fn )( reg, L"WineTest.Endpoint3", 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_PUBLISH_ENDPOINT, publish_fn )( reg, L"WineTest.Endpoint", endpoint, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( reg, SLOT_REVOKE_ENDPOINT, revoke_fn )( reg, L"WineTest.Endpoint", 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IUnknown_Release( reg );
++
++    ok( !callbacks, "got %d callbacks\n", callbacks );
++
++    hr = CALL( session, SLOT_CLOSE_ENDPOINT, close_endpoint_fn )( session, endpoint, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( session, SLOT_CLOSE_ENDPOINT, close_endpoint_fn )( session, endpoint, 0 );
++    ok( hr == MSG_E_ENDPOINT_NOT_FOUND, "got hr %#lx.\n", hr );
++    hr = CALL( session, SLOT_CLOSE_ENDPOINT, close_endpoint_fn )( session, 0x1234, 0 );
++    ok( hr == MSG_E_ENDPOINT_NOT_FOUND, "got hr %#lx.\n", hr );
++    hr = CALL( session, SLOT_CLOSE_ENDPOINT, close_endpoint_fn )( session, endpoint2, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    ref = IUnknown_Release( port );
++    ok( !ref, "got ref %lu.\n", ref );
++    ref = IUnknown_Release( registrar );
++    ok( !ref, "got ref %lu.\n", ref );
++    ref = IUnknown_Release( session );
++    ok( ref == 1, "got ref %lu.\n", ref );
++    ref = IUnknown_Release( unk );
++    ok( !ref, "got ref %lu.\n", ref );
++
++    /* a new session after the last release, with its own endpoint ids */
++    hr = pCoreUICreate( &unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( unk, SLOT_CREATE_PORT, create_port_fn )( unk, NULL, &port );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( unk, SLOT_CREATE_ENDPOINT, create_endpoint_fn )( unk, endpoint_proc, NULL, port, &endpoint );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( (endpoint & ~(UINT64)0x1fffff) != base, "got endpoint %#I64x\n", endpoint );
++    ok( (endpoint & 0x1fffff) == 2, "got endpoint %#I64x\n", endpoint );
++    IUnknown_Release( port );
++    ref = IUnknown_Release( unk );
++    ok( !ref, "got ref %lu.\n", ref );
++}
++
++START_TEST(coreui)
++{
++    HMODULE module = LoadLibraryW( L"coremessaging.dll" );
++    NTSTATUS (WINAPI *pRtlGetVersion)( RTL_OSVERSIONINFOEXW * );
++    RTL_OSVERSIONINFOEXW version = {sizeof(version)};
++
++    pCoreUICreate = (void *)GetProcAddress( module, "CoreUICreate" );
++    if (!pCoreUICreate)
++    {
++        win_skip( "CoreUICreate is not available.\n" );
++        return;
++    }
++
++    pRtlGetVersion = (void *)GetProcAddress( GetModuleHandleW( L"ntdll.dll" ), "RtlGetVersion" );
++    pRtlGetVersion( &version );
++    windows11 = version.dwMajorVersion > 10 || (version.dwMajorVersion == 10 && version.dwBuildNumber >= 22000);
++    trace( "build %lu, %s session layout\n", version.dwBuildNumber, windows11 ? "Windows 11" : "Windows 10" );
++    test_CoreUICreate();
++}
