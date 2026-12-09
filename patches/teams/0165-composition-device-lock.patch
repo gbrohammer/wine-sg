@@ -1,0 +1,295 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp, d2d1: Serialise composition with the program's use of its device.
+
+DirectComposition and Windows.UI.Composition draw a program's surfaces
+on threads of their own in the program's process, with the program's
+Direct3D device; on Windows that is the desktop window manager's work,
+in another process. The program's threads use the immediate context
+without any lock, so a composition's state swaps and draws interleaved
+with the program's calls: shaders and render targets bound by one side
+were used by the other, and the process crashed in the driver.
+
+A composition now turns on the device's multithread protection and
+holds the lock for its whole sequence (dc_lock_device_context). Checked
+on Windows 11 24H2: neither D2D1CreateDevice (single- or multi-threaded
+factory) nor DCompositionCreateDevice turns protection on there, so this
+is only done where Wine composes in process.
+
+Direct2D swaps its own state into the immediate context around its
+drawing; with protection on, the whole swap-draw-swap sequence is now
+done under the device lock, so another thread's calls cannot run with
+Direct2D's state bound.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 0c2dcdc..8b2d38a 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -30,6 +30,7 @@
+ #include <math.h>
+ #define COBJMACROS
+ #include "d2d1_3.h"
++#include "d3d11_4.h"
+ #include "d2d1effectauthor_1.h"
+ #include "d3d11_1.h"
+ #ifdef D2D1_INIT_GUID
+@@ -1253,6 +1254,32 @@ static inline const char *debug_d2d_ellipse(const D2D1_ELLIPSE *ellipse)
+             ellipse->point.x, ellipse->point.y, ellipse->radiusX, ellipse->radiusY);
+ }
+ 
++
++/* Direct2D swaps its own state into the immediate context and back around its drawing. With
++ * multithread protection on, the device's other users (other threads, a composition) use the
++ * context under the device lock, so the whole sequence is done under it. */
++static inline ID3D11Multithread *d2d_lock_d3d_context(ID3D11DeviceContext1 *context)
++{
++    ID3D11Multithread *multithread;
++
++    if (FAILED(ID3D11DeviceContext1_QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread)))
++        return NULL;
++    if (!ID3D11Multithread_GetMultithreadProtected(multithread))
++    {
++        ID3D11Multithread_Release(multithread);
++        return NULL;
++    }
++    ID3D11Multithread_Enter(multithread);
++    return multithread;
++}
++
++static inline void d2d_unlock_d3d_context(ID3D11Multithread *multithread)
++{
++    if (!multithread) return;
++    ID3D11Multithread_Leave(multithread);
++    ID3D11Multithread_Release(multithread);
++}
++
+ #endif /* __WINE_D2D1_PRIVATE_H */
+ 
+ HRESULT d2d_ink_style_create(ID2D1Factory *factory, const D2D1_INK_STYLE_PROPERTIES *desc, ID2D1InkStyle **out);
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 2846bf6..f640e38 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -246,6 +246,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+ {
+     struct d2d_shape_resources *shape_resources = &render_target->shape_resources[shape_type];
+     ID3DDeviceContextState *prev_state;
++    ID3D11Multithread *multithread;
+     ID3D11Device1 *device = render_target->d3d_device;
+     ID3D11DeviceContext1 *context;
+     ID3D11Buffer *vs_cb = render_target->vs_cb, *ps_cb = render_target->ps_cb;
+@@ -274,6 +275,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+         EnterCriticalSection(render_target->cs);
+ 
+     ID3D11Device1_GetImmediateContext1(device, &context);
++    multithread = d2d_lock_d3d_context(context);
+     ID3D11DeviceContext1_SwapDeviceContextState(context, render_target->d3d_state, &prev_state);
+ 
+     ID3D11DeviceContext1_IASetInputLayout(context, shape_resources->il);
+@@ -326,6 +328,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+         ID3D11DeviceContext1_Draw(context, index_count, 0);
+ 
+     ID3D11DeviceContext1_SwapDeviceContextState(context, prev_state, NULL);
++    d2d_unlock_d3d_context(multithread);
+     ID3D11DeviceContext1_Release(context);
+     ID3DDeviceContextState_Release(prev_state);
+ 
+@@ -539,6 +542,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+     struct d2d_compositor_renderer *r = (struct d2d_compositor_renderer *)renderer;
+     ID3D11DeviceContext1 *d3d_context;
+     ID3DDeviceContextState *prev_state;
++    ID3D11Multithread *multithread;
+     D3D11_RASTERIZER_DESC rs_desc;
+     D2D1_RECT_F clip;
+     D3D11_RECT scissor;
+@@ -591,6 +595,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+     if (context->cs)
+         EnterCriticalSection(context->cs);
+     ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
++    multithread = d2d_lock_d3d_context(d3d_context);
+     ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, context->d3d_state, &prev_state);
+     ID3D11DeviceContext1_IASetInputLayout(d3d_context, NULL);
+     ID3D11DeviceContext1_VSSetShader(d3d_context, NULL, NULL, 0);
+@@ -606,6 +611,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+     if (FAILED(hr = r->lpVtbl->Render(r)))
+         WARN("Render failed, hr %#lx.\n", hr);
+     ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, prev_state, NULL);
++    d2d_unlock_d3d_context(multithread);
+     ID3DDeviceContextState_Release(prev_state);
+     ID3D11DeviceContext1_Release(d3d_context);
+     if (context->cs)
+diff --git a/dlls/d2d1/effect_render.c b/dlls/d2d1/effect_render.c
+index e5f2bff..0d43fe6 100644
+--- a/dlls/d2d1/effect_render.c
++++ b/dlls/d2d1/effect_render.c
+@@ -2704,6 +2704,7 @@ static HRESULT d2d_device_context_draw_effect_locked(struct d2d_device_context *
+     struct fx_texture result = { 0 }, final = { 0 };
+     ID3D11RenderTargetView *rtv = NULL;
+     ID3DDeviceContextState *prev_state;
++    ID3D11Multithread *multithread;
+     D2D1_BITMAP_PROPERTIES1 props;
+     D2D1_RECT_L want, bounds, rect;
+     struct d2d_bitmap *bitmap = NULL;
+@@ -2745,6 +2746,7 @@ static HRESULT d2d_device_context_draw_effect_locked(struct d2d_device_context *
+         return S_OK;
+ 
+     ID3D11Device1_GetImmediateContext1(r.device, &r.dc);
++    multithread = d2d_lock_d3d_context(r.dc);
+     ID3D11DeviceContext1_SwapDeviceContextState(r.dc, context->d3d_state, &prev_state);
+ 
+     hr = fx_render_image(&r, image, &rect, &result);
+@@ -2773,6 +2775,7 @@ static HRESULT d2d_device_context_draw_effect_locked(struct d2d_device_context *
+     }
+ 
+     ID3D11DeviceContext1_SwapDeviceContextState(r.dc, prev_state, NULL);
++    d2d_unlock_d3d_context(multithread);
+     ID3DDeviceContextState_Release(prev_state);
+     ID3D11DeviceContext1_Release(r.dc);
+     fx_texture_release(&result);
+diff --git a/dlls/dcomp/compose.c b/dlls/dcomp/compose.c
+index 502b52b..c4fd814 100644
+--- a/dlls/dcomp/compose.c
++++ b/dlls/dcomp/compose.c
+@@ -47,6 +47,33 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
+ 
++/* The composition here runs in the program's process, on threads of its own, with the program's
++ * Direct3D device; on Windows it is the desktop window manager's, in another process. The program's
++ * threads use the immediate context without any lock, so a composition turns the device's multithread
++ * protection on: each of the program's calls then waits while a composition, which holds the lock for
++ * its whole sequence and swaps the program's context state out and back, is drawing. */
++ID3D11Multithread *dc_lock_device_context(ID3D11DeviceContext *context)
++{
++    ID3D11Multithread *multithread;
++
++    if (FAILED(ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread)))
++        return NULL;
++    if (!ID3D11Multithread_GetMultithreadProtected(multithread))
++    {
++        TRACE("Turning on multithread protection for context %p.\n", context);
++        ID3D11Multithread_SetMultithreadProtected(multithread, TRUE);
++    }
++    ID3D11Multithread_Enter(multithread);
++    return multithread;
++}
++
++void dc_unlock_device_context(ID3D11Multithread *multithread)
++{
++    if (!multithread) return;
++    ID3D11Multithread_Leave(multithread);
++    ID3D11Multithread_Release(multithread);
++}
++
+ struct dc_composer
+ {
+     ID3D11Device *device;
+@@ -344,13 +371,7 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     if (!target_view)
+         return NULL;
+ 
+-    if (SUCCEEDED(ID3D11DeviceContext1_QueryInterface(composer->context, &IID_ID3D11Multithread, (void **)&multithread))
+-            && !ID3D11Multithread_GetMultithreadProtected(multithread))
+-    {
+-        ID3D11Multithread_Release(multithread);
+-        multithread = NULL;
+-    }
+-    if (multithread) ID3D11Multithread_Enter(multithread);
++    multithread = dc_lock_device_context((ID3D11DeviceContext *)composer->context);
+ 
+     ID3D11DeviceContext1_SwapDeviceContextState(composer->context, composer->state, &previous);
+     ID3D11DeviceContext1_ClearRenderTargetView(composer->context, target_view, clear);
+@@ -383,11 +404,7 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     ID3D11RenderTargetView_Release(target_view);
+ 
+     IDXGISwapChain1_Present(composer->chain, 0, 0);
+-    if (multithread)
+-    {
+-        ID3D11Multithread_Leave(multithread);
+-        ID3D11Multithread_Release(multithread);
+-    }
++    dc_unlock_device_context(multithread);
+     IDXGISwapChain1_QueryInterface(composer->chain, &IID_IUnknown, (void **)&ret);
+     return ret;
+ }
+diff --git a/dlls/dcomp/composition.c b/dlls/dcomp/composition.c
+index 84d3265..c461212 100644
+--- a/dlls/dcomp/composition.c
++++ b/dlls/dcomp/composition.c
+@@ -49,7 +49,7 @@ struct wined3d_resource;
+ struct wined3d_texture;
+ struct wined3d_device_parent;
+ #include "wine/winedxgi.h"
+-#include "d3d11.h"
++#include "d3d11_4.h"
+ #include "d2d1_3.h"
+ #include "initguid.h"
+ #include "composition_private.h"
+@@ -3896,6 +3896,8 @@ static HRESULT shared_target_draw( struct desktop_target *target, UINT width, UI
+ HRESULT composition_draw_shared_target( const WCHAR *name, ID3D11Device *device, UINT width, UINT height,
+         const D2D_MATRIX_3X2_F *matrix, ID3D11Texture2D **texture )
+ {
++    ID3D11Multithread *multithread = NULL;
++    ID3D11DeviceContext *immediate;
+     D3D11_TEXTURE2D_DESC desc = {0};
+     D3D11_SUBRESOURCE_DATA data;
+     struct desktop_target *target;
+@@ -3909,6 +3911,10 @@ HRESULT composition_draw_shared_target( const WCHAR *name, ID3D11Device *device,
+     LeaveCriticalSection( &shared_targets_cs );
+     if (!target) return E_HANDLE;
+ 
++    /* drawn on the composition's own thread with the program's device */
++    ID3D11Device_GetImmediateContext( device, &immediate );
++    multithread = dc_lock_device_context( immediate );
++    ID3D11DeviceContext_Release( immediate );
+     EnterCriticalSection( &target->compositor->cs );
+     stamp = 0xcbf29ce484222325ull;
+     stamp = (stamp ^ target->compositor->commits) * 0x100000001b3ull;
+@@ -3947,6 +3953,7 @@ HRESULT composition_draw_shared_target( const WCHAR *name, ID3D11Device *device,
+         }
+     }
+     LeaveCriticalSection( &target->compositor->cs );
++    dc_unlock_device_context( multithread );
+     TRACE( "target %p (%s), %ux%u at (%.1f,%.1f): hr %#lx.\n", target, debugstr_w( name ), width, height,
+            matrix->dx, matrix->dy, hr );
+     IDesktopWindowTarget_Release( &target->IDesktopWindowTarget_iface );
+diff --git a/dlls/dcomp/composition_private.h b/dlls/dcomp/composition_private.h
+index 519eabb..eb7d9ec 100644
+--- a/dlls/dcomp/composition_private.h
++++ b/dlls/dcomp/composition_private.h
+@@ -29,7 +29,7 @@
+ 
+ #include "activation.h"
+ #include "d2d1_1.h"
+-#include "d3d11.h"
++#include "d3d11_4.h"
+ #include "dxgi1_2.h"
+ 
+ #define WIDL_using_Windows_Foundation
+@@ -122,6 +122,8 @@ extern IActivationFactory *compositor_controller_factory;
+ HRESULT shared_visual_claim_target( HANDLE handle, HANDLE *claimed );
+ void shared_visual_release_target( HANDLE claimed );
+ void *shared_visual_map_state( HANDLE handle );
++ID3D11Multithread *dc_lock_device_context( ID3D11DeviceContext *context );
++void dc_unlock_device_context( ID3D11Multithread *multithread );
+ void shared_visual_unmap_state( void *state );
+ const WCHAR *shared_visual_state_name( const void *state );
+ void shared_visual_wake_host( const void *state );
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 3b55692..afbe72a 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -48,6 +48,12 @@ HRESULT dc_create_surface(IDXGIDevice *dxgi_device, UINT width, UINT height, DXG
+         DXGI_ALPHA_MODE alpha_mode, BOOL is_virtual, void **out);
+ HRESULT dc_create_surface_from_handle(IDXGIDevice *dxgi_device, HANDLE handle, void **out);
+ HRESULT dc_create_surface_from_hwnd(IDXGIDevice *dxgi_device, HWND window, void **out);
++#ifndef __ID3D11Multithread_FWD_DEFINED__
++#define __ID3D11Multithread_FWD_DEFINED__
++typedef interface ID3D11Multithread ID3D11Multithread;
++#endif
++ID3D11Multithread *dc_lock_device_context(ID3D11DeviceContext *context);
++void dc_unlock_device_context(ID3D11Multithread *multithread);
+ IUnknown *dc_surface_get_presenter(IUnknown *content);
+ BOOL dc_is_surface(IUnknown *content);
+ void dc_surface_hide_presenter(IUnknown *content);
