@@ -1,0 +1,131 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Keep a module loaded while a loaded module imports it.
+
+On Windows, FreeLibrary on a module that another loaded module imports
+never unloads it: the reference count does not drop to zero while an
+importer is left, so code that pairs GetModuleHandle with FreeLibrary
+on a dependency does not pull it out from under its importers. The
+module goes with its last importer.
+
+Wine unloaded such a module once its count reached zero, and a caller
+using one of its objects afterwards crashed.
+---
+diff --git a/dlls/kernel32/tests/loader.c b/dlls/kernel32/tests/loader.c
+index 0871ae3..b4f1067 100644
+--- a/dlls/kernel32/tests/loader.c
++++ b/dlls/kernel32/tests/loader.c
+@@ -2848,6 +2848,58 @@ static void test_export_forwarder_dep_chain(void)
+     winetest_pop_context();
+ }
+ 
++static void test_FreeLibrary_imported(void)
++{
++    char paths[3][MAX_PATH];
++    HANDLE files[3];
++    HMODULE importers[2], module;
++    BOOL ret;
++    int i;
++
++    /* two DLLs that both import a third one, which is never loaded explicitly */
++    files[0] = gen_forward_chain_testdll( paths[0], NULL, TRUE, FALSE, NULL, NULL );
++    files[1] = gen_forward_chain_testdll( paths[1], paths[0], FALSE, TRUE, NULL, NULL );
++    files[2] = gen_forward_chain_testdll( paths[2], paths[0], FALSE, TRUE, NULL, NULL );
++
++    importers[0] = LoadLibraryExA( paths[1], NULL, LOAD_WITH_ALTERED_SEARCH_PATH );
++    ok( !!importers[0], "LoadLibraryA failed, error %lu\n", GetLastError() );
++    importers[1] = LoadLibraryExA( paths[2], NULL, LOAD_WITH_ALTERED_SEARCH_PATH );
++    ok( !!importers[1], "LoadLibraryA failed, error %lu\n", GetLastError() );
++    module = GetModuleHandleA( paths[0] );
++    ok( !!module, "imported module not loaded\n" );
++
++    /* releasing references to an imported module never unloads it under its importers */
++    for (i = 0; i < 4; i++)
++    {
++        winetest_push_context( "%d", i );
++        ret = FreeLibrary( module );
++        ok( ret, "FreeLibrary failed, error %lu\n", GetLastError() );
++        ok( GetModuleHandleA( paths[0] ) == module, "imported module unloaded\n" );
++        winetest_pop_context();
++    }
++
++    /* an explicit reference taken and released again keeps it, too */
++    ok( LoadLibraryA( paths[0] ) == module, "LoadLibraryA returned another module\n" );
++    for (i = 0; i < 3; i++)
++    {
++        ret = FreeLibrary( module );
++        ok( ret, "FreeLibrary failed, error %lu\n", GetLastError() );
++        ok( GetModuleHandleA( paths[0] ) == module, "imported module unloaded\n" );
++    }
++
++    /* it goes with its last importer */
++    ret = FreeLibrary( importers[0] );
++    ok( ret, "FreeLibrary failed, error %lu\n", GetLastError() );
++    ok( !GetModuleHandleA( paths[1] ), "importer still loaded\n" );
++    ok( GetModuleHandleA( paths[0] ) == module, "imported module unloaded with an importer left\n" );
++    ret = FreeLibrary( importers[1] );
++    ok( ret, "FreeLibrary failed, error %lu\n", GetLastError() );
++    ok( !GetModuleHandleA( paths[2] ), "importer still loaded\n" );
++    ok( !GetModuleHandleA( paths[0] ), "imported module still loaded\n" );
++
++    for (i = 0; i < 3; i++) CloseHandle( files[i] );
++}
++
+ #define MAX_COUNT 10
+ static HANDLE attached_thread[MAX_COUNT];
+ static DWORD attached_thread_count;
+@@ -4732,6 +4784,7 @@ START_TEST(loader)
+     test_section_access();
+     test_import_resolution();
+     test_export_forwarder_dep_chain();
++    test_FreeLibrary_imported();
+     test_ExitProcess();
+     test_InMemoryOrderModuleList();
+     test_LoadPackagedLibrary();
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index beac3f4..4c9b972 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4150,6 +4150,31 @@ static void MODULE_FlushModrefs(void)
+     }
+ }
+ 
++/***********************************************************************
++ *           is_imported_by_loaded_module
++ *
++ * Whether a module that is still loaded imports the module of this node.
++ */
++static BOOL is_imported_by_loaded_module( LDR_DDAG_NODE *node )
++{
++    SINGLE_LIST_ENTRY *entry;
++    LDR_DEPENDENCY *dep;
++    LDR_DATA_TABLE_ENTRY *mod;
++
++    if (!(entry = node->IncomingDependencies.Tail)) return FALSE;
++
++    do
++    {
++        entry = entry->Next;
++        dep = CONTAINING_RECORD( entry, LDR_DEPENDENCY, dependency_from_entry );
++        assert( dep->dependency_to == node );
++        mod = CONTAINING_RECORD( dep->dependency_from->Modules.Flink, LDR_DATA_TABLE_ENTRY, NodeModuleLink );
++        if (mod->LoadCount) return TRUE;
++    } while (entry != node->IncomingDependencies.Tail);
++
++    return FALSE;
++}
++
+ /***********************************************************************
+  *           MODULE_DecRefCount
+  *
+@@ -4169,6 +4194,11 @@ static NTSTATUS MODULE_DecRefCount( LDR_DDAG_NODE *node, void *context )
+     if ( wm->ldr.LoadCount <= 0 )
+         return STATUS_SUCCESS;
+ 
++    /* as on Windows, a module that a loaded module imports stays loaded:
++     * its last reference goes only once no importer is left */
++    if ( wm->ldr.LoadCount == 1 && is_imported_by_loaded_module( node ))
++        return STATUS_SUCCESS;
++
+     --wm->ldr.LoadCount;
+     TRACE("(%s) ldr.LoadCount: %d\n", debugstr_w(wm->ldr.BaseDllName.Buffer), wm->ldr.LoadCount );
+ 
