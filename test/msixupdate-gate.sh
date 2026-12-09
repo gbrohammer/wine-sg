@@ -11,10 +11,17 @@
 # the application's identity, and so is ended with it, only when PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY
 # keeps it in the package (BREAKAWAY_DISABLE_PROCESS_TREE, also for its own children, as WebView2
 # starts its browser; BREAKAWAY_OVERRIDE, for itself alone).  GetPackagesByPackageFamily lists the
-# user's registered version, not a staged one.  Measured on Windows 11 26100 with the same
-# packages, signed there (experiments/msixupdate-windows.cmd in the wine-teams project).
+# user's registered version, not a staged one.  The application, started in its package's folder
+# as a shortcut does, comes back in the system directory, not the updater's.  The old version's
+# folder goes even while a process that outlives it (no identity) has it as its current directory:
+# that handle is closed (its handles to files stay open), the folder is moved to WindowsApps\Deleted
+# and deleted there.  Measured on Windows 11 26100 with the same packages, signed there
+# (experiments/msixupdate-windows.cmd in the wine-teams project).
 #
 #   WINE=/opt/wine-sg/bin/wine test/msixupdate-gate.sh
+# Mutants: SG_MUTANT_AX_IN_PROCESS, SG_MUTANT_AX_FAMILY_UPDATE, SG_MUTANT_AX_CALLER_CWD,
+# SG_MUTANT_AX_KEEP_HANDLES (dlls/appxdeploymentclient), SG_MUTANT_GETPKG_STAGED (kernelbase),
+# SG_MUTANT_PACKAGE_INHERIT_ALWAYS (server).
 set -u
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 WINE="${WINE:-/opt/wine-sg/bin/wine}"
@@ -87,9 +94,10 @@ FAMILY="StainedGlass.UpdateTest_$PUBID"
 LOG="$C/upd/log.txt"
 mkdir -p "$C/upd"
 loc() { find "$C" -type d -name "$1" 2>/dev/null | head -1; }
-# start the application through its alias, as a user does; it keeps running, with three helpers
+# start the application through its alias, as a user does, in its package's folder (as a shortcut to
+# it does); it keeps running, with three helpers
 start_app() {
-    (cd "$C" && "$WINE" cmd /c start "" sgupdtest.exe run 'C:\upd\log.txt' >/dev/null 2>>"$T/wine.log" </dev/null)
+    (cd "$(loc "$V1")" && "$WINE" cmd /c start "" sgupdtest.exe run 'C:\upd\log.txt' >/dev/null 2>>"$T/wine.log" </dev/null)
     wait_line ' helper-' "$1" 10
 }
 wait_line() {   # wait_line PATTERN COUNT SECONDS
@@ -99,7 +107,7 @@ wait_line() {   # wait_line PATTERN COUNT SECONDS
 has() { grep -qxE "$1" "$LOG"; }   # has LINE-PATTERN
 # whether the helper that logged "PACKAGE helper-KIND pid=N" last is still running
 helper_runs() {
-    pid=$(grep -E "^$1 helper-$2 pid=" "$LOG" | tail -1 | sed 's/.*pid=//')
+    pid=$(grep -E "^$1 helper-$2 pid=" "$LOG" | tail -1 | sed "s/.*pid=//; s/ .*//")
     [ -n "$pid" ] && run tasklist | grep -qE "^msixupdate-helper\.exe +$pid "
 }
 log() { tr '\n' '|' < "$LOG"; }
@@ -110,12 +118,13 @@ expect "$out" root added "the test publisher's root is trusted on this machine"
 out=$(run $P add 'C:\v1.msix')
 expect "$out" AddStatus 1 "version 1 is installed"
 start_app 5 && pass "version 1 runs and starts its helpers" || fail "version 1 did not start: $(log)"
+grep -qixF "$V1 run cwd=C:\\Program Files\\WindowsApps\\$V1" "$LOG" && pass "in its package's folder" || fail "log: $(log)"
 has "$V1 run restart=0" && pass "with version 1's identity, registered for restart" || fail "log: $(log)"
-has "\(none\) helper-plain pid=[0-9]+" && pass "a child outside the package, started without a policy, has no package identity" || fail "log: $(log)"
-has "$V1 helper-tree pid=[0-9]+" && pass "one started with BREAKAWAY_DISABLE_PROCESS_TREE has the parent's" || fail "log: $(log)"
-has "$V1 helper-grandchild pid=[0-9]+" && pass "and so does its own child" || fail "log: $(log)"
-has "$V1 helper-override pid=[0-9]+" && pass "one started with BREAKAWAY_OVERRIDE has the parent's" || fail "log: $(log)"
-has "\(none\) helper-override-child pid=[0-9]+" && pass "but not its own child" || fail "log: $(log)"
+has "\(none\) helper-plain pid=[0-9]+ cwd=.*" && pass "a child outside the package, started without a policy, has no package identity" || fail "log: $(log)"
+has "$V1 helper-tree pid=[0-9]+ cwd=.*" && pass "one started with BREAKAWAY_DISABLE_PROCESS_TREE has the parent's" || fail "log: $(log)"
+has "$V1 helper-grandchild pid=[0-9]+ cwd=.*" && pass "and so does its own child" || fail "log: $(log)"
+has "$V1 helper-override pid=[0-9]+ cwd=.*" && pass "one started with BREAKAWAY_OVERRIDE has the parent's" || fail "log: $(log)"
+has "\(none\) helper-override-child pid=[0-9]+ cwd=.*" && pass "but not its own child" || fail "log: $(log)"
 
 out=$(run $P stage 'C:\v2.msix')
 expect "$out" StageStatus 1 "version 2 is staged while version 1 runs"
@@ -130,12 +139,14 @@ expect "$out" Packages "$V1" "version 1 stays the user's"
 grep -q 'ENDSESSION' "$LOG" && fail "the application was asked to end without a forced shutdown" || pass "and the application was left alone"
 
 # with it, fired and forgotten as an updater does (ForceTargetApplicationShutdown | ForceUpdateFromAnyVersion)
-out=$(run $P regfamilynowait "$FAMILY" 0x40040)
+# from version 1's folder, as an updater the application started is (it inherits the directory)
+out=$( (cd "$(loc "$V1")" && timeout -s KILL 180 "$WINE" 'C:\msix2-probe.exe' regfamilynowait "$FAMILY" 0x40040 2>>"$T/wine.log" | tr -d '\r') )
 expect "$out" RegisterPackageByFamilyNameAndOptionalPackagesAsync 0x00000000 "the caller asks for the family with a forced shutdown and exits"
 wait_line "^$V2 restarted" 1 20 && pass "the application starts again from version 2" || fail "no restart: $(log)"
 has "$V1 WM_QUERYENDSESSION wparam=0 lparam=0x1" && pass "version 1's window got WM_QUERYENDSESSION with ENDSESSION_CLOSEAPP" || fail "log: $(log)"
 has "$V1 WM_ENDSESSION wparam=1 lparam=0x1" && pass "and WM_ENDSESSION(TRUE, ENDSESSION_CLOSEAPP)" || fail "log: $(log)"
 has "$V2 restarted restart=0" && pass "started with the command line it registered" || fail "log: $(log)"
+grep -qixF "$V2 restarted cwd=C:\\windows\\system32" "$LOG" && pass "in the system directory, not the updater's" || fail "log: $(log)"
 wait_line "^$V2 helper-grandchild" 1 10 && pass "its new helpers run with version 2's identity" || fail "log: $(log)"
 sleep 1
 out=$(run $P family "$FAMILY")
@@ -161,6 +172,15 @@ expect "$out" RegisterStatus 1 "registering the family with ForceTargetApplicati
 wait_line "^$V3 restarted" 1 20 && pass "the application starts again from version 3" || fail "no restart into version 3: $(log)"
 out=$(run $P family "$FAMILY")
 expect "$out" Packages "$V3" "the user's package of the family is version 3"
+
+# version 1's helpers that outlived it had its folder as their current directory: the update closed
+# that handle (so the folder could be moved away), and left their handles to files open; they report
+# 25 s after they started
+wait_line "^\(none\) helper-(plain|override-child) later cwd-handle" 2 30
+first() { grep -m1 "^(none) helper-$1 later $2" "$LOG"; }
+first plain cwd-handle | grep -q '=? (6)$' && pass "the surviving helper's current-directory handle into version 1's folder was closed" || fail "log: $(log)"
+first override-child cwd-handle | grep -q '=? (6)$' && pass "and the other survivor's" || fail "log: $(log)"
+first plain file-handle | grep -qi 'AppxManifest.xml (0)$' && pass "its handle to a file there stays open" || fail "log: $(log)"
 
 "$(sg_wineserver)" -k 2>/dev/null
 exit $RC
