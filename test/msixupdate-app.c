@@ -18,26 +18,32 @@
 #include <windows.h>
 #include <appmodel.h>
 #include <stdio.h>
+#include <winternl.h>
 
 static const char *log_path;
 static char package[256];
 
+/* one write per line, appended (FILE_APPEND_DATA), so lines from several processes never mix */
 static void log_line( const char *fmt, ... )
 {
-    char line[512];
+    char line[512], text[800];
     va_list args;
-    FILE *f;
-    int i;
+    HANDLE f;
+    DWORD written;
+    int i, len;
 
     va_start( args, fmt );
     vsnprintf( line, sizeof(line), fmt, args );
     va_end( args );
+    len = snprintf( text, sizeof(text), "%s %s\n", package, line );
     for (i = 0; i < 50; i++)
     {
-        if ((f = fopen( log_path, "ab" )))
+        f = CreateFileA( log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
+        if (f != INVALID_HANDLE_VALUE)
         {
-            fprintf( f, "%s %s\n", package, line );
-            fclose( f );
+            WriteFile( f, text, len, &written, NULL );
+            CloseHandle( f );
             return;
         }
         Sleep( 20 );
@@ -106,11 +112,31 @@ int main( int argc, char **argv )
 
     if (!strncmp( argv[1], "helper-", 7 ))
     {
-        log_line( "%s pid=%lu", argv[1], GetCurrentProcessId() );
+        HANDLE file;
+        char cwd[MAX_PATH];
+        GetCurrentDirectoryA( sizeof(cwd), cwd );
+        log_line( "%s pid=%lu cwd=%s", argv[1], GetCurrentProcessId(), cwd );
         /* the helper started to stay in the package starts one of its own, without a policy */
         if (!strcmp( argv[1], "helper-tree" )) start_helper( "grandchild", 0 );
         if (!strcmp( argv[1], "helper-override" )) start_helper( "override-child", 0 );
-        Sleep( 120000 );
+        /* a file in the current directory (the package's folder), opened as any program may */
+        file = CreateFileA( "AppxManifest.xml", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
+        Sleep( 25000 );
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            char path[MAX_PATH] = "";
+            DWORD n = GetFinalPathNameByHandleA( file, path, sizeof(path), 0 );
+            log_line( "%s later file-handle=%s (%lu)", argv[1], n ? path : "?", n ? 0 : GetLastError() );
+        }
+        /* after the update: where the current directory's handle (RTL_USER_PROCESS_PARAMETERS
+         * CurrentDirectory.Handle, x64) is now */
+        {
+            HANDLE dir = *(HANDLE *)((char *)NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters + 0x48);
+            char path[MAX_PATH] = "";
+            DWORD n = GetFinalPathNameByHandleA( dir, path, sizeof(path), 0 );
+            log_line( "%s later cwd-handle=%s (%lu)", argv[1], n ? path : "?", n ? 0 : GetLastError() );
+        }
+        Sleep( 95000 );
         return 0;
     }
     if (strcmp( argv[1], "run" ) && strcmp( argv[1], "restarted" )) return 2;
@@ -122,6 +148,11 @@ int main( int argc, char **argv )
     start_helper( "override", PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE );
     swprintf( restart, ARRAYSIZE(restart), L"restarted %hs", log_path );
     log_line( "%s restart=%#lx", argv[1], (unsigned long)RegisterApplicationRestart( restart, 0 ) );
+    {
+        char cwd[MAX_PATH];
+        GetCurrentDirectoryA( sizeof(cwd), cwd );
+        log_line( "%s cwd=%s", argv[1], cwd );
+    }
 
     cls.lpfnWndProc = wndproc;
     cls.hInstance = GetModuleHandleA( NULL );
