@@ -1,0 +1,219 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] combase: Use the proxy stubs that a process's package declares
+
+A package can declare proxy/stub DLLs for its COM interfaces in its
+manifest (windows.activatableClass.proxyStub: a ProxyStub ClassId, its
+Path and one Interface InterfaceId per interface). Windows keeps them in
+the package's own COM catalog, not in the registry, so the package's
+processes marshal those interfaces with the declared DLL and other
+processes do not see them (checked on Windows 11: no Interface or CLSID
+key exists for them).
+
+Read the extension from the package graph's manifests along with the
+in-process runtime classes, and let CoGetPSClsid and the in-process
+class lookup use it, with the Both threading model. Before, marshaling
+such an interface between a packaged program and its packaged COM server
+failed with E_NOINTERFACE.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+index 6fc8f20..b263526 100644
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -2131,6 +2131,24 @@ static HRESULT com_get_class_object(REFCLSID asked_clsid, DWORD clscontext,
+         return hr;
+     }
+ 
++    /* a proxy/stub DLL the process's package declares */
++    if (clscontext & CLSCTX_INPROC_SERVER)
++    {
++        const WCHAR *dll;
++
++        if ((dll = package_proxy_stub_dll(rclsid)))
++        {
++            clsreg.u.actctx.module_name = (WCHAR *)dll;
++            clsreg.u.actctx.hactctx = NULL;
++            clsreg.u.actctx.threading_model = 4;  /* ThreadingModel_Both, as Windows loads package proxy stubs */
++            clsreg.origin = CLASS_REG_ACTCTX;
++
++            hr = apartment_get_inproc_class_object(apt, &clsreg, rclsid, riid, clscontext, obj);
++            apartment_release(apt);
++            return hr;
++        }
++    }
++
+     /* First try in-process server */
+     if (clscontext & CLSCTX_INPROC_SERVER)
+     {
+@@ -2740,6 +2758,12 @@ HRESULT WINAPI CoGetPSClsid(REFIID riid, CLSID *pclsid)
+         return S_OK;
+     }
+ 
++    if (package_proxy_stub_clsid(riid, pclsid))
++    {
++        TRACE("() Returning the package's CLSID %s\n", debugstr_guid(pclsid));
++        return S_OK;
++    }
++
+     /* Interface\\{string form of riid}\\ProxyStubClsid32 */
+     lstrcpyW(path, interfaceW);
+     StringFromGUID2(riid, path + ARRAY_SIZE(interfaceW) - 1, CHARS_IN_GUID);
+diff --git a/dlls/combase/combase_private.h b/dlls/combase/combase_private.h
+index ce817b2..abf09ca 100644
+--- a/dlls/combase/combase_private.h
++++ b/dlls/combase/combase_private.h
+@@ -191,6 +191,9 @@ HRESULT apartment_increment_mta_usage(CO_MTA_USAGE_COOKIE *cookie);
+ void apartment_decrement_mta_usage(CO_MTA_USAGE_COOKIE cookie);
+ HRESULT ensure_mta(void);
+ struct apartment * apartment_get_mta(void);
++BOOL package_proxy_stub_clsid(REFIID iid, CLSID *clsid);
++const WCHAR *package_proxy_stub_dll(REFCLSID clsid);
++
+ HRESULT apartment_get_inproc_class_object(struct apartment *apt, const struct class_reg_data *regdata,
+         REFCLSID rclsid, REFIID riid, DWORD class_context, void **ppv);
+ HRESULT apartment_get_local_server_stream(struct apartment *apt, IStream **ret);
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+index 489fdc9..a12d2e3 100644
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -146,6 +146,82 @@ static void scan_manifest(const WCHAR *dir, const WCHAR *text)
+     }
+ }
+ 
++/* Stained Glass OS: the proxy stubs the process's packages declare.  On Windows a packaged process
++ * marshals the interfaces of its package's COM servers with the proxy/stub DLL named by the
++ * manifest's windows.activatableClass.proxyStub extension: <ProxyStub ClassId=...>, its <Path> and
++ * one <Interface InterfaceId=...> per interface.  The registration lives in the package's own COM
++ * catalog, not in the registry, so only the package's processes see it. */
++struct package_ps
++{
++    IID iid;
++    CLSID clsid;
++    WCHAR *dll;
++};
++
++static struct package_ps *package_ps;
++static unsigned int package_ps_count;
++
++static BOOL guid_from_range(const WCHAR *start, const WCHAR *end, GUID *guid)
++{
++    WCHAR buffer[CHARS_IN_GUID];
++
++    if (*start == '{') start++;
++    if (end > start && end[-1] == '}') end--;
++    if (end - start != CHARS_IN_GUID - 3) return FALSE;
++    buffer[0] = '{';
++    memcpy(buffer + 1, start, (end - start) * sizeof(WCHAR));
++    buffer[CHARS_IN_GUID - 2] = '}';
++    buffer[CHARS_IN_GUID - 1] = 0;
++    return SUCCEEDED(IIDFromString(buffer, guid));
++}
++
++static void scan_proxy_stubs(const WCHAR *dir, const WCHAR *text)
++{
++    static const WCHAR category[] = L"windows.activatableClass.proxyStub";
++    static const WCHAR class_attr[] = L"ClassId=\"";
++    static const WCHAR iid_attr[] = L"InterfaceId=\"";
++    const WCHAR *ext = text, *end, *path, *path_end, *id, *id_end;
++    size_t dir_len = wcslen(dir);
++    struct package_ps *list;
++    CLSID clsid;
++    IID iid;
++    WCHAR *dll, *p;
++
++    while ((ext = wcsstr(ext, category)))
++    {
++        ext += ARRAY_SIZE(category) - 1;
++        if (!(end = wcsstr(ext, L"</Extension>"))) break;
++        if (!(id = wcsstr(ext, class_attr)) || id > end) continue;
++        id += ARRAY_SIZE(class_attr) - 1;
++        if (!(id_end = wcschr(id, '"')) || !guid_from_range(id, id_end, &clsid)) continue;
++        if (!(path = wcsstr(ext, L"<Path>")) || path > end) continue;
++        path += 6;
++        while (*path == ' ' || *path == '\t' || *path == '\r' || *path == '\n') path++;
++        for (path_end = path; *path_end && *path_end != '<'; path_end++);
++        while (path_end > path && (path_end[-1] == ' ' || path_end[-1] == '\r' || path_end[-1] == '\n' || path_end[-1] == '\t'))
++            path_end--;
++        if (path_end == path) continue;
++        if (!(dll = malloc((dir_len + 1 + (path_end - path) + 1) * sizeof(WCHAR)))) return;
++        memcpy(dll, dir, dir_len * sizeof(WCHAR));
++        dll[dir_len] = '\\';
++        memcpy(dll + dir_len + 1, path, (path_end - path) * sizeof(WCHAR));
++        dll[dir_len + 1 + (path_end - path)] = 0;
++        for (p = dll + dir_len + 1; *p; p++) if (*p == '/') *p = '\\';
++
++        for (id = ext; (id = wcsstr(id, iid_attr)) && id < end; id = id_end)
++        {
++            id += ARRAY_SIZE(iid_attr) - 1;
++            if (!(id_end = wcschr(id, '"'))) break;
++            if (!guid_from_range(id, id_end, &iid)) continue;
++            if (!(list = realloc(package_ps, (package_ps_count + 1) * sizeof(*list)))) break;
++            package_ps = list;
++            list[package_ps_count].iid = iid;
++            list[package_ps_count].clsid = clsid;
++            list[package_ps_count++].dll = dll;   /* shared by the class's interfaces, kept for the process */
++        }
++    }
++}
++
+ static BOOL WINAPI init_package_classes(INIT_ONCE *once, void *param, void **context)
+ {
+     UINT32 size = 0, count = 0, i;
+@@ -164,6 +240,7 @@ static BOOL WINAPI init_package_classes(INIT_ONCE *once, void *param, void **con
+         {
+             if (!info[i].path || !info[i].path[0] || !(text = read_manifest(info[i].path))) continue;
+             scan_manifest(info[i].path, text);
++            scan_proxy_stubs(info[i].path, text);
+             free(text);
+         }
+     }
+@@ -172,15 +249,46 @@ static BOOL WINAPI init_package_classes(INIT_ONCE *once, void *param, void **con
+     return TRUE;
+ }
+ 
+-static WCHAR *package_class_library(const WCHAR *classid)
++static void init_package_graph(void)
+ {
+     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    InitOnceExecuteOnce(&once, init_package_classes, NULL, NULL);
++}
++
++/* the proxy/stub class a package declares for an interface */
++BOOL package_proxy_stub_clsid(REFIID iid, CLSID *clsid)
++{
++    unsigned int i;
++
++    init_package_graph();
++    for (i = 0; i < package_ps_count; i++)
++    {
++        if (!IsEqualIID(&package_ps[i].iid, iid)) continue;
++        *clsid = package_ps[i].clsid;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* the DLL of a proxy/stub class a package declares */
++const WCHAR *package_proxy_stub_dll(REFCLSID clsid)
++{
++    unsigned int i;
++
++    init_package_graph();
++    for (i = 0; i < package_ps_count; i++)
++        if (IsEqualCLSID(&package_ps[i].clsid, clsid)) return package_ps[i].dll;
++    return NULL;
++}
++
++static WCHAR *package_class_library(const WCHAR *classid)
++{
+     unsigned int i;
+ 
+ #ifdef SG_MUTANT_NO_PACKAGE_CLASSES
+     return NULL;
+ #endif
+-    InitOnceExecuteOnce(&once, init_package_classes, NULL, NULL);
++    init_package_graph();
+     for (i = 0; i < package_class_count; i++)
+         if (!wcscmp(package_classes[i].classid, classid)) return wcsdup(package_classes[i].dll);
+     return NULL;
