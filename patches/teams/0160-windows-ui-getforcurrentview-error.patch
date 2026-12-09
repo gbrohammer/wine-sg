@@ -1,0 +1,72 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.ui: Leave no restricted error from ApplicationView.GetForCurrentView without a view.
+
+On a thread without a CoreWindow, Windows' GetForCurrentView fails with
+HRESULT_FROM_WIN32(ERROR_NOT_FOUND) and leaves no restricted error on the
+thread (GetRestrictedErrorInfo gives S_FALSE). Ours originated one; a
+caller that handles the failure and goes on then had a stale error that a
+later, unrelated failure report picked up and reported as unhandled.
+
+The test checks GetRestrictedErrorInfo after the call; it passes on
+Windows 11 24H2 and on Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.ui/application_view.c b/dlls/windows.ui/application_view.c
+index 18765ab..ee8282b 100644
+--- a/dlls/windows.ui/application_view.c
++++ b/dlls/windows.ui/application_view.c
+@@ -16,7 +16,6 @@
+  */
+ 
+ #include "private.h"
+-#include "roerrorapi.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -169,9 +168,8 @@ static HRESULT WINAPI statics2_GetForCurrentView( IApplicationViewStatics2 *ifac
+     TRACE( "iface %p, current %p.\n", iface, current );
+     if (!current) return E_POINTER;
+     *current = NULL;
+-    /* no CoreWindow on this thread: Windows records E_ILLEGAL_METHOD_CALL
+-     * in the error info and returns ERROR_NOT_FOUND */
+-    RoOriginateError( E_ILLEGAL_METHOD_CALL, NULL );
++    /* no CoreWindow on this thread: ERROR_NOT_FOUND, and no restricted
++     * error is left on the thread, as on Windows */
+     return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+ }
+ 
+diff --git a/dlls/windows.ui/tests/applicationview.c b/dlls/windows.ui/tests/applicationview.c
+index ea086c2..bec4d34 100644
+--- a/dlls/windows.ui/tests/applicationview.c
++++ b/dlls/windows.ui/tests/applicationview.c
+@@ -24,6 +24,8 @@
+ 
+ #include "initguid.h"
+ #include "roapi.h"
++#include "roerrorapi.h"
++#include "restrictederrorinfo.h"
+ 
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_UI_ViewManagement
+@@ -45,6 +47,7 @@ static void test_ApplicationView_statics(void)
+     IActivationFactory *factory;
+     IInspectable *instance;
+     ApplicationViewState state;
++    IRestrictedErrorInfo *error_info;
+     IApplicationView *view;
+     boolean value;
+     HSTRING str;
+@@ -79,6 +82,12 @@ static void test_ApplicationView_statics(void)
+     hr = IApplicationViewStatics2_GetForCurrentView( statics2, &view );
+     ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got hr %#lx.\n", hr );
+     ok( !view, "got view %p.\n", view );
++    /* no restricted error is left on the thread */
++    error_info = (IRestrictedErrorInfo *)0xdeadbeef;
++    hr = GetRestrictedErrorInfo( &error_info );
++    ok( hr == S_FALSE, "got hr %#lx.\n", hr );
++    ok( !error_info, "got error info %p.\n", error_info );
++    if (error_info) IRestrictedErrorInfo_Release( error_info );
+     hr = IApplicationViewStatics2_get_TerminateAppOnFinalViewClose( statics2, &value );
+     ok( hr == RPC_E_WRONG_THREAD, "got hr %#lx.\n", hr );
+     hr = IApplicationViewStatics2_put_TerminateAppOnFinalViewClose( statics2, TRUE );
