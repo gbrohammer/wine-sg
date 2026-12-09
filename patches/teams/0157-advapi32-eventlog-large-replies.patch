@@ -1,0 +1,49 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] advapi32: Read event log replies larger than the first buffer.
+
+A reply bigger than the 4 KiB first buffer finishes at once with
+ERROR_MORE_DATA, and its byte count is only in the overlapped result; the
+count ReadFile returned for it was not that, so the pieces did not add up
+to the reply's size and the request failed with RPC_S_SERVER_UNAVAILABLE.
+Every ReadEventLogW of a log holding more than a few records failed that
+way. The count now always comes from GetOverlappedResult.
+
+Checked with a probe that reads the Application log backwards after
+writing events to it: it finds them in a log of 50 records (it failed
+before), as on Windows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/advapi32/eventlog.c b/dlls/advapi32/eventlog.c
+index e07bb41..98324d2 100644
+--- a/dlls/advapi32/eventlog.c
++++ b/dlls/advapi32/eventlog.c
+@@ -242,15 +242,21 @@ static struct wine_eventlog_reply *transact( struct wine_eventlog_request *req,
+     if (!(reply = malloc( cap ))) goto done;
+     for (;;)
+     {
++        DWORD err;
++
+         ResetEvent( ov.hEvent );
+-        ok = ReadFile( pipe, (BYTE *)reply + total, cap - total, &got, &ov );
+-        if (!ok && !wait_io( pipe, &ov, &got, timeout )) break;
++        /* the count comes from the overlapped result, whether the read
++         * finished at once or not: a reply larger than the buffer finishes
++         * at once with ERROR_MORE_DATA, and its count is only there */
++        ok = ReadFile( pipe, (BYTE *)reply + total, cap - total, NULL, &ov );
++        err = GetLastError();
++        if (!ok && err != ERROR_MORE_DATA && !wait_io( pipe, &ov, &got, timeout )) break;
++        got = 0;
++        ok = GetOverlappedResult( pipe, &ov, &got, TRUE );
++        err = GetLastError();
++        if (!ok && err != ERROR_MORE_DATA) break;
+         total += got;
+-        if (ok || GetLastError() != ERROR_MORE_DATA)
+-        {
+-            ok = TRUE;
+-            break;
+-        }
++        if (ok) break;
+         if (cap >= 0x40000000) break;
+         {
+             void *new = realloc( reply, cap * 2 );
