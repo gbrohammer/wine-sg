@@ -43,10 +43,26 @@ static void *desktop_device(void)
     return dev;
 }
 
+static BOOL CALLBACK count_child(HWND hwnd, LPARAM param)
+{
+    ++*(int *)param;
+    return TRUE;
+}
+
+static int count_children(HWND hwnd)
+{
+    int count = 0;
+
+    EnumChildWindows(hwnd, count_child, (LPARAM)&count);
+    return count;
+}
+
 static int child(int argc, char **argv)
 {
     HANDLE handle = (HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 16);
     int x = atoi(argv[3]), y = atoi(argv[4]), w = atoi(argv[5]), h = atoi(argv[6]);
+    HWND pane = argc > 7 ? (HWND)(ULONG_PTR)strtoull(argv[7], NULL, 16) : NULL;
+    POINT centre = { x + w / 2, y + h / 2 };
     void *dev = desktop_device(), *partner = NULL, *target = NULL, *visual = NULL, *surface = NULL;
     HWND popup, container;
     RECT rect;
@@ -75,6 +91,11 @@ static int child(int argc, char **argv)
     printf("PopupRect=%ld,%ld %ldx%ld\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
     printf("ContainerParent=%p\n", GetAncestor(container, GA_PARENT));
     printf("Container=%p\n", container);
+    /* the visual's window gets no window of ours: a content bridge closes itself over a child it
+     * does not know */
+    printf("PaneChildren=%d\n", count_children(pane));
+    /* a visual takes no input: the pointer goes to the window under it */
+    printf("HitPane=%d\n", WindowFromPoint(centre) == pane);
     fflush(stdout);
     /* the host moves its window: the container follows (the popup's process moves the popup) */
     pump(1500);
@@ -94,7 +115,7 @@ int main(int argc, char **argv)
     WCHAR self[MAX_PATH], cmd[MAX_PATH + 128];
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi;
-    HWND window, parent;
+    HWND window, pane, parent;
     HRESULT hr;
     RECT rect;
     char line[256];
@@ -102,7 +123,7 @@ int main(int argc, char **argv)
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     DWORD n;
 
-    if (argc > 6 && !strcmp(argv[1], "child")) return child(argc, argv);
+    if (argc > 7 && !strcmp(argv[1], "child")) return child(argc, argv);
 
     create1 = (create2_t)GetProcAddress(LoadLibraryW(L"dcomp.dll"), "DCompositionCreateDevice");
     if (create1 && SUCCEEDED(create1(NULL, &IID_Device, &v1)))
@@ -124,7 +145,9 @@ int main(int argc, char **argv)
     if (FAILED(hr)) return 0;
 
     window = CreateWindowExW(0, L"Static", L"host", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500, 400, NULL, NULL, NULL, NULL);
-    ((HRESULT (WINAPI *)(void *, HWND, BOOL, void **))SLOT(dev, 24))(dev, window, FALSE, &target);
+    /* the target is on a child window, as a content bridge's (a XAML island) is */
+    pane = CreateWindowExW(0, L"Static", L"pane", WS_CHILD | WS_VISIBLE, 0, 0, 480, 360, window, NULL, NULL, NULL);
+    ((HRESULT (WINAPI *)(void *, HWND, BOOL, void **))SLOT(dev, 24))(dev, pane, FALSE, &target);
     ((ptrout_t)SLOT(dev, 6))(dev, &root);
     ((HRESULT (WINAPI *)(void *, void *, BOOL, void *))SLOT(root, 16))(root, shared, FALSE, NULL);
     ((HRESULT (WINAPI *)(void *, void *))SLOT(target, 3))(target, root);
@@ -138,7 +161,7 @@ int main(int argc, char **argv)
     si.hStdOutput = wr;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     GetModuleFileNameW(NULL, self, MAX_PATH);
-    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" child %p %ld %ld %d %d", self, inherit, rect.left + 10, rect.top + 40, 300, 200);
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" child %p %ld %ld %d %d %p", self, inherit, rect.left + 10, rect.top + 40, 300, 200, pane);
     if (!CreateProcessW(self, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { printf("Child=%lu\n", GetLastError()); return 0; }
     CloseHandle(wr);
     /* let the child show its popup, then move the host window: the shared visual's new place
