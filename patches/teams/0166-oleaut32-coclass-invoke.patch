@@ -1,0 +1,50 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] oleaut32: Invoke through CreateDispTypeInfo's coclass.
+
+CreateDispTypeInfo returns a coclass type info whose one implemented
+type is the interface it describes, and that is what programs pass to
+CreateStdDispatch. ITypeInfo::Invoke looked for the member in the
+coclass only and answered DISP_E_MEMBERNOTFOUND, so no member of such a
+standard dispatch object could be called (GetIDsOfNames worked).
+
+Windows 11 invokes the interface's members through that coclass, with
+the same member, flag and parameter checks as through the interface,
+and answers E_NOTIMPL for a type library's coclass (stdole's StdFont).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/oleaut32/typelib.c b/dlls/oleaut32/typelib.c
+index 6e188ec..d4e794c 100644
+--- a/dlls/oleaut32/typelib.c
++++ b/dlls/oleaut32/typelib.c
+@@ -1299,6 +1299,7 @@ typedef struct tagITypeInfoImpl
+     BOOL not_attached_to_typelib;
+     BOOL deleted;                   /* taken out of its library by DeleteTypeInfo */
+     BOOL needs_layout;
++    BOOL invokes_interface;         /* CreateDispTypeInfo's coclass: Invoke goes to its interface */
+ 
+     TLBGuid *guid;
+     TYPEATTR typeattr;
+@@ -7817,7 +7818,13 @@ func_fail:
+ 
+     /* not found, look for it in inherited interfaces */
+     ITypeInfo2_GetTypeKind(iface, &type_kind);
+-    if(type_kind == TKIND_INTERFACE || type_kind == TKIND_DISPATCH) {
++    if (type_kind == TKIND_COCLASS && !This->invokes_interface)
++    {
++        /* Windows does not invoke through a type library's coclass */
++        WARN("Invoke on coclass %s.\n", debugstr_w(TLB_get_bstr(This->Name)));
++        return E_NOTIMPL;
++    }
++    if(type_kind == TKIND_INTERFACE || type_kind == TKIND_DISPATCH || type_kind == TKIND_COCLASS) {
+         if(This->impltypes) {
+             /* recursive search */
+             ITypeInfo *pTInfo;
+@@ -8879,6 +8886,7 @@ HRESULT WINAPI CreateDispTypeInfo(
+     pTIClass->guid = NULL;
+     pTIClass->typeattr.lcid = lcid;
+     pTIClass->typeattr.typekind = TKIND_COCLASS;
++    pTIClass->invokes_interface = TRUE;
+     pTIClass->typeattr.wMajorVerNum = 0;
+     pTIClass->typeattr.wMinorVerNum = 0;
+     pTIClass->typeattr.cbAlignment = 2;
