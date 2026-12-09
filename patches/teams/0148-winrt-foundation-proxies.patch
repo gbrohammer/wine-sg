@@ -1,0 +1,619 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] wintypes, ole32, widl: Marshal the Windows.Foundation parameterized interfaces
+
+Windows registers proxy/stubs for Windows.Foundation parameterized
+interface instances (IAsyncOperation<String>, its completed handler,
+IVectorView<String>, VectorChangedEventHandler<Object> and the others)
+under WinTypes.dll's PSFactoryBuffer
+{11659a23-5884-4d1b-9cf6-67d6f4f90b36}, and IAsyncInfo, the base of
+every asynchronous operation, under combase's {00000320-...}, with
+IInspectable. Wine had none, so a COM server returning, for example, an
+IAsyncOperation<String> to another process failed with E_NOINTERFACE.
+
+Add a proxy IDL to wintypes with the 215 instances Windows 11 registers
+there whose type arguments are Windows.Foundation types, each instance
+IID checked against Windows'. The instances over EventRegistrationToken
+are left out: Wine declares that struct outside Windows.Foundation,
+which gives them other IIDs. Add IAsyncInfo's proxy beside
+IInspectable's in ole32, which now builds with proxy delegation for
+interfaces derived from IInspectable.
+
+widl had no signature for WCHAR (WinRT's Char16, "c2"), needed for the
+IReference<Char16> and similar instances.
+
+The test checks CoGetPSClsid for some of the interfaces and calls an
+IAsyncOperation<String> from another apartment; it passes on Windows 11
+and on Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/ole32/Makefile.in b/dlls/ole32/Makefile.in
+index 69dbccb..71c2371 100644
+--- a/dlls/ole32/Makefile.in
++++ b/dlls/ole32/Makefile.in
+@@ -31,6 +31,7 @@ SOURCES = \
+ 	ole2.c \
+ 	ole2stubs.c \
+ 	ole32_main.c \
++	ole32_asyncinfo.idl \
+ 	ole32_inspectable.idl \
+ 	ole32_objidl.idl \
+ 	ole32_oleidl.idl \
+@@ -45,4 +46,4 @@ SOURCES = \
+ 	storage32.c \
+ 	usrmarshal.c
+ 
+-dlldata_EXTRADEFS = -DENTRY_PREFIX=OLE32_ -DPROXY_CLSID=CLSID_PSFactoryBuffer -DWINE_REGISTER_DLL
++dlldata_EXTRADEFS = -DENTRY_PREFIX=OLE32_ -DPROXY_CLSID=CLSID_PSFactoryBuffer -DPROXY_DELEGATION -DWINE_REGISTER_DLL
+diff --git a/dlls/ole32/ole32_asyncinfo.idl b/dlls/ole32/ole32_asyncinfo.idl
+new file mode 100644
+index 0000000..4c19a8e
+--- /dev/null
++++ b/dlls/ole32/ole32_asyncinfo.idl
+@@ -0,0 +1,38 @@
++/*
++ * Proxy and stub for IAsyncInfo, as Windows has them under PSFactoryBuffer
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Windows marshals IAsyncInfo, the base of every WinRT asynchronous operation, with the same
++ * proxy/stub class as IInspectable.  The header is not wanted: asyncinfo.h is included elsewhere. */
++
++#pragma makedep proxy
++#pragma makedep register
++
++cpp_quote("#if 0    /* ole32_asyncinfo.idl hack */")
++#include "asyncinfo.idl"
++cpp_quote("#endif   /* ole32_asyncinfo.idl hack */")
++cpp_quote("#include \"asyncinfo.h\"")
++/* only the proxy includes this header: IID_IAsyncInfo is defined here, it is not in uuid */
++cpp_quote("const GUID IID_IAsyncInfo = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};")
++
++[
++    threading(both),
++    uuid(00000320-0000-0000-c000-000000000046)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }
+diff --git a/dlls/wintypes/Makefile.in b/dlls/wintypes/Makefile.in
+index c846fb2..da8024e 100644
+--- a/dlls/wintypes/Makefile.in
++++ b/dlls/wintypes/Makefile.in
+@@ -1,8 +1,11 @@
+ MODULE    = wintypes.dll
+ IMPORTLIB = wintypes
+-IMPORTS   = combase advapi32 ntdll
++IMPORTS   = combase advapi32 ntdll rpcrt4
+ 
+ SOURCES = \
+ 	classes.idl \
+ 	main.c \
+-	wintypes_private.idl
++	wintypes_private.idl \
++	wintypes_proxy.idl
++
++dlldata_EXTRADEFS = -DENTRY_PREFIX=WINTYPES_ -DPROXY_CLSID=CLSID_PSFactoryBuffer -DPROXY_DELEGATION -DWINE_REGISTER_DLL
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+index 33423c3..35ffaed 100644
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -35,6 +35,7 @@
+ #define WIDL_using_Windows_Foundation_Metadata
+ #include "windows.foundation.metadata.h"
+ #include "wintypes_private.h"
++#include "wintypes_proxy.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wintypes);
+ 
+@@ -1734,10 +1735,31 @@ static struct wintypes wintypes =
+     1
+ };
+ 
++/* the proxies and stubs of the Windows.Foundation parameterized interfaces (wintypes_proxy.idl) */
++extern BOOL WINAPI WINTYPES_DllMain(HINSTANCE, DWORD, void *);
++extern HRESULT WINAPI WINTYPES_DllGetClassObject(REFCLSID, REFIID, void **);
++extern HRESULT WINAPI WINTYPES_DllRegisterServer(void);
++extern HRESULT WINAPI WINTYPES_DllUnregisterServer(void);
++
++BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
++{
++    return WINTYPES_DllMain(instance, reason, reserved);
++}
++
+ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
+ {
+-    WARN("clsid %s, riid %s, out %p: no class objects.\n", debugstr_guid(clsid), debugstr_guid(riid), out);
+-    return CLASS_E_CLASSNOTAVAILABLE;
++    TRACE("clsid %s, riid %s, out %p.\n", debugstr_guid(clsid), debugstr_guid(riid), out);
++    return WINTYPES_DllGetClassObject(clsid, riid, out);
++}
++
++HRESULT WINAPI DllRegisterServer(void)
++{
++    return WINTYPES_DllRegisterServer();
++}
++
++HRESULT WINAPI DllUnregisterServer(void)
++{
++    return WINTYPES_DllUnregisterServer();
+ }
+ 
+ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
+diff --git a/dlls/wintypes/tests/Makefile.in b/dlls/wintypes/tests/Makefile.in
+index c5ae17c..b14dfee 100644
+--- a/dlls/wintypes/tests/Makefile.in
++++ b/dlls/wintypes/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL = wintypes.dll
+-IMPORTS = wintypes combase uuid
++IMPORTS = wintypes combase ole32 uuid
+ 
+ SOURCES = \
+ 	wintypes.c \
+diff --git a/dlls/wintypes/tests/wintypes.c b/dlls/wintypes/tests/wintypes.c
+index 04434d2..329b6c7 100644
+--- a/dlls/wintypes/tests/wintypes.c
++++ b/dlls/wintypes/tests/wintypes.c
+@@ -29,9 +29,11 @@
+ #include "rometadataresolution.h"
+ 
+ #define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
+ #define WIDL_using_Windows_Foundation_Metadata
+ #include "windows.foundation.metadata.h"
+ #include "wintypes_test.h"
++#include "objidl.h"
+ 
+ #include "wine/test.h"
+ 
+@@ -1081,6 +1083,133 @@ static void test_api_contract_exports(void)
+     ok(hr == S_OK && present, "Got unexpected hr %#lx, present %d.\n", hr, present);
+ }
+ 
++/* an IAsyncOperation<String> that has completed with "result" */
++static HRESULT WINAPI string_op_QueryInterface( IAsyncOperation_HSTRING *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAsyncOperation_HSTRING ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI string_op_AddRef( IAsyncOperation_HSTRING *iface ) { return 2; }
++static ULONG WINAPI string_op_Release( IAsyncOperation_HSTRING *iface ) { return 1; }
++
++static HRESULT WINAPI string_op_GetIids( IAsyncOperation_HSTRING *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI string_op_GetRuntimeClassName( IAsyncOperation_HSTRING *iface, HSTRING *name )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI string_op_GetTrustLevel( IAsyncOperation_HSTRING *iface, TrustLevel *level )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI string_op_put_Completed( IAsyncOperation_HSTRING *iface, IAsyncOperationCompletedHandler_HSTRING *handler )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI string_op_get_Completed( IAsyncOperation_HSTRING *iface, IAsyncOperationCompletedHandler_HSTRING **handler )
++{
++    *handler = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI string_op_GetResults( IAsyncOperation_HSTRING *iface, HSTRING *result )
++{
++    return WindowsCreateString( L"result", 6, result );
++}
++
++static const IAsyncOperation_HSTRINGVtbl string_op_vtbl =
++{
++    string_op_QueryInterface, string_op_AddRef, string_op_Release,
++    string_op_GetIids, string_op_GetRuntimeClassName, string_op_GetTrustLevel,
++    string_op_put_Completed, string_op_get_Completed, string_op_GetResults,
++};
++
++static IAsyncOperation_HSTRING string_op = { &string_op_vtbl };
++
++static DWORD WINAPI call_string_op( void *stream )
++{
++    IAsyncOperation_HSTRING *proxy;
++    HSTRING result = NULL;
++    HRESULT hr;
++
++    CoInitializeEx( NULL, COINIT_APARTMENTTHREADED );
++    hr = CoUnmarshalInterface( stream, &IID_IAsyncOperation_HSTRING, (void **)&proxy );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr == S_OK)
++    {
++        ok( proxy != &string_op, "got the object itself.\n" );
++        hr = IAsyncOperation_HSTRING_GetResults( proxy, &result );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( !wcscmp( WindowsGetStringRawBuffer( result, NULL ), L"result" ), "got %s.\n",
++            debugstr_w( WindowsGetStringRawBuffer( result, NULL ) ) );
++        WindowsDeleteString( result );
++        IAsyncOperation_HSTRING_Release( proxy );
++    }
++    CoUninitialize();
++    return 0;
++}
++
++/* Windows marshals the Windows.Foundation parameterized interfaces with WinTypes' proxy/stub
++ * class, and IAsyncInfo with IInspectable's */
++static void test_proxies(void)
++{
++    static const GUID wintypes_ps = {0x11659a23, 0x5884, 0x4d1b, {0x9c, 0xf6, 0x67, 0xd6, 0xf4, 0xf9, 0x0b, 0x36}};
++    static const GUID combase_ps = {0x00000320, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++    static const struct { const IID *iid; const GUID *clsid; } tests[] =
++    {
++        { &IID_IAsyncOperation_HSTRING, &wintypes_ps },
++        { &IID_IAsyncOperationCompletedHandler_HSTRING, &wintypes_ps },
++        { &IID_IAsyncOperation_boolean, &wintypes_ps },
++        { &IID_IVectorView_HSTRING, &wintypes_ps },
++        { &IID_IIterable_HSTRING, &wintypes_ps },
++        { &IID_IAsyncInfo, &combase_ps },
++        { &IID_IInspectable, &combase_ps },
++    };
++    IStream *stream;
++    HANDLE thread;
++    CLSID clsid;
++    HRESULT hr;
++    UINT i;
++
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        memset( &clsid, 0, sizeof(clsid) );
++        hr = CoGetPSClsid( tests[i].iid, &clsid );
++        ok( hr == S_OK, "%u: got hr %#lx.\n", i, hr );
++        ok( IsEqualGUID( &clsid, tests[i].clsid ), "%u: got %s.\n", i, debugstr_guid( &clsid ) );
++    }
++
++    /* a call from another apartment goes through the proxy and the stub */
++    hr = CreateStreamOnHGlobal( NULL, TRUE, &stream );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CoMarshalInterface( stream, &IID_IAsyncOperation_HSTRING, (IUnknown *)&string_op, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr == S_OK)
++    {
++        LARGE_INTEGER zero = {{0}};
++        IStream_Seek( stream, zero, STREAM_SEEK_SET, NULL );
++        thread = CreateThread( NULL, 0, call_string_op, stream, 0, NULL );
++        ok( !WaitForSingleObject( thread, 10000 ), "the call did not finish.\n" );
++        CloseHandle( thread );
++    }
++    IStream_Release( stream );
++    CoUninitialize();
++}
++
+ START_TEST(wintypes)
+ {
+     IsWow64Process(GetCurrentProcess(), &is_wow64);
+@@ -1091,4 +1220,5 @@ START_TEST(wintypes)
+     test_RoResolveNamespace();
+     test_property_value_ownership();
+     test_api_contract_exports();
++    test_proxies();
+ }
+diff --git a/dlls/wintypes/wintypes.spec b/dlls/wintypes/wintypes.spec
+index 86aad5f..1250d95 100644
+--- a/dlls/wintypes/wintypes.spec
++++ b/dlls/wintypes/wintypes.spec
+@@ -1,6 +1,8 @@
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+ @ stub RoCreateNonAgilePropertySet
+ @ stub RoCreatePropertySetSerializer
+ @ stub RoGetBufferMarshaler
+diff --git a/dlls/wintypes/wintypes_proxy.idl b/dlls/wintypes/wintypes_proxy.idl
+new file mode 100644
+index 0000000..07fe693
+--- /dev/null
++++ b/dlls/wintypes/wintypes_proxy.idl
+@@ -0,0 +1,260 @@
++/*
++ * Proxies and stubs for Windows.Foundation parameterized interface instances
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Windows marshals these instances between apartments and processes with WinTypes.dll's
++ * proxy/stub class; the list is the one Windows 11 registers for it whose type arguments
++ * are Windows.Foundation types (the instance IIDs are checked against Windows').  The instances
++ * over EventRegistrationToken are left out: Wine declares that struct outside Windows.Foundation,
++ * which gives them other IIDs. */
++
++#pragma makedep proxy
++#pragma makedep register
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "weakreference.idl";
++import "windows.foundation.idl";
++import "windows.storage.streams.idl";
++
++declare {
++    interface Windows.Foundation.AsyncActionProgressHandler<DOUBLE>;
++    interface Windows.Foundation.AsyncActionProgressHandler<UINT32>;
++    interface Windows.Foundation.AsyncActionProgressHandler<UINT64>;
++    interface Windows.Foundation.AsyncActionWithProgressCompletedHandler<DOUBLE>;
++    interface Windows.Foundation.AsyncActionWithProgressCompletedHandler<UINT32>;
++    interface Windows.Foundation.AsyncActionWithProgressCompletedHandler<UINT64>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<DOUBLE>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<GUID>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<HSTRING>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<IInspectable *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<INT32>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<INT64>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<UINT32>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<UINT64>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IPropertySet *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.TimeSpan>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Storage.Streams.IBuffer *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<boolean>;
++    interface Windows.Foundation.AsyncOperationProgressHandler<HSTRING, UINT64>;
++    interface Windows.Foundation.AsyncOperationProgressHandler<INT32, INT32>;
++    interface Windows.Foundation.AsyncOperationProgressHandler<UINT32, UINT32>;
++    interface Windows.Foundation.AsyncOperationProgressHandler<UINT64, UINT64>;
++    interface Windows.Foundation.AsyncOperationProgressHandler<Windows.Storage.Streams.IBuffer *, UINT32>;
++    interface Windows.Foundation.AsyncOperationProgressHandler<Windows.Storage.Streams.IBuffer *, UINT64>;
++    interface Windows.Foundation.AsyncOperationProgressHandler<Windows.Storage.Streams.IInputStream *, UINT64>;
++    interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<HSTRING, UINT64>;
++    interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<INT32, INT32>;
++    interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<UINT32, UINT32>;
++    interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<UINT64, UINT64>;
++    interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<Windows.Storage.Streams.IBuffer *, UINT32>;
++    interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<Windows.Storage.Streams.IBuffer *, UINT64>;
++    interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<Windows.Storage.Streams.IInputStream *, UINT64>;
++    interface Windows.Foundation.Collections.IIterable<BYTE>;
++    interface Windows.Foundation.Collections.IIterable<DOUBLE>;
++    interface Windows.Foundation.Collections.IIterable<FLOAT>;
++    interface Windows.Foundation.Collections.IIterable<GUID>;
++    interface Windows.Foundation.Collections.IIterable<HSTRING>;
++    interface Windows.Foundation.Collections.IIterable<IInspectable *>;
++    interface Windows.Foundation.Collections.IIterable<INT32>;
++    interface Windows.Foundation.Collections.IIterable<UINT32>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IPropertySet *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Point>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Rect>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Storage.Streams.IBuffer *>;
++    interface Windows.Foundation.Collections.IIterable<boolean>;
++    interface Windows.Foundation.Collections.IIterator<BYTE>;
++    interface Windows.Foundation.Collections.IIterator<DOUBLE>;
++    interface Windows.Foundation.Collections.IIterator<FLOAT>;
++    interface Windows.Foundation.Collections.IIterator<GUID>;
++    interface Windows.Foundation.Collections.IIterator<HSTRING>;
++    interface Windows.Foundation.Collections.IIterator<IInspectable *>;
++    interface Windows.Foundation.Collections.IIterator<INT32>;
++    interface Windows.Foundation.Collections.IIterator<UINT32>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IPropertySet *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Point>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Rect>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Storage.Streams.IBuffer *>;
++    interface Windows.Foundation.Collections.IIterator<boolean>;
++    interface Windows.Foundation.Collections.IKeyValuePair<GUID, HSTRING>;
++    interface Windows.Foundation.Collections.IKeyValuePair<GUID, IInspectable *>;
++    interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, BYTE>;
++    interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING>;
++    interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *>;
++    interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, IWeakReference *>;
++    interface Windows.Foundation.Collections.IKeyValuePair<IInspectable *, IInspectable *>;
++    interface Windows.Foundation.Collections.IKeyValuePair<UINT32, HSTRING>;
++    interface Windows.Foundation.Collections.IKeyValuePair<UINT32, IInspectable *>;
++    interface Windows.Foundation.Collections.IKeyValuePair<UINT32, IWeakReference *>;
++    interface Windows.Foundation.Collections.IMap<GUID, HSTRING>;
++    interface Windows.Foundation.Collections.IMap<GUID, IInspectable *>;
++    interface Windows.Foundation.Collections.IMap<HSTRING, BYTE>;
++    interface Windows.Foundation.Collections.IMap<HSTRING, HSTRING>;
++    interface Windows.Foundation.Collections.IMap<HSTRING, IInspectable *>;
++    interface Windows.Foundation.Collections.IMap<HSTRING, IWeakReference *>;
++    interface Windows.Foundation.Collections.IMap<IInspectable *, IInspectable *>;
++    interface Windows.Foundation.Collections.IMap<UINT32, HSTRING>;
++    interface Windows.Foundation.Collections.IMap<UINT32, IInspectable *>;
++    interface Windows.Foundation.Collections.IMap<UINT32, IWeakReference *>;
++    interface Windows.Foundation.Collections.IMapChangedEventArgs<GUID>;
++    interface Windows.Foundation.Collections.IMapChangedEventArgs<HSTRING>;
++    interface Windows.Foundation.Collections.IMapView<GUID, HSTRING>;
++    interface Windows.Foundation.Collections.IMapView<GUID, IInspectable *>;
++    interface Windows.Foundation.Collections.IMapView<HSTRING, BYTE>;
++    interface Windows.Foundation.Collections.IMapView<HSTRING, HSTRING>;
++    interface Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *>;
++    interface Windows.Foundation.Collections.IMapView<HSTRING, IWeakReference *>;
++    interface Windows.Foundation.Collections.IMapView<IInspectable *, IInspectable *>;
++    interface Windows.Foundation.Collections.IMapView<UINT32, HSTRING>;
++    interface Windows.Foundation.Collections.IMapView<UINT32, IInspectable *>;
++    interface Windows.Foundation.Collections.IMapView<UINT32, IWeakReference *>;
++    interface Windows.Foundation.Collections.IObservableMap<HSTRING, HSTRING>;
++    interface Windows.Foundation.Collections.IObservableMap<HSTRING, IInspectable *>;
++    interface Windows.Foundation.Collections.IObservableVector<FLOAT>;
++    interface Windows.Foundation.Collections.IObservableVector<HSTRING>;
++    interface Windows.Foundation.Collections.IObservableVector<IInspectable *>;
++    interface Windows.Foundation.Collections.IVector<BYTE>;
++    interface Windows.Foundation.Collections.IVector<DOUBLE>;
++    interface Windows.Foundation.Collections.IVector<FLOAT>;
++    interface Windows.Foundation.Collections.IVector<GUID>;
++    interface Windows.Foundation.Collections.IVector<HSTRING>;
++    interface Windows.Foundation.Collections.IVector<IInspectable *>;
++    interface Windows.Foundation.Collections.IVector<INT32>;
++    interface Windows.Foundation.Collections.IVector<UINT32>;
++    interface Windows.Foundation.Collections.IVector<Windows.Foundation.Collections.IPropertySet *>;
++    interface Windows.Foundation.Collections.IVector<Windows.Foundation.Point>;
++    interface Windows.Foundation.Collections.IVector<Windows.Storage.Streams.IBuffer *>;
++    interface Windows.Foundation.Collections.IVector<boolean>;
++    interface Windows.Foundation.Collections.IVectorView<BYTE>;
++    interface Windows.Foundation.Collections.IVectorView<DOUBLE>;
++    interface Windows.Foundation.Collections.IVectorView<FLOAT>;
++    interface Windows.Foundation.Collections.IVectorView<GUID>;
++    interface Windows.Foundation.Collections.IVectorView<HSTRING>;
++    interface Windows.Foundation.Collections.IVectorView<IInspectable *>;
++    interface Windows.Foundation.Collections.IVectorView<INT32>;
++    interface Windows.Foundation.Collections.IVectorView<UINT32>;
++    interface Windows.Foundation.Collections.IVectorView<Windows.Foundation.Collections.IPropertySet *>;
++    interface Windows.Foundation.Collections.IVectorView<Windows.Foundation.Point>;
++    interface Windows.Foundation.Collections.IVectorView<Windows.Foundation.Rect>;
++    interface Windows.Foundation.Collections.IVectorView<Windows.Storage.Streams.IBuffer *>;
++    interface Windows.Foundation.Collections.IVectorView<boolean>;
++    interface Windows.Foundation.Collections.MapChangedEventHandler<HSTRING, HSTRING>;
++    interface Windows.Foundation.Collections.MapChangedEventHandler<HSTRING, IInspectable *>;
++    interface Windows.Foundation.Collections.VectorChangedEventHandler<FLOAT>;
++    interface Windows.Foundation.Collections.VectorChangedEventHandler<HSTRING>;
++    interface Windows.Foundation.Collections.VectorChangedEventHandler<IInspectable *>;
++    interface Windows.Foundation.EventHandler<HSTRING>;
++    interface Windows.Foundation.EventHandler<IInspectable *>;
++    interface Windows.Foundation.EventHandler<boolean>;
++    interface Windows.Foundation.IAsyncActionWithProgress<DOUBLE>;
++    interface Windows.Foundation.IAsyncActionWithProgress<UINT32>;
++    interface Windows.Foundation.IAsyncActionWithProgress<UINT64>;
++    interface Windows.Foundation.IAsyncOperation<DOUBLE>;
++    interface Windows.Foundation.IAsyncOperation<GUID>;
++    interface Windows.Foundation.IAsyncOperation<HSTRING>;
++    interface Windows.Foundation.IAsyncOperation<IInspectable *>;
++    interface Windows.Foundation.IAsyncOperation<INT32>;
++    interface Windows.Foundation.IAsyncOperation<INT64>;
++    interface Windows.Foundation.IAsyncOperation<UINT32>;
++    interface Windows.Foundation.IAsyncOperation<UINT64>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IPropertySet *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.TimeSpan>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *>;
++    interface Windows.Foundation.IAsyncOperation<boolean>;
++    interface Windows.Foundation.IAsyncOperationWithProgress<HSTRING, UINT64>;
++    interface Windows.Foundation.IAsyncOperationWithProgress<INT32, INT32>;
++    interface Windows.Foundation.IAsyncOperationWithProgress<UINT32, UINT32>;
++    interface Windows.Foundation.IAsyncOperationWithProgress<UINT64, UINT64>;
++    interface Windows.Foundation.IAsyncOperationWithProgress<Windows.Storage.Streams.IBuffer *, UINT32>;
++    interface Windows.Foundation.IAsyncOperationWithProgress<Windows.Storage.Streams.IBuffer *, UINT64>;
++    interface Windows.Foundation.IAsyncOperationWithProgress<Windows.Storage.Streams.IInputStream *, UINT64>;
++    interface Windows.Foundation.IReference<BYTE>;
++    interface Windows.Foundation.IReference<DOUBLE>;
++    interface Windows.Foundation.IReference<FLOAT>;
++    interface Windows.Foundation.IReference<GUID>;
++    interface Windows.Foundation.IReference<HSTRING>;
++    interface Windows.Foundation.IReference<INT16>;
++    interface Windows.Foundation.IReference<INT32>;
++    interface Windows.Foundation.IReference<INT64>;
++    interface Windows.Foundation.IReference<UINT16>;
++    interface Windows.Foundation.IReference<UINT32>;
++    interface Windows.Foundation.IReference<UINT64>;
++    interface Windows.Foundation.IReference<WCHAR>;
++    interface Windows.Foundation.IReference<Windows.Foundation.DateTime>;
++    interface Windows.Foundation.IReference<Windows.Foundation.Point>;
++    interface Windows.Foundation.IReference<Windows.Foundation.Rect>;
++    interface Windows.Foundation.IReference<Windows.Foundation.Size>;
++    interface Windows.Foundation.IReference<Windows.Foundation.TimeSpan>;
++    interface Windows.Foundation.IReference<boolean>;
++    interface Windows.Foundation.TypedEventHandler<IInspectable *, IInspectable *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IMap<HSTRING, HSTRING> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IMap<HSTRING, IInspectable *> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IMapView<HSTRING, HSTRING> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVector<HSTRING> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVector<UINT32> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVectorView<HSTRING> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVectorView<Windows.Foundation.Collections.IPropertySet *> *>;
++    interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVectorView<boolean> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IIterable<Windows.Foundation.Point> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<GUID, HSTRING> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<GUID, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, BYTE> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IWeakReference *> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<IInspectable *, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<UINT32, HSTRING> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<UINT32, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<UINT32, IWeakReference *> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IIterable<Windows.Foundation.Point> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<GUID, HSTRING> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<GUID, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, BYTE> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IWeakReference *> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<IInspectable *, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<UINT32, HSTRING> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<UINT32, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<UINT32, IWeakReference *> *>;
++    interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, Windows.Foundation.Collections.IVector<HSTRING> *>;
++    interface Windows.Foundation.Collections.IMap<HSTRING, Windows.Foundation.Collections.IVector<HSTRING> *>;
++    interface Windows.Foundation.Collections.IMapView<HSTRING, Windows.Foundation.Collections.IVector<HSTRING> *>;
++    interface Windows.Foundation.Collections.IVector<Windows.Foundation.Collections.IKeyValuePair<IInspectable *, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IVectorView<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
++    interface Windows.Foundation.Collections.IVectorView<Windows.Foundation.Collections.IKeyValuePair<IInspectable *, IInspectable *> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IMap<HSTRING, HSTRING> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IMap<HSTRING, IInspectable *> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IMapView<HSTRING, HSTRING> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<HSTRING> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVector<UINT32> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<HSTRING> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.Foundation.Collections.IPropertySet *> *>;
++    interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<boolean> *>;
++}
++
++[
++    threading(both),
++    uuid(11659a23-5884-4d1b-9cf6-67d6f4f90b36)
++]
++coclass PSFactoryBuffer { interface IPSFactoryBuffer; }
+diff --git a/tools/widl/typetree.c b/tools/widl/typetree.c
+index 820a772..be254dc 100644
+--- a/tools/widl/typetree.c
++++ b/tools/widl/typetree.c
+@@ -235,10 +235,12 @@ static size_t append_type_signature(char **buf, size_t *len, size_t pos, type_t
+         case TYPE_BASIC_BYTE:
+             n += strappend(buf, len, pos + n, "u1");
+             return n;
++        case TYPE_BASIC_WCHAR:  /* Char16 */
++            n += strappend(buf, len, pos + n, "c2");
++            return n;
+         case TYPE_BASIC_INT3264:
+         case TYPE_BASIC_CHAR:
+         case TYPE_BASIC_HYPER:
+-        case TYPE_BASIC_WCHAR:
+         case TYPE_BASIC_ERROR_STATUS_T:
+         case TYPE_BASIC_HANDLE:
+             error_at( &type->where, "unimplemented type signature for basic type %d.\n",
