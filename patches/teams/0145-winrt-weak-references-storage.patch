@@ -1,0 +1,1076 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.storage, windows.storage.applicationdata, windows.networking.connectivity: Answer IWeakReferenceSource
+
+On Windows, storage folders and files, their asynchronous operations,
+ApplicationData, its settings containers and connection profiles answer
+IWeakReferenceSource (they are WRL objects), and a weak reference
+resolves to the object while it lives. C++/WinRT code takes such weak
+references through try_as without checking the result, so a
+QueryInterface failure here made a caller dereference NULL.
+
+Give these objects a weak reference source, as windows.web's objects
+have one: the reference resolves while a strong reference remains and
+is cleared when the last one goes. The activation factories answer
+E_NOINTERFACE, as on Windows.
+
+Tests check that each object answers and that the reference resolves to
+it; they pass on Windows 11 and on Wine. The connectivity test no longer
+passes NULL to GetConnectionProfiles, which crashes on Windows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.networking.connectivity/Makefile.in b/dlls/windows.networking.connectivity/Makefile.in
+index 5f05649..99d781d 100644
+--- a/dlls/windows.networking.connectivity/Makefile.in
++++ b/dlls/windows.networking.connectivity/Makefile.in
+@@ -7,4 +7,5 @@ SOURCES = \
+ 	endpoints.c \
+ 	main.c \
+ 	network_information.c \
+-	vector.c
++	vector.c \
++	weakref.c
+diff --git a/dlls/windows.networking.connectivity/network_information.c b/dlls/windows.networking.connectivity/network_information.c
+index 9c3b18d..f3e8df0 100644
+--- a/dlls/windows.networking.connectivity/network_information.c
++++ b/dlls/windows.networking.connectivity/network_information.c
+@@ -532,6 +532,7 @@ struct connection_profile
+ {
+     IConnectionProfile IConnectionProfile_iface;
+     IConnectionProfile2 IConnectionProfile2_iface;   /* wine-sg 8299 */
++    struct connectivity_weak_source weak_source;
+     LONG ref;
+ 
+     INetworkListManager *network_list_manager;
+@@ -898,6 +899,7 @@ static HRESULT WINAPI connection_profile_QueryInterface( IConnectionProfile *ifa
+         return S_OK;
+     }
+ #endif
++    if (connectivity_weak_query( &impl->weak_source, iid, out )) return S_OK;
+ 
+     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+@@ -921,6 +923,7 @@ static ULONG WINAPI connection_profile_Release( IConnectionProfile *iface )
+ 
+     if (!ref)
+     {
++        connectivity_weak_detach( &impl->weak_source );
+         INetworkListManager_Release( impl->network_list_manager );
+         free( impl );
+     }
+@@ -1366,6 +1369,7 @@ static HRESULT new_profile( INetworkListManager *manager, const GUID *network_id
+     impl->IConnectionProfile_iface.lpVtbl = &connection_profile_vtbl;
+     impl->IConnectionProfile2_iface.lpVtbl = &connection_profile2_vtbl;
+     impl->ref = 1;
++    connectivity_weak_init( &impl->weak_source, (IInspectable *)&impl->IConnectionProfile_iface, &impl->ref );
+     INetworkListManager_AddRef( (impl->network_list_manager = manager) );
+     if (network_id)
+     {
+diff --git a/dlls/windows.networking.connectivity/private.h b/dlls/windows.networking.connectivity/private.h
+index 7f83f34..78fd26f 100644
+--- a/dlls/windows.networking.connectivity/private.h
++++ b/dlls/windows.networking.connectivity/private.h
+@@ -99,4 +99,21 @@ extern HRESULT vector_view_create( enum vector_kind kind, void **elements, UINT3
+ #define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
+     DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+ 
++#include "weakreference.h"
++
++/* weakref.c: IWeakReferenceSource for an object; embed one, connectivity_weak_init() it with the
++ * object's IInspectable and reference count, answer connectivity_weak_query() in QueryInterface, and call
++ * connectivity_weak_detach() when the last reference goes */
++struct connectivity_weak;
++struct connectivity_weak_source
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IInspectable *outer;
++    LONG *ref;
++    struct connectivity_weak *weak;
++};
++extern void connectivity_weak_init( struct connectivity_weak_source *source, IInspectable *outer, LONG *ref );
++extern BOOL connectivity_weak_query( struct connectivity_weak_source *source, REFIID iid, void **out );
++extern void connectivity_weak_detach( struct connectivity_weak_source *source );
++
+ #endif
+diff --git a/dlls/windows.networking.connectivity/tests/connectivity.c b/dlls/windows.networking.connectivity/tests/connectivity.c
+index bade803..c7fc336 100644
+--- a/dlls/windows.networking.connectivity/tests/connectivity.c
++++ b/dlls/windows.networking.connectivity/tests/connectivity.c
+@@ -35,6 +35,7 @@
+ #include "windows.networking.h"
+ 
+ #include "netlistmgr.h"
++#include "weakreference.h"
+ 
+ #include "wine/test.h"
+ 
+@@ -212,6 +213,26 @@ static void test_profile( IConnectionProfile *profile )
+     HRESULT hr;
+     FILETIME ft;
+ 
++    /* a profile answers weak references, as WRL objects do, and they resolve to it */
++    {
++        IWeakReferenceSource *source;
++        IWeakReference *weak;
++        IConnectionProfile *resolved = NULL;
++
++        hr = IConnectionProfile_QueryInterface( profile, &IID_IWeakReferenceSource, (void **)&source );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        if (hr == S_OK)
++        {
++            hr = IWeakReferenceSource_GetWeakReference( source, &weak );
++            ok( hr == S_OK, "got hr %#lx.\n", hr );
++            hr = IWeakReference_Resolve( weak, &IID_IConnectionProfile, (IInspectable **)&resolved );
++            ok( hr == S_OK && resolved == profile, "got hr %#lx, %p vs %p.\n", hr, resolved, profile );
++            if (resolved) IConnectionProfile_Release( resolved );
++            IWeakReference_Release( weak );
++            IWeakReferenceSource_Release( source );
++        }
++    }
++
+     hr = IConnectionProfile_get_ProfileName( profile, &name );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     ok( WindowsGetStringLen( name ) > 0, "got an empty profile name.\n" );
+@@ -358,8 +379,6 @@ static void test_lists_and_events(void)
+         return;
+     }
+ 
+-    hr = INetworkInformationStatics_GetConnectionProfiles( statics, NULL );
+-    ok( hr == E_POINTER, "got hr %#lx.\n", hr );
+     hr = INetworkInformationStatics_GetConnectionProfiles( statics, &profiles );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     hr = IVectorView_ConnectionProfile_get_Size( profiles, &size );
+diff --git a/dlls/windows.networking.connectivity/weakref.c b/dlls/windows.networking.connectivity/weakref.c
+new file mode 100644
+index 0000000..417af5b
+--- /dev/null
++++ b/dlls/windows.networking.connectivity/weakref.c
+@@ -0,0 +1,183 @@
++/* Weak references for the module's runtime classes.
++ *
++ * Windows' connection profiles answer IWeakReferenceSource (WRL objects do), and C++/WinRT
++ * code takes weak references to them without checking for failure.
++ *
++ * Copyright (C) 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the Free
++ * Software Foundation; either version 2.1 of the License, or (at your option)
++ * any later version.
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(connectivity);
++
++/* a weak reference resolves while its object lives; the object clears it, under weak_cs, when
++ * its last reference goes */
++struct connectivity_weak
++{
++    IWeakReference IWeakReference_iface;
++    LONG ref;
++    struct connectivity_weak_source *source;
++};
++
++static CRITICAL_SECTION weak_cs;
++static CRITICAL_SECTION_DEBUG weak_cs_debug =
++{
++    0, 0, &weak_cs,
++    { &weak_cs_debug.ProcessLocksList, &weak_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": weak_cs") }
++};
++static CRITICAL_SECTION weak_cs = { &weak_cs_debug, -1, 0, 0, 0, 0 };
++
++static inline struct connectivity_weak *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct connectivity_weak, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        *out = iface;
++        IWeakReference_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IWeakReference( iface )->ref );
++}
++
++static ULONG WINAPI weak_Release( IWeakReference *iface )
++{
++    struct connectivity_weak *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct connectivity_weak *impl = impl_from_IWeakReference( iface );
++    IInspectable *object = NULL;
++    HRESULT hr;
++    LONG ref;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    EnterCriticalSection( &weak_cs );
++    if (impl->source)
++    {
++        /* a strong reference only while one remains, never from zero */
++        LONG *count = impl->source->ref;
++        while ((ref = *count) && InterlockedCompareExchange( count, ref + 1, ref ) != ref);
++        if (ref) object = impl->source->outer;
++    }
++    LeaveCriticalSection( &weak_cs );
++    if (!object) return S_OK;
++    hr = IInspectable_QueryInterface( object, iid, (void **)out );
++    IInspectable_Release( object );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_vtbl =
++{
++    weak_QueryInterface,
++    weak_AddRef,
++    weak_Release,
++    weak_Resolve,
++};
++
++static inline struct connectivity_weak_source *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct connectivity_weak_source, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_IWeakReferenceSource( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI weak_source_AddRef( IWeakReferenceSource *iface )
++{
++    return IInspectable_AddRef( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static ULONG WINAPI weak_source_Release( IWeakReferenceSource *iface )
++{
++    return IInspectable_Release( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static HRESULT WINAPI weak_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **out )
++{
++    struct connectivity_weak_source *source = impl_from_IWeakReferenceSource( iface );
++    struct connectivity_weak *weak;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    EnterCriticalSection( &weak_cs );
++    if (!(weak = source->weak))
++    {
++        if (!(weak = calloc( 1, sizeof(*weak) )))
++        {
++            LeaveCriticalSection( &weak_cs );
++            *out = NULL;
++            return E_OUTOFMEMORY;
++        }
++        weak->IWeakReference_iface.lpVtbl = &weak_vtbl;
++        weak->ref = 1;      /* the source's */
++        weak->source = source;
++        source->weak = weak;
++    }
++    IWeakReference_AddRef( &weak->IWeakReference_iface );
++    LeaveCriticalSection( &weak_cs );
++    *out = &weak->IWeakReference_iface;
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_source_vtbl =
++{
++    weak_source_QueryInterface,
++    weak_source_AddRef,
++    weak_source_Release,
++    weak_source_GetWeakReference,
++};
++
++void connectivity_weak_init( struct connectivity_weak_source *source, IInspectable *outer, LONG *ref )
++{
++    source->IWeakReferenceSource_iface.lpVtbl = &weak_source_vtbl;
++    source->outer = outer;
++    source->ref = ref;
++    source->weak = NULL;
++}
++
++BOOL connectivity_weak_query( struct connectivity_weak_source *source, REFIID iid, void **out )
++{
++    if (!IsEqualGUID( iid, &IID_IWeakReferenceSource )) return FALSE;
++    *out = &source->IWeakReferenceSource_iface;
++    IWeakReferenceSource_AddRef( &source->IWeakReferenceSource_iface );
++    return TRUE;
++}
++
++/* when the object's last reference has gone, before it is freed */
++void connectivity_weak_detach( struct connectivity_weak_source *source )
++{
++    struct connectivity_weak *weak;
++
++    EnterCriticalSection( &weak_cs );
++    if ((weak = source->weak)) weak->source = NULL;
++    source->weak = NULL;
++    LeaveCriticalSection( &weak_cs );
++    if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/dlls/windows.storage.applicationdata/Makefile.in b/dlls/windows.storage.applicationdata/Makefile.in
+index 2d68295..54005f7 100644
+--- a/dlls/windows.storage.applicationdata/Makefile.in
++++ b/dlls/windows.storage.applicationdata/Makefile.in
+@@ -5,4 +5,5 @@ SOURCES = \
+ 	applicationdata.c \
+ 	classes.idl \
+ 	main.c \
+-	propertyset.c
++	propertyset.c \
++	weakref.c
+diff --git a/dlls/windows.storage.applicationdata/applicationdata.c b/dlls/windows.storage.applicationdata/applicationdata.c
+index 9669608..93f0a1d 100644
+--- a/dlls/windows.storage.applicationdata/applicationdata.c
++++ b/dlls/windows.storage.applicationdata/applicationdata.c
+@@ -47,6 +47,7 @@ struct async_action
+ {
+     IAsyncAction IAsyncAction_iface;
+     IAsyncInfo IAsyncInfo_iface;
++    struct appdata_weak_source weak_source;
+     LONG ref;
+     HRESULT hr;
+     IAsyncActionCompletedHandler *handler;
+@@ -72,6 +73,8 @@ static HRESULT WINAPI action_QueryInterface( IAsyncAction *iface, REFIID iid, vo
+         *out = &impl->IAsyncAction_iface;
+     else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
+         *out = &impl->IAsyncInfo_iface;
++    else if (appdata_weak_query( &impl->weak_source, iid, out ))
++        return S_OK;
+     else
+     {
+         *out = NULL;
+@@ -93,6 +96,7 @@ static ULONG WINAPI action_Release( IAsyncAction *iface )
+ 
+     if (!ref)
+     {
++        appdata_weak_detach( &impl->weak_source );
+         if (impl->handler) IAsyncActionCompletedHandler_Release( impl->handler );
+         free( impl );
+     }
+@@ -232,6 +236,7 @@ static HRESULT async_action_create( HRESULT hr, IAsyncAction **out )
+     impl->IAsyncAction_iface.lpVtbl = &action_vtbl;
+     impl->IAsyncInfo_iface.lpVtbl = &info_vtbl;
+     impl->ref = 1;
++    appdata_weak_init( &impl->weak_source, (IInspectable *)&impl->IAsyncAction_iface, &impl->ref );
+     impl->hr = hr;
+     *out = &impl->IAsyncAction_iface;
+     return S_OK;
+@@ -342,6 +347,7 @@ static const struct IActivationFactoryVtbl factory_vtbl =
+ struct container
+ {
+     IApplicationDataContainer IApplicationDataContainer_iface;
++    struct appdata_weak_source weak_source;
+     LONG ref;
+     ApplicationDataLocality locality;
+     WCHAR *path; /* below HKEY_CURRENT_USER */
+@@ -369,6 +375,7 @@ static HRESULT WINAPI container_QueryInterface( IApplicationDataContainer *iface
+         IInspectable_AddRef( *out );
+         return S_OK;
+     }
++    if (appdata_weak_query( &impl->weak_source, iid, out )) return S_OK;
+ 
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+@@ -387,6 +394,7 @@ static ULONG WINAPI container_Release( IApplicationDataContainer *iface )
+ 
+     if (!ref)
+     {
++        appdata_weak_detach( &impl->weak_source );
+         free( impl->path );
+         free( impl->name );
+         free( impl );
+@@ -570,6 +578,7 @@ static HRESULT container_create( ApplicationDataLocality locality, const WCHAR *
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->IApplicationDataContainer_iface.lpVtbl = &container_vtbl;
+     impl->ref = 1;
++    appdata_weak_init( &impl->weak_source, (IInspectable *)&impl->IApplicationDataContainer_iface, &impl->ref );
+     impl->locality = locality;
+     if (!(impl->path = wcsdup( path )) || !(impl->name = wcsdup( name )))
+     {
+@@ -731,6 +740,7 @@ struct application_data
+     IApplicationData IApplicationData_iface;
+     IApplicationData2 IApplicationData2_iface;
+     IApplicationData3 IApplicationData3_iface;
++    struct appdata_weak_source weak_source;
+     LONG ref;
+     WCHAR family[64 + 1];
+     CRITICAL_SECTION cs;
+@@ -774,6 +784,7 @@ static HRESULT WINAPI application_data_QueryInterface( IApplicationData *iface,
+         return S_OK;
+     }
+ #endif
++    if (appdata_weak_query( &impl->weak_source, iid, out )) return S_OK;
+ 
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+@@ -805,6 +816,7 @@ static ULONG WINAPI application_data_Release( IApplicationData *iface )
+             ITypedEventHandler_ApplicationData_IInspectable_Release( handler->handler );
+             free( handler );
+         }
++        appdata_weak_detach( &impl->weak_source );
+         DeleteCriticalSection( &impl->cs );
+         free( impl );
+     }
+@@ -1273,6 +1285,7 @@ static HRESULT WINAPI application_data_statics_get_Current( IApplicationDataStat
+         impl->IApplicationData2_iface.lpVtbl = &application_data2_vtbl;
+         impl->IApplicationData3_iface.lpVtbl = &application_data3_vtbl;
+         impl->ref = 1;
++        appdata_weak_init( &impl->weak_source, (IInspectable *)&impl->IApplicationData_iface, &impl->ref );
+         wcscpy( impl->family, family );
+         list_init( &impl->handlers );
+         InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+diff --git a/dlls/windows.storage.applicationdata/private.h b/dlls/windows.storage.applicationdata/private.h
+index 9ec7b27..f044bcc 100644
+--- a/dlls/windows.storage.applicationdata/private.h
++++ b/dlls/windows.storage.applicationdata/private.h
+@@ -82,4 +82,21 @@ HRESULT container_view_create( const HSTRING *names, IUnknown **containers, UINT
+ #define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
+     DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+ 
++#include "weakreference.h"
++
++/* weakref.c: IWeakReferenceSource for an object; embed one, appdata_weak_init() it with the
++ * object's IInspectable and reference count, answer appdata_weak_query() in QueryInterface, and call
++ * appdata_weak_detach() when the last reference goes */
++struct appdata_weak;
++struct appdata_weak_source
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IInspectable *outer;
++    LONG *ref;
++    struct appdata_weak *weak;
++};
++extern void appdata_weak_init( struct appdata_weak_source *source, IInspectable *outer, LONG *ref );
++extern BOOL appdata_weak_query( struct appdata_weak_source *source, REFIID iid, void **out );
++extern void appdata_weak_detach( struct appdata_weak_source *source );
++
+ #endif
+diff --git a/dlls/windows.storage.applicationdata/tests/data.c b/dlls/windows.storage.applicationdata/tests/data.c
+index a74b1dd..4ebe6ac 100644
+--- a/dlls/windows.storage.applicationdata/tests/data.c
++++ b/dlls/windows.storage.applicationdata/tests/data.c
+@@ -30,9 +30,82 @@
+ #include "windows.foundation.h"
+ #define WIDL_using_Windows_Storage
+ #include "windows.storage.h"
++#include "weakreference.h"
+ 
+ #include "wine/test.h"
+ 
++/* Windows' objects answer IWeakReferenceSource, and the reference resolves to the object while
++ * it lives; C++/WinRT code takes weak references to them without checking for failure */
++#define check_weak_reference( obj, iid ) check_weak_reference_( __LINE__, obj, iid )
++static void check_weak_reference_( unsigned int line, void *obj, const IID *iid )
++{
++    IWeakReferenceSource *source;
++    IWeakReference *weak;
++    IUnknown *resolved, *unk, *unk2;
++    HRESULT hr;
++
++    hr = IUnknown_QueryInterface( (IUnknown *)obj, &IID_IWeakReferenceSource, (void **)&source );
++    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr != S_OK) return;
++    hr = IWeakReferenceSource_GetWeakReference( source, &weak );
++    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx.\n", hr );
++    resolved = NULL;
++    hr = IWeakReference_Resolve( weak, iid, (IInspectable **)&resolved );
++    ok_(__FILE__, line)( hr == S_OK && resolved, "got hr %#lx, %p.\n", hr, resolved );
++    if (resolved)
++    {
++        IUnknown_QueryInterface( (IUnknown *)obj, &IID_IUnknown, (void **)&unk );
++        IUnknown_QueryInterface( resolved, &IID_IUnknown, (void **)&unk2 );
++        ok_(__FILE__, line)( unk == unk2, "resolved to another object.\n" );
++        IUnknown_Release( unk2 );
++        IUnknown_Release( unk );
++        IUnknown_Release( resolved );
++    }
++    IWeakReference_Release( weak );
++    IWeakReferenceSource_Release( source );
++}
++
++/* the folders ApplicationData hands out are storage folders, and so are their operations */
++static void test_storage_weak_references(void)
++{
++    static const WCHAR *name = L"Windows.Storage.StorageFolder";
++    IStorageFolderStatics *statics;
++    IAsyncOperation_StorageFolder *operation;
++    IStorageFolder *folder = NULL;
++    IAsyncInfo *info;
++    AsyncStatus status;
++    WCHAR dir[MAX_PATH];
++    HSTRING str;
++    HRESULT hr;
++    int i;
++
++    WindowsCreateString( name, wcslen( name ), &str );
++    hr = RoGetActivationFactory( str, &IID_IStorageFolderStatics, (void **)&statics );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr != S_OK) return;
++
++    GetWindowsDirectoryW( dir, ARRAY_SIZE(dir) );
++    WindowsCreateString( dir, wcslen( dir ), &str );
++    hr = IStorageFolderStatics_GetFolderFromPathAsync( statics, str, &operation );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_weak_reference( operation, &IID_IAsyncOperation_StorageFolder );
++    IAsyncOperation_StorageFolder_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info );
++    for (i = 0; i < 500 && SUCCEEDED( IAsyncInfo_get_Status( info, &status ) ) && status == Started; i++) Sleep( 10 );
++    ok( status == Completed, "got status %d.\n", status );
++    IAsyncInfo_Release( info );
++    hr = IAsyncOperation_StorageFolder_GetResults( operation, &folder );
++    ok( hr == S_OK && folder, "got hr %#lx.\n", hr );
++    if (folder)
++    {
++        check_weak_reference( folder, &IID_IStorageFolder );
++        IStorageFolder_Release( folder );
++    }
++    IAsyncOperation_StorageFolder_Release( operation );
++    IStorageFolderStatics_Release( statics );
++}
++
+ #define check_interface( obj, iid ) check_interface_( __LINE__, obj, iid )
+ static void check_interface_( unsigned int line, void *obj, const IID *iid )
+ {
+@@ -181,6 +254,7 @@ static void test_packaged_data(void)
+     hr = IApplicationDataStatics_get_Current( statics, &data2 );
+     ok( hr == S_OK && data2 == data, "got hr %#lx, %p vs %p.\n", hr, data2, data );
+     IApplicationData_Release( data2 );
++    check_weak_reference( data, &IID_IApplicationData );
+ 
+     version = 7;
+     hr = IApplicationData_get_Version( data, &version );
+@@ -213,6 +287,7 @@ static void test_packaged_data(void)
+             else hr = IApplicationData_get_TemporaryFolder( data, &folder );
+             ok( hr == S_OK && folder, "%s: got hr %#lx.\n", debugstr_w( folders[i] ), hr );
+             if (!folder) continue;
++            check_weak_reference( folder, &IID_IStorageFolder );
+             hr = IStorageFolder_QueryInterface( folder, &IID_IStorageItem, (void **)&item );
+             ok( hr == S_OK, "got hr %#lx.\n", hr );
+             hr = IStorageItem_get_Path( item, &path );
+@@ -239,6 +314,7 @@ static void test_packaged_data(void)
+ 
+     hr = IApplicationData_get_LocalSettings( data, &settings );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_weak_reference( settings, &IID_IApplicationDataContainer );
+     locality = 99;
+     hr = IApplicationDataContainer_get_Locality( settings, &locality );
+     ok( hr == S_OK && locality == ApplicationDataLocality_Local, "got hr %#lx, locality %d.\n", hr, locality );
+@@ -439,6 +515,7 @@ START_TEST(data)
+     }
+ 
+     test_ApplicationDataStatics();
++    test_storage_weak_references();
+     run_packaged_child();
+ 
+     RoUninitialize();
+diff --git a/dlls/windows.storage.applicationdata/weakref.c b/dlls/windows.storage.applicationdata/weakref.c
+new file mode 100644
+index 0000000..6c400a4
+--- /dev/null
++++ b/dlls/windows.storage.applicationdata/weakref.c
+@@ -0,0 +1,184 @@
++/* Weak references for the module's runtime classes.
++ *
++ * Windows' ApplicationData, its settings containers and its operations answer
++ * IWeakReferenceSource (WRL objects do), and C++/WinRT code takes weak references to them
++ * without checking for failure.
++ *
++ * Copyright (C) 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the Free
++ * Software Foundation; either version 2.1 of the License, or (at your option)
++ * any later version.
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(data);
++
++/* a weak reference resolves while its object lives; the object clears it, under weak_cs, when
++ * its last reference goes */
++struct appdata_weak
++{
++    IWeakReference IWeakReference_iface;
++    LONG ref;
++    struct appdata_weak_source *source;
++};
++
++static CRITICAL_SECTION weak_cs;
++static CRITICAL_SECTION_DEBUG weak_cs_debug =
++{
++    0, 0, &weak_cs,
++    { &weak_cs_debug.ProcessLocksList, &weak_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": weak_cs") }
++};
++static CRITICAL_SECTION weak_cs = { &weak_cs_debug, -1, 0, 0, 0, 0 };
++
++static inline struct appdata_weak *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct appdata_weak, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        *out = iface;
++        IWeakReference_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IWeakReference( iface )->ref );
++}
++
++static ULONG WINAPI weak_Release( IWeakReference *iface )
++{
++    struct appdata_weak *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct appdata_weak *impl = impl_from_IWeakReference( iface );
++    IInspectable *object = NULL;
++    HRESULT hr;
++    LONG ref;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    EnterCriticalSection( &weak_cs );
++    if (impl->source)
++    {
++        /* a strong reference only while one remains, never from zero */
++        LONG *count = impl->source->ref;
++        while ((ref = *count) && InterlockedCompareExchange( count, ref + 1, ref ) != ref);
++        if (ref) object = impl->source->outer;
++    }
++    LeaveCriticalSection( &weak_cs );
++    if (!object) return S_OK;
++    hr = IInspectable_QueryInterface( object, iid, (void **)out );
++    IInspectable_Release( object );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_vtbl =
++{
++    weak_QueryInterface,
++    weak_AddRef,
++    weak_Release,
++    weak_Resolve,
++};
++
++static inline struct appdata_weak_source *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct appdata_weak_source, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_IWeakReferenceSource( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI weak_source_AddRef( IWeakReferenceSource *iface )
++{
++    return IInspectable_AddRef( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static ULONG WINAPI weak_source_Release( IWeakReferenceSource *iface )
++{
++    return IInspectable_Release( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static HRESULT WINAPI weak_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **out )
++{
++    struct appdata_weak_source *source = impl_from_IWeakReferenceSource( iface );
++    struct appdata_weak *weak;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    EnterCriticalSection( &weak_cs );
++    if (!(weak = source->weak))
++    {
++        if (!(weak = calloc( 1, sizeof(*weak) )))
++        {
++            LeaveCriticalSection( &weak_cs );
++            *out = NULL;
++            return E_OUTOFMEMORY;
++        }
++        weak->IWeakReference_iface.lpVtbl = &weak_vtbl;
++        weak->ref = 1;      /* the source's */
++        weak->source = source;
++        source->weak = weak;
++    }
++    IWeakReference_AddRef( &weak->IWeakReference_iface );
++    LeaveCriticalSection( &weak_cs );
++    *out = &weak->IWeakReference_iface;
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_source_vtbl =
++{
++    weak_source_QueryInterface,
++    weak_source_AddRef,
++    weak_source_Release,
++    weak_source_GetWeakReference,
++};
++
++void appdata_weak_init( struct appdata_weak_source *source, IInspectable *outer, LONG *ref )
++{
++    source->IWeakReferenceSource_iface.lpVtbl = &weak_source_vtbl;
++    source->outer = outer;
++    source->ref = ref;
++    source->weak = NULL;
++}
++
++BOOL appdata_weak_query( struct appdata_weak_source *source, REFIID iid, void **out )
++{
++    if (!IsEqualGUID( iid, &IID_IWeakReferenceSource )) return FALSE;
++    *out = &source->IWeakReferenceSource_iface;
++    IWeakReferenceSource_AddRef( &source->IWeakReferenceSource_iface );
++    return TRUE;
++}
++
++/* when the object's last reference has gone, before it is freed */
++void appdata_weak_detach( struct appdata_weak_source *source )
++{
++    struct appdata_weak *weak;
++
++    EnterCriticalSection( &weak_cs );
++    if ((weak = source->weak)) weak->source = NULL;
++    source->weak = NULL;
++    LeaveCriticalSection( &weak_cs );
++    if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/dlls/windows.storage/Makefile.in b/dlls/windows.storage/Makefile.in
+index 92e8264..253f631 100644
+--- a/dlls/windows.storage/Makefile.in
++++ b/dlls/windows.storage/Makefile.in
+@@ -17,4 +17,5 @@ SOURCES = \
+ 	reader.c \
+ 	stream.c \
+ 	wrapstream.c \
+-	writer.c
++	writer.c \
++	weakref.c
+diff --git a/dlls/windows.storage/async.c b/dlls/windows.storage/async.c
+index 9d6f395..d5785d1 100644
+--- a/dlls/windows.storage/async.c
++++ b/dlls/windows.storage/async.c
+@@ -35,6 +35,7 @@ struct async
+ {
+     IInspectable op_iface;         /* the kind's IAsyncOperation[WithProgress] */
+     IAsyncInfo IAsyncInfo_iface;
++    struct storage_weak_source weak_source;
+     LONG ref;
+     enum async_kind kind;
+     HRESULT hr;
+@@ -91,6 +92,7 @@ static HRESULT WINAPI op_QueryInterface( IInspectable *iface, REFIID iid, void *
+         IAsyncInfo_AddRef( (*out = &impl->IAsyncInfo_iface) );
+         return S_OK;
+     }
++    if (storage_weak_query( &impl->weak_source, iid, out )) return S_OK;
+     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -113,6 +115,7 @@ static ULONG WINAPI op_Release( IInspectable *iface )
+ 
+     if (!ref)
+     {
++        storage_weak_detach( &impl->weak_source );
+         if (impl->handler) IUnknown_Release( impl->handler );
+         if (impl->buffer) IBuffer_Release( impl->buffer );
+         if (impl->ptr) IUnknown_Release( impl->ptr );
+@@ -486,6 +489,7 @@ static HRESULT async_create( enum async_kind kind, const void *vtbl, HRESULT hr,
+     impl->op_iface.lpVtbl = (void *)vtbl;
+     impl->IAsyncInfo_iface.lpVtbl = &info_vtbl;
+     impl->ref = 1;
++    storage_weak_init( &impl->weak_source, &impl->op_iface, &impl->ref );
+     impl->kind = kind;
+     impl->hr = hr;
+     *out = impl;
+diff --git a/dlls/windows.storage/item.c b/dlls/windows.storage/item.c
+index 8636812..595534e 100644
+--- a/dlls/windows.storage/item.c
++++ b/dlls/windows.storage/item.c
+@@ -45,6 +45,7 @@ struct item
+     IStorageFolderQueryOperations IStorageFolderQueryOperations_iface;
+     IInputStreamReference IInputStreamReference_iface;
+     IRandomAccessStreamReference IRandomAccessStreamReference_iface;
++    struct storage_weak_source weak_source;
+     LONG ref;
+     BOOL is_folder;
+     BOOL is_virtual;      /* a folder that is not a directory: removable devices, ... */
+@@ -433,6 +434,7 @@ static HRESULT WINAPI item_QueryInterface( IStorageItem *iface, REFIID iid, void
+         else if (IsEqualGUID( iid, &IID_IInputStreamReference )) found = &impl->IInputStreamReference_iface;
+         else if (IsEqualGUID( iid, &IID_IRandomAccessStreamReference )) found = &impl->IRandomAccessStreamReference_iface;
+     }
++    if (!found && storage_weak_query( &impl->weak_source, iid, out )) return S_OK;
+     if (!found)
+     {
+         *out = NULL;
+@@ -460,6 +462,7 @@ static ULONG WINAPI item_Release( IStorageItem *iface )
+ 
+     if (!ref)
+     {
++        storage_weak_detach( &impl->weak_source );
+         free( impl->path );
+         free( impl->virtual_name );
+         free( impl );
+@@ -1798,6 +1801,7 @@ static HRESULT item_create( BOOL is_folder, const WCHAR *path, struct item **out
+     impl->IRandomAccessStreamReference_iface.lpVtbl = &ramref_vtbl;
+     impl->ref = 1;
+     impl->is_folder = is_folder;
++    storage_weak_init( &impl->weak_source, (IInspectable *)&impl->IStorageItem_iface, &impl->ref );
+     *out = impl;
+     return S_OK;
+ }
+diff --git a/dlls/windows.storage/private.h b/dlls/windows.storage/private.h
+index 7391e84..5bc3f4a 100644
+--- a/dlls/windows.storage/private.h
++++ b/dlls/windows.storage/private.h
+@@ -146,4 +146,21 @@ HRESULT async_read_create( IBuffer *result, HRESULT hr, IAsyncOperationWithProgr
+ #define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
+     DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+ 
++#include "weakreference.h"
++
++/* weakref.c: IWeakReferenceSource for an object; embed one, storage_weak_init() it with the
++ * object's IInspectable and reference count, answer storage_weak_query() in QueryInterface, and call
++ * storage_weak_detach() when the last reference goes */
++struct storage_weak;
++struct storage_weak_source
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IInspectable *outer;
++    LONG *ref;
++    struct storage_weak *weak;
++};
++extern void storage_weak_init( struct storage_weak_source *source, IInspectable *outer, LONG *ref );
++extern BOOL storage_weak_query( struct storage_weak_source *source, REFIID iid, void **out );
++extern void storage_weak_detach( struct storage_weak_source *source );
++
+ #endif
+diff --git a/dlls/windows.storage/weakref.c b/dlls/windows.storage/weakref.c
+new file mode 100644
+index 0000000..df72274
+--- /dev/null
++++ b/dlls/windows.storage/weakref.c
+@@ -0,0 +1,183 @@
++/* Weak references for the module's runtime classes.
++ *
++ * Windows' storage items and operations answer IWeakReferenceSource (WRL objects do), and
++ * C++/WinRT code takes weak references to them without checking for failure.
++ *
++ * Copyright (C) 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the Free
++ * Software Foundation; either version 2.1 of the License, or (at your option)
++ * any later version.
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(storage);
++
++/* a weak reference resolves while its object lives; the object clears it, under weak_cs, when
++ * its last reference goes */
++struct storage_weak
++{
++    IWeakReference IWeakReference_iface;
++    LONG ref;
++    struct storage_weak_source *source;
++};
++
++static CRITICAL_SECTION weak_cs;
++static CRITICAL_SECTION_DEBUG weak_cs_debug =
++{
++    0, 0, &weak_cs,
++    { &weak_cs_debug.ProcessLocksList, &weak_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": weak_cs") }
++};
++static CRITICAL_SECTION weak_cs = { &weak_cs_debug, -1, 0, 0, 0, 0 };
++
++static inline struct storage_weak *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct storage_weak, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        *out = iface;
++        IWeakReference_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IWeakReference( iface )->ref );
++}
++
++static ULONG WINAPI weak_Release( IWeakReference *iface )
++{
++    struct storage_weak *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct storage_weak *impl = impl_from_IWeakReference( iface );
++    IInspectable *object = NULL;
++    HRESULT hr;
++    LONG ref;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    EnterCriticalSection( &weak_cs );
++    if (impl->source)
++    {
++        /* a strong reference only while one remains, never from zero */
++        LONG *count = impl->source->ref;
++        while ((ref = *count) && InterlockedCompareExchange( count, ref + 1, ref ) != ref);
++        if (ref) object = impl->source->outer;
++    }
++    LeaveCriticalSection( &weak_cs );
++    if (!object) return S_OK;
++    hr = IInspectable_QueryInterface( object, iid, (void **)out );
++    IInspectable_Release( object );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_vtbl =
++{
++    weak_QueryInterface,
++    weak_AddRef,
++    weak_Release,
++    weak_Resolve,
++};
++
++static inline struct storage_weak_source *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct storage_weak_source, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_IWeakReferenceSource( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI weak_source_AddRef( IWeakReferenceSource *iface )
++{
++    return IInspectable_AddRef( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static ULONG WINAPI weak_source_Release( IWeakReferenceSource *iface )
++{
++    return IInspectable_Release( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static HRESULT WINAPI weak_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **out )
++{
++    struct storage_weak_source *source = impl_from_IWeakReferenceSource( iface );
++    struct storage_weak *weak;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    EnterCriticalSection( &weak_cs );
++    if (!(weak = source->weak))
++    {
++        if (!(weak = calloc( 1, sizeof(*weak) )))
++        {
++            LeaveCriticalSection( &weak_cs );
++            *out = NULL;
++            return E_OUTOFMEMORY;
++        }
++        weak->IWeakReference_iface.lpVtbl = &weak_vtbl;
++        weak->ref = 1;      /* the source's */
++        weak->source = source;
++        source->weak = weak;
++    }
++    IWeakReference_AddRef( &weak->IWeakReference_iface );
++    LeaveCriticalSection( &weak_cs );
++    *out = &weak->IWeakReference_iface;
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_source_vtbl =
++{
++    weak_source_QueryInterface,
++    weak_source_AddRef,
++    weak_source_Release,
++    weak_source_GetWeakReference,
++};
++
++void storage_weak_init( struct storage_weak_source *source, IInspectable *outer, LONG *ref )
++{
++    source->IWeakReferenceSource_iface.lpVtbl = &weak_source_vtbl;
++    source->outer = outer;
++    source->ref = ref;
++    source->weak = NULL;
++}
++
++BOOL storage_weak_query( struct storage_weak_source *source, REFIID iid, void **out )
++{
++    if (!IsEqualGUID( iid, &IID_IWeakReferenceSource )) return FALSE;
++    *out = &source->IWeakReferenceSource_iface;
++    IWeakReferenceSource_AddRef( &source->IWeakReferenceSource_iface );
++    return TRUE;
++}
++
++/* when the object's last reference has gone, before it is freed */
++void storage_weak_detach( struct storage_weak_source *source )
++{
++    struct storage_weak *weak;
++
++    EnterCriticalSection( &weak_cs );
++    if ((weak = source->weak)) weak->source = NULL;
++    source->weak = NULL;
++    LeaveCriticalSection( &weak_cs );
++    if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
++}
