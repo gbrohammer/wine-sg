@@ -1,0 +1,115 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] msvcrt: Make abort report the fault as Windows' runtimes do.
+
+abort raised SIGABRT, whose default action exits with code 3, so a
+program that called abort or std::terminate (for instance an exception
+leaving a noexcept function) ended without any fault report.
+
+Windows' runtimes, checked with a probe on Windows 11 24H2:
+ - the SIGABRT handler runs only when the program set one;
+ - the UCRT then ends the process with __fastfail(FAST_FAIL_FATAL_APP_EXIT)
+   when _CALL_REPORTFAULT is set (the default): exit code and reported
+   code 0xc0000409, faulting module ucrtbase.dll, also after a handler
+   returned;
+ - msvcrt.dll reports STATUS_FATAL_APP_EXIT at its caller through the
+   unhandled exception filter and exits with code 3 (msvcr80 to msvcr120
+   do so when _CALL_REPORTFAULT is set);
+ - with _CALL_REPORTFAULT cleared nothing is reported and the exit code
+   is 3.
+
+abort now does the same. The gate (test/abort-gate.sh) gives Windows'
+results on Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/msvcrt/except.c b/dlls/msvcrt/except.c
+index bc0bbaf..468ee8a 100644
+--- a/dlls/msvcrt/except.c
++++ b/dlls/msvcrt/except.c
+@@ -677,6 +677,12 @@ __sighandler_t CDECL signal(int sig, __sighandler_t func)
+     return ret;
+ }
+ 
++/* whether the program set a SIGABRT handler (abort raises it only then) */
++BOOL msvcrt_sigabrt_handled(void)
++{
++    return sighandlers[SIGABRT] != SIG_DFL;
++}
++
+ /*********************************************************************
+  *		raise (MSVCRT.@)
+  */
+diff --git a/dlls/msvcrt/exit.c b/dlls/msvcrt/exit.c
+index 2501e2e..b9a3461 100644
+--- a/dlls/msvcrt/exit.c
++++ b/dlls/msvcrt/exit.c
+@@ -246,6 +246,9 @@ void CDECL _amsg_exit(int errnum)
+   _aexit_rtn(255);
+ }
+ 
++void WINAPI RaiseFailFastException( EXCEPTION_RECORD *, CONTEXT *, DWORD );
++void WINAPI RtlCaptureContext( CONTEXT * );
++
+ /*********************************************************************
+  *		abort (MSVCRT.@)
+  */
+@@ -265,8 +268,45 @@ void CDECL abort(void)
+       _cputs("\nabnormal program termination\n");
+   }
+ #endif
+-  raise(SIGABRT);
+-  /* in case raise() returns */
++  /* the SIGABRT handler runs only when the program set one; with the
++   * default action the process does not end before the fault report */
++  if (msvcrt_sigabrt_handled()) raise(SIGABRT);
++#if _MSVCR_VER >= 140
++  /* the UCRT ends the process with __fastfail(FAST_FAIL_FATAL_APP_EXIT),
++   * which Windows Error Reporting reports */
++  if (MSVCRT_abort_behavior & _CALL_REPORTFAULT)
++  {
++    EXCEPTION_RECORD rec;
++
++    memset( &rec, 0, sizeof(rec) );
++    rec.ExceptionCode = STATUS_STACK_BUFFER_OVERRUN;
++    rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
++    rec.ExceptionAddress = (void *)abort;
++    rec.NumberParameters = 1;
++    rec.ExceptionInformation[0] = 7;  /* FAST_FAIL_FATAL_APP_EXIT */
++    RaiseFailFastException( &rec, NULL, 0 );
++  }
++#else
++  /* the older runtimes report a STATUS_FATAL_APP_EXIT fault at the caller,
++   * through the unhandled exception filter, then exit */
++#if _MSVCR_VER >= 80
++  if (MSVCRT_abort_behavior & _CALL_REPORTFAULT)
++#endif
++  {
++    EXCEPTION_RECORD rec;
++    EXCEPTION_POINTERS ptrs = { &rec, NULL };
++    CONTEXT ctx;
++
++    memset( &rec, 0, sizeof(rec) );
++    rec.ExceptionCode = STATUS_FATAL_APP_EXIT;
++    rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
++    rec.ExceptionAddress = __builtin_return_address(0);
++    RtlCaptureContext( &ctx );
++    ptrs.ContextRecord = &ctx;
++    SetUnhandledExceptionFilter( NULL );
++    UnhandledExceptionFilter( &ptrs );
++  }
++#endif
+   _exit(3);
+ }
+ 
+diff --git a/dlls/msvcrt/msvcrt.h b/dlls/msvcrt/msvcrt.h
+index 04840cd..4bad5d3 100644
+--- a/dlls/msvcrt/msvcrt.h
++++ b/dlls/msvcrt/msvcrt.h
+@@ -279,6 +279,7 @@ extern void msvcrt_free_console(void);
+ extern void msvcrt_init_args(void);
+ extern void msvcrt_free_args(void);
+ extern void msvcrt_init_signals(void);
++extern BOOL msvcrt_sigabrt_handled(void);
+ extern void msvcrt_free_signals(void);
+ extern void msvcrt_free_popen_data(void);
+ extern BOOL msvcrt_init_heap(void);
