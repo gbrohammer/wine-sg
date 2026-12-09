@@ -1,0 +1,305 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Implement the surface partner interface.
+
+Windows' DirectComposition surfaces answer a private interface,
+IDCompositionSurfacePartner ({5680c979-14c8-48b5-8b92-3247379fd907}).
+The Windows App SDK's framework helper library falls back to it when the
+system has no Microsoft.Internal.FrameworkUdk.System.dll function
+tables: it resizes a system surface through it and fails fast when the
+interface is missing.
+
+Its layout is Windows 11's (dcomp.dll's CVirtualSurface, from the
+public symbols): the IDCompositionSurface methods, BeginDrawWithGutters,
+an unidentified method, HasValidPixels, Resize and CopySurface.
+Measured on Windows 11 24H2, for plain and virtual surfaces alike:
+HasValidPixels is FALSE until the first EndDraw; Resize works on a plain
+surface too and drops its pixels (HasValidPixels FALSE again), while a
+virtual surface keeps them; Resize to zero is E_INVALIDARG.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 0caf841..68bfad0 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -49,9 +49,38 @@ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
+ 
+ enum surface_state { SURFACE_IDLE, SURFACE_DRAWING, SURFACE_SUSPENDED };
+ 
++/* Windows' private surface interface (IDCompositionSurfacePartner, 5680c979-14c8-48b5-8b92-3247379fd907),
++ * which the Windows App SDK's framework helpers use on system surfaces where the system has no function
++ * table of its own for them; its layout is Windows 11's (dcomp.dll's CVirtualSurface). */
++static const GUID IID_IDCompositionSurfacePartner =
++    { 0x5680c979, 0x14c8, 0x48b5, { 0x8b, 0x92, 0x32, 0x47, 0x37, 0x9f, 0xd9, 0x07 } };
++
++struct surface_partner;
++struct surface_partner_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)(struct surface_partner *iface, REFIID iid, void **out);
++    ULONG (WINAPI *AddRef)(struct surface_partner *iface);
++    ULONG (WINAPI *Release)(struct surface_partner *iface);
++    HRESULT (WINAPI *BeginDraw)(struct surface_partner *iface, const RECT *rect, REFIID iid, void **object,
++            POINT *offset);
++    HRESULT (WINAPI *EndDraw)(struct surface_partner *iface);
++    HRESULT (WINAPI *SuspendDraw)(struct surface_partner *iface);
++    HRESULT (WINAPI *ResumeDraw)(struct surface_partner *iface);
++    HRESULT (WINAPI *Scroll)(struct surface_partner *iface, const RECT *scroll, const RECT *clip, int dx, int dy);
++    HRESULT (WINAPI *BeginDrawWithGutters)(struct surface_partner *iface, const RECT *rect, REFIID iid,
++            void **object, POINT *offset, void *gutters);
++    HRESULT (WINAPI *Unknown9)(struct surface_partner *iface, void *arg);
++    HRESULT (WINAPI *HasValidPixels)(struct surface_partner *iface, BOOL *valid);
++    HRESULT (WINAPI *Resize)(struct surface_partner *iface, UINT width, UINT height);
++    HRESULT (WINAPI *CopySurface)(struct surface_partner *iface, IUnknown *source, int x, int y,
++            const RECT *source_rect);
++};
++struct surface_partner { const struct surface_partner_vtbl *lpVtbl; };
++
+ struct composition_surface
+ {
+     IDCompositionVirtualSurface IDCompositionVirtualSurface_iface;
++    struct surface_partner partner_iface;
+     LONG refcount;
+     CRITICAL_SECTION cs;
+     BOOL is_virtual;
+@@ -66,6 +95,7 @@ struct composition_surface
+     UINT chain_width, chain_height;
+     enum surface_state state;
+     BOOL dirty;
++    BOOL valid;     /* drawn since it was made, or since a resize dropped what a plain surface held */
+     HWND window;    /* the window a surface made with CreateSurfaceFromHwnd shows */
+ };
+ 
+@@ -122,6 +152,12 @@ static HRESULT WINAPI surface_QueryInterface(IDCompositionVirtualSurface *iface,
+         *out = iface;
+         return S_OK;
+     }
++    if (IsEqualGUID(iid, &IID_IDCompositionSurfacePartner))
++    {
++        IDCompositionVirtualSurface_AddRef(iface);
++        *out = &surface->partner_iface;
++        return S_OK;
++    }
+ 
+     WARN("%s not implemented.\n", debugstr_guid(iid));
+     *out = NULL;
+@@ -214,6 +250,7 @@ static HRESULT WINAPI surface_EndDraw(IDCompositionVirtualSurface *iface)
+     {
+         surface->state = SURFACE_IDLE;
+         surface->dirty = TRUE;
++        surface->valid = TRUE;
+     }
+     LeaveCriticalSection(&surface->cs);
+     return hr;
+@@ -306,15 +343,13 @@ static HRESULT WINAPI surface_Scroll(IDCompositionVirtualSurface *iface, const R
+     return hr;
+ }
+ 
+-static HRESULT WINAPI surface_Resize(IDCompositionVirtualSurface *iface, UINT width, UINT height)
++/* A virtual surface keeps the part that stays; a plain one (through the partner interface) starts over. */
++static HRESULT surface_resize(struct composition_surface *surface, UINT width, UINT height)
+ {
+-    struct composition_surface *surface = impl_from_IDCompositionVirtualSurface(iface);
+     ID3D11Texture2D *texture;
+     D3D11_BOX box;
+     HRESULT hr;
+ 
+-    TRACE("iface %p, width %u, height %u.\n", iface, width, height);
+-
+     if (!width || !height || width > DC_MAX_SURFACE_SIZE || height > DC_MAX_SURFACE_SIZE)
+         return E_INVALIDARG;
+ 
+@@ -326,13 +361,17 @@ static HRESULT WINAPI surface_Resize(IDCompositionVirtualSurface *iface, UINT wi
+     }
+     if (SUCCEEDED(hr = surface_create_texture(surface, width, height, &texture)))
+     {
+-        /* the part that stays keeps its pixels */
+-        box.left = box.top = box.front = 0;
+-        box.right = min(width, surface->width);
+-        box.bottom = min(height, surface->height);
+-        box.back = 1;
+-        ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)texture, 0, 0, 0, 0,
+-                (ID3D11Resource *)surface->texture, 0, &box);
++        if (surface->is_virtual)
++        {
++            /* the part that stays keeps its pixels */
++            box.left = box.top = box.front = 0;
++            box.right = min(width, surface->width);
++            box.bottom = min(height, surface->height);
++            box.back = 1;
++            ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)texture, 0, 0, 0, 0,
++                    (ID3D11Resource *)surface->texture, 0, &box);
++        }
++        else surface->valid = FALSE;
+         ID3D11Texture2D_Release(surface->texture);
+         surface->texture = texture;
+         surface->width = width;
+@@ -343,6 +382,13 @@ static HRESULT WINAPI surface_Resize(IDCompositionVirtualSurface *iface, UINT wi
+     return hr;
+ }
+ 
++static HRESULT WINAPI surface_Resize(IDCompositionVirtualSurface *iface, UINT width, UINT height)
++{
++    TRACE("iface %p, width %u, height %u.\n", iface, width, height);
++
++    return surface_resize(impl_from_IDCompositionVirtualSurface(iface), width, height);
++}
++
+ static HRESULT WINAPI surface_Trim(IDCompositionVirtualSurface *iface, const RECT *rectangles, UINT count)
+ {
+     TRACE("iface %p, rectangles %p, count %u.\n", iface, rectangles, count);
+@@ -379,6 +425,147 @@ static const IDCompositionVirtualSurfaceVtbl virtual_surface_vtbl =
+     surface_Trim,
+ };
+ 
++static struct composition_surface *impl_from_partner(struct surface_partner *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_surface, partner_iface);
++}
++
++static HRESULT WINAPI partner_QueryInterface(struct surface_partner *iface, REFIID iid, void **out)
++{
++    return surface_QueryInterface(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface, iid, out);
++}
++
++static ULONG WINAPI partner_AddRef(struct surface_partner *iface)
++{
++    return surface_AddRef(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface);
++}
++
++static ULONG WINAPI partner_Release(struct surface_partner *iface)
++{
++    return surface_Release(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface);
++}
++
++static HRESULT WINAPI partner_BeginDraw(struct surface_partner *iface, const RECT *rect, REFIID iid, void **object,
++        POINT *offset)
++{
++    return surface_BeginDraw(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface, rect, iid, object, offset);
++}
++
++static HRESULT WINAPI partner_EndDraw(struct surface_partner *iface)
++{
++    return surface_EndDraw(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface);
++}
++
++static HRESULT WINAPI partner_SuspendDraw(struct surface_partner *iface)
++{
++    return surface_SuspendDraw(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface);
++}
++
++static HRESULT WINAPI partner_ResumeDraw(struct surface_partner *iface)
++{
++    return surface_ResumeDraw(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface);
++}
++
++static HRESULT WINAPI partner_Scroll(struct surface_partner *iface, const RECT *scroll, const RECT *clip, int dx, int dy)
++{
++    return surface_Scroll(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface, scroll, clip, dx, dy);
++}
++
++/* Drawing with gutters (the pixels around the rectangle a sampler may read): the surface's texture has its
++ * own edges, so it is drawing the rectangle. */
++static HRESULT WINAPI partner_BeginDrawWithGutters(struct surface_partner *iface, const RECT *rect, REFIID iid,
++        void **object, POINT *offset, void *gutters)
++{
++    TRACE("iface %p, rect %s, gutters %p.\n", iface, wine_dbgstr_rect(rect), gutters);
++
++    return surface_BeginDraw(&impl_from_partner(iface)->IDCompositionVirtualSurface_iface, rect, iid, object, offset);
++}
++
++static HRESULT WINAPI partner_Unknown9(struct surface_partner *iface, void *arg)
++{
++    FIXME("iface %p, arg %p stub!\n", iface, arg);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI partner_HasValidPixels(struct surface_partner *iface, BOOL *valid)
++{
++    struct composition_surface *surface = impl_from_partner(iface);
++
++    TRACE("iface %p, valid %p.\n", iface, valid);
++
++    if (!valid) return E_POINTER;
++    EnterCriticalSection(&surface->cs);
++    *valid = surface->valid;
++    LeaveCriticalSection(&surface->cs);
++    return S_OK;
++}
++
++static HRESULT WINAPI partner_Resize(struct surface_partner *iface, UINT width, UINT height)
++{
++    TRACE("iface %p, width %u, height %u.\n", iface, width, height);
++
++    return surface_resize(impl_from_partner(iface), width, height);
++}
++
++static HRESULT WINAPI partner_CopySurface(struct surface_partner *iface, IUnknown *source, int x, int y,
++        const RECT *source_rect)
++{
++    struct composition_surface *surface = impl_from_partner(iface), *src = unsafe_impl_from_surface(source);
++    RECT rect;
++    D3D11_BOX box;
++
++    TRACE("iface %p, source %p, x %d, y %d, source_rect %s.\n", iface, source, x, y, wine_dbgstr_rect(source_rect));
++
++    if (!src || src == surface || src->device != surface->device) return E_INVALIDARG;
++    EnterCriticalSection(&src->cs);
++    if (source_rect) rect = *source_rect;
++    else SetRect(&rect, 0, 0, src->width, src->height);
++    if (!rect_valid_in_surface(src, &rect))
++    {
++        LeaveCriticalSection(&src->cs);
++        return E_INVALIDARG;
++    }
++    EnterCriticalSection(&surface->cs);
++    if (x < 0 || y < 0 || (UINT)x + (rect.right - rect.left) > surface->width
++            || (UINT)y + (rect.bottom - rect.top) > surface->height)
++    {
++        LeaveCriticalSection(&surface->cs);
++        LeaveCriticalSection(&src->cs);
++        return E_INVALIDARG;
++    }
++    box.left = rect.left;
++    box.top = rect.top;
++    box.right = rect.right;
++    box.bottom = rect.bottom;
++    box.front = 0;
++    box.back = 1;
++    ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)surface->texture, 0, x, y, 0,
++            (ID3D11Resource *)src->texture, 0, &box);
++    surface->dirty = TRUE;
++    surface->valid = TRUE;
++    LeaveCriticalSection(&surface->cs);
++    LeaveCriticalSection(&src->cs);
++    return S_OK;
++}
++
++static const struct surface_partner_vtbl surface_partner_vtbl =
++{
++    partner_QueryInterface,
++    partner_AddRef,
++    partner_Release,
++    partner_BeginDraw,
++    partner_EndDraw,
++    partner_SuspendDraw,
++    partner_ResumeDraw,
++    partner_Scroll,
++    partner_BeginDrawWithGutters,
++    partner_Unknown9,
++    partner_HasValidPixels,
++    partner_Resize,
++    partner_CopySurface,
++};
++
+ HRESULT dc_create_surface(IDXGIDevice *dxgi_device, UINT width, UINT height, DXGI_FORMAT format,
+         DXGI_ALPHA_MODE alpha_mode, BOOL is_virtual, void **out)
+ {
+@@ -401,6 +588,7 @@ HRESULT dc_create_surface(IDXGIDevice *dxgi_device, UINT width, UINT height, DXG
+         return E_OUTOFMEMORY;
+     surface->IDCompositionVirtualSurface_iface.lpVtbl = is_virtual ? &virtual_surface_vtbl
+             : (const IDCompositionVirtualSurfaceVtbl *)&surface_vtbl;
++    surface->partner_iface.lpVtbl = &surface_partner_vtbl;
+     surface->refcount = 1;
+     InitializeCriticalSectionEx(&surface->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     surface->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": composition_surface.cs");
