@@ -1,0 +1,137 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] combase: Implement RoReportUnhandledError.
+
+It was a stub, so a UI framework reporting an error that no handler
+took ended the program with an unimplemented-function exception.
+
+On Windows the error goes to the handlers of
+CoreApplication.UnhandledErrorDetected; a program without one, such as
+a desktop program, goes on, and the call returns S_OK. Wine has no such
+handlers, so it now reports the error (code and message) and returns
+S_OK.
+
+The new test passes on Windows 11 and on Wine.
+---
+diff --git a/dlls/combase/combase.spec b/dlls/combase/combase.spec
+index 798b85b..08e035d 100644
+--- a/dlls/combase/combase.spec
++++ b/dlls/combase/combase.spec
+@@ -309,7 +309,7 @@
+ @ stdcall RoRegisterForApartmentShutdown(ptr ptr ptr)
+ @ stub RoReportCapabilityCheckFailure
+ @ stdcall RoReportFailedDelegate(ptr ptr)
+-@ stub RoReportUnhandledError
++@ stdcall RoReportUnhandledError(ptr)
+ @ stdcall RoResolveRestrictedErrorInfoReference(wstr ptr)
+ @ stdcall RoRevokeActivationFactories(ptr)
+ @ stdcall RoSetErrorReportingFlags(long)
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+index 8761657..489fdc9 100644
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -2104,6 +2104,31 @@ HRESULT WINAPI RoReportFailedDelegate(IUnknown *delegate, IRestrictedErrorInfo *
+     return S_OK;
+ }
+ 
++/***********************************************************************
++ *      RoReportUnhandledError (combase.@)
++ *
++ * An error nothing handled. Windows passes it to the handlers of
++ * CoreApplication.UnhandledErrorDetected; without one, as in a desktop
++ * program, the call returns and the program goes on.
++ */
++HRESULT WINAPI RoReportUnhandledError(IRestrictedErrorInfo *error)
++{
++    BSTR desc = NULL, restricted = NULL, sid = NULL;
++    HRESULT hr;
++
++    TRACE("%p\n", error);
++
++    if (!error) return E_POINTER;
++    if (SUCCEEDED(IRestrictedErrorInfo_GetErrorDetails(error, &desc, &hr, &restricted, &sid)))
++    {
++        ERR("unhandled error %#lx: %s\n", hr, debugstr_w(restricted ? restricted : desc));
++        SysFreeString(desc);
++        SysFreeString(restricted);
++        SysFreeString(sid);
++    }
++    return S_OK;
++}
++
+ /***********************************************************************
+  *      RoGetErrorReportingFlags (combase.@)
+  */
+diff --git a/dlls/combase/tests/roapi.c b/dlls/combase/tests/roapi.c
+index 65a45f3..cb01bb2 100644
+--- a/dlls/combase/tests/roapi.c
++++ b/dlls/combase/tests/roapi.c
+@@ -26,6 +26,7 @@
+ #include "initguid.h"
+ #include "roapi.h"
+ #include "roparameterizediid.h"
++#include "roerrorapi.h"
+ 
+ #include "wine/test.h"
+ 
+@@ -587,6 +588,41 @@ static void test_RoGetParameterizedTypeInstanceIID(void)
+     ok(IsEqualGUID(&iid, &GUID_NULL), "got iid %s.\n", wine_dbgstr_guid(&iid));
+ }
+ 
++static void test_RoReportUnhandledError(void)
++{
++    BSTR desc, restricted, sid;
++    IRestrictedErrorInfo *info;
++    HSTRING message;
++    HRESULT hr, code;
++    BOOL ret;
++
++    hr = RoInitialize(RO_INIT_MULTITHREADED);
++    ok(hr == S_OK || hr == S_FALSE, "Got hr %#lx.\n", hr);
++
++    hr = WindowsCreateString(L"unhandled", 9, &message);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ret = RoOriginateError(E_UNEXPECTED, message);
++    ok(ret, "RoOriginateError failed.\n");
++    WindowsDeleteString(message);
++    hr = GetRestrictedErrorInfo(&info);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    /* without a CoreApplication handler the program goes on */
++    hr = RoReportUnhandledError(info);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    hr = IRestrictedErrorInfo_GetErrorDetails(info, &desc, &code, &restricted, &sid);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(code == E_UNEXPECTED, "Got error %#lx.\n", code);
++    ok(!wcscmp(restricted, L"unhandled"), "Got %s.\n", debugstr_w(restricted));
++    SysFreeString(desc);
++    SysFreeString(restricted);
++    SysFreeString(sid);
++    IRestrictedErrorInfo_Release(info);
++
++    RoUninitialize();
++}
++
+ START_TEST(roapi)
+ {
+     BOOL ret;
+@@ -597,6 +633,7 @@ START_TEST(roapi)
+     test_ActivationFactories();
+     test_RoGetAgileReference();
+     test_RoGetParameterizedTypeInstanceIID();
++    test_RoReportUnhandledError();
+ 
+     SetLastError(0xdeadbeef);
+     ret = DeleteFileW(L"wine.combase.test.dll");
+diff --git a/include/roerrorapi.h b/include/roerrorapi.h
+index 7df69cc..ee1517e 100644
+--- a/include/roerrorapi.h
++++ b/include/roerrorapi.h
+@@ -42,6 +42,7 @@ HRESULT WINAPI RoSetErrorReportingFlags(UINT32 flags);
+ HRESULT WINAPI RoGetErrorReportingFlags(UINT32 *flags);
+ BOOL    WINAPI IsErrorPropagationEnabled(void);
+ HRESULT WINAPI RoReportFailedDelegate(IUnknown *delegate, IRestrictedErrorInfo *error);
++HRESULT WINAPI RoReportUnhandledError(IRestrictedErrorInfo *error);
+ HRESULT WINAPI SetRestrictedErrorInfo(IRestrictedErrorInfo *info);
+ HRESULT WINAPI RoGetMatchingRestrictedErrorInfo(HRESULT error, IRestrictedErrorInfo **info);
+ HRESULT WINAPI RoResolveRestrictedErrorInfoReference(const WCHAR *reference, IRestrictedErrorInfo **info);
