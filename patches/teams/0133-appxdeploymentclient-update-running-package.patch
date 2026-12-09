@@ -1,0 +1,869 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] appxdeploymentclient: Update a running package as Windows does.
+
+RegisterPackageByFamilyNameAndOptionalPackagesAsync registers the family's highest version. When
+that is a staged one, it replaces the registered older version: its records are removed and its
+folder deleted. Without ForceTargetApplicationShutdown, a running program of the older version
+makes it fail with ERROR_PACKAGES_IN_USE (0x80073D02) and "Unable to install because the following
+apps need to be closed", as on Windows. With it, the older version's top-level windows get
+WM_QUERYENDSESSION and WM_ENDSESSION with ENDSESSION_CLOSEAPP, its processes without windows are
+ended at once, and those still running after 7 seconds are ended; what a program registered with
+RegisterApplicationRestart (read after each message) is started again from the new version's
+folder with its command line. A lower version than the registered one is refused with
+ERROR_INSTALL_PACKAGE_DOWNGRADE (0x80073D06) unless ForceUpdateFromAnyVersion is given.
+
+A caller may release the operation and exit at once; on Windows the deployment service then
+finishes it. The operations now run in a host process (rundll32 appxdeploymentclient.dll,
+SgDeployOperation, without a package identity, as the service has none) that is started before
+the call returns. The arguments go to it on its standard input and the result (HRESULT and error
+text) comes back on its standard output. IAsyncInfo::Cancel sets an event it watches. When the
+host cannot be started, the work runs in the caller as before.
+
+winuser.h gains ENDSESSION_CLOSEAPP and ENDSESSION_CRITICAL.
+
+test/msixupdate-gate.sh (33 checks) passes on Wine. Its steps, with the same packages signed by
+Windows' SignerSignEx2, give the same results on Windows 11 26100. msix, msix2, appx, pkgupdate,
+msixapps, pkgself, sparse, pkgverb, aumid, sparseaumid, aliasexe and msixtrust gates pass.
+Mutants: SG_MUTANT_AX_IN_PROCESS (no host), SG_MUTANT_AX_FAMILY_UPDATE.
+---
+diff --git a/dlls/appxdeploymentclient/appxdeploymentclient.spec b/dlls/appxdeploymentclient/appxdeploymentclient.spec
+index df5706f..c2f536e 100644
+--- a/dlls/appxdeploymentclient/appxdeploymentclient.spec
++++ b/dlls/appxdeploymentclient/appxdeploymentclient.spec
+@@ -81,3 +81,4 @@
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
+ @ stdcall SgSyncStartEntriesW(long long wstr long)
++@ stdcall SgDeployOperationW(long long wstr long)
+diff --git a/dlls/appxdeploymentclient/async.c b/dlls/appxdeploymentclient/async.c
+index d25b758..be9c2f4 100644
+--- a/dlls/appxdeploymentclient/async.c
++++ b/dlls/appxdeploymentclient/async.c
+@@ -18,8 +18,10 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <stdio.h>
+ #include <stdlib.h>
+ #include "private.h"
++#include "winternl.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(appx);
+@@ -147,6 +149,9 @@ struct deploy_operation
+     WCHAR *arg;
+     DeploymentOptions options;
+     volatile LONG cancel;   /* IAsyncInfo::Cancel was called */
++    HANDLE host;            /* the deployment host doing the work, its output and its cancel event */
++    HANDLE host_out;
++    HANDLE host_cancel;
+ };
+ 
+ /* the operation the thread works for, so that the work can see a cancellation */
+@@ -159,10 +164,14 @@ static BOOL CALLBACK operation_tls_init( INIT_ONCE *once, void *param, void **co
+     return TRUE;
+ }
+ 
++/* in the deployment host: the event the caller sets to cancel the operation */
++static HANDLE host_cancel_event;
++
+ BOOL deploy_cancelled(void)
+ {
+     struct deploy_operation *op;
+ 
++    if (host_cancel_event && !WaitForSingleObject( host_cancel_event, 0 )) return TRUE;
+     InitOnceExecuteOnce( &operation_tls_once, operation_tls_init, NULL, NULL );
+     if (operation_tls == TLS_OUT_OF_INDEXES || !(op = TlsGetValue( operation_tls ))) return FALSE;
+     return !!op->cancel;
+@@ -409,6 +418,198 @@ static const struct IAsyncInfoVtbl async_info_vtbl =
+     async_info_Close,
+ };
+ 
++/* Stained Glass OS: the deployment runs in a process of its own, as on Windows, where the AppX
++ * deployment service does the work: an operation goes on when the program that started it ends.
++ * An updater registers its package's new version and exits without waiting; the update then ends
++ * it like the version's other programs.  The host is rundll32 appxdeploymentclient.dll,
++ * SgDeployOperation of the caller's architecture, without a package identity, as the service has
++ * none.  The operation's arguments go to it on its standard input, its result (the HRESULT and
++ * the error text) comes back on its standard output; IAsyncInfo::Cancel sets an event it watches.
++ * When the host cannot be started, the work runs here. */
++static const struct
++{
++    const WCHAR *name;
++    deploy_work_func func;
++}
++host_works[] =
++{
++    { L"add", add_package_work },
++    { L"register", register_package_work },
++    { L"remove", remove_package_work },
++    { L"family", register_family_work },
++    { L"stage", stage_package_work },
++    { L"staged", register_staged_work },
++    { L"provision", provision_package_work },
++    { L"deprovision", deprovision_package_work },
++    { L"userdata", stage_user_data_work },
++    { L"appinstaller", appinstaller_work },
++};
++
++static size_t arg_size( const WCHAR *arg )
++{
++    const WCHAR *end = arg;
++
++    if (!arg) return 0;
++    while (*end) end += wcslen( end ) + 1;
++    return (end - arg + 1) * sizeof(WCHAR);
++}
++
++/* Start the host for an operation, before the call that asked for it returns: a caller may exit
++ * as soon as it has the operation, as with the service the request is then already taken. */
++static BOOL start_host( struct deploy_operation *impl )
++{
++    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
++    HANDLE in_read = NULL, in_write = NULL, out_read = NULL, out_write = NULL, cancel = NULL;
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    WCHAR cmdline[MAX_PATH + 128], system[MAX_PATH];
++    DWORD size, done;
++    unsigned int i;
++    BOOL ret = FALSE;
++
++#ifdef SG_MUTANT_AX_IN_PROCESS
++    return FALSE;
++#endif
++    for (i = 0; i < ARRAY_SIZE(host_works); i++) if (host_works[i].func == impl->work) break;
++    if (i == ARRAY_SIZE(host_works)) return FALSE;
++    if (!GetSystemDirectoryW( system, ARRAY_SIZE(system) )) return FALSE;
++    if (!(cancel = CreateEventW( &sa, TRUE, FALSE, NULL )) ||
++        !CreatePipe( &in_read, &in_write, &sa, 0 ) || !CreatePipe( &out_read, &out_write, &sa, 65536 ))
++        goto done;
++    SetHandleInformation( in_write, HANDLE_FLAG_INHERIT, 0 );
++    SetHandleInformation( out_read, HANDLE_FLAG_INHERIT, 0 );
++    swprintf( cmdline, ARRAY_SIZE(cmdline), L"\"%s\\rundll32.exe\" appxdeploymentclient.dll,SgDeployOperation %s %#x %lu",
++              system, host_works[i].name, impl->options, (ULONG)(ULONG_PTR)cancel );
++    si.dwFlags = STARTF_USESTDHANDLES;
++    si.hStdInput = in_read;
++    si.hStdOutput = out_write;
++    si.hStdError = GetStdHandle( STD_ERROR_HANDLE );
++    if (!CreateProcessW( NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi ))
++    {
++        WARN( "the deployment host could not be started: %lu\n", GetLastError() );
++        goto done;
++    }
++    ret = TRUE;
++    TRACE( "%s %s in process %04lx\n", debugstr_w( host_works[i].name ), debugstr_w( impl->arg ), pi.dwProcessId );
++    CloseHandle( pi.hThread );
++    size = arg_size( impl->arg );
++    WriteFile( in_write, &size, sizeof(size), &done, NULL );
++    if (size) WriteFile( in_write, impl->arg, size, &done, NULL );
++    impl->host = pi.hProcess;
++    impl->host_out = out_read;
++    impl->host_cancel = cancel;
++    out_read = cancel = NULL;
++
++done:
++    if (in_read) CloseHandle( in_read );
++    if (in_write) CloseHandle( in_write );
++    if (out_read) CloseHandle( out_read );
++    if (out_write) CloseHandle( out_write );
++    if (cancel) CloseHandle( cancel );
++    return ret;
++}
++
++/* The host's result: the HRESULT, then the error text, while a cancellation is passed on. */
++static void wait_host( struct deploy_operation *impl, HRESULT *hr, WCHAR **error_text )
++{
++    char *output = NULL;
++    DWORD done, got = 0, cap = 0, exit_code = 0;
++
++    for (;;)
++    {
++        DWORD avail = 0;
++
++        if (impl->cancel) SetEvent( impl->host_cancel );
++        while (PeekNamedPipe( impl->host_out, NULL, 0, NULL, &avail, NULL ) && avail)
++        {
++            char *grown;
++
++            if (got + avail + 2 > cap)
++            {
++                cap = max( cap * 2, got + avail + 2 );
++                if (!(grown = realloc( output, cap ))) break;
++                output = grown;
++            }
++            if (!ReadFile( impl->host_out, output + got, avail, &done, NULL )) break;
++            got += done;
++        }
++        if (!WaitForSingleObject( impl->host, 100 )) break;
++    }
++    /* what it wrote last (without waiting for the pipe's end: a program it started may hold it) */
++    for (;;)
++    {
++        DWORD avail = 0;
++        char *grown;
++
++        if (!PeekNamedPipe( impl->host_out, NULL, 0, NULL, &avail, NULL ) || !avail) break;
++        if (got + avail + 2 > cap)
++        {
++            cap = max( cap * 2, got + avail + 2 );
++            if (!(grown = realloc( output, cap ))) break;
++            output = grown;
++        }
++        if (!ReadFile( impl->host_out, output + got, avail, &done, NULL ) || !done) break;
++        got += done;
++    }
++    GetExitCodeProcess( impl->host, &exit_code );
++    if (got >= sizeof(HRESULT))
++    {
++        memcpy( hr, output, sizeof(HRESULT) );
++        output[got] = output[got + 1] = 0;
++        if (got > sizeof(HRESULT) + 1 && output[sizeof(HRESULT)]) *error_text = wcsdup( (WCHAR *)(output + sizeof(HRESULT)) );
++    }
++    else
++    {
++        WARN( "the deployment host ended without a result (%#lx)\n", exit_code );
++        *hr = E_FAIL;
++    }
++    free( output );
++    CloseHandle( impl->host );
++    CloseHandle( impl->host_out );
++    CloseHandle( impl->host_cancel );
++    impl->host = impl->host_out = impl->host_cancel = NULL;
++}
++
++/* rundll32 appxdeploymentclient.dll,SgDeployOperation WORK OPTIONS CANCEL-EVENT: the deployment host */
++void WINAPI SgDeployOperationW( HWND hwnd, HINSTANCE instance, WCHAR *cmdline, int show )
++{
++    HANDLE in = GetStdHandle( STD_INPUT_HANDLE ), out = GetStdHandle( STD_OUTPUT_HANDLE );
++    WCHAR name[32], *arg = NULL, *error_text = NULL;
++    DeploymentOptions options = 0;
++    ULONG cancel = 0;
++    DWORD size = 0, done, got = 0;
++    unsigned int i;
++    HRESULT hr = E_INVALIDARG;
++
++    TRACE( "%s\n", debugstr_w( cmdline ) );
++
++    /* the service's own identity: none (what it starts has its own, from its program's folder) */
++    NtSetInformationProcess( GetCurrentProcess(), ProcessWinePackage, NULL, 0 );
++    if (swscanf( cmdline, L"%31s %x %lu", name, &options, &cancel ) != 3) goto done;
++    for (i = 0; i < ARRAY_SIZE(host_works); i++) if (!wcscmp( host_works[i].name, name )) break;
++    if (i == ARRAY_SIZE(host_works)) goto done;
++    host_cancel_event = ULongToHandle( cancel );
++    if (!ReadFile( in, &size, sizeof(size), &done, NULL ) || done != sizeof(size) || size % sizeof(WCHAR)) goto done;
++    if (!(arg = calloc( 1, size + 2 * sizeof(WCHAR) )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    while (got < size && ReadFile( in, (char *)arg + got, size - got, &done, NULL ) && done) got += done;
++    if (got != size) goto done;
++
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    hr = host_works[i].func( arg, options, &error_text );
++    CoUninitialize();
++    TRACE( "%s %s -> %#lx %s\n", debugstr_w( name ), debugstr_w( arg ), hr, debugstr_w( error_text ) );
++
++done:
++    WriteFile( out, &hr, sizeof(hr), &done, NULL );
++    if (error_text) WriteFile( out, error_text, (wcslen( error_text ) + 1) * sizeof(WCHAR), &done, NULL );
++    free( error_text );
++    free( arg );
++}
++
+ static void CALLBACK deploy_worker( TP_CALLBACK_INSTANCE *instance, void *context )
+ {
+     struct deploy_operation *impl = context;
+@@ -419,12 +620,16 @@ static void CALLBACK deploy_worker( TP_CALLBACK_INSTANCE *instance, void *contex
+     AsyncStatus status;
+     HRESULT hr;
+ 
+-    CoInitializeEx( NULL, COINIT_MULTITHREADED );
+-    InitOnceExecuteOnce( &operation_tls_once, operation_tls_init, NULL, NULL );
+-    if (operation_tls != TLS_OUT_OF_INDEXES) TlsSetValue( operation_tls, impl );
+-    hr = impl->work( impl->arg, impl->options, &error_text );
+-    if (operation_tls != TLS_OUT_OF_INDEXES) TlsSetValue( operation_tls, NULL );
+-    CoUninitialize();
++    if (impl->host) wait_host( impl, &hr, &error_text );
++    else
++    {
++        CoInitializeEx( NULL, COINIT_MULTITHREADED );
++        InitOnceExecuteOnce( &operation_tls_once, operation_tls_init, NULL, NULL );
++        if (operation_tls != TLS_OUT_OF_INDEXES) TlsSetValue( operation_tls, impl );
++        hr = impl->work( impl->arg, impl->options, &error_text );
++        if (operation_tls != TLS_OUT_OF_INDEXES) TlsSetValue( operation_tls, NULL );
++        CoUninitialize();
++    }
+     TRACE( "%s -> %#lx %s\n", debugstr_w( impl->arg ), hr, debugstr_w( error_text ) );
+ 
+     EnterCriticalSection( &impl->cs );
+@@ -476,8 +681,16 @@ HRESULT deploy_operation_create( deploy_work_func work, const WCHAR *arg, Deploy
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": deploy_operation.cs");
+ 
++    start_host( impl );
+     if (!TrySubmitThreadpoolCallback( deploy_worker, impl, NULL ))
+     {
++        if (impl->host)
++        {
++            TerminateProcess( impl->host, 1 );
++            CloseHandle( impl->host );
++            CloseHandle( impl->host_out );
++            CloseHandle( impl->host_cancel );
++        }
+         impl->ref = 1;
+         IAsyncOperationWithProgress_DeploymentResult_DeploymentProgress_Release( &impl->IAsyncOperationWithProgress_iface );
+         return HRESULT_FROM_WIN32( GetLastError() );
+diff --git a/dlls/appxdeploymentclient/deploy.c b/dlls/appxdeploymentclient/deploy.c
+index 6ffaa30..8c37b6e 100644
+--- a/dlls/appxdeploymentclient/deploy.c
++++ b/dlls/appxdeploymentclient/deploy.c
+@@ -86,6 +86,7 @@
+ /* main.c defines the GUIDs of what private.h includes; these are this file's */
+ #include "initguid.h"
+ #include "tlhelp32.h"
++#include "appmodel.h"
+ #include "sddl.h"
+ #include "wincrypt.h"
+ #include "shlobj.h"
+@@ -190,6 +191,14 @@ static void strlist_add( struct strlist *list, const WCHAR *str )
+ }
+ 
+ static unsigned int processes_in_folders( const struct strlist *folders, BOOL terminate );
++/* an update ends the replaced versions' programs and starts again those registered for restart */
++struct update_shutdown
++{
++    struct strlist restart;   /* pairs of strings: the program, then its registered command line */
++};
++static BOOL shutdown_for_update( const struct strlist *names, const struct strlist *folders,
++                                 struct update_shutdown *sd );
++static void finish_update( struct update_shutdown *sd, const struct strlist *old_folders, const WCHAR *location );
+ 
+ static BOOL multi_contains( const WCHAR *multi, const WCHAR *str )
+ {
+@@ -2608,6 +2617,8 @@ static HRESULT install_package_ex( IAppxPackageReader *reader, DeploymentOptions
+     struct package_record rec = { 0 };
+     struct family_search family = { 0 };
+     struct strlist shortcuts = { 0 }, aliases = { 0 }, classes = { 0 }, integration = { 0 };
++    struct strlist in_use = { 0 }, in_use_names = { 0 };
++    struct update_shutdown shutdown = { 0 };
+     IAppxManifestReader *manifest = NULL;
+     IAppxFilesEnumerator *files = NULL;
+     IAppxFile *file;
+@@ -2674,25 +2685,29 @@ static HRESULT install_package_ex( IAppxPackageReader *reader, DeploymentOptions
+      * ForceTargetApplicationShutdown, else the update fails (ERROR_PACKAGES_IN_USE), as on Windows */
+     if (!rec.framework && !stage && !is_resource)
+     {
+-        struct strlist in_use = { 0 };
+-
+-        for (p = family.older.data; p && *p; p += wcslen( p ) + 1) add_package_folders( p, &in_use );
+-        if (record_in( own_hive(), rec.full_name )) add_package_folders( rec.full_name, &in_use );
++        for (p = family.older.data; p && *p; p += wcslen( p ) + 1)
++        {
++            add_package_folders( p, &in_use );
++            strlist_add( &in_use_names, p );
++        }
++        if (record_in( own_hive(), rec.full_name ))
++        {
++            add_package_folders( rec.full_name, &in_use );
++            strlist_add( &in_use_names, rec.full_name );
++        }
+ #ifndef SG_MUTANT_AX_UPDATE_IN_USE
+-        if (in_use.data && processes_in_folders( &in_use, FALSE ))
++        if (in_use_names.data && shutdown_for_update( &in_use_names, &in_use, NULL ))
+         {
+             if (options & (DeploymentOptions_ForceApplicationShutdown | DeploymentOptions_ForceTargetApplicationShutdown))
+-                processes_in_folders( &in_use, TRUE );
++                shutdown_for_update( &in_use_names, &in_use, &shutdown );
+             else
+             {
+-                free( in_use.data );
+                 set_error( error_text, L"The package's applications are running; close them and try again", rec.family_name );
+                 hr = 0x80073d02; /* ERROR_PACKAGES_IN_USE */
+                 goto done;
+             }
+         }
+ #endif
+-        free( in_use.data );
+     }
+     if (!is_resource && FAILED(hr = resolve_dependencies( manifest, &rec, error_text ))) goto done;
+ 
+@@ -2764,6 +2779,7 @@ static HRESULT install_package_ex( IAppxPackageReader *reader, DeploymentOptions
+         record_com_classes( rec.full_name, &classes );
+         record_integration( rec.full_name, &integration );
+         if (full_name) *full_name = wcsdup( rec.full_name );
++        finish_update( &shutdown, &in_use, rec.install_location );
+     }
+ 
+ done:
+@@ -2772,6 +2788,9 @@ done:
+     free( classes.data );
+     free( integration.data );
+     free( family.older.data );
++    free( in_use.data );
++    free( in_use_names.data );
++    free( shutdown.restart.data );
+     if (files) IAppxFilesEnumerator_Release( files );
+     if (manifest) IAppxManifestReader_Release( manifest );
+     package_record_free( &rec );
+@@ -3412,25 +3431,38 @@ HRESULT remove_package_work( const WCHAR *full_name, DeploymentOptions options,
+ 
+ /* ---- RegisterPackageByFamilyNameAndOptionalPackagesAsync --------------------------- */
+ 
+-static BOOL find_installed_family( struct package_record *rec, void *context )
++static HRESULT register_staged_one( const WCHAR *full_name, DeploymentOptions options, WCHAR **error_text );
++
++struct family_highest
+ {
+-    const WCHAR **family_name = context;
++    const WCHAR *family_name;
++    WCHAR *full_name;   /* the highest version of the family */
++    UINT64 version;
++    BOOL staged;
++};
+ 
+-    if (rec->family_name && !wcsicmp( rec->family_name, *family_name ))
+-    {
+-        *family_name = NULL;
+-        return FALSE;
+-    }
++static BOOL find_highest_of_family( struct package_record *rec, void *context )
++{
++    struct family_highest *f = context;
++
++    if (!rec->family_name || wcsicmp( rec->family_name, f->family_name ) || rec->resource_package) return TRUE;
++    if (f->full_name && rec->version <= f->version && !(rec->version == f->version && f->staged && !rec->staged)) return TRUE;
++    free( f->full_name );
++    f->full_name = wcsdup( rec->full_name );
++    f->version = rec->version;
++    f->staged = rec->staged;
+     return TRUE;
+ }
+ 
+-/* Registers an installed package again, for this user.  Packages here are
+- * installed for the user who adds them, so an installed one is registered;
+- * one that is not installed cannot be, as on Windows
++/* Registers a package by its family name, for this user.  Stained Glass OS: the family's highest
++ * version is registered: an update when it is staged (Windows' updaters stage the new version, then
++ * register the family, ending the running version with ForceTargetApplicationShutdown); a version
++ * the user has is registered already.  A family that is not there cannot be, as on Windows
+  * (ERROR_INSTALL_PACKAGE_NOT_FOUND). */
+ HRESULT register_family_work( const WCHAR *family_name, DeploymentOptions options, WCHAR **error_text )
+ {
+-    const WCHAR *search = family_name;
++    struct family_highest f = { family_name };
++    HRESULT hr;
+ 
+     TRACE( "family %s, options %#x\n", debugstr_w( family_name ), options );
+ 
+@@ -3439,13 +3471,19 @@ HRESULT register_family_work( const WCHAR *family_name, DeploymentOptions option
+         set_error( error_text, L"Not a package family name", family_name );
+         return E_INVALIDARG;
+     }
+-    for_each_record( find_installed_family, &search );
+-    if (search)
++    for_each_record( find_highest_of_family, &f );
++    if (!f.full_name)
+     {
+         set_error( error_text, L"The package could not be found", family_name );
+         return 0x80073cf1; /* ERROR_INSTALL_PACKAGE_NOT_FOUND */
+     }
+-    return S_OK;
++#ifdef SG_MUTANT_AX_FAMILY_UPDATE
++    f.staged = FALSE;
++#endif
++    TRACE( "highest version %s%s\n", debugstr_w( f.full_name ), f.staged ? ", staged" : "" );
++    hr = f.staged ? register_staged_one( f.full_name, options, error_text ) : S_OK;
++    free( f.full_name );
++    return hr;
+ }
+ 
+ /* ---- staging, registering by name, provisioning, users, state ------------------------------- */
+@@ -3455,12 +3493,46 @@ HRESULT stage_package_work( const WCHAR *list, DeploymentOptions options, WCHAR
+     return add_package_work( list, options | DEPLOY_STAGE_ONLY, error_text );
+ }
+ 
++/* Stained Glass OS: the registered versions a staged one replaces (its family's other versions for
++ * the user: lower ones, of another architecture, or any with ForceUpdateFromAnyVersion), and the
++ * highest of them */
++struct registered_search
++{
++    const struct package_record *rec;
++    DeploymentOptions options;
++    UINT64 highest;
++    struct strlist older;
++};
++
++static BOOL find_registered_family( struct package_record *rec, void *context )
++{
++    struct registered_search *search = context;
++
++    if (rec->staged || rec->framework || rec->resource_package || !rec->family_name ||
++        wcsicmp( rec->family_name, search->rec->family_name ) || !wcsicmp( rec->full_name, search->rec->full_name ) ||
++        !record_in( own_hive(), rec->full_name ))
++        return TRUE;
++    if (rec->version > search->highest) search->highest = rec->version;
++    if (rec->version < search->rec->version || rec->architecture != search->rec->architecture ||
++        (search->options & DeploymentOptions_ForceUpdateFromAnyVersion))
++        strlist_add( &search->older, rec->full_name );
++    return TRUE;
++}
++
+ /* Register a staged package for the user: its applications get their shortcuts and aliases, the
+- * packages it came with (resources) are registered with it. */
+-static HRESULT register_staged_one( const WCHAR *full_name, WCHAR **error_text )
++ * packages it came with (resources) are registered with it.  Stained Glass OS: a staged version
++ * of a package the user has is an update, as on Windows (StagePackageAsync, then
++ * RegisterPackageByFamilyNameAsync or RegisterPackageByFullNameAsync): it replaces the registered
++ * versions, whose running programs are ended with ForceApplicationShutdown or
++ * ForceTargetApplicationShutdown (else ERROR_PACKAGES_IN_USE); a lower version is refused
++ * (ERROR_INSTALL_PACKAGE_DOWNGRADE) unless ForceUpdateFromAnyVersion. */
++static HRESULT register_staged_one( const WCHAR *full_name, DeploymentOptions options, WCHAR **error_text )
+ {
+     struct package_record rec;
+     struct strlist shortcuts = { 0 }, aliases = { 0 }, resources = { 0 }, classes = { 0 }, integration = { 0 };
++    struct registered_search family = { 0 };
++    struct strlist old_folders = { 0 };
++    struct update_shutdown shutdown = { 0 };
+     IAppxFactory *factory = NULL;
+     IAppxManifestReader *manifest = NULL;
+     IStream *stream = NULL;
+@@ -3480,11 +3552,36 @@ static HRESULT register_staged_one( const WCHAR *full_name, WCHAR **error_text )
+         package_record_free( &rec );
+         return S_OK;
+     }
++    /* an update: what it replaces is checked before anything is registered */
++    if (!rec.framework && !rec.resource_package)
++    {
++        family.rec = &rec;
++        family.options = options;
++        for_each_record( find_registered_family, &family );
++        if (family.highest > rec.version && !(options & DeploymentOptions_ForceUpdateFromAnyVersion))
++        {
++            RegCloseKey( key );
++            set_error( error_text, L"A higher version of this package is already installed", rec.family_name );
++            hr = 0x80073d06; /* ERROR_INSTALL_PACKAGE_DOWNGRADE */
++            goto done;
++        }
++        for (p = family.older.data; p && *p; p += wcslen( p ) + 1) add_package_folders( p, &old_folders );
++#ifndef SG_MUTANT_AX_UPDATE_IN_USE
++        if (family.older.data && !(options & (DeploymentOptions_ForceApplicationShutdown | DeploymentOptions_ForceTargetApplicationShutdown)) &&
++            shutdown_for_update( &family.older, &old_folders, NULL ))
++        {
++            RegCloseKey( key );
++            set_error( error_text, L"The package's applications are running; close them and try again", rec.family_name );
++            hr = 0x80073d02; /* ERROR_PACKAGES_IN_USE */
++            goto done;
++        }
++#endif
++    }
+     if ((list = reg_multi( key, L"ResourcePackages" )))
+     {
+         for (p = list; *p; p += wcslen( p ) + 1)
+         {
+-            if (FAILED(hr = register_staged_one( p, error_text )))
++            if (FAILED(hr = register_staged_one( p, options, error_text )))
+             {
+                 free( list );
+                 RegCloseKey( key );
+@@ -3511,6 +3608,17 @@ static HRESULT register_staged_one( const WCHAR *full_name, WCHAR **error_text )
+             set_error( error_text, L"The staged manifest is invalid", NULL );
+             goto done;
+         }
++        /* the versions it replaces go first, so their aliases and shortcuts do not remove the new ones' */
++        if (family.older.data)
++        {
++            if (options & (DeploymentOptions_ForceApplicationShutdown | DeploymentOptions_ForceTargetApplicationShutdown))
++                shutdown_for_update( &family.older, &old_folders, &shutdown );
++            for (p = family.older.data; *p; p += wcslen( p ) + 1)
++            {
++                TRACE( "%s replaces %s\n", debugstr_w( rec.full_name ), debugstr_w( p ) );
++                remove_record( p, NULL );
++            }
++        }
+         create_shortcuts( manifest, &rec, &shortcuts, &integration );
+         create_aliases( manifest, &rec, &aliases );
+         register_com_servers( manifest, &rec, &classes );
+@@ -3527,9 +3635,13 @@ static HRESULT register_staged_one( const WCHAR *full_name, WCHAR **error_text )
+         record_com_classes( rec.full_name, &classes );
+         record_integration( rec.full_name, &integration );
+         TRACE( "registered %s\n", debugstr_w( full_name ) );
++        finish_update( &shutdown, &old_folders, rec.install_location );
+     }
+ 
+ done:
++    free( family.older.data );
++    free( old_folders.data );
++    free( shutdown.restart.data );
+     free( shortcuts.data );
+     free( aliases.data );
+     free( classes.data );
+@@ -3556,8 +3668,8 @@ HRESULT register_staged_work( const WCHAR *list, DeploymentOptions options, WCHA
+     }
+     /* the dependencies first, as installing does */
+     for (dep = list + wcslen( list ) + 1; *dep; dep += wcslen( dep ) + 1)
+-        if (FAILED(hr = register_staged_one( dep, error_text ))) return hr;
+-    return register_staged_one( list, error_text );
++        if (FAILED(hr = register_staged_one( dep, options, error_text ))) return hr;
++    return register_staged_one( list, options, error_text );
+ }
+ 
+ /* The roaming data of a user has no place to come from: there is none to stage.  The package must
+@@ -3640,7 +3752,7 @@ HRESULT provision_package_work( const WCHAR *family_name, DeploymentOptions opti
+ #ifdef SG_MUTANT_AX_PROVISION
+         hr = S_OK;
+ #else
+-        hr = register_staged_one( p, error_text );
++        hr = register_staged_one( p, options, error_text );
+ #endif
+     }
+     free( f.names.data );
+@@ -3898,6 +4010,235 @@ static void terminate_in_folders( const struct strlist *folders )
+     processes_in_folders( folders, TRUE );
+ }
+ 
++/* Stained Glass OS: an update ends the running programs of the versions it replaces as Windows'
++ * deployment does, through its Restart Manager session.  These programs are the processes with
++ * the identity of one of those versions (a WebView2 runtime one of them started, too) or with
++ * their program in one of their folders.  Each top-level window of such a program gets
++ * WM_QUERYENDSESSION and then WM_ENDSESSION with ENDSESSION_CLOSEAPP, whatever it answers; a
++ * program without one is ended at once; one still running UPDATE_CLOSE_TIMEOUT later is ended.
++ * On Windows 11 a program ended for the update and registered for restart (RegisterApplicationRestart,
++ * without RESTART_NO_PATCH; a program may register while it handles WM_QUERYENDSESSION) is started
++ * again once the update is done: its program in the new version's folder, with its command line.
++ * The caller, when it is one of these programs, is ended with them: the work runs in the
++ * deployment host (async.c), as on Windows in the deployment service. */
++#define UPDATE_CLOSE_TIMEOUT 7000   /* Windows 11: WM_QUERYENDSESSION at 0.25 s, ended at 7.3 s */
++
++struct shutdown_process
++{
++    HANDLE process;
++    WCHAR image[MAX_PATH];
++    HWND *windows;
++    unsigned int window_count;
++    BOOL restart_read;
++};
++
++struct window_search
++{
++    DWORD pid;
++    HWND *windows;
++    unsigned int count, size;
++};
++
++static BOOL CALLBACK collect_process_window( HWND hwnd, LPARAM lparam )
++{
++    struct window_search *search = (struct window_search *)lparam;
++    DWORD pid = 0;
++    HWND *grown;
++
++    GetWindowThreadProcessId( hwnd, &pid );
++    if (pid != search->pid) return TRUE;
++    if (search->count == search->size)
++    {
++        unsigned int size = search->size ? search->size * 2 : 8;
++        if (!(grown = realloc( search->windows, size * sizeof(*grown) ))) return FALSE;
++        search->windows = grown;
++        search->size = size;
++    }
++    search->windows[search->count++] = hwnd;
++    return TRUE;
++}
++
++static BOOL in_folders( const WCHAR *image, const struct strlist *folders )
++{
++    const WCHAR *f;
++
++    for (f = folders->data; f && *f; f += wcslen( f ) + 1)
++    {
++        size_t len = wcslen( f );
++        if (!wcsnicmp( image, f, len ) && image[len] == '\\') return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL process_of_packages( HANDLE process, const WCHAR *image, const struct strlist *names,
++                                 const struct strlist *folders )
++{
++    WCHAR name[256];
++    UINT32 len = ARRAY_SIZE(name);
++
++    if (!GetPackageFullName( process, &len, name ) && multi_contains( names->data, name )) return TRUE;
++    return image[0] && in_folders( image, folders );
++}
++
++/* the restart a program registered for an update, read while it is still running */
++static void read_update_restart( struct shutdown_process *p, struct update_shutdown *sd )
++{
++    WCHAR cmdline[RESTART_MAX_CMD_LINE];
++    DWORD size = ARRAY_SIZE(cmdline), flags = 0;
++
++    if (p->restart_read || !p->image[0]) return;
++    if (FAILED(GetApplicationRestartSettings( p->process, cmdline, &size, &flags ))) return;
++    p->restart_read = TRUE;
++    if (flags & RESTART_NO_PATCH) return;
++    TRACE( "%s restarts with %s\n", debugstr_w( p->image ), debugstr_w( cmdline ) );
++    strlist_add( &sd->restart, p->image );
++    strlist_add( &sd->restart, cmdline[0] ? cmdline : L" " );
++}
++
++/* Whether a program of the packages NAMES (folders FOLDERS) runs; with SD, they are ended. */
++static BOOL shutdown_for_update( const struct strlist *names, const struct strlist *folders,
++                                 struct update_shutdown *sd )
++{
++    PROCESSENTRY32W entry = { sizeof(entry) };
++    struct shutdown_process *procs = NULL, *grown;
++    unsigned int count = 0, size = 0, i, j;
++    HANDLE snap;
++    DWORD start;
++    BOOL found = FALSE;
++
++    if ((snap = CreateToolhelp32Snapshot( TH32CS_SNAPPROCESS, 0 )) == INVALID_HANDLE_VALUE) return found;
++    if (Process32FirstW( snap, &entry )) do
++    {
++        struct shutdown_process p = { 0 };
++        DWORD len = ARRAY_SIZE(p.image);
++
++        if (entry.th32ProcessID == GetCurrentProcessId()) continue;
++        if (!(p.process = OpenProcess( PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ |
++                                       (sd ? PROCESS_TERMINATE : 0) | SYNCHRONIZE, FALSE, entry.th32ProcessID )) &&
++            !(p.process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION | (sd ? PROCESS_TERMINATE : 0) | SYNCHRONIZE,
++                                       FALSE, entry.th32ProcessID )))
++            continue;
++        if (!QueryFullProcessImageNameW( p.process, 0, p.image, &len )) p.image[0] = 0;
++        if (WaitForSingleObject( p.process, 0 ) != WAIT_TIMEOUT || !process_of_packages( p.process, p.image, names, folders ))
++        {
++            CloseHandle( p.process );
++            continue;
++        }
++        found = TRUE;
++        if (!sd)
++        {
++            CloseHandle( p.process );
++            break;
++        }
++        if (count == size)
++        {
++            size = size ? size * 2 : 8;
++            if (!(grown = realloc( procs, size * sizeof(*procs) )))
++            {
++                TerminateProcess( p.process, 1 );
++                CloseHandle( p.process );
++                continue;
++            }
++            procs = grown;
++        }
++        procs[count++] = p;
++    } while (Process32NextW( snap, &entry ));
++    CloseHandle( snap );
++    if (!sd) return found;
++
++    /* the programs with windows are asked to close, the others end at once */
++    for (i = 0; i < count; i++)
++    {
++        struct window_search search = { GetProcessId( procs[i].process ) };
++
++        EnumWindows( collect_process_window, (LPARAM)&search );
++        procs[i].windows = search.windows;
++        procs[i].window_count = search.count;
++    }
++    for (i = 0; i < count; i++)
++    {
++        DWORD_PTR result;
++
++        if (!procs[i].window_count) continue;
++        TRACE( "closing %s\n", debugstr_w( procs[i].image ) );
++        for (j = 0; j < procs[i].window_count; j++)
++            SendMessageTimeoutW( procs[i].windows[j], WM_QUERYENDSESSION, 0, ENDSESSION_CLOSEAPP,
++                                 SMTO_ABORTIFHUNG, UPDATE_CLOSE_TIMEOUT, &result );
++        read_update_restart( &procs[i], sd );
++        for (j = 0; j < procs[i].window_count; j++)
++            SendMessageTimeoutW( procs[i].windows[j], WM_ENDSESSION, TRUE, ENDSESSION_CLOSEAPP,
++                                 SMTO_ABORTIFHUNG, UPDATE_CLOSE_TIMEOUT, &result );
++        read_update_restart( &procs[i], sd );
++    }
++    for (i = 0; i < count; i++)
++    {
++        if (procs[i].window_count) continue;
++        TRACE( "ending %s\n", debugstr_w( procs[i].image ) );
++        read_update_restart( &procs[i], sd );
++        TerminateProcess( procs[i].process, 1 );
++    }
++    start = GetTickCount();
++    for (i = 0; i < count; i++)
++    {
++        DWORD spent = GetTickCount() - start;
++
++        if (procs[i].window_count &&
++            WaitForSingleObject( procs[i].process, spent < UPDATE_CLOSE_TIMEOUT ? UPDATE_CLOSE_TIMEOUT - spent : 0 ) != WAIT_OBJECT_0)
++        {
++            TRACE( "%s did not close: ended\n", debugstr_w( procs[i].image ) );
++            TerminateProcess( procs[i].process, 1 );
++        }
++        WaitForSingleObject( procs[i].process, 2000 );
++        CloseHandle( procs[i].process );
++        free( procs[i].windows );
++    }
++    free( procs );
++    return found;
++}
++
++/* After the update: the programs that registered for restart start again, from LOCATION when their
++ * program was in one of the replaced versions' folders. */
++static void finish_update( struct update_shutdown *sd, const struct strlist *old_folders, const WCHAR *location )
++{
++    const WCHAR *image, *args;
++
++    for (image = sd->restart.data; image && *image; image = args + wcslen( args ) + 1)
++    {
++        const WCHAR *f, *program = image;
++        WCHAR path[MAX_PATH], *cmdline;
++        STARTUPINFOW si = { sizeof(si) };
++        PROCESS_INFORMATION pi;
++        size_t len;
++
++        args = image + wcslen( image ) + 1;
++        for (f = old_folders->data; location && f && *f; f += wcslen( f ) + 1)
++        {
++            len = wcslen( f );
++            if (wcsnicmp( image, f, len ) || image[len] != '\\') continue;
++            if (wcslen( location ) + wcslen( image + len ) >= ARRAY_SIZE(path)) break;
++            swprintf( path, ARRAY_SIZE(path), L"%s%s", location, image + len );
++            program = path;
++            break;
++        }
++        if (GetFileAttributesW( program ) == INVALID_FILE_ATTRIBUTES) continue;
++        while (*args == ' ') args++;
++        len = wcslen( program ) + wcslen( args ) + 4;
++        if (!(cmdline = malloc( len * sizeof(WCHAR) ))) continue;
++        swprintf( cmdline, len, L"\"%s\" %s", program, args );
++        TRACE( "restarting %s\n", debugstr_w( cmdline ) );
++        if (CreateProcessW( program, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
++        {
++            CloseHandle( pi.hThread );
++            CloseHandle( pi.hProcess );
++        }
++        else WARN( "%s could not be started: %lu\n", debugstr_w( cmdline ), GetLastError() );
++        free( cmdline );
++    }
++    free( sd->restart.data );
++    sd->restart.data = NULL;
++    sd->restart.len = 0;
++}
++
+ struct dependent_folders
+ {
+     const WCHAR *full_name;
+diff --git a/include/winuser.h b/include/winuser.h
+index 50337fc..6245100 100644
+--- a/include/winuser.h
++++ b/include/winuser.h
+@@ -3249,6 +3249,8 @@ typedef struct
+ #define WINEVENT_SKIPOWNPROCESS 0x2
+ #define WINEVENT_INCONTEXT      0x4
+ 
++#define ENDSESSION_CLOSEAPP  0x00000001
++#define ENDSESSION_CRITICAL  0x40000000
+ #define ENDSESSION_LOGOFF    0x80000000
+ 
+ /* Object Id's */
