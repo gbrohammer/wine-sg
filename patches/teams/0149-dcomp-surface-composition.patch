@@ -1,0 +1,1282 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Draw a target's surfaces with their transforms, opacity and clips
+
+A window's visual tree whose contents are DirectComposition surfaces
+(a window's caption buttons drawn by the windowing library, for
+example) was shown by giving each surface a composition swap chain of
+its own. The DXGI side shows one swap chain per window, so the
+surfaces replaced one another, and scale transforms, effect group
+opacity and clips were not applied: the buttons did not show.
+
+Draw such a tree at commit, as the desktop compositor does on Windows:
+each visual's content over its parent's and its lower siblings',
+premultiplied, with its transform (also scale transform objects around
+a centre), its opacity and its effect group's, and its clip and its
+parents', in one composition swap chain of the window's size. The
+drawing uses the surfaces' device with a device context state of its
+own, so the program's state is kept. Trees with swap chains or window
+surfaces are shown as before.
+
+AddVisual now keeps the stacking order Windows gives: without a
+reference visual, insert_above puts the child under all its siblings
+and !insert_above over them; with one, above or under it. A new
+rectangle clip clips nothing (its edges are -FLT_MAX and FLT_MAX), the
+visual's opacity animation and bitmap interpolation mode are kept, and
+a surface as content is no longer reported as unsupported.
+
+The new test draws several surfaces in one target (stacking orders, a
+stretched 1x1 surface, effect opacity, clips on a visual and on a
+parent, a centred scale, a redrawn surface); it passes on Windows 11
+and in a Wine virtual desktop.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/dcomp/Makefile.in b/dlls/dcomp/Makefile.in
+index 17417d4..851558a 100644
+--- a/dlls/dcomp/Makefile.in
++++ b/dlls/dcomp/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = dcomp.dll
+ IMPORTS   = combase d2d1 d3d11 dxguid uuid user32 gdi32 win32u ntdll
++DELAYIMPORTS = d3dcompiler
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+@@ -7,6 +8,7 @@ SOURCES = \
+ 	classes.idl \
+ 	animation.c \
+ 	capabilities.c \
++	compose.c \
+ 	composition.c \
+ 	objects.c \
+ 	device.c \
+diff --git a/dlls/dcomp/compose.c b/dlls/dcomp/compose.c
+new file mode 100644
+index 0000000..502b52b
+--- /dev/null
++++ b/dlls/dcomp/compose.c
+@@ -0,0 +1,393 @@
++/*
++ * DirectComposition: drawing a target's surfaces into one picture
++ *
++ * Copyright 2026 Wine-sg contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * On Windows the desktop compositor draws a target's visual tree: each visual's content over its
++ * parent's and its lower siblings', blended, with the visual's transform, opacity and clip. A
++ * window's content is shown here through one composition swap chain per window (the DXGI side puts
++ * its frames in the window), so a target whose contents are DirectComposition surfaces is drawn
++ * here, at commit, into a composition swap chain of the window's size, which is then shown as the
++ * tree's only content. The drawing uses the surfaces' own device, with a device context state of
++ * its own so that the program's state on that device is left as it was.
++ */
++
++#include <stdarg.h>
++#include <math.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "objidl.h"
++#include "d3d11_1.h"
++#include "d3d11_4.h"
++#include "d3dcompiler.h"
++#include "dxgi1_2.h"
++#include "dcomp.h"
++#include "wine/debug.h"
++
++#include "dcomp_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
++
++struct dc_composer
++{
++    ID3D11Device *device;
++    ID3D11Device1 *device1;
++    ID3D11DeviceContext1 *context;
++    ID3DDeviceContextState *state;
++    IDXGISwapChain1 *chain;
++    UINT width, height;
++    ID3D11VertexShader *vs;
++    ID3D11PixelShader *ps;
++    ID3D11Buffer *constants;
++    ID3D11SamplerState *samplers[2];    /* nearest, linear */
++    ID3D11BlendState *blend;
++    ID3D11RasterizerState *raster;
++    BOOL failed;
++};
++
++/* m: the matrix's _11 _12 _21 _22; t: _31 _32 and the surface's size; p: 2 / the target's size,
++ * the opacity, and whether the surface's alpha is ignored. A point is a row vector. */
++static const char shader_source[] =
++    "cbuffer layer : register(b0)\n"
++    "{\n"
++    "    float4 m;\n"
++    "    float4 t;\n"
++    "    float4 p;\n"
++    "};\n"
++    "void vs_main(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0)\n"
++    "{\n"
++    "    float2 c = float2(id & 1, id >> 1);\n"
++    "    float2 s = c * t.zw;\n"
++    "    float2 w = float2(s.x * m.x + s.y * m.z + t.x, s.x * m.y + s.y * m.w + t.y);\n"
++    "    pos = float4(w.x * p.x - 1.0, 1.0 - w.y * p.y, 0.0, 1.0);\n"
++    "    uv = c;\n"
++    "}\n"
++    "Texture2D tex : register(t0);\n"
++    "SamplerState smp : register(s0);\n"
++    "float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
++    "{\n"
++    "    float4 c = tex.Sample(smp, uv);\n"
++    "    if (p.w > 0.5) c.a = 1.0;\n"
++    "    return c * p.z;\n"
++    "}\n";
++
++struct layer_constants
++{
++    float m[4];
++    float t[4];
++    float p[4];
++};
++
++static void composer_release_device(struct dc_composer *composer)
++{
++    unsigned int i;
++
++    if (composer->chain) IDXGISwapChain1_Release(composer->chain);
++    if (composer->raster) ID3D11RasterizerState_Release(composer->raster);
++    if (composer->blend) ID3D11BlendState_Release(composer->blend);
++    for (i = 0; i < ARRAY_SIZE(composer->samplers); ++i)
++        if (composer->samplers[i]) ID3D11SamplerState_Release(composer->samplers[i]);
++    if (composer->constants) ID3D11Buffer_Release(composer->constants);
++    if (composer->ps) ID3D11PixelShader_Release(composer->ps);
++    if (composer->vs) ID3D11VertexShader_Release(composer->vs);
++    if (composer->state) ID3DDeviceContextState_Release(composer->state);
++    if (composer->context) ID3D11DeviceContext1_Release(composer->context);
++    if (composer->device1) ID3D11Device1_Release(composer->device1);
++    if (composer->device) ID3D11Device_Release(composer->device);
++    memset(composer, 0, sizeof(*composer));
++}
++
++static HRESULT compile(const char *entry, const char *profile, ID3DBlob **blob)
++{
++    ID3DBlob *errors = NULL;
++    HRESULT hr;
++
++    hr = D3DCompile(shader_source, sizeof(shader_source) - 1, "dcomp", NULL, NULL, entry, profile, 0, 0, blob, &errors);
++    if (FAILED(hr))
++        ERR("Failed to compile %s, hr %#lx: %s\n", entry, hr,
++                errors ? debugstr_a(ID3D10Blob_GetBufferPointer(errors)) : "");
++    if (errors) ID3D10Blob_Release(errors);
++    return hr;
++}
++
++static HRESULT composer_init_device(struct dc_composer *composer, ID3D11Device *device)
++{
++    static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
++            D3D_FEATURE_LEVEL_10_0 };
++    D3D11_RASTERIZER_DESC raster = {0};
++    D3D11_SAMPLER_DESC sampler = {0};
++    D3D11_BUFFER_DESC buffer = {0};
++    D3D11_BLEND_DESC blend = {0};
++    ID3D11DeviceContext *context;
++    ID3DBlob *vs, *ps;
++    unsigned int i;
++    HRESULT hr;
++
++    ID3D11Device_AddRef(composer->device = device);
++    if (FAILED(hr = ID3D11Device_QueryInterface(device, &IID_ID3D11Device1, (void **)&composer->device1)))
++        return hr;
++    ID3D11Device_GetImmediateContext(device, &context);
++    hr = ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11DeviceContext1, (void **)&composer->context);
++    ID3D11DeviceContext_Release(context);
++    if (FAILED(hr)) return hr;
++    if (FAILED(hr = ID3D11Device1_CreateDeviceContextState(composer->device1, 0, levels, ARRAY_SIZE(levels),
++            D3D11_SDK_VERSION, &IID_ID3D11Device1, NULL, &composer->state)))
++        return hr;
++
++    if (FAILED(hr = compile("vs_main", "vs_4_0", &vs)))
++        return hr;
++    if (FAILED(hr = compile("ps_main", "ps_4_0", &ps)))
++    {
++        ID3D10Blob_Release(vs);
++        return hr;
++    }
++    hr = ID3D11Device_CreateVertexShader(device, ID3D10Blob_GetBufferPointer(vs), ID3D10Blob_GetBufferSize(vs),
++            NULL, &composer->vs);
++    if (SUCCEEDED(hr))
++        hr = ID3D11Device_CreatePixelShader(device, ID3D10Blob_GetBufferPointer(ps), ID3D10Blob_GetBufferSize(ps),
++                NULL, &composer->ps);
++    ID3D10Blob_Release(vs);
++    ID3D10Blob_Release(ps);
++    if (FAILED(hr)) return hr;
++
++    buffer.ByteWidth = sizeof(struct layer_constants);
++    buffer.Usage = D3D11_USAGE_DEFAULT;
++    buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++    if (FAILED(hr = ID3D11Device_CreateBuffer(device, &buffer, NULL, &composer->constants)))
++        return hr;
++
++    for (i = 0; i < ARRAY_SIZE(composer->samplers); ++i)
++    {
++        sampler.Filter = i ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
++        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampler.MaxLOD = D3D11_FLOAT32_MAX;
++        if (FAILED(hr = ID3D11Device_CreateSamplerState(device, &sampler, &composer->samplers[i])))
++            return hr;
++    }
++
++    /* premultiplied: the layer, then what is under it where the layer lets it through */
++    blend.RenderTarget[0].BlendEnable = TRUE;
++    blend.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
++    blend.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
++    blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
++    blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
++    blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
++    blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
++    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
++    if (FAILED(hr = ID3D11Device_CreateBlendState(device, &blend, &composer->blend)))
++        return hr;
++
++    raster.FillMode = D3D11_FILL_SOLID;
++    raster.CullMode = D3D11_CULL_NONE;
++    raster.ScissorEnable = TRUE;
++    raster.DepthClipEnable = TRUE;
++    return ID3D11Device_CreateRasterizerState(device, &raster, &composer->raster);
++}
++
++static HRESULT composer_update_chain(struct dc_composer *composer, UINT width, UINT height)
++{
++    DXGI_SWAP_CHAIN_DESC1 desc = {0};
++    IDXGIFactory2 *factory;
++    IDXGIAdapter *adapter;
++    IDXGIDevice *dxgi;
++    HRESULT hr;
++
++    if (composer->chain && composer->width == width && composer->height == height)
++        return S_OK;
++    if (composer->chain)
++    {
++        if (SUCCEEDED(hr = IDXGISwapChain1_ResizeBuffers(composer->chain, 0, width, height, DXGI_FORMAT_UNKNOWN, 0)))
++        {
++            composer->width = width;
++            composer->height = height;
++            return hr;
++        }
++        IDXGISwapChain1_Release(composer->chain);
++        composer->chain = NULL;
++    }
++
++    desc.Width = width;
++    desc.Height = height;
++    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.SampleDesc.Count = 1;
++    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++    desc.BufferCount = 2;
++    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
++    desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
++    if (FAILED(hr = ID3D11Device_QueryInterface(composer->device, &IID_IDXGIDevice, (void **)&dxgi)))
++        return hr;
++    hr = IDXGIDevice_GetAdapter(dxgi, &adapter);
++    IDXGIDevice_Release(dxgi);
++    if (FAILED(hr)) return hr;
++    hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory);
++    IDXGIAdapter_Release(adapter);
++    if (FAILED(hr)) return hr;
++    hr = IDXGIFactory2_CreateSwapChainForComposition(factory, (IUnknown *)composer->device, &desc, NULL, &composer->chain);
++    IDXGIFactory2_Release(factory);
++    if (FAILED(hr))
++    {
++        WARN("Failed to create the swap chain of a target, hr %#lx.\n", hr);
++        return hr;
++    }
++    composer->width = width;
++    composer->height = height;
++    return S_OK;
++}
++
++struct dc_composer *dc_composer_create(void)
++{
++    return calloc(1, sizeof(struct dc_composer));
++}
++
++void dc_composer_destroy(struct dc_composer *composer)
++{
++    if (!composer) return;
++    composer_release_device(composer);
++    free(composer);
++}
++
++static void draw_layer(struct dc_composer *composer, const struct dc_layer *layer)
++{
++    ID3D11ShaderResourceView *view;
++    struct layer_constants c;
++    D3D11_RECT scissor;
++
++    /* clamped before it becomes an integer: an unclipped visual's clip is +-FLT_MAX */
++    scissor.left = floorf(min(max(layer->clip.left, 0.0f), (float)composer->width) + 0.5f);
++    scissor.top = floorf(min(max(layer->clip.top, 0.0f), (float)composer->height) + 0.5f);
++    scissor.right = floorf(min(max(layer->clip.right, 0.0f), (float)composer->width) + 0.5f);
++    scissor.bottom = floorf(min(max(layer->clip.bottom, 0.0f), (float)composer->height) + 0.5f);
++    TRACE("%ux%u at %s, matrix %.2f %.2f %.2f %.2f, clip %s, opacity %.2f.\n", layer->width, layer->height,
++            wine_dbgstr_point(&(POINT){ (LONG)layer->matrix._31, (LONG)layer->matrix._32 }), layer->matrix._11,
++            layer->matrix._12, layer->matrix._21, layer->matrix._22, wine_dbgstr_rect((RECT *)&scissor), layer->opacity);
++    if (scissor.left >= scissor.right || scissor.top >= scissor.bottom || layer->opacity <= 0.0f)
++        return;
++    if (FAILED(ID3D11Device_CreateShaderResourceView(composer->device, (ID3D11Resource *)layer->texture, NULL, &view)))
++        return;
++
++    c.m[0] = layer->matrix._11;
++    c.m[1] = layer->matrix._12;
++    c.m[2] = layer->matrix._21;
++    c.m[3] = layer->matrix._22;
++    c.t[0] = layer->matrix._31;
++    c.t[1] = layer->matrix._32;
++    c.t[2] = layer->width;
++    c.t[3] = layer->height;
++    c.p[0] = 2.0f / composer->width;
++    c.p[1] = 2.0f / composer->height;
++    c.p[2] = min(layer->opacity, 1.0f);
++    c.p[3] = layer->opaque ? 1.0f : 0.0f;
++    ID3D11DeviceContext1_UpdateSubresource(composer->context, (ID3D11Resource *)composer->constants, 0, NULL, &c, 0, 0);
++    ID3D11DeviceContext1_RSSetScissorRects(composer->context, 1, &scissor);
++    ID3D11DeviceContext1_PSSetShaderResources(composer->context, 0, 1, &view);
++    ID3D11DeviceContext1_PSSetSamplers(composer->context, 0, 1, &composer->samplers[layer->linear ? 1 : 0]);
++    ID3D11DeviceContext1_Draw(composer->context, 4, 0);
++    ID3D11ShaderResourceView_Release(view);
++}
++
++/* Draws LAYERS, lowest first, into the composer's swap chain for WINDOW and presents it; returns
++ * the swap chain to show (the caller releases it), or NULL. */
++IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const struct dc_layer *layers,
++        unsigned int count)
++{
++    static const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    ID3D11RenderTargetView *target_view = NULL;
++    ID3DDeviceContextState *previous = NULL;
++    ID3D11Multithread *multithread = NULL;
++    ID3D11Device *device = NULL;
++    ID3D11Texture2D *buffer;
++    D3D11_VIEWPORT viewport;
++    IUnknown *ret = NULL;
++    unsigned int i;
++    RECT rect;
++
++    for (i = 0; i < count && !device; ++i) device = layers[i].device;
++    if (!device) device = composer->device;
++    if (!device || !GetClientRect(window, &rect) || rect.right <= 0 || rect.bottom <= 0)
++        return NULL;
++
++    if (composer->device != device)
++    {
++        composer_release_device(composer);
++        if (FAILED(composer_init_device(composer, device)))
++        {
++            ERR("Failed to set up drawing the surfaces of window %p.\n", window);
++            composer_release_device(composer);
++            return NULL;
++        }
++    }
++    if (FAILED(composer_update_chain(composer, rect.right, rect.bottom)))
++        return NULL;
++    if (FAILED(IDXGISwapChain1_GetBuffer(composer->chain, 0, &IID_ID3D11Texture2D, (void **)&buffer)))
++        return NULL;
++    ID3D11Device_CreateRenderTargetView(composer->device, (ID3D11Resource *)buffer, NULL, &target_view);
++    ID3D11Texture2D_Release(buffer);
++    if (!target_view)
++        return NULL;
++
++    if (SUCCEEDED(ID3D11DeviceContext1_QueryInterface(composer->context, &IID_ID3D11Multithread, (void **)&multithread))
++            && !ID3D11Multithread_GetMultithreadProtected(multithread))
++    {
++        ID3D11Multithread_Release(multithread);
++        multithread = NULL;
++    }
++    if (multithread) ID3D11Multithread_Enter(multithread);
++
++    ID3D11DeviceContext1_SwapDeviceContextState(composer->context, composer->state, &previous);
++    ID3D11DeviceContext1_ClearRenderTargetView(composer->context, target_view, clear);
++    viewport.TopLeftX = viewport.TopLeftY = 0.0f;
++    viewport.Width = composer->width;
++    viewport.Height = composer->height;
++    viewport.MinDepth = 0.0f;
++    viewport.MaxDepth = 1.0f;
++    ID3D11DeviceContext1_RSSetViewports(composer->context, 1, &viewport);
++    ID3D11DeviceContext1_RSSetState(composer->context, composer->raster);
++    ID3D11DeviceContext1_OMSetRenderTargets(composer->context, 1, &target_view, NULL);
++    ID3D11DeviceContext1_OMSetBlendState(composer->context, composer->blend, NULL, 0xffffffff);
++    ID3D11DeviceContext1_IASetPrimitiveTopology(composer->context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
++    ID3D11DeviceContext1_VSSetShader(composer->context, composer->vs, NULL, 0);
++    ID3D11DeviceContext1_VSSetConstantBuffers(composer->context, 0, 1, &composer->constants);
++    ID3D11DeviceContext1_PSSetShader(composer->context, composer->ps, NULL, 0);
++    ID3D11DeviceContext1_PSSetConstantBuffers(composer->context, 0, 1, &composer->constants);
++    for (i = 0; i < count; ++i)
++    {
++        if (layers[i].device != composer->device)
++        {
++            WARN("A surface of another device is not drawn.\n");
++            continue;
++        }
++        draw_layer(composer, &layers[i]);
++    }
++    ID3D11DeviceContext1_ClearState(composer->context);
++    ID3D11DeviceContext1_SwapDeviceContextState(composer->context, previous, NULL);
++    if (previous) ID3DDeviceContextState_Release(previous);
++    ID3D11RenderTargetView_Release(target_view);
++
++    IDXGISwapChain1_Present(composer->chain, 0, 0);
++    if (multithread)
++    {
++        ID3D11Multithread_Leave(multithread);
++        ID3D11Multithread_Release(multithread);
++    }
++    IDXGISwapChain1_QueryInterface(composer->chain, &IID_IUnknown, (void **)&ret);
++    return ret;
++}
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 087cf64..018f416 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -21,6 +21,8 @@
+ #ifndef __WINE_DCOMP_PRIVATE_H
+ #define __WINE_DCOMP_PRIVATE_H
+ 
++#include "d3d11.h"
++
+ enum dc_transform_kind { DC_TRANSLATE, DC_SCALE, DC_ROTATE, DC_SKEW, DC_MATRIX,
+         DC_TRANSLATE3D, DC_SCALE3D, DC_ROTATE3D, DC_MATRIX3D };
+ 
+@@ -47,6 +49,31 @@ HRESULT dc_create_surface(IDXGIDevice *dxgi_device, UINT width, UINT height, DXG
+ HRESULT dc_create_surface_from_handle(IDXGIDevice *dxgi_device, HANDLE handle, void **out);
+ HRESULT dc_create_surface_from_hwnd(IDXGIDevice *dxgi_device, HWND window, void **out);
+ IUnknown *dc_surface_get_presenter(IUnknown *content);
++BOOL dc_is_surface(IUnknown *content);
++void dc_surface_hide_presenter(IUnknown *content);
++ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device, UINT *width, UINT *height,
++        BOOL *opaque);
++
++BOOL dc_clip_rect(IDCompositionClip *clip, LONGLONG now, D2D_RECT_F *rect);
++float dc_effect_opacity(IDCompositionEffect *effect, LONGLONG now);
++
++/* a surface to draw, in a target's coordinates */
++struct dc_layer
++{
++    ID3D11Device *device;
++    ID3D11Texture2D *texture;
++    UINT width, height;
++    D2D_MATRIX_3X2_F matrix;
++    D2D_RECT_F clip;
++    float opacity;
++    BOOL opaque, linear;
++};
++
++struct dc_composer;
++struct dc_composer *dc_composer_create(void);
++void dc_composer_destroy(struct dc_composer *composer);
++IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const struct dc_layer *layers,
++        unsigned int count);
+ HWND dc_surface_get_window(IUnknown *content);
+ 
+ /* Windows.UI.Composition's partner (composition.c): claims a shared visual handle for a target */
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 542b0b5..e6df0c5 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -33,6 +33,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <float.h>
+ #include <limits.h>
+ #include <math.h>
+ 
+@@ -46,6 +47,7 @@
+ #include "winuser.h"
+ #include "objidl.h"
+ #include "dxgi1_6.h"
++#include "d3d11.h"
+ #include "initguid.h"
+ #include "dcomp.h"
+ /* winedxgi.h names these in methods dcomp never calls. */
+@@ -110,6 +112,8 @@ struct composition_visual
+     HANDLE shared_section, shared_wake;
+     /* IDCompositionVisual3 and the private interface's properties: kept, not yet drawn */
+     enum DCOMPOSITION_DEPTH_MODE depth_mode;
++    enum DCOMPOSITION_BITMAP_INTERPOLATION_MODE interpolation;
++    IDCompositionAnimation *opacity_animation;
+     float offset_z, opacity;
+     BOOL visible;
+     int private_mode;
+@@ -128,6 +132,7 @@ struct composition_target
+     struct composition_visual *root;
+     struct composition_target *next;
+     struct shared_watch *watch;   /* a target for a visual shared by another process */
++    struct dc_composer *composer; /* draws the tree when its contents are surfaces */
+     BOOL window_target;           /* made by the partner interface's CreateWindowTarget */
+ };
+ 
+@@ -439,6 +444,7 @@ static ULONG STDMETHODCALLTYPE visual_Release(IDCompositionVisual2 *iface)
+         if (visual->transform_parent) IDCompositionVisual_Release(visual->transform_parent);
+         if (visual->effect) IDCompositionEffect_Release(visual->effect);
+         if (visual->clip_object) IDCompositionClip_Release(visual->clip_object);
++        if (visual->opacity_animation) IDCompositionAnimation_Release(visual->opacity_animation);
+         for (i = 0; i < visual->child_count; ++i)
+             IDCompositionVisual2_Release(&visual->children[i]->IDCompositionVisual2_iface);
+         if (visual->shared) UnmapViewOfFile(visual->shared);
+@@ -582,6 +588,7 @@ static HRESULT STDMETHODCALLTYPE visual_SetBitmapInterpolationMode(IDComposition
+         enum DCOMPOSITION_BITMAP_INTERPOLATION_MODE mode)
+ {
+     TRACE("iface %p, mode %#x.\n", iface, mode);
++    impl_from_IDCompositionVisual2(iface)->interpolation = mode;
+     return S_OK;
+ }
+ 
+@@ -633,7 +640,9 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisual2 *iface,
+ 
+     if (content)
+     {
+-        if (FAILED(IUnknown_QueryInterface(content, &IID_IWineDXGICompositionSwapChain, (void **)&swapchain)))
++        if (dc_is_surface(content))
++            TRACE("Content %p is a surface.\n", content);
++        else if (FAILED(IUnknown_QueryInterface(content, &IID_IWineDXGICompositionSwapChain, (void **)&swapchain)))
+             FIXME("Content %p is not a composition swap chain; it will not be shown.\n", content);
+         else
+             IWineDXGICompositionSwapChain_Release(swapchain);
+@@ -650,15 +659,28 @@ static HRESULT STDMETHODCALLTYPE visual_AddVisual(IDCompositionVisual2 *iface, I
+ {
+     struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
+     struct composition_visual *child_impl = unsafe_impl_from_IDCompositionVisual(child);
++    struct composition_visual *reference_impl = unsafe_impl_from_IDCompositionVisual(reference);
+     struct composition_visual **children;
+-    unsigned int capacity;
++    unsigned int capacity, index;
+ 
+     TRACE("iface %p, child %p, insert_above %d, reference %p.\n", iface, child, insert_above, reference);
+ 
+-    if (!child_impl)
++    if (!child_impl || (reference && !reference_impl))
+         return E_INVALIDARG;
+ 
+-    /* Stacking order does not matter while contents are drawn independently. */
++    /* Children are kept lowest first. Without a reference visual, insert_above puts the child
++     * under all its siblings and !insert_above over them (as Windows does); with one, the child
++     * goes above or under it. */
++    if (!reference)
++        index = insert_above ? 0 : visual->child_count;
++    else
++    {
++        for (index = 0; index < visual->child_count; ++index)
++            if (visual->children[index] == reference_impl) break;
++        if (index == visual->child_count)
++            return E_INVALIDARG;
++        if (insert_above) ++index;
++    }
+     if (visual->child_count == visual->child_capacity)
+     {
+         capacity = max(4, visual->child_capacity * 2);
+@@ -668,7 +690,10 @@ static HRESULT STDMETHODCALLTYPE visual_AddVisual(IDCompositionVisual2 *iface, I
+         visual->child_capacity = capacity;
+     }
+     IDCompositionVisual2_AddRef(&child_impl->IDCompositionVisual2_iface);
+-    visual->children[visual->child_count++] = child_impl;
++    memmove(&visual->children[index + 1], &visual->children[index],
++            (visual->child_count - index) * sizeof(*visual->children));
++    visual->children[index] = child_impl;
++    ++visual->child_count;
+     return S_OK;
+ }
+ 
+@@ -772,15 +797,20 @@ static HRESULT STDMETHODCALLTYPE visual_SetOffsetZ(IDCompositionVisual2 *iface,
+ 
+ static HRESULT STDMETHODCALLTYPE visual_SetOpacityAnimation(IDCompositionVisual2 *iface, IDCompositionAnimation *animation)
+ {
+-    FIXME("iface %p, animation %p, ignoring the animation.\n", iface, animation);
+-    return animation ? S_OK : E_INVALIDARG;
++    TRACE("iface %p, animation %p.\n", iface, animation);
++    if (!animation) return E_INVALIDARG;
++    return visual_set_animation(&impl_from_IDCompositionVisual2(iface)->opacity_animation, animation);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE visual_SetOpacity(IDCompositionVisual2 *iface, float opacity)
+ {
++    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
++
+     TRACE("iface %p, opacity %.8e.\n", iface, opacity);
+     if (!dc_finite(opacity)) return E_INVALIDARG;
+-    impl_from_IDCompositionVisual2(iface)->opacity = opacity;
++    visual->opacity = opacity;
++    if (visual->opacity_animation) IDCompositionAnimation_Release(visual->opacity_animation);
++    visual->opacity_animation = NULL;
+     return S_OK;
+ }
+ 
+@@ -982,6 +1012,7 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+         LeaveCriticalSection(&device->cs);
+         if (target->root)
+             IDCompositionVisual2_Release(&target->root->IDCompositionVisual2_iface);
++        dc_composer_destroy(target->composer);
+         IDCompositionDevice_Release(&device->IDCompositionDevice_iface);
+         free(target);
+     }
+@@ -1214,34 +1245,77 @@ static DWORD WINAPI shared_watch_thread(void *arg)
+     return 0;
+ }
+ 
+-static void commit_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
+-        LONGLONG now, struct shared_watch *watch)
++/* Where a visual is now: its own transform, then its offset, then its parent's. Tells the input
++ * sink and whoever shows a tree in this visual. */
++static void place_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
++        LONGLONG now, struct shared_watch *watch, D2D_MATRIX_3X2_F *matrix)
+ {
+-    D2D_MATRIX_3X2_F matrix, local;
+-    IWineDXGICompositionSwapChain *swapchain;
+-    IUnknown *presenter, *content;
+-    unsigned int i;
+-    HWND source;
+-    float x, y;
++    D2D_MATRIX_3X2_F local;
+ 
+-    /* The visual's own transform, then its offset, then its parent's. */
+     visual_local_matrix(visual, now, &local);
+-    dc_matrix_multiply(&local, parent_matrix, &matrix);
+-    x = matrix.dx;
+-    y = matrix.dy;
+-    if (visual->input_sink_window) visual_register_input_sink(visual, window, &matrix, now);
++    dc_matrix_multiply(&local, parent_matrix, matrix);
++    if (visual->input_sink_window) visual_register_input_sink(visual, window, matrix, now);
+     /* Tell whoever shows a tree in this visual where it is now. A shared visual can be in the
+      * tree of another one (a target opened from a handle whose root is itself a shared visual):
+      * the watch drawing that tree tells it, when it moved, but never its own. */
+     if (visual->shared && (!watch || (wcscmp(visual->shared->wake_name, watch->state->wake_name)
+-            && (visual->shared->window != (ULONG_PTR)window || memcmp(&visual->shared->matrix, &matrix, sizeof(matrix))))))
++            && (visual->shared->window != (ULONG_PTR)window || memcmp(&visual->shared->matrix, matrix, sizeof(*matrix))))))
+     {
+-        TRACE("shared visual %s is in window %p at (%.1f,%.1f).\n", debugstr_w(visual->shared->wake_name), window, x, y);
++        TRACE("shared visual %s is in window %p at (%.1f,%.1f).\n", debugstr_w(visual->shared->wake_name), window,
++                matrix->dx, matrix->dy);
+         visual->shared->window = (ULONG_PTR)window;
+-        visual->shared->matrix = matrix;
++        visual->shared->matrix = *matrix;
+         InterlockedIncrement(&visual->shared->generation);
+         if (visual->shared_wake) SetEvent(visual->shared_wake);
+     }
++}
++
++/* Shows a composition swap chain in WINDOW at (X, Y). */
++static void show_swap_chain(HWND window, IUnknown *content, float x, float y)
++{
++    IWineDXGICompositionSwapChain *swapchain;
++    DXGI_SWAP_CHAIN_DESC1 desc;
++    IDXGISwapChain1 *chain;
++
++    if (!content || FAILED(IUnknown_QueryInterface(content, &IID_IWineDXGICompositionSwapChain, (void **)&swapchain)))
++        return;
++    /* A swap chain with alpha makes a window without a redirection
++     * surface a sheet of glass (as DwmExtendFrameIntoClientArea's
++     * negative margins do, 0435): the pixels' own alpha is shown. Chrome's
++     * menus are such windows, with a shadow in a transparent margin --
++     * drawn black without it. A window with one is opaque on Windows:
++     * the visual is blended over what it painted (winex11 composes it). */
++    if ((GetWindowLongW(window, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) &&
++        SUCCEEDED(IUnknown_QueryInterface(content, &IID_IDXGISwapChain1, (void **)&chain)))
++    {
++        if (SUCCEEDED(IDXGISwapChain1_GetDesc1(chain, &desc)) &&
++            (desc.AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED || desc.AlphaMode == DXGI_ALPHA_MODE_STRAIGHT) &&
++            !GetPropW(window, L"__wine_dwm_glass"))
++        {
++            HANDLE thread;
++
++            SetPropW(window, L"__wine_dwm_glass", (HANDLE)1);
++#ifndef SG_MUTANT_REENTER
++            if ((thread = CreateThread(NULL, 0, glass_frame_changed, window, 0, NULL))) CloseHandle(thread);
++            else
++#endif
++                glass_frame_changed(window);
++        }
++        IDXGISwapChain1_Release(chain);
++    }
++    IWineDXGICompositionSwapChain_set_target(swapchain, window, (int)x, (int)y);
++    IWineDXGICompositionSwapChain_Release(swapchain);
++}
++
++static void commit_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
++        LONGLONG now, struct shared_watch *watch)
++{
++    D2D_MATRIX_3X2_F matrix;
++    IUnknown *presenter;
++    unsigned int i;
++    HWND source;
++
++    place_visual(window, visual, parent_matrix, now, watch, &matrix);
+     if (watch && visual->content && (source = dc_surface_get_window(visual->content)))
+     {
+         embed_window(watch, window, source);
+@@ -1250,44 +1324,155 @@ static void commit_visual(HWND window, struct composition_visual *visual, const
+         return;
+     }
+     presenter = visual->content ? dc_surface_get_presenter(visual->content) : NULL;
+-    content = presenter ? presenter : visual->content;
+-    if (content && SUCCEEDED(IUnknown_QueryInterface(content,
+-            &IID_IWineDXGICompositionSwapChain, (void **)&swapchain)))
++    show_swap_chain(window, presenter ? presenter : visual->content, matrix.dx, matrix.dy);
++    if (presenter)
++        IUnknown_Release(presenter);
++    for (i = 0; i < visual->child_count; ++i)
++        commit_visual(window, visual->children[i], &matrix, now, watch);
++}
++
++/* Can the tree be drawn here, at commit? Its contents must all be surfaces of this process. */
++static BOOL tree_composable(const struct composition_visual *visual, BOOL *has_content)
++{
++    unsigned int i;
++
++    if (visual->content)
++    {
++        if (!dc_is_surface(visual->content) || dc_surface_get_window(visual->content))
++            return FALSE;
++        *has_content = TRUE;
++    }
++    for (i = 0; i < visual->child_count; ++i)
++        if (!tree_composable(visual->children[i], has_content))
++            return FALSE;
++    return TRUE;
++}
++
++struct layer_list
++{
++    struct dc_layer *layers;
++    unsigned int count, capacity;
++};
++
++static void rect_transform_bounds(const D2D_RECT_F *rect, const D2D_MATRIX_3X2_F *m, D2D_RECT_F *out)
++{
++    float xs[4] = { rect->left, rect->right, rect->left, rect->right };
++    float ys[4] = { rect->top, rect->top, rect->bottom, rect->bottom };
++    unsigned int i;
++
++    out->left = out->top = FLT_MAX;
++    out->right = out->bottom = -FLT_MAX;
++    for (i = 0; i < 4; ++i)
++    {
++        float x = xs[i] * m->_11 + ys[i] * m->_21 + m->_31;
++        float y = xs[i] * m->_12 + ys[i] * m->_22 + m->_32;
++        out->left = min(out->left, x);
++        out->right = max(out->right, x);
++        out->top = min(out->top, y);
++        out->bottom = max(out->bottom, y);
++    }
++}
++
++/* The layers a visual and its children draw, lowest first: the visual's content, then its
++ * children in order, each with the opacity and clip of the visual and its parents. */
++static void collect_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
++        LONGLONG now, struct layer_list *list, D2D_RECT_F clip, float opacity, BOOL linear)
++{
++    D2D_MATRIX_3X2_F matrix;
++    D2D_RECT_F rect, bounds;
++    struct dc_layer *layer;
++    unsigned int i;
++
++    place_visual(window, visual, parent_matrix, now, NULL, &matrix);
++    if (!visual->visible)
++        return;
++    opacity *= visual->opacity_animation ? dc_animation_value(visual->opacity_animation, now) : visual->opacity;
++    if (visual->effect)
++        opacity *= dc_effect_opacity(visual->effect, now);
++    if (visual->interpolation == DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR) linear = TRUE;
++    else if (visual->interpolation == DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR) linear = FALSE;
++    /* a clip is in the visual's own coordinates */
++    if ((visual->has_clip_rect && (rect = visual->clip_rect, TRUE))
++            || (visual->clip_object && dc_clip_rect(visual->clip_object, now, &rect)))
+     {
+-        IDXGISwapChain1 *chain;
+-        DXGI_SWAP_CHAIN_DESC1 desc;
+-
+-        /* A swap chain with alpha makes a window without a redirection
+-         * surface a sheet of glass (as DwmExtendFrameIntoClientArea's
+-         * negative margins do, 0435): the pixels' own alpha is shown. Chrome's
+-         * menus are such windows, with a shadow in a transparent margin --
+-         * drawn black without it. A window with one is opaque on Windows:
+-         * the visual is blended over what it painted (winex11 composes it). */
+-        if ((GetWindowLongW(window, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) &&
+-            SUCCEEDED(IUnknown_QueryInterface(content, &IID_IDXGISwapChain1, (void **)&chain)))
++        if (rect.left <= -FLT_MAX / 2 && rect.top <= -FLT_MAX / 2 && rect.right >= FLT_MAX / 2 && rect.bottom >= FLT_MAX / 2)
++            bounds = clip;
++        else
++            rect_transform_bounds(&rect, &matrix, &bounds);
++        clip.left = max(clip.left, bounds.left);
++        clip.top = max(clip.top, bounds.top);
++        clip.right = min(clip.right, bounds.right);
++        clip.bottom = min(clip.bottom, bounds.bottom);
++    }
++
++    if (visual->content)
++    {
++        if (list->count == list->capacity)
+         {
+-            if (SUCCEEDED(IDXGISwapChain1_GetDesc1(chain, &desc)) &&
+-                (desc.AlphaMode == DXGI_ALPHA_MODE_PREMULTIPLIED || desc.AlphaMode == DXGI_ALPHA_MODE_STRAIGHT) &&
+-                !GetPropW(window, L"__wine_dwm_glass"))
+-            {
+-                HANDLE thread;
++            unsigned int capacity = max(8, list->capacity * 2);
++            struct dc_layer *layers;
+ 
+-                SetPropW(window, L"__wine_dwm_glass", (HANDLE)1);
+-#ifndef SG_MUTANT_REENTER
+-                if ((thread = CreateThread(NULL, 0, glass_frame_changed, window, 0, NULL))) CloseHandle(thread);
+-                else
+-#endif
+-                    glass_frame_changed(window);
+-            }
+-            IDXGISwapChain1_Release(chain);
++            if (!(layers = realloc(list->layers, capacity * sizeof(*layers))))
++                return;
++            list->layers = layers;
++            list->capacity = capacity;
+         }
+-        IWineDXGICompositionSwapChain_set_target(swapchain, window, (int)x, (int)y);
+-        IWineDXGICompositionSwapChain_Release(swapchain);
++        layer = &list->layers[list->count];
++        if ((layer->texture = dc_surface_get_texture(visual->content, &layer->device, &layer->width, &layer->height,
++                &layer->opaque)))
++        {
++            layer->matrix = matrix;
++            layer->clip = clip;
++            layer->opacity = opacity;
++            layer->linear = linear;
++            ++list->count;
++        }
++        /* the surface is shown in the tree's picture, not by a swap chain of its own */
++        dc_surface_hide_presenter(visual->content);
+     }
+-    if (presenter)
+-        IUnknown_Release(presenter);
+     for (i = 0; i < visual->child_count; ++i)
+-        commit_visual(window, visual->children[i], &matrix, now, watch);
++        collect_visual(window, visual->children[i], &matrix, now, list, clip, opacity, linear);
++}
++
++/* Draws a target whose contents are surfaces into one picture; FALSE if the tree is not one. */
++static BOOL compose_target(struct composition_target *target, LONGLONG now)
++{
++    static const D2D_MATRIX_3X2_F identity = { { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
++    const D2D_RECT_F everywhere = { -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX };
++    struct layer_list list = {0};
++    BOOL has_content = FALSE;
++    IUnknown *chain;
++    unsigned int i;
++
++#ifdef SG_MUTANT_DCOMP_NO_COMPOSE
++    return FALSE;
++#endif
++    if (!tree_composable(target->root, &has_content) || (!has_content && !target->composer))
++    {
++        if (target->composer)
++        {
++            dc_composer_destroy(target->composer);
++            target->composer = NULL;
++        }
++        return FALSE;
++    }
++    if (!target->composer && !(target->composer = dc_composer_create()))
++        return FALSE;
++
++    collect_visual(target->window, target->root, &identity, now, &list, everywhere, 1.0f, FALSE);
++    TRACE("target %p, window %p: %u surfaces.\n", target, target->window, list.count);
++    if ((chain = dc_composer_draw(target->composer, target->window, list.layers, list.count)))
++    {
++        show_swap_chain(target->window, chain, 0.0f, 0.0f);
++        IUnknown_Release(chain);
++    }
++    for (i = 0; i < list.count; ++i)
++    {
++        ID3D11Texture2D_Release(list.layers[i].texture);
++        ID3D11Device_Release(list.layers[i].device);
++    }
++    free(list.layers);
++    return TRUE;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+@@ -1310,7 +1495,7 @@ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+     {
+         if (target->watch)
+             SetEvent(target->watch->kick);
+-        else if (target->root)
++        else if (target->root && !compose_target(target, now.QuadPart))
+             commit_visual(target->window, target->root, &identity, now.QuadPart, NULL);
+     }
+     device->frame_id++;
+diff --git a/dlls/dcomp/objects.c b/dlls/dcomp/objects.c
+index 4f80fd5..e0b1e93 100644
+--- a/dlls/dcomp/objects.c
++++ b/dlls/dcomp/objects.c
+@@ -28,6 +28,7 @@
+ 
+ #include <math.h>
+ #include <stdarg.h>
++#include <float.h>
+ 
+ #define COBJMACROS
+ #include "windef.h"
+@@ -937,6 +938,19 @@ BOOL dc_is_clip(IDCompositionClip *clip)
+     return !!unsafe_clip(clip);
+ }
+ 
++/* a rectangle clip's rectangle now; the corners' radii are not applied */
++BOOL dc_clip_rect(IDCompositionClip *iface, LONGLONG now, D2D_RECT_F *rect)
++{
++    struct dc_clip *clip = unsafe_clip(iface);
++
++    if (!clip) return FALSE;
++    rect->left = value_get(&clip->v[0], now);
++    rect->top = value_get(&clip->v[1], now);
++    rect->right = value_get(&clip->v[2], now);
++    rect->bottom = value_get(&clip->v[3], now);
++    return TRUE;
++}
++
+ static void clip_destroy(struct dc_object *object)
+ {
+     struct dc_clip *clip = CONTAINING_RECORD(object, struct dc_clip, object);
+@@ -1004,6 +1018,9 @@ HRESULT dc_create_rectangle_clip(IDCompositionRectangleClip **out)
+     clip->object.refcount = 1;
+     clip->object.iids = clip_iids;
+     clip->object.destroy = clip_destroy;
++    /* a new clip clips nothing */
++    clip->v[0].value = clip->v[1].value = -FLT_MAX;
++    clip->v[2].value = clip->v[3].value = FLT_MAX;
+     *out = (IDCompositionRectangleClip *)&clip->object;
+     return S_OK;
+ }
+@@ -1018,6 +1035,15 @@ struct dc_effect
+ };
+ 
+ static const IDCompositionEffectGroupVtbl effect_vtbl;
++static struct dc_effect *unsafe_effect(void *iface);
++
++/* the opacity an effect gives a visual: an effect group's; a transform used as an effect gives none */
++float dc_effect_opacity(IDCompositionEffect *iface, LONGLONG now)
++{
++    struct dc_effect *effect = unsafe_effect(iface);
++
++    return effect ? value_get(&effect->opacity, now) : 1.0f;
++}
+ static const GUID *const effect_iids[] = { &IID_IDCompositionEffect, &IID_IDCompositionEffectGroup, NULL };
+ 
+ static struct dc_effect *unsafe_effect(void *iface)
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index c252eae..3f15fdf 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -512,6 +512,46 @@ IUnknown *dc_surface_get_presenter(IUnknown *content)
+     return ret;
+ }
+ 
++/* Stops showing a surface through a swap chain of its own (its target draws it). */
++void dc_surface_hide_presenter(IUnknown *content)
++{
++    struct composition_surface *surface = unsafe_impl_from_surface(content);
++    IDXGISwapChain1 *chain;
++
++    if (!surface || !surface->chain) return;
++    EnterCriticalSection(&surface->cs);
++    chain = surface->chain;
++    surface->chain = NULL;
++    surface->dirty = TRUE;
++    LeaveCriticalSection(&surface->cs);
++    if (chain) IDXGISwapChain1_Release(chain);
++}
++
++BOOL dc_is_surface(IUnknown *content)
++{
++    return !!unsafe_impl_from_surface(content);
++}
++
++/* The texture of a surface, as last drawn, with its device (both referenced); NULL if the content
++ * is not a surface. */
++ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device, UINT *width, UINT *height,
++        BOOL *opaque)
++{
++    struct composition_surface *surface = unsafe_impl_from_surface(content);
++    ID3D11Texture2D *ret;
++
++    if (!surface || !surface->texture)
++        return NULL;
++    EnterCriticalSection(&surface->cs);
++    ID3D11Texture2D_AddRef(ret = surface->texture);
++    ID3D11Device_AddRef(*device = surface->device);
++    *width = surface->width;
++    *height = surface->height;
++    *opaque = surface->alpha_mode == DXGI_ALPHA_MODE_IGNORE;
++    LeaveCriticalSection(&surface->cs);
++    return ret;
++}
++
+ /* ---- surface handles and window surfaces ---------------------------------- */
+ 
+ /* A surface handle is a small shared memory section: it can be duplicated into
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index bc29ebd..e336393 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -452,6 +452,233 @@ static void test_toplevel_target(struct d3d *d3d, BOOL redirected)
+     winetest_pop_context();
+ }
+ 
++static IDCompositionSurface *create_filled_surface(struct d3d *d3d, IDCompositionDesktopDevice *dcomp,
++        UINT width, UINT height, const float *color)
++{
++    ID3D11RenderTargetView *view;
++    IDCompositionSurface *surface;
++    ID3D11Texture2D *texture;
++    POINT offset;
++    HRESULT hr;
++
++    hr = IDCompositionDesktopDevice_CreateSurface(dcomp, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
++            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
++    ok(hr == S_OK, "CreateSurface: got %#lx.\n", hr);
++    if (FAILED(hr)) return NULL;
++    hr = IDCompositionSurface_BeginDraw(surface, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset);
++    ok(hr == S_OK, "BeginDraw: got %#lx.\n", hr);
++    ID3D11Device_CreateRenderTargetView(d3d->device, (ID3D11Resource *)texture, NULL, &view);
++    ID3D11DeviceContext_ClearRenderTargetView(d3d->context, view, color);
++    ID3D11RenderTargetView_Release(view);
++    ID3D11Texture2D_Release(texture);
++    hr = IDCompositionSurface_EndDraw(surface);
++    ok(hr == S_OK, "EndDraw: got %#lx.\n", hr);
++    return surface;
++}
++
++static IDCompositionVisual2 *surface_visual(IDCompositionDesktopDevice *dcomp, IDCompositionSurface *surface,
++        float x, float y)
++{
++    IDCompositionVisual2 *visual;
++
++    IDCompositionDesktopDevice_CreateVisual(dcomp, &visual);
++    if (surface) IDCompositionVisual2_SetContent(visual, (IUnknown *)surface);
++    IDCompositionVisual2_SetOffsetX(visual, x);
++    IDCompositionVisual2_SetOffsetY(visual, y);
++    return visual;
++}
++
++/* Several surfaces in one target, as a window's caption buttons are drawn: each is shown
++ * where its visual is, over its parent's content and its lower siblings, blended, with the
++ * visual's transform, effect opacity and clip (also on its children). */
++static void test_surface_tree(struct d3d *d3d)
++{
++    static const float magenta[4] = { 1, 0, 1, 1 }, white[4] = { 1, 1, 1, 1 };
++    /* without a reference visual, insert_above puts the child under all its siblings, and
++     * !insert_above over them; with one, above or under the reference */
++    static const struct { BOOL a_above; BOOL b_above; BOOL b_ref; COLORREF overlap; } orders[] =
++    {
++        { FALSE, FALSE, FALSE, RGB(255, 0, 0) },
++        { TRUE,  TRUE,  FALSE, RGB(0, 255, 0) },
++        { TRUE,  FALSE, TRUE,  RGB(0, 255, 0) },
++        { TRUE,  TRUE,  TRUE,  RGB(255, 0, 0) },
++        { FALSE, FALSE, TRUE,  RGB(0, 255, 0) },
++        { FALSE, TRUE,  TRUE,  RGB(255, 0, 0) },
++    };
++    IDCompositionSurface *sa, *sb, *sc, *sd, *se, *sg, *sh, *sr;
++    IDCompositionVisual2 *root, *a, *b, *c, *d, *e, *f, *g, *h;
++    IDCompositionScaleTransform *scale;
++    IDCompositionRectangleClip *rect_clip;
++    IDCompositionEffectGroup *effect;
++    IDCompositionDesktopDevice *dcomp;
++    IDCompositionTarget *target;
++    D2D_MATRIX_3X2_F matrix;
++    D2D_RECT_F clip;
++    unsigned int i;
++    HRESULT hr;
++    HWND hwnd;
++
++    hwnd = create_popup(0, "surfaces", RGB(0, 0, 255));
++    pump(150);
++    hr = DCompositionCreateDevice3((IUnknown *)d3d->dxgi, &IID_IDCompositionDesktopDevice, (void **)&dcomp);
++    ok(hr == S_OK, "DCompositionCreateDevice3: got %#lx.\n", hr);
++    if (FAILED(hr)) goto done;
++    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(dcomp, hwnd, TRUE, &target);
++    ok(hr == S_OK, "CreateTargetForHwnd: got %#lx.\n", hr);
++
++    /* the root's own content is under its children */
++    sr = create_filled_surface(d3d, dcomp, 400, 20, white);
++    root = surface_visual(dcomp, NULL, 0, 0);
++
++    sa = create_filled_surface(d3d, dcomp, 100, 100, green);
++    sb = create_filled_surface(d3d, dcomp, 100, 100, red);
++    a = surface_visual(dcomp, sa, 0, 0);
++    b = surface_visual(dcomp, sb, 50, 0);
++
++    /* a 1x1 surface stretched by a matrix, as a solid fill */
++    sc = create_filled_surface(d3d, dcomp, 1, 1, magenta);
++    c = surface_visual(dcomp, sc, 0, 0);
++    memset(&matrix, 0, sizeof(matrix));
++    matrix._11 = 150.0f;
++    matrix._22 = 40.0f;
++    matrix._31 = 0.0f;
++    matrix._32 = 120.0f;
++    IDCompositionVisual2_SetTransform(c, &matrix);
++
++    /* an effect group's opacity */
++    sd = create_filled_surface(d3d, dcomp, 50, 50, green);
++    d = surface_visual(dcomp, sd, 200, 0);
++    hr = IDCompositionDesktopDevice_CreateEffectGroup(dcomp, &effect);
++    ok(hr == S_OK, "CreateEffectGroup: got %#lx.\n", hr);
++    IDCompositionEffectGroup_SetOpacity(effect, 0.5f);
++    IDCompositionVisual2_SetEffect(d, (IDCompositionEffect *)effect);
++
++    /* a clip on the visual itself, in its own coordinates */
++    se = create_filled_surface(d3d, dcomp, 100, 50, red);
++    e = surface_visual(dcomp, se, 200, 100);
++    clip.left = clip.top = 0.0f;
++    clip.right = clip.bottom = 50.0f;
++    IDCompositionVisual2_SetClip(e, &clip);
++
++    /* a clip on a parent without content clips its child */
++    f = surface_visual(dcomp, NULL, 300, 100);
++    clip.right = clip.bottom = 40.0f;
++    IDCompositionVisual2_SetClip(f, &clip);
++    sg = create_filled_surface(d3d, dcomp, 80, 80, green);
++    g = surface_visual(dcomp, sg, 0, 0);
++    IDCompositionVisual2_AddVisual(f, (IDCompositionVisual *)g, TRUE, NULL);
++
++    /* a scale transform object around a centre */
++    sh = create_filled_surface(d3d, dcomp, 20, 20, green);
++    h = surface_visual(dcomp, sh, 350, 150);
++    IDCompositionDesktopDevice_CreateScaleTransform(dcomp, &scale);
++    IDCompositionScaleTransform_SetScaleX(scale, 2.0f);
++    IDCompositionScaleTransform_SetScaleY(scale, 2.0f);
++    IDCompositionScaleTransform_SetCenterX(scale, 10.0f);
++    IDCompositionScaleTransform_SetCenterY(scale, 10.0f);
++    IDCompositionVisual2_SetTransformObject(h, (IDCompositionTransform *)scale);
++    /* a new rectangle clip clips nothing */
++    hr = IDCompositionDesktopDevice_CreateRectangleClip(dcomp, &rect_clip);
++    ok(hr == S_OK, "CreateRectangleClip: got %#lx.\n", hr);
++    IDCompositionVisual2_SetClipObject(h, (IDCompositionClip *)rect_clip);
++
++    IDCompositionVisual2_SetContent(root, (IUnknown *)sr);
++    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)root);
++
++    for (i = 0; i < ARRAY_SIZE(orders); i++)
++    {
++        winetest_push_context("order %u", i);
++        IDCompositionVisual2_RemoveAllVisuals(root);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)c, TRUE, NULL);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)a, orders[i].a_above, NULL);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)b, orders[i].b_above,
++                orders[i].b_ref ? (IDCompositionVisual *)a : NULL);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)d, TRUE, NULL);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)e, TRUE, NULL);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)f, TRUE, NULL);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)h, TRUE, NULL);
++        hr = IDCompositionDesktopDevice_Commit(dcomp);
++        ok(hr == S_OK, "Commit: got %#lx.\n", hr);
++        pump(250);
++
++        check_pixel(hwnd, 25, 50, RGB(0, 255, 0));
++        check_pixel(hwnd, 125, 50, RGB(255, 0, 0));
++        check_pixel(hwnd, 75, 50, orders[i].overlap);
++        if (i) { winetest_pop_context(); continue; }
++
++        /* the root's content: white at the root's (0,0), under the children */
++        check_pixel(hwnd, 175, 10, RGB(255, 255, 255));
++        check_pixel(hwnd, 175, 30, RGB(0, 0, 255));
++        check_pixel(hwnd, 10, 10, RGB(0, 255, 0));
++        /* stretched */
++        check_pixel(hwnd, 5, 125, RGB(255, 0, 255));
++        check_pixel(hwnd, 140, 155, RGB(255, 0, 255));
++        check_pixel(hwnd, 160, 140, RGB(0, 0, 255));
++        check_pixel(hwnd, 75, 165, RGB(0, 0, 255));
++        /* half opaque over the window's blue */
++        check_pixel(hwnd, 225, 25, RGB(0, 0x80, 0x7f));
++        /* clipped */
++        check_pixel(hwnd, 225, 125, RGB(255, 0, 0));
++        check_pixel(hwnd, 275, 125, RGB(0, 0, 255));
++        check_pixel(hwnd, 320, 120, RGB(0, 255, 0));
++        check_pixel(hwnd, 350, 120, RGB(0, 0, 255));
++        check_pixel(hwnd, 320, 145, RGB(0, 0, 255));
++        /* scaled around its centre: 340-380 */
++        check_pixel(hwnd, 343, 165, RGB(0, 255, 0));
++        check_pixel(hwnd, 377, 177, RGB(0, 255, 0));
++        check_pixel(hwnd, 337, 165, RGB(0, 0, 255));
++        check_pixel(hwnd, 383, 165, RGB(0, 0, 255));
++        winetest_pop_context();
++    }
++
++    /* a surface drawn again shows at the next commit */
++    winetest_push_context("redrawn");
++    {
++        ID3D11RenderTargetView *view;
++        ID3D11Texture2D *texture;
++        POINT offset;
++
++        hr = IDCompositionSurface_BeginDraw(sa, NULL, &IID_ID3D11Texture2D, (void **)&texture, &offset);
++        ok(hr == S_OK, "BeginDraw: got %#lx.\n", hr);
++        ID3D11Device_CreateRenderTargetView(d3d->device, (ID3D11Resource *)texture, NULL, &view);
++        ID3D11DeviceContext_ClearRenderTargetView(d3d->context, view, magenta);
++        ID3D11RenderTargetView_Release(view);
++        ID3D11Texture2D_Release(texture);
++        IDCompositionSurface_EndDraw(sa);
++        IDCompositionDesktopDevice_Commit(dcomp);
++        pump(250);
++        check_pixel(hwnd, 25, 50, RGB(255, 0, 255));
++        check_pixel(hwnd, 125, 50, RGB(255, 0, 0));
++    }
++    winetest_pop_context();
++
++    IDCompositionTarget_Release(target);
++    IDCompositionScaleTransform_Release(scale);
++    IDCompositionRectangleClip_Release(rect_clip);
++    IDCompositionEffectGroup_Release(effect);
++    IDCompositionVisual2_Release(h);
++    IDCompositionVisual2_Release(g);
++    IDCompositionVisual2_Release(f);
++    IDCompositionVisual2_Release(e);
++    IDCompositionVisual2_Release(d);
++    IDCompositionVisual2_Release(c);
++    IDCompositionVisual2_Release(b);
++    IDCompositionVisual2_Release(a);
++    IDCompositionVisual2_Release(root);
++    IDCompositionSurface_Release(sh);
++    IDCompositionSurface_Release(sg);
++    IDCompositionSurface_Release(se);
++    IDCompositionSurface_Release(sd);
++    IDCompositionSurface_Release(sc);
++    IDCompositionSurface_Release(sb);
++    IDCompositionSurface_Release(sa);
++    IDCompositionSurface_Release(sr);
++    IDCompositionDesktopDevice_Release(dcomp);
++done:
++    DestroyWindow(hwnd);
++    pump(100);
++}
++
+ static void test_composition(void)
+ {
+     WNDCLASSA wc = { 0 };
+@@ -475,6 +702,7 @@ static void test_composition(void)
+     test_visual_over_siblings(&d3d, TRUE);
+     test_toplevel_target(&d3d, TRUE);
+     test_toplevel_target(&d3d, FALSE);
++    test_surface_tree(&d3d);
+     release_d3d(&d3d);
+ done:
+     UnregisterClassA("dcomp_test", NULL);
