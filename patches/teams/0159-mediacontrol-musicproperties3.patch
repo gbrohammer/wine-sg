@@ -1,0 +1,416 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media.mediacontrol: Add IMusicDisplayProperties3 and weak references to MusicDisplayProperties.
+
+Windows' MusicDisplayProperties has AlbumTrackCount (IMusicDisplayProperties3)
+and is a weak reference source; GetIids lists IMusicDisplayProperties,
+IWeakReferenceSource, IMusicDisplayProperties2 and IMusicDisplayProperties3,
+in that order. A program that queried IMusicDisplayProperties3 got
+E_NOINTERFACE, which its runtime reported as an unhandled error.
+
+Numbers that were never set (AlbumTrackCount, TrackNumber) read 0 with
+HRESULT_FROM_WIN32(ERROR_NOT_FOUND), as on Windows; setting one, even to
+0, makes it found, and ClearAll unsets them again. A weak reference
+resolves to the object while it has strong references.
+
+The test passes on Windows 11 24H2 and on Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.media.mediacontrol/main.c b/dlls/windows.media.mediacontrol/main.c
+index 585cb95..ecb88e8 100644
+--- a/dlls/windows.media.mediacontrol/main.c
++++ b/dlls/windows.media.mediacontrol/main.c
+@@ -266,13 +266,21 @@ struct music_properties
+ {
+     IMusicDisplayProperties IMusicDisplayProperties_iface;
+     IMusicDisplayProperties2 IMusicDisplayProperties2_iface;
++    IMusicDisplayProperties3 IMusicDisplayProperties3_iface;
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
+     LONG ref;
++    LONG ref_weak;
+ 
+     HSTRING album_title;
+     HSTRING album_artist;
+     HSTRING artist;
+     HSTRING title;
++    /* the numbers read as 0 with ERROR_NOT_FOUND until they are set, as on Windows */
+     UINT32 track_number;
++    BOOL track_number_set;
++    UINT32 album_track_count;
++    BOOL album_track_count_set;
+     IVector_HSTRING *genres;
+ };
+ 
+@@ -304,6 +312,20 @@ static HRESULT WINAPI music_properties_QueryInterface( IMusicDisplayProperties *
+         return S_OK;
+     }
+ 
++    if (IsEqualGUID( iid, &IID_IMusicDisplayProperties3 ))
++    {
++        *out = &impl->IMusicDisplayProperties3_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
++
++    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++    {
++        *out = &impl->IWeakReferenceSource_iface;
++        IWeakReferenceSource_AddRef( &impl->IWeakReferenceSource_iface );
++        return S_OK;
++    }
++
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -314,6 +336,7 @@ static ULONG WINAPI music_properties_AddRef( IMusicDisplayProperties *iface )
+     struct music_properties *impl = impl_from_IMusicDisplayProperties( iface );
+     ULONG ref = InterlockedIncrement( &impl->ref );
+     TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
++    InterlockedIncrement( &impl->ref_weak );
+     return ref;
+ }
+ 
+@@ -326,20 +349,127 @@ static ULONG WINAPI music_properties_Release( IMusicDisplayProperties *iface )
+ 
+     if (!ref)
+     {
++        /* what it holds goes now; the object itself with its last weak reference */
+         WindowsDeleteString( impl->album_title );
+         WindowsDeleteString( impl->album_artist );
+         WindowsDeleteString( impl->artist );
+         WindowsDeleteString( impl->title );
++        impl->album_title = impl->album_artist = impl->artist = impl->title = NULL;
+         if (impl->genres) IVector_HSTRING_Release( impl->genres );
+-        free( impl );
++        impl->genres = NULL;
+     }
++    IWeakReference_Release( &impl->IWeakReference_iface );
+     return ref;
+ }
+ 
++static inline struct music_properties *music_properties_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct music_properties, IWeakReference_iface );
++}
++
++static HRESULT WINAPI music_properties_weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        *out = iface;
++        IWeakReference_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI music_properties_weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &music_properties_from_IWeakReference( iface )->ref_weak );
++}
++
++static ULONG WINAPI music_properties_weak_Release( IWeakReference *iface )
++{
++    struct music_properties *impl = music_properties_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref_weak );
++    if (!ref) free( impl );
++    return ref;
++}
++
++/* the object, while someone still holds it (else NULL, as Windows answers) */
++static HRESULT WINAPI music_properties_weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct music_properties *impl = music_properties_from_IWeakReference( iface );
++    HRESULT hr;
++    LONG ref;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = ReadNoFence( &impl->ref ))) return S_OK;
++    } while (ref != InterlockedCompareExchange( &impl->ref, ref + 1, ref ));
++    InterlockedIncrement( &impl->ref_weak );   /* as music_properties_AddRef */
++
++    hr = IMusicDisplayProperties_QueryInterface( &impl->IMusicDisplayProperties_iface, iid, (void **)out );
++    IMusicDisplayProperties_Release( &impl->IMusicDisplayProperties_iface );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl music_properties_weak_vtbl =
++{
++    music_properties_weak_QueryInterface,
++    music_properties_weak_AddRef,
++    music_properties_weak_Release,
++    music_properties_weak_Resolve,
++};
++
++static inline struct music_properties *music_properties_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct music_properties, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI music_properties_weak_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct music_properties *impl = music_properties_from_IWeakReferenceSource( iface );
++    return IMusicDisplayProperties_QueryInterface( &impl->IMusicDisplayProperties_iface, iid, out );
++}
++
++static ULONG WINAPI music_properties_weak_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct music_properties *impl = music_properties_from_IWeakReferenceSource( iface );
++    return IMusicDisplayProperties_AddRef( &impl->IMusicDisplayProperties_iface );
++}
++
++static ULONG WINAPI music_properties_weak_source_Release( IWeakReferenceSource *iface )
++{
++    struct music_properties *impl = music_properties_from_IWeakReferenceSource( iface );
++    return IMusicDisplayProperties_Release( &impl->IMusicDisplayProperties_iface );
++}
++
++static HRESULT WINAPI music_properties_weak_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct music_properties *impl = music_properties_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    *ref = &impl->IWeakReference_iface;
++    IWeakReference_AddRef( *ref );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl music_properties_weak_source_vtbl =
++{
++    music_properties_weak_source_QueryInterface,
++    music_properties_weak_source_AddRef,
++    music_properties_weak_source_Release,
++    music_properties_weak_source_GetWeakReference,
++};
++
+ static HRESULT WINAPI music_properties_GetIids( IMusicDisplayProperties *iface, ULONG *iid_count, IID **iids )
+ {
+     TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
+-    return SG_GET_IIDS( iid_count, iids, &IID_IMusicDisplayProperties, &IID_IMusicDisplayProperties2 );
++    return SG_GET_IIDS( iid_count, iids, &IID_IMusicDisplayProperties, &IID_IWeakReferenceSource,
++                        &IID_IMusicDisplayProperties2, &IID_IMusicDisplayProperties3 );
+ }
+ 
+ static HRESULT WINAPI music_properties_GetRuntimeClassName( IMusicDisplayProperties *iface, HSTRING *class_name )
+@@ -457,7 +587,7 @@ static HRESULT STDMETHODCALLTYPE music_properties2_get_TrackNumber( IMusicDispla
+     TRACE( "iface %p, value %p\n", iface, value );
+     if (!value) return E_POINTER;
+     *value = impl->track_number;
+-    return S_OK;
++    return impl->track_number_set ? S_OK : HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE music_properties2_put_TrackNumber( IMusicDisplayProperties2 *iface, UINT32 value )
+@@ -465,6 +595,7 @@ static HRESULT STDMETHODCALLTYPE music_properties2_put_TrackNumber( IMusicDispla
+     struct music_properties *impl = impl_from_IMusicDisplayProperties2( iface );
+     TRACE( "iface %p, value %u\n", iface, value );
+     impl->track_number = value;
++    impl->track_number_set = TRUE;
+     return S_OK;
+ }
+ 
+@@ -495,6 +626,40 @@ static const struct IMusicDisplayProperties2Vtbl music_properties2_vtbl =
+     music_properties2_get_Genres,
+ };
+ 
++DEFINE_IINSPECTABLE( music_properties3, IMusicDisplayProperties3, struct music_properties, IMusicDisplayProperties_iface )
++
++static HRESULT STDMETHODCALLTYPE music_properties3_get_AlbumTrackCount( IMusicDisplayProperties3 *iface, UINT32 *value )
++{
++    struct music_properties *impl = impl_from_IMusicDisplayProperties3( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl->album_track_count;
++    return impl->album_track_count_set ? S_OK : HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static HRESULT STDMETHODCALLTYPE music_properties3_put_AlbumTrackCount( IMusicDisplayProperties3 *iface, UINT32 value )
++{
++    struct music_properties *impl = impl_from_IMusicDisplayProperties3( iface );
++    TRACE( "iface %p, value %u\n", iface, value );
++    impl->album_track_count = value;
++    impl->album_track_count_set = TRUE;
++    return S_OK;
++}
++
++static const struct IMusicDisplayProperties3Vtbl music_properties3_vtbl =
++{
++    music_properties3_QueryInterface,
++    music_properties3_AddRef,
++    music_properties3_Release,
++    /* IInspectable methods */
++    music_properties3_GetIids,
++    music_properties3_GetRuntimeClassName,
++    music_properties3_GetTrustLevel,
++    /* IMusicDisplayProperties3 methods */
++    music_properties3_get_AlbumTrackCount,
++    music_properties3_put_AlbumTrackCount,
++};
++
+ static HRESULT music_properties_create( struct music_properties **out )
+ {
+     struct music_properties *impl;
+@@ -504,7 +669,11 @@ static HRESULT music_properties_create( struct music_properties **out )
+ 
+     impl->IMusicDisplayProperties_iface.lpVtbl = &music_properties_vtbl;
+     impl->IMusicDisplayProperties2_iface.lpVtbl = &music_properties2_vtbl;
++    impl->IMusicDisplayProperties3_iface.lpVtbl = &music_properties3_vtbl;
++    impl->IWeakReferenceSource_iface.lpVtbl = &music_properties_weak_source_vtbl;
++    impl->IWeakReference_iface.lpVtbl = &music_properties_weak_vtbl;
+     impl->ref = 1;
++    impl->ref_weak = 1;
+     if (FAILED( hr = hstring_vector_create( &impl->genres ) ))
+     {
+         free( impl );
+@@ -522,6 +691,9 @@ static void music_properties_clear( struct music_properties *impl )
+     WindowsDeleteString( impl->album_title );
+     impl->title = impl->album_artist = impl->artist = impl->album_title = NULL;
+     impl->track_number = 0;
++    impl->track_number_set = FALSE;
++    impl->album_track_count = 0;
++    impl->album_track_count_set = FALSE;
+     IVector_HSTRING_Clear( impl->genres );
+ }
+ 
+@@ -1247,6 +1419,7 @@ static HRESULT WINAPI display_updater_CopyFromFileAsync( ISystemMediaTransportCo
+             replace_string( &impl->music->album_title, tags.album );
+             replace_string( &impl->music->album_artist, tags.album_artist );
+             impl->music->track_number = tags.track;
++            impl->music->track_number_set = tags.track != 0;
+             add_genre( impl->music->genres, tags.genre );
+         }
+         else
+diff --git a/dlls/windows.media.mediacontrol/tests/mediacontrol.c b/dlls/windows.media.mediacontrol/tests/mediacontrol.c
+index 4adab55..55f06b7 100644
+--- a/dlls/windows.media.mediacontrol/tests/mediacontrol.c
++++ b/dlls/windows.media.mediacontrol/tests/mediacontrol.c
+@@ -24,6 +24,7 @@
+ #include "winstring.h"
+ 
+ #include "roapi.h"
++#include "weakreference.h"
+ 
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_Foundation_Collections
+@@ -63,7 +64,11 @@ static void test_MediaControlStatics(void)
+     ISystemMediaTransportControlsDisplayUpdater *display_updater = NULL;
+     ISystemMediaTransportControls *media_control_statics = NULL;
+     IMusicDisplayProperties2 *music_properties2 = NULL;
++    IMusicDisplayProperties3 *music_properties3 = NULL;
+     IMusicDisplayProperties *music_properties = NULL;
++    ULONG iid_count;
++    UINT32 count;
++    IID *iids;
+     MediaPlaybackType playback_type;
+     IActivationFactory *factory;
+     HSTRING_HEADER header;
+@@ -229,7 +234,78 @@ static void test_MediaControlStatics(void)
+     WindowsDeleteString( str );
+     WindowsDeleteString( ret_str );
+ 
++    hr = IMusicDisplayProperties_QueryInterface( music_properties, &IID_IMusicDisplayProperties3, (void **)&music_properties3 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    count = 0xdeadbeef;
++    /* a number not set reads as 0, not found */
++    hr = IMusicDisplayProperties3_get_AlbumTrackCount( music_properties3, &count );
++    ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "got hr %#lx.\n", hr );
++    ok( !count, "got count %u.\n", count );
++    hr = IMusicDisplayProperties3_put_AlbumTrackCount( music_properties3, 12 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMusicDisplayProperties3_get_AlbumTrackCount( music_properties3, &count );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( count == 12, "got count %u.\n", count );
++
++    hr = IMusicDisplayProperties_GetIids( music_properties, &iid_count, &iids );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( iid_count == 4, "got %lu iids.\n", iid_count );
++    if (hr == S_OK && iid_count == 4)
++    {
++        ok( IsEqualGUID( &iids[0], &IID_IMusicDisplayProperties ), "got %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IWeakReferenceSource ), "got %s.\n", debugstr_guid( &iids[1] ) );
++        ok( IsEqualGUID( &iids[2], &IID_IMusicDisplayProperties2 ), "got %s.\n", debugstr_guid( &iids[2] ) );
++        ok( IsEqualGUID( &iids[3], &IID_IMusicDisplayProperties3 ), "got %s.\n", debugstr_guid( &iids[3] ) );
++    }
++    if (hr == S_OK) CoTaskMemFree( iids );
++
++    /* a weak reference resolves while the object lives */
++    {
++        IWeakReferenceSource *weak_source;
++        IWeakReference *weak;
++        IMusicDisplayProperties *resolved;
++
++        hr = IMusicDisplayProperties_QueryInterface( music_properties, &IID_IWeakReferenceSource, (void **)&weak_source );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = IWeakReferenceSource_GetWeakReference( weak_source, &weak );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        IWeakReferenceSource_Release( weak_source );
++        hr = IWeakReference_Resolve( weak, &IID_IMusicDisplayProperties, (IInspectable **)&resolved );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( resolved == music_properties, "got %p, expected %p.\n", resolved, music_properties );
++        if (resolved) IMusicDisplayProperties_Release( resolved );
++        IWeakReference_Release( weak );
++    }
++
++    /* clearing the display updater unsets them */
++    hr = ISystemMediaTransportControlsDisplayUpdater_ClearAll( display_updater );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    count = 0xdeadbeef;
++    hr = IMusicDisplayProperties3_get_AlbumTrackCount( music_properties3, &count );
++    ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "got hr %#lx.\n", hr );
++    ok( !count, "got count %u.\n", count );
++    count = 0xdeadbeef;
++    hr = IMusicDisplayProperties2_get_TrackNumber( music_properties2, &count );
++    ok( hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND), "got hr %#lx.\n", hr );
++    ok( !count, "got count %u.\n", count );
++    ret_str = (HSTRING)0xdeadbeef;
++    hr = IMusicDisplayProperties2_get_AlbumTitle( music_properties2, &ret_str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !ret_str, "got string %s.\n", debugstr_hstring( ret_str ) );
++    /* a number that is set, even 0, is found */
++    hr = IMusicDisplayProperties2_put_TrackNumber( music_properties2, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMusicDisplayProperties2_get_TrackNumber( music_properties2, &count );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !count, "got count %u.\n", count );
++    hr = IMusicDisplayProperties3_put_AlbumTrackCount( music_properties3, 0 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMusicDisplayProperties3_get_AlbumTrackCount( music_properties3, &count );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !count, "got count %u.\n", count );
++    IMusicDisplayProperties3_Release( music_properties3 );
+     IMusicDisplayProperties2_Release( music_properties2 );
++
+     IMusicDisplayProperties_Release( music_properties );
+     ISystemMediaTransportControlsDisplayUpdater_Release( display_updater );
+     ISystemMediaTransportControls_Release( media_control_statics );
+diff --git a/include/windows.media.idl b/include/windows.media.idl
+index e319c06..9ca8278 100644
+--- a/include/windows.media.idl
++++ b/include/windows.media.idl
+@@ -210,6 +210,17 @@ namespace Windows.Media
+         [propget] HRESULT Genres([out, retval] Windows.Foundation.Collections.IVector<HSTRING> **value);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.MusicDisplayProperties),
++        uuid(4db51ac1-0681-4e8c-9401-b8159d9eefc7)
++    ]
++    interface IMusicDisplayProperties3 : IInspectable
++    {
++        [propget] HRESULT AlbumTrackCount([out, retval] UINT32 *value);
++        [propput] HRESULT AlbumTrackCount([in] UINT32 value);
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.Media.ImageDisplayProperties),
