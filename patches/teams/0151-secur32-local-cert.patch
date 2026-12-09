@@ -1,0 +1,121 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] secur32: Answer SECPKG_ATTR_LOCAL_CERT_CONTEXT.
+
+Schannel's QueryContextAttributes returned SEC_E_UNSUPPORTED_FUNCTION
+for SECPKG_ATTR_LOCAL_CERT_CONTEXT (0x54), with a FIXME. Clients that
+query it after the handshake, as some TLS stacks built on Schannel do,
+took that for a failed connection.
+
+Windows answers with the certificate the context authenticated with,
+and SEC_E_NO_CREDENTIALS when its credentials have none (a client that
+sent no certificate). The credentials now keep their certificate, and
+each context a reference to it. A test checks the client case; it
+passes on Windows 11 and on Wine.
+---
+diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
+index e0e5e2e..fff8cac 100644
+--- a/dlls/secur32/schannel.c
++++ b/dlls/secur32/schannel.c
+@@ -63,6 +63,7 @@ struct schan_context
+     schan_session session;
+     ULONG req_ctx_attr;
+     const CERT_CONTEXT *cert;
++    const CERT_CONTEXT *local_cert; /* the certificate of its credentials, as SECPKG_ATTR_LOCAL_CERT_CONTEXT */
+     SIZE_T header_size;
+     enum control_token control_token;
+     unsigned int alert_type;
+@@ -825,6 +826,7 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
+     creds->credential_use = fCredentialUse;
+     creds->enabled_protocols = enabled_protocols;
+     creds->sg_cred_flags = schanCred ? get_cred_flags(schanCred) : 0;
++    creds->local_cert = NULL;
+ 
+     if (cert && !(key_blob = get_key_blob(cert, &key_size))) goto fail;
+     params.c = creds;
+@@ -842,6 +844,7 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
+ 
+     handle = schan_alloc_handle(creds, SCHAN_HANDLE_CRED);
+     if (handle == SCHAN_INVALID_HANDLE) goto fail;
++    if (cert) creds->local_cert = CertDuplicateCertificateContext(cert);
+ 
+     phCredential->dwLower = handle;
+     phCredential->dwUpper = 0;
+@@ -909,6 +912,7 @@ static SECURITY_STATUS SEC_ENTRY schan_FreeCredentialsHandle(
+         GNUTLS_CALL( free_certificate_credentials, &params );
+     }
+     drop_cached_sessions(creds);
++    if (creds->local_cert) CertFreeCertificateContext(creds->local_cert);
+     free(creds);
+     return SEC_E_OK;
+ }
+@@ -1101,6 +1105,7 @@ static SECURITY_STATUS establish_context(
+         ctx->client = !bIsServer;
+         ctx->cred = cred;
+         ctx->cred_handle = phCredential->dwLower;
++        if (cred->local_cert) ctx->local_cert = CertDuplicateCertificateContext(cred->local_cert);
+ 
+         if (cred->enabled_protocols & SP_PROT_DTLS1_X)
+             ctx->header_size = HEADER_SIZE_DTLS;
+@@ -1516,6 +1521,15 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
+         *cert = CertDuplicateCertificateContext(ctx->cert);
+         return SEC_E_OK;
+     }
++    case SECPKG_ATTR_LOCAL_CERT_CONTEXT:
++    {
++        PCCERT_CONTEXT *cert = buffer;
++
++        /* as Windows: the certificate this side authenticated with; none without one */
++        if (!ctx->local_cert) return SEC_E_NO_CREDENTIALS;
++        *cert = CertDuplicateCertificateContext(ctx->local_cert);
++        return SEC_E_OK;
++    }
+     case SECPKG_ATTR_CONNECTION_INFO:
+     {
+         SecPkgContext_ConnectionInfo *info = buffer;
+@@ -1637,6 +1651,7 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesA(
+     }
+     case SECPKG_ATTR_STREAM_SIZES:
+     case SECPKG_ATTR_REMOTE_CERT_CONTEXT:
++    case SECPKG_ATTR_LOCAL_CERT_CONTEXT:
+     case SECPKG_ATTR_CONNECTION_INFO:
+     case SECPKG_ATTR_ENDPOINT_BINDINGS:
+     case SECPKG_ATTR_UNIQUE_BINDINGS:
+@@ -1899,6 +1914,7 @@ static SECURITY_STATUS SEC_ENTRY schan_DeleteSecurityContext(PCtxtHandle context
+     if (!ctx) return SEC_E_INVALID_HANDLE;
+ 
+     if (ctx->cert) CertFreeCertificateContext(ctx->cert);
++    if (ctx->local_cert) CertFreeCertificateContext(ctx->local_cert);
+     cache_session( ctx );  /* again: a TLS 1.3 server sends its ticket after the handshake */
+     params.session = ctx->session;
+     GNUTLS_CALL( dispose_session, &params );
+diff --git a/dlls/secur32/secur32_priv.h b/dlls/secur32/secur32_priv.h
+index bb32f2b..fd137e5 100644
+--- a/dlls/secur32/secur32_priv.h
++++ b/dlls/secur32/secur32_priv.h
+@@ -89,6 +89,7 @@ typedef struct schan_credentials
+     DWORD enabled_protocols;
+     UINT64 credentials;
+     DWORD sg_cred_flags;  /* Stained Glass OS: SCHANNEL_CRED/SCH_CREDENTIALS dwFlags (validation, revocation) */
++    const void *local_cert; /* the certificate the credentials authenticate with (CERT_CONTEXT), or NULL */
+ } schan_credentials;
+ 
+ struct session_params
+diff --git a/dlls/secur32/tests/schannel.c b/dlls/secur32/tests/schannel.c
+index e464fdb..8966f28 100644
+--- a/dlls/secur32/tests/schannel.c
++++ b/dlls/secur32/tests/schannel.c
+@@ -1195,6 +1195,14 @@ static void test_communication(void)
+     status = QueryCredentialsAttributesA(&cred_handle, SECPKG_CRED_ATTR_NAMES, &names);
+     ok(status == SEC_E_NO_CREDENTIALS, "expected SEC_E_NO_CREDENTIALS, got %08lx\n", status);
+ 
++    /* a client that sent no certificate has no local one */
++    cert = (void *)0xdeadbeef;
++    status = QueryContextAttributesA(&context, SECPKG_ATTR_LOCAL_CERT_CONTEXT, (void*)&cert);
++    ok(status == SEC_E_NO_CREDENTIALS, "QueryContextAttributesA(SECPKG_ATTR_LOCAL_CERT_CONTEXT) got %08lx\n", status);
++    ok(cert == (void *)0xdeadbeef, "got %p\n", cert);
++    status = QueryContextAttributesW(&context, SECPKG_ATTR_LOCAL_CERT_CONTEXT, (void*)&cert);
++    ok(status == SEC_E_NO_CREDENTIALS, "QueryContextAttributesW(SECPKG_ATTR_LOCAL_CERT_CONTEXT) got %08lx\n", status);
++
+     status = QueryContextAttributesA(&context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, (void*)&cert);
+     ok(status == SEC_E_OK, "QueryContextAttributesW(SECPKG_ATTR_REMOTE_CERT_CONTEXT) failed: %08lx\n", status);
+     if(status == SEC_E_OK) {
