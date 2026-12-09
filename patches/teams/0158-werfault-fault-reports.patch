@@ -1,0 +1,836 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] werfault: Report unhandled exceptions and fail-fasts as Windows Error Reporting does.
+
+Windows starts WerFault.exe for a process's unhandled exception (unless
+the process set SEM_NOGPFAULTERRORBOX) and for every fail-fast. With
+reporting to Microsoft off, what remains on the machine is an
+"Application Error" event 1000 in the Application log and, when
+HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps exists,
+a dump <exe>.<pid>.dmp in its DumpFolder (default
+%LOCALAPPDATA%\CrashDumps). Wine logged neither, so a crash left no time,
+code, module or offset anywhere unless a debugger console was there to
+catch winedbg's output.
+
+kernelbase now starts werfault.exe from the system directory (-u -p pid -t
+tid -e EXCEPTION_POINTERS address) and waits for it, before the AeDebug
+debugger and the program's recovery; once per process, never for the
+reporter itself. werfault reads the exception from the process and:
+
+ - writes event 1000 (category 100, error) with Windows' fifteen strings in
+   the form ReadEventLog shows them on Windows: application name, version,
+   time stamp; module name, version, time stamp ("unknown", 0.0.0.0 and
+   the address itself outside any module); code; fault offset (16 hex
+   digits, 8 for a 32-bit process); pid and start time in hexadecimal;
+   both paths; a report id; package full name and package-relative
+   application id. The Application Error source is registered with
+   werfault.exe's message table, Windows' text;
+ - honours LocalDumps and its per-program subkey: DumpFolder, DumpCount
+   (default 10, the oldest dumps go), DumpType 1 (mini, Windows' flags:
+   data segments, unloaded modules, process and thread data, AVX state),
+   2 (full) or 0 (CustomDumpFlags);
+ - puts a line with the local time, code, module and offset, and the
+   faulting thread's stack (with export names), in the debug log.
+
+include/appmodel.h gains PACKAGE_FULL_NAME_MAX_LENGTH.
+
+Compared with Windows 11 24H2 on the same probe: an access violation, a
+fail-fast without a record (STATUS_FAIL_FAST_EXCEPTION at the caller) and
+with one (its code and address), and SEM_NOGPFAULTERRORBOX (no event, no
+dump) give the same codes, modules, offsets, string formats, dumps and
+exit codes (test/werfault-gate.sh). winedbg reads the dumps back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/configure b/configure
+index e38c13b..3d090b2 100755
+--- a/configure
++++ b/configure
+@@ -1820,6 +1820,7 @@ enable_unlodctr
+ enable_view
+ enable_w32tm
+ enable_waitfor
++enable_werfault
+ enable_wevtutil
+ enable_where
+ enable_whoami
+@@ -23463,6 +23464,7 @@ wine_fn_config_makefile programs/unlodctr enable_unlodctr
+ wine_fn_config_makefile programs/view enable_view
+ wine_fn_config_makefile programs/w32tm enable_w32tm
+ wine_fn_config_makefile programs/waitfor enable_waitfor
++wine_fn_config_makefile programs/werfault enable_werfault
+ wine_fn_config_makefile programs/wevtutil enable_wevtutil
+ wine_fn_config_makefile programs/where enable_where
+ wine_fn_config_makefile programs/whoami enable_whoami
+diff --git a/configure.ac b/configure.ac
+index 3ede140..7996c67 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3642,6 +3642,7 @@ WINE_CONFIG_MAKEFILE(programs/unlodctr)
+ WINE_CONFIG_MAKEFILE(programs/view)
+ WINE_CONFIG_MAKEFILE(programs/w32tm)
+ WINE_CONFIG_MAKEFILE(programs/waitfor)
++WINE_CONFIG_MAKEFILE(programs/werfault)
+ WINE_CONFIG_MAKEFILE(programs/wevtutil)
+ WINE_CONFIG_MAKEFILE(programs/where)
+ WINE_CONFIG_MAKEFILE(programs/whoami)
+diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
+index 9eaeca0..ccfb798 100644
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -412,6 +412,8 @@ __ASM_STDCALL_IMPORT(RaiseException,16)
+ __ASM_GLOBAL_IMPORT(RaiseException)
+ #endif
+ 
++static void report_fault( EXCEPTION_POINTERS *epointers );
++
+ /*******************************************************************
+  *           RaiseFailFastException  (kernelbase.@)
+  */
+@@ -440,6 +442,12 @@ void WINAPI DECLSPEC_HOTPATCH RaiseFailFastException( EXCEPTION_RECORD *record,
+          record->ExceptionCode, record->ExceptionAddress, flags, record->NumberParameters,
+          record->ExceptionInformation[0], record->ExceptionInformation[1], record->ExceptionInformation[2] );
+     if (IsDebuggerPresent()) NtRaiseException( record, context, FALSE );
++    else
++    {
++        /* a fail-fast is always reported, whatever the error mode */
++        EXCEPTION_POINTERS ptrs = { record, context };
++        report_fault( &ptrs );
++    }
+     TerminateProcess( GetCurrentProcess(), record->ExceptionCode );
+ }
+ 
+@@ -761,6 +769,40 @@ static BOOL check_resource_write( void *addr )
+ }
+ 
+ 
++/* Windows Error Reporting's fault report: werfault.exe reads the exception
++ * from this process, logs the Application Error event and writes the
++ * LocalDumps dump, while the faulting thread waits. One report per process;
++ * the reporter's own faults are not reported. */
++static void report_fault( EXCEPTION_POINTERS *epointers )
++{
++    static LONG reported;
++    WCHAR cmdline[MAX_PATH + 96], self[MAX_PATH], *name;
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    UINT len;
++
++    if (InterlockedExchange( &reported, 1 )) return;
++    if (GetModuleFileNameW( NULL, self, ARRAY_SIZE(self) ))
++    {
++        name = wcsrchr( self, '\\' ) ? wcsrchr( self, '\\' ) + 1 : self;
++        if (!wcsicmp( name, L"werfault.exe" )) return;
++    }
++    len = GetSystemDirectoryW( cmdline, MAX_PATH );
++    if (!len || len >= MAX_PATH) return;
++    swprintf( cmdline + len, ARRAY_SIZE(cmdline) - len, L"\\werfault.exe -u -p %lu -t %lu -e %Ix",
++              GetCurrentProcessId(), GetCurrentThreadId(), (ULONG_PTR)epointers );
++    if (!CreateProcessW( NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
++                         NULL, NULL, &si, &pi ))
++    {
++        WARN( "cannot start %s: %lu\n", debugstr_w(cmdline), GetLastError() );
++        return;
++    }
++    CloseHandle( pi.hThread );
++    if (WaitForSingleObject( pi.hProcess, 120000 )) WARN( "the fault reporter did not finish\n" );
++    CloseHandle( pi.hProcess );
++}
++
++
+ /*******************************************************************
+  *         UnhandledExceptionFilter   (kernelbase.@)
+  */
+@@ -795,7 +837,10 @@ LONG WINAPI UnhandledExceptionFilter( EXCEPTION_POINTERS *epointers )
+             if (ret != EXCEPTION_CONTINUE_SEARCH) return ret;
+         }
+ 
+-        /* the error report's part: the program's recovery, and its restart */
++        /* the error report: the reporter, then the program's recovery and
++         * its restart; a process that asked for no fault box gets none of
++         * it, as on Windows */
++        if (!(GetErrorMode() & SEM_NOGPFAULTERRORBOX)) report_fault( epointers );
+         crash_recovery_and_restart();
+ 
+         if ((GetErrorMode() & SEM_NOGPFAULTERRORBOX) ||
+diff --git a/include/appmodel.h b/include/appmodel.h
+index 1be8cb0..a903c50 100644
+--- a/include/appmodel.h
++++ b/include/appmodel.h
+@@ -135,6 +135,7 @@ typedef struct _PACKAGE_INFO_REFERENCE { void *reserved; } *PACKAGE_INFO_REFEREN
+ #define PACKAGE_PUBLISHERID_MAX_LENGTH      13
+ #define APPLICATION_USER_MODEL_ID_MAX_LENGTH 130
+ #define PACKAGE_FAMILY_NAME_MAX_LENGTH      (PACKAGE_NAME_MAX_LENGTH + 1 + PACKAGE_PUBLISHERID_MAX_LENGTH)
++#define PACKAGE_FULL_NAME_MAX_LENGTH        127
+ 
+ LONG WINAPI AppPolicyGetMediaFoundationCodecLoading(HANDLE token, AppPolicyMediaFoundationCodecLoading *policy);
+ LONG WINAPI AppPolicyGetProcessTerminationMethod(HANDLE token, AppPolicyProcessTerminationMethod *policy);
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 8794bee..0edc367 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -2917,6 +2917,8 @@ HKR,Security,"MaxSize",0x10003,0x1400000
+ HKR,Security,"Retention",0x10003,0
+ HKR,System\EventLog,"EventMessageFile",0x20002,"%%SystemRoot%%\system32\wevtsvc.dll"
+ HKR,System\EventLog,"TypesSupported",0x10003,7
++HKR,"Application\Application Error","EventMessageFile",0x20002,"%%SystemRoot%%\system32\werfault.exe"
++HKR,"Application\Application Error","TypesSupported",0x10003,7
+ HKR,Security\Microsoft-Windows-Security-Auditing,"EventMessageFile",0x20002,"%%SystemRoot%%\system32\wevtsvc.dll"
+ HKR,Security\Microsoft-Windows-Security-Auditing,"CategoryMessageFile",0x20002,"%%SystemRoot%%\system32\wevtsvc.dll"
+ HKR,Security\Microsoft-Windows-Security-Auditing,"CategoryCount",0x10003,4
+diff --git a/programs/werfault/Makefile.in b/programs/werfault/Makefile.in
+new file mode 100644
+index 0000000..2268500
+--- /dev/null
++++ b/programs/werfault/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = werfault.exe
++IMPORTS   = dbghelp psapi version rpcrt4 advapi32
++
++EXTRADLLFLAGS = -mwindows -municode
++
++SOURCES = \
++	main.c \
++	werfault.mc
+diff --git a/programs/werfault/main.c b/programs/werfault/main.c
+new file mode 100644
+index 0000000..93450cc
+--- /dev/null
++++ b/programs/werfault/main.c
+@@ -0,0 +1,593 @@
++/*
++ * Windows Error Reporting's fault reporter (WerFault.exe)
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * kernelbase starts this for a process's unhandled exception and for a
++ * fail-fast, as Windows starts WerFault.exe, and waits for it:
++ *
++ *   werfault.exe -u -p <pid> -t <thread id> -e <EXCEPTION_POINTERS address>
++ *
++ * It does what Windows' reporter does on a machine that sends nothing:
++ *
++ *  - the Application log gets an "Application Error" event 1000, with
++ *    Windows' fifteen insertion strings in Windows' order and format
++ *    (names, versions, time stamps, code, fault offset, pid, start time,
++ *    paths, report id, package full name, package-relative app id), as
++ *    ReadEventLog shows Windows' event;
++ *  - with HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps
++ *    (or its per-program subkey) present, a dump <exe>.<pid>.dmp goes to
++ *    DumpFolder (default %LOCALAPPDATA%\CrashDumps), DumpType 1 (mini, the
++ *    default; Windows' flags), 2 (full) or 0 (CustomDumpFlags), keeping at
++ *    most DumpCount (default 10) dumps there.
++ *
++ * As a Wine debug log has no event viewer, the report also goes to it: a
++ * line with the local time, and the faulting thread's stack.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <stdio.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winver.h"
++#include "rpc.h"
++#include "appmodel.h"
++#include "dbghelp.h"
++#include "psapi.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(werfault);
++
++#define EVENT_APPLICATION_ERROR 1000
++
++#define WER_KEY L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps"
++/* DumpType 1 as Windows writes it: data segments, unloaded modules, the
++ * process and thread data, the AVX state */
++#define MINI_DUMP_FLAGS (MiniDumpWithDataSegs | MiniDumpWithUnloadedModules | \
++                         MiniDumpWithProcessThreadData | MiniDumpWithAvxXStateContext)
++#define FULL_DUMP_FLAGS (MiniDumpWithFullMemory | MiniDumpWithHandleData | \
++                         MiniDumpWithUnloadedModules | MiniDumpWithProcessThreadData | \
++                         MiniDumpWithFullMemoryInfo | MiniDumpWithThreadInfo | \
++                         MiniDumpWithTokenInformation)
++
++struct module_info
++{
++    WCHAR    path[MAX_PATH];
++    const WCHAR *name;
++    ULONG_PTR base;
++    DWORD    size;
++    DWORD    timestamp;
++    WCHAR    version[64];
++};
++
++struct fault
++{
++    HANDLE           process;
++    DWORD            pid, tid;
++    ULONG_PTR        epointers;
++    BOOL             wow64;
++    EXCEPTION_RECORD record;   /* first record only */
++    CONTEXT          context;
++    BOOL             have_context;
++    struct module_info app, module;
++    BOOL             in_module;
++    ULONG_PTR        address;
++    FILETIME         start;
++    WCHAR            report_id[40];
++    WCHAR            package[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
++    WCHAR            app_id[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1];
++    WCHAR            dump[MAX_PATH];
++};
++
++static BOOL read_mem( HANDLE process, ULONG_PTR addr, void *buf, SIZE_T size )
++{
++    SIZE_T done;
++    return ReadProcessMemory( process, (void *)addr, buf, size, &done ) && done == size;
++}
++
++/* the module's version (its file version, as Windows reports it) */
++static void get_version( const WCHAR *path, WCHAR *version, int len )
++{
++    VS_FIXEDFILEINFO *info;
++    DWORD size, handle;
++    UINT info_len;
++    void *data;
++
++    lstrcpynW( version, L"0.0.0.0", len );
++    if (!(size = GetFileVersionInfoSizeW( path, &handle ))) return;
++    if (!(data = malloc( size ))) return;
++    if (GetFileVersionInfoW( path, 0, size, data ) &&
++        VerQueryValueW( data, L"\\", (void **)&info, &info_len ) && info_len >= sizeof(*info))
++        swprintf( version, len, L"%u.%u.%u.%u", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
++                  HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS) );
++    free( data );
++}
++
++/* the time stamp of the image's file header, read from the process */
++static DWORD get_timestamp( HANDLE process, ULONG_PTR base )
++{
++    IMAGE_DOS_HEADER dos;
++    IMAGE_FILE_HEADER file;
++
++    if (!read_mem( process, base, &dos, sizeof(dos) ) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
++    if (!read_mem( process, base + dos.e_lfanew + sizeof(DWORD), &file, sizeof(file) )) return 0;
++    return file.TimeDateStamp;
++}
++
++static void fill_module( struct fault *f, HMODULE mod, struct module_info *info )
++{
++    MODULEINFO mi;
++    WCHAR *p;
++
++    if (!GetModuleFileNameExW( f->process, mod, info->path, ARRAY_SIZE(info->path) )) info->path[0] = 0;
++    info->name = (p = wcsrchr( info->path, '\\' )) ? p + 1 : info->path;
++    info->base = (ULONG_PTR)mod;
++    if (GetModuleInformation( f->process, mod, &mi, sizeof(mi) )) info->size = mi.SizeOfImage;
++    info->timestamp = get_timestamp( f->process, info->base );
++    get_version( info->path, info->version, ARRAY_SIZE(info->version) );
++}
++
++/* the program and the module the exception address is in */
++static void find_modules( struct fault *f )
++{
++    HMODULE *mods = NULL;
++    DWORD needed = 0, count, i;
++    WCHAR image[MAX_PATH];
++    DWORD len = ARRAY_SIZE(image);
++
++    if (!QueryFullProcessImageNameW( f->process, 0, image, &len )) image[0] = 0;
++
++    EnumProcessModulesEx( f->process, NULL, 0, &needed, LIST_MODULES_ALL );
++    if (needed && (mods = malloc( needed )) &&
++        EnumProcessModulesEx( f->process, mods, needed, &needed, LIST_MODULES_ALL ))
++    {
++        count = needed / sizeof(HMODULE);
++        if (count) fill_module( f, mods[0], &f->app );  /* the program comes first */
++        for (i = 0; i < count; i++)
++        {
++            MODULEINFO mi;
++
++            if (!GetModuleInformation( f->process, mods[i], &mi, sizeof(mi) )) continue;
++            if (f->address >= (ULONG_PTR)mi.lpBaseOfDll &&
++                f->address < (ULONG_PTR)mi.lpBaseOfDll + mi.SizeOfImage)
++            {
++                fill_module( f, mods[i], &f->module );
++                f->in_module = TRUE;
++                break;
++            }
++        }
++    }
++    free( mods );
++
++    if (!f->app.path[0] && image[0])
++    {
++        lstrcpynW( f->app.path, image, ARRAY_SIZE(f->app.path) );
++        f->app.name = wcsrchr( f->app.path, '\\' ) ? wcsrchr( f->app.path, '\\' ) + 1 : f->app.path;
++        get_version( f->app.path, f->app.version, ARRAY_SIZE(f->app.version) );
++    }
++    if (!f->app.name) f->app.name = f->app.path;
++    if (!f->app.version[0]) lstrcpyW( f->app.version, L"0.0.0.0" );
++
++    /* an address in no module: Windows names the module "unknown" and
++     * gives the address itself as the offset */
++    if (!f->in_module)
++    {
++        lstrcpyW( f->module.path, L"unknown" );
++        f->module.name = f->module.path;
++        lstrcpyW( f->module.version, L"0.0.0.0" );
++    }
++}
++
++static void get_package( struct fault *f )
++{
++    UINT32 len;
++    WCHAR aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1], *bang;
++
++    len = ARRAY_SIZE(f->package);
++    if (GetPackageFullName( f->process, &len, f->package )) f->package[0] = 0;
++    len = ARRAY_SIZE(aumid);
++    if (!f->package[0] || GetApplicationUserModelId( f->process, &len, aumid )) return;
++    /* the package-relative id: what follows the family name's '!' */
++    if ((bang = wcschr( aumid, '!' ))) lstrcpynW( f->app_id, bang + 1, ARRAY_SIZE(f->app_id) );
++}
++
++static BOOL read_exception( struct fault *f )
++{
++    ULONG_PTR ptrs[2];
++
++    if (!read_mem( f->process, f->epointers, ptrs, sizeof(ptrs) )) return FALSE;
++    if (!read_mem( f->process, ptrs[0], &f->record, sizeof(f->record) )) return FALSE;
++    f->have_context = ptrs[1] && read_mem( f->process, ptrs[1], &f->context, sizeof(f->context) );
++    f->address = (ULONG_PTR)f->record.ExceptionAddress;
++    return TRUE;
++}
++
++static void report_event( struct fault *f )
++{
++    WCHAR app_ts[16], mod_ts[16], code[16], offset[24], pid[16], start[24];
++    const WCHAR *strings[15];
++    HANDLE log;
++
++    swprintf( app_ts, ARRAY_SIZE(app_ts), L"%08x", f->app.timestamp );
++    swprintf( mod_ts, ARRAY_SIZE(mod_ts), L"%08x", f->module.timestamp );
++    swprintf( code, ARRAY_SIZE(code), L"%08x", f->record.ExceptionCode );
++    swprintf( offset, ARRAY_SIZE(offset), f->wow64 ? L"%08I64x" : L"%016I64x",
++              (ULONGLONG)(f->address - f->module.base) );
++    /* the pid and the start time in hexadecimal, as Windows' event has them
++     * in the classic log's view (ReadEventLog) */
++    swprintf( pid, ARRAY_SIZE(pid), L"0x%x", f->pid );
++    swprintf( start, ARRAY_SIZE(start), L"0x%I64x",
++              ((ULONGLONG)f->start.dwHighDateTime << 32) | f->start.dwLowDateTime );
++
++    strings[0] = f->app.name;
++    strings[1] = f->app.version;
++    strings[2] = app_ts;
++    strings[3] = f->module.name;
++    strings[4] = f->module.version;
++    strings[5] = mod_ts;
++    strings[6] = code;
++    strings[7] = offset;
++    strings[8] = pid;
++    strings[9] = start;
++    strings[10] = f->app.path;
++    strings[11] = f->module.path;
++    strings[12] = f->report_id;
++    strings[13] = f->package;
++    strings[14] = f->app_id;
++
++    if (!(log = RegisterEventSourceW( NULL, L"Application Error" )))
++    {
++        WARN( "no event log: %lu\n", GetLastError() );
++        return;
++    }
++    if (!ReportEventW( log, EVENTLOG_ERROR_TYPE, 100, EVENT_APPLICATION_ERROR, NULL,
++                       ARRAY_SIZE(strings), 0, strings, NULL ))
++        WARN( "ReportEventW failed: %lu\n", GetLastError() );
++    DeregisterEventSource( log );
++}
++
++static BOOL query_dword( HKEY key, const WCHAR *name, DWORD *value )
++{
++    DWORD size = sizeof(*value);
++    return !RegGetValueW( key, NULL, name, RRF_RT_REG_DWORD, NULL, value, &size );
++}
++
++static BOOL query_folder( HKEY key, WCHAR *folder, DWORD len )
++{
++    DWORD size = len * sizeof(WCHAR);
++    return !RegGetValueW( key, NULL, L"DumpFolder", RRF_RT_REG_SZ, NULL, folder, &size );
++}
++
++static void create_folder( const WCHAR *path )
++{
++    WCHAR buf[MAX_PATH], *p;
++
++    lstrcpynW( buf, path, ARRAY_SIZE(buf) );
++    for (p = buf + 3; *p; p++)
++    {
++        if (*p != '\\') continue;
++        *p = 0;
++        CreateDirectoryW( buf, NULL );
++        *p = '\\';
++    }
++    CreateDirectoryW( buf, NULL );
++}
++
++/* keep fewer than count dumps in the folder: the oldest go */
++static void prune_dumps( const WCHAR *folder, DWORD count )
++{
++    WCHAR pattern[MAX_PATH], path[MAX_PATH];
++    WIN32_FIND_DATAW data;
++
++    for (;;)
++    {
++        FILETIME oldest = { ~0u, ~0u };
++        WCHAR name[MAX_PATH] = L"";
++        DWORD found = 0;
++        HANDLE find;
++
++        swprintf( pattern, ARRAY_SIZE(pattern), L"%s\\*.dmp", folder );
++        if ((find = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) return;
++        do
++        {
++            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++            found++;
++            if (CompareFileTime( &data.ftLastWriteTime, &oldest ) < 0)
++            {
++                oldest = data.ftLastWriteTime;
++                lstrcpynW( name, data.cFileName, ARRAY_SIZE(name) );
++            }
++        } while (FindNextFileW( find, &data ));
++        FindClose( find );
++        if (found < count || !name[0]) return;
++        swprintf( path, ARRAY_SIZE(path), L"%s\\%s", folder, name );
++        if (!DeleteFileW( path )) return;
++    }
++}
++
++static void write_dump( struct fault *f )
++{
++    WCHAR folder[MAX_PATH], expanded[MAX_PATH], subkey[MAX_PATH + 64];
++    DWORD count = 10, type = 1, custom = 0;
++    MINIDUMP_EXCEPTION_INFORMATION mei;
++    MINIDUMP_TYPE flags;
++    HKEY key, app_key;
++    HANDLE file;
++    BOOL ok;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, WER_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key )) return;
++
++    lstrcpyW( folder, L"%LOCALAPPDATA%\\CrashDumps" );
++    query_folder( key, folder, ARRAY_SIZE(folder) );
++    query_dword( key, L"DumpCount", &count );
++    query_dword( key, L"DumpType", &type );
++    query_dword( key, L"CustomDumpFlags", &custom );
++    /* a program's own subkey wins */
++    swprintf( subkey, ARRAY_SIZE(subkey), L"%s", f->app.name );
++    if (!RegOpenKeyExW( key, subkey, 0, KEY_READ, &app_key ))
++    {
++        query_folder( app_key, folder, ARRAY_SIZE(folder) );
++        query_dword( app_key, L"DumpCount", &count );
++        query_dword( app_key, L"DumpType", &type );
++        query_dword( app_key, L"CustomDumpFlags", &custom );
++        RegCloseKey( app_key );
++    }
++    RegCloseKey( key );
++
++    if (!ExpandEnvironmentStringsW( folder, expanded, ARRAY_SIZE(expanded) )) return;
++    switch (type)
++    {
++    case 0:  flags = custom; break;
++    case 2:  flags = FULL_DUMP_FLAGS; break;
++    default: flags = MINI_DUMP_FLAGS; break;
++    }
++
++    create_folder( expanded );
++    if (!count) return;
++    prune_dumps( expanded, count );
++
++    swprintf( f->dump, ARRAY_SIZE(f->dump), L"%s\\%s.%u.dmp", expanded, f->app.name, f->pid );
++    file = CreateFileW( f->dump, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
++                        FILE_ATTRIBUTE_NORMAL, NULL );
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        WARN( "cannot create %s: %lu\n", debugstr_w(f->dump), GetLastError() );
++        f->dump[0] = 0;
++        return;
++    }
++    mei.ThreadId = f->tid;
++    mei.ExceptionPointers = (EXCEPTION_POINTERS *)f->epointers;
++    mei.ClientPointers = TRUE;
++    ok = MiniDumpWriteDump( f->process, f->pid, file, flags, &mei, NULL, NULL );
++    CloseHandle( file );
++    if (!ok)
++    {
++        WARN( "MiniDumpWriteDump failed: %lu\n", GetLastError() );
++        DeleteFileW( f->dump );
++        f->dump[0] = 0;
++    }
++}
++
++/* the export at or before an address, from the module's export table in the
++ * process (dbghelp gives exports no size, so it finds none for an address
++ * inside one) */
++static BOOL nearest_export( HANDLE process, DWORD64 addr, char *name, DWORD len, DWORD64 *disp )
++{
++    IMAGE_EXPORT_DIRECTORY dir;
++    IMAGE_DATA_DIRECTORY data;
++    IMAGE_DOS_HEADER dos;
++    DWORD64 base;
++    DWORD *funcs = NULL, *names = NULL, best_rva = 0, rva, i, j;
++    WORD *ords = NULL;
++    BOOL ret = FALSE;
++    int best = -1;
++    WORD magic;
++
++    if (!(base = SymGetModuleBase64( process, addr ))) return FALSE;
++    if (!read_mem( process, base, &dos, sizeof(dos) ) || dos.e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
++    if (!read_mem( process, base + dos.e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER), &magic, sizeof(magic) ))
++        return FALSE;
++    if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
++        ret = read_mem( process, base + dos.e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS64,
++                        OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT]), &data, sizeof(data) );
++    else
++        ret = read_mem( process, base + dos.e_lfanew + FIELD_OFFSET(IMAGE_NT_HEADERS32,
++                        OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT]), &data, sizeof(data) );
++    if (!ret || !data.VirtualAddress || !read_mem( process, base + data.VirtualAddress, &dir, sizeof(dir) ))
++        return FALSE;
++    ret = FALSE;
++    rva = addr - base;
++    if (dir.NumberOfNames > 0x100000 || dir.NumberOfFunctions > 0x100000) return FALSE;
++    funcs = malloc( dir.NumberOfFunctions * sizeof(*funcs) );
++    names = malloc( dir.NumberOfNames * sizeof(*names) );
++    ords = malloc( dir.NumberOfNames * sizeof(*ords) );
++    if (!funcs || !names || !ords) goto done;
++    if (!read_mem( process, base + dir.AddressOfFunctions, funcs, dir.NumberOfFunctions * sizeof(*funcs) ) ||
++        !read_mem( process, base + dir.AddressOfNames, names, dir.NumberOfNames * sizeof(*names) ) ||
++        !read_mem( process, base + dir.AddressOfNameOrdinals, ords, dir.NumberOfNames * sizeof(*ords) ))
++        goto done;
++    for (i = 0; i < dir.NumberOfFunctions; i++)
++    {
++        if (funcs[i] > rva || funcs[i] < best_rva) continue;
++        /* a forwarder points into the export directory */
++        if (funcs[i] >= data.VirtualAddress && funcs[i] < data.VirtualAddress + data.Size) continue;
++        best_rva = funcs[i];
++        best = i;
++    }
++    if (best < 0) goto done;
++    snprintf( name, len, "@%lu", best + dir.Base );
++    for (j = 0; j < dir.NumberOfNames; j++)
++    {
++        if (ords[j] != best) continue;
++        for (i = 0; i + 1 < len; i++)
++            if (!read_mem( process, base + names[j] + i, name + i, 1 ) || !name[i]) break;
++        name[i] = 0;
++        break;
++    }
++    *disp = rva - best_rva;
++    ret = TRUE;
++done:
++    free( funcs );
++    free( names );
++    free( ords );
++    return ret;
++}
++
++/* the debug log's copy: when, what, where, and the faulting thread's stack */
++static void log_fault( struct fault *f )
++{
++    SYSTEMTIME now;
++    STACKFRAME64 frame;
++    char buffer[sizeof(SYMBOL_INFO) + 256];
++    SYMBOL_INFO *sym = (SYMBOL_INFO *)buffer;
++    HANDLE thread;
++    CONTEXT ctx;
++    DWORD machine;
++    int i;
++
++    GetLocalTime( &now );
++    MESSAGE( "wine: %04u-%02u-%02u %02u:%02u:%02u.%03u application error in %s (pid %04lx, thread %04lx): "
++             "exception %08lx at %s+%#Ix (%s %s), report %s%s%s\n",
++             now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
++             debugstr_w(f->app.name), f->pid, f->tid, f->record.ExceptionCode,
++             debugstr_w(f->module.name), f->address - f->module.base, debugstr_w(f->module.version),
++             debugstr_w(f->module.path), debugstr_w(f->report_id),
++             f->dump[0] ? ", dump " : "", f->dump[0] ? debugstr_w(f->dump) : "" );
++    if (f->record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && f->record.NumberParameters >= 2)
++        MESSAGE( "wine:   %s of address %#Ix\n",
++                 f->record.ExceptionInformation[0] == 0 ? "read" :
++                 f->record.ExceptionInformation[0] == 8 ? "execution" : "write",
++                 f->record.ExceptionInformation[1] );
++    else if (f->record.NumberParameters)
++        MESSAGE( "wine:   parameters %#Ix %#Ix %#Ix\n", f->record.ExceptionInformation[0],
++                 f->record.ExceptionInformation[1], f->record.ExceptionInformation[2] );
++
++    if (!f->have_context) return;
++    if (!(thread = OpenThread( THREAD_ALL_ACCESS, FALSE, f->tid ))) return;
++    SymSetOptions( SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME );
++    if (!SymInitializeW( f->process, NULL, TRUE ))
++    {
++        CloseHandle( thread );
++        return;
++    }
++    ctx = f->context;
++    memset( &frame, 0, sizeof(frame) );
++#ifdef __x86_64__
++    machine = IMAGE_FILE_MACHINE_AMD64;
++    frame.AddrPC.Offset = ctx.Rip;
++    frame.AddrStack.Offset = ctx.Rsp;
++    frame.AddrFrame.Offset = ctx.Rbp;
++#elif defined(__i386__)
++    machine = IMAGE_FILE_MACHINE_I386;
++    frame.AddrPC.Offset = ctx.Eip;
++    frame.AddrStack.Offset = ctx.Esp;
++    frame.AddrFrame.Offset = ctx.Ebp;
++#elif defined(__aarch64__)
++    machine = IMAGE_FILE_MACHINE_ARM64;
++    frame.AddrPC.Offset = ctx.Pc;
++    frame.AddrStack.Offset = ctx.Sp;
++    frame.AddrFrame.Offset = ctx.Fp;
++#else
++    machine = 0;
++#endif
++    frame.AddrPC.Mode = frame.AddrStack.Mode = frame.AddrFrame.Mode = AddrModeFlat;
++
++    for (i = 0; machine && i < 48; i++)
++    {
++        IMAGEHLP_MODULEW64 mod = { sizeof(mod) };
++        DWORD64 disp = 0;
++        const char *name = NULL;
++        char modname[64];
++
++        if (!StackWalk64( machine, f->process, thread, &frame, &ctx, NULL,
++                          SymFunctionTableAccess64, SymGetModuleBase64, NULL ))
++            break;
++        if (!frame.AddrPC.Offset) break;
++        sym->SizeOfStruct = sizeof(*sym);
++        sym->MaxNameLen = 256 - 1;
++        if (SymFromAddr( f->process, frame.AddrPC.Offset, &disp, sym )) name = sym->Name;
++        else if (nearest_export( f->process, frame.AddrPC.Offset, sym->Name, 256, &disp )) name = sym->Name;
++        if (SymGetModuleInfoW64( f->process, frame.AddrPC.Offset, &mod ))
++            WideCharToMultiByte( CP_UTF8, 0, mod.ModuleName, -1, modname, sizeof(modname), NULL, NULL );
++        else
++            strcpy( modname, "?" );
++        if (name)
++            MESSAGE( "wine:   %2d %016I64x %s+%#I64x %s+%#I64x\n", i, frame.AddrPC.Offset,
++                     modname, mod.BaseOfImage ? frame.AddrPC.Offset - mod.BaseOfImage : 0, name, disp );
++        else
++            MESSAGE( "wine:   %2d %016I64x %s+%#I64x\n", i, frame.AddrPC.Offset,
++                     modname, mod.BaseOfImage ? frame.AddrPC.Offset - mod.BaseOfImage : 0 );
++    }
++    SymCleanup( f->process );
++    CloseHandle( thread );
++}
++
++int __cdecl wmain( int argc, WCHAR *argv[] )
++{
++    struct fault f = { 0 };
++    FILETIME exited, kernel, user;
++    UUID uuid;
++    WCHAR *str;
++    int i;
++
++    for (i = 1; i < argc; i++)
++    {
++        if (!wcscmp( argv[i], L"-p" ) && i + 1 < argc) f.pid = wcstoul( argv[++i], NULL, 0 );
++        else if (!wcscmp( argv[i], L"-t" ) && i + 1 < argc) f.tid = wcstoul( argv[++i], NULL, 0 );
++        else if (!wcscmp( argv[i], L"-e" ) && i + 1 < argc) f.epointers = (ULONG_PTR)wcstoull( argv[++i], NULL, 16 );
++        else if (!wcscmp( argv[i], L"-u" )) continue;
++        else WARN( "unknown argument %s\n", debugstr_w(argv[i]) );
++    }
++    if (!f.pid || !f.epointers)
++    {
++        WARN( "nothing to report\n" );
++        return 1;
++    }
++    if (!(f.process = OpenProcess( PROCESS_ALL_ACCESS, FALSE, f.pid )))
++    {
++        WARN( "cannot open process %04lx: %lu\n", f.pid, GetLastError() );
++        return 1;
++    }
++    IsWow64Process( f.process, &f.wow64 );
++    if (!read_exception( &f ))
++    {
++        WARN( "cannot read the exception of process %04lx\n", f.pid );
++        CloseHandle( f.process );
++        return 1;
++    }
++    find_modules( &f );
++    get_package( &f );
++    GetProcessTimes( f.process, &f.start, &exited, &kernel, &user );
++    UuidCreate( &uuid );
++    if (!UuidToStringW( &uuid, (RPC_WSTR *)&str ))
++    {
++        lstrcpynW( f.report_id, str, ARRAY_SIZE(f.report_id) );
++        RpcStringFreeW( (RPC_WSTR *)&str );
++    }
++
++    report_event( &f );
++    write_dump( &f );
++    log_fault( &f );
++
++    CloseHandle( f.process );
++    return 0;
++}
+diff --git a/programs/werfault/werfault.mc b/programs/werfault/werfault.mc
+new file mode 100644
+index 0000000..11db9e2
+--- /dev/null
++++ b/programs/werfault/werfault.mc
+@@ -0,0 +1,38 @@
++;
++; Windows Error Reporting's messages (the Application Error source's
++; EventMessageFile)
++;
++; Copyright 2026 Stained Glass OS contributors
++;
++; This library is free software; you can redistribute it and/or
++; modify it under the terms of the GNU Lesser General Public
++; License as published by the Free Software Foundation; either
++; version 2.1 of the License, or (at your option) any later version.
++;
++; This library is distributed in the hope that it will be useful,
++; but WITHOUT ANY WARRANTY; without even the implied warranty of
++; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++; Lesser General Public License for more details.
++;
++; You should have received a copy of the GNU Lesser General Public
++; License along with this library; if not, write to the Free Software
++; Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++;
++
++LanguageNames=(ENU=0x409:werfault)
++
++MessageId=1000
++SymbolicName=EVENT_APPLICATION_ERROR
++Language=ENU
++Faulting application name: %1, version: %2, time stamp: 0x%3
++Faulting module name: %4, version: %5, time stamp: 0x%6
++Exception code: 0x%7
++Fault offset: 0x%8
++Faulting process id: %9
++Faulting application start time: %10
++Faulting application path: %11
++Faulting module path: %12
++Report Id: %13
++Faulting package full name: %14
++Faulting package-relative application ID: %15
++.
