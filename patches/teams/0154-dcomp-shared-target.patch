@@ -1,0 +1,882 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Draw Windows.UI.Composition targets opened from shared visual handles.
+
+A Windows.UI.Composition target opened with the compositor partner's
+OpenSharedTargetFromHandle shows its tree in the DirectComposition visual
+opened from the same handle (DCompositionCreateSharedVisualHandle). This
+is how a window's system backdrop (MicaController's fallback colour, a
+SystemBackdrop brush) goes under content composed by another device.
+Such targets were kept but never drawn, so the window showed black where
+Windows shows the backdrop.
+
+When a surface tree that holds such a visual is composed into one picture,
+the target's tree is now drawn there: in the visual's place among its
+siblings, at its offset, with its parent's clip and opacity. It is drawn
+with the compositor's own Direct2D device, read back and uploaded as a
+texture of the tree's device, and reused while nothing in it changes. A
+tree shown through a shared visual watch is composed the same way when it
+holds one. A commit of the Windows.UI.Composition side alone composes the
+hosting tree again, as on Windows.
+
+The new test passes on Windows 11 (the whole dcomp test: 460 tests, 0
+failures) and in a Wine virtual desktop.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/dcomp/composition.c b/dlls/dcomp/composition.c
+index 5a2cbe8..84d3265 100644
+--- a/dlls/dcomp/composition.c
++++ b/dlls/dcomp/composition.c
+@@ -2881,8 +2881,26 @@ struct desktop_target
+     ID2D1Bitmap1 *bitmap, *readback;    /* drawn into, then read and put on the window */
+     UINT width, height;
+     ICompositionPropertySet *properties;
++    /* a target opened from a shared visual handle: drawn where that visual is, into the picture of
++     * the tree it is in (dcomp's composer), from a texture of that picture's device */
++    void *shared_state;                 /* the handle's state (its name, who composes it) */
++    struct list shared_entry;           /* in shared_targets */
++    ID3D11Device *layer_device;
++    ID3D11Texture2D *layer_texture;
++    UINT64 layer_stamp;
+ };
+ 
++/* the targets opened from shared visual handles, to find by the handle's name */
++static struct list shared_targets = LIST_INIT( shared_targets );
++static CRITICAL_SECTION shared_targets_cs;
++static CRITICAL_SECTION_DEBUG shared_targets_cs_debug =
++{
++    0, 0, &shared_targets_cs,
++    { &shared_targets_cs_debug.ProcessLocksList, &shared_targets_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": shared_targets_cs") }
++};
++static CRITICAL_SECTION shared_targets_cs = { &shared_targets_cs_debug, -1, 0, 0, 0, 0 };
++
+ /***********************************************************************
+  *          Compositor
+  */
+@@ -2906,6 +2924,7 @@ struct compositor
+     struct compositor_controller *controller;   /* not referenced */
+     HWND notify_window;                 /* tells of changes on the compositor's thread */
+     BOOL dirty, notified;
++    LONG commits;                       /* counted: a shared target's picture is drawn again after one */
+     struct anim_clock *clock;           /* its animations and batches */
+     CRITICAL_SECTION cs;
+     BOOL ended;                         /* released for the last time: kept, not freed */
+@@ -3742,10 +3761,199 @@ static void compositor_commit( struct compositor *compositor )
+     LIST_FOR_EACH_ENTRY( target, &compositor->targets, struct desktop_target, entry )
+         if (target_under( target )) target_render( target );
+     animations_committed( compositor );
++    compositor->commits++;
+     LeaveCriticalSection( &compositor->cs );
++    /* the trees of its shared targets are drawn by those that compose where they are shown; they
++     * are told outside the locks, as they take their own and then ours */
++    {
++        struct desktop_target *wake[16];
++        unsigned int count = 0, i;
++
++        EnterCriticalSection( &shared_targets_cs );
++        LIST_FOR_EACH_ENTRY( target, &shared_targets, struct desktop_target, shared_entry )
++            if (target->compositor == compositor && (target->root || target->backdrop) && count < ARRAY_SIZE(wake))
++            {
++                IDesktopWindowTarget_AddRef( &target->IDesktopWindowTarget_iface );
++                wake[count++] = target;
++            }
++        LeaveCriticalSection( &shared_targets_cs );
++        for (i = 0; i < count; i++)
++        {
++            shared_visual_wake_host( wake[i]->shared_state );
++            IDesktopWindowTarget_Release( &wake[i]->IDesktopWindowTarget_iface );
++        }
++    }
+     if (commit_callback) commit_callback();
+ }
+ 
++static UINT64 visual_stamp( struct visual *v, UINT64 h, unsigned int depth );
++
++static struct desktop_target *find_shared_target( const WCHAR *name )
++{
++    struct desktop_target *target;
++
++    LIST_FOR_EACH_ENTRY( target, &shared_targets, struct desktop_target, shared_entry )
++        if (!wcscmp( shared_visual_state_name( target->shared_state ), name )) return target;
++    return NULL;
++}
++
++BOOL composition_has_shared_target( const WCHAR *name )
++{
++    struct desktop_target *target;
++    BOOL ret;
++
++    EnterCriticalSection( &shared_targets_cs );
++    ret = (target = find_shared_target( name )) && (target->root || target->backdrop);
++    LeaveCriticalSection( &shared_targets_cs );
++    return ret;
++}
++
++/* the target's tree, drawn with its compositor's device and read back */
++static HRESULT shared_target_draw( struct desktop_target *target, UINT width, UINT height,
++        const D2D1_MATRIX_3X2_F *matrix, D2D1_MAPPED_RECT *map )
++{
++    static const D2D1_MATRIX_3X2_F identity = {{{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }}};
++    static const D2D1_COLOR_F clear = { 0.0f, 0.0f, 0.0f, 0.0f };
++    D2D1_POINT_2U origin = { 0, 0 };
++    struct swapchain_place places[16];
++    D2D1_BITMAP_PROPERTIES1 props;
++    unsigned int count = 0, i;
++    ID2D1Device *device;
++    HRESULT hr;
++
++    if (FAILED(hr = compositor_render_device( target->compositor, &device ))) return hr;
++    if (target->d2d_device != device)
++    {
++        if (target->bitmap) ID2D1Bitmap1_Release( target->bitmap );
++        if (target->readback) ID2D1Bitmap1_Release( target->readback );
++        if (target->context) ID2D1DeviceContext_Release( target->context );
++        if (target->d2d_device) ID2D1Device_Release( target->d2d_device );
++        target->bitmap = target->readback = NULL;
++        target->context = NULL;
++        ID2D1Device_AddRef( target->d2d_device = device );
++    }
++    ID2D1Device_Release( device );
++    if (!target->context && FAILED(hr = ID2D1Device_CreateDeviceContext( target->d2d_device,
++            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &target->context )))
++        return hr;
++    if (target->bitmap && (width != target->width || height != target->height))
++    {
++        ID2D1Bitmap1_Release( target->bitmap );
++        ID2D1Bitmap1_Release( target->readback );
++        target->bitmap = target->readback = NULL;
++    }
++    if (!target->bitmap)
++    {
++        memset( &props, 0, sizeof(props) );
++        props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++        props.dpiX = props.dpiY = 96.0f;
++        props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
++        if (FAILED(hr = ID2D1DeviceContext_CreateBitmap( target->context, (D2D1_SIZE_U){ width, height }, NULL, 0,
++                &props, &target->bitmap )))
++            return hr;
++        props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
++        if (FAILED(hr = ID2D1DeviceContext_CreateBitmap( target->context, (D2D1_SIZE_U){ width, height }, NULL, 0,
++                &props, &target->readback )))
++        {
++            ID2D1Bitmap1_Release( target->bitmap );
++            target->bitmap = NULL;
++            return hr;
++        }
++        target->width = width;
++        target->height = height;
++    }
++
++    ID2D1DeviceContext_SetTarget( target->context, (ID2D1Image *)target->bitmap );
++    ID2D1DeviceContext_BeginDraw( target->context );
++    ID2D1DeviceContext_Clear( target->context, &clear );
++    draw_root_parent_size.X = width - matrix->dx;
++    draw_root_parent_size.Y = height - matrix->dy;
++    if (target->backdrop)
++    {
++        struct brush *backdrop = unsafe_brush( target->backdrop );
++        if (backdrop) draw_brush( target->context, draw_root_parent_size, backdrop, 1.0f, matrix,
++                                  places, ARRAY_SIZE(places), &count, 0 );
++    }
++    if (target->root)
++        draw_visual( target->context, target->root, matrix, 1.0f, 0, places, ARRAY_SIZE(places), &count );
++    draw_root_parent_size.X = draw_root_parent_size.Y = 0.0f;
++    ID2D1DeviceContext_SetTransform( target->context, &identity );
++    hr = ID2D1DeviceContext_EndDraw( target->context, NULL, NULL );
++    ID2D1DeviceContext_SetTarget( target->context, NULL );
++    /* swap chains in it are not in the picture (a window shows one) */
++    for (i = 0; i < count; ++i)
++    {
++        FIXME( "Swap chain in a shared target's tree not shown.\n" );
++        IWineDXGICompositionSwapChain_Release( places[i].swapchain );
++    }
++    if (FAILED(hr)) return hr;
++    if (FAILED(hr = ID2D1Bitmap1_CopyFromBitmap( target->readback, &origin, (ID2D1Bitmap *)target->bitmap, NULL )))
++        return hr;
++    return ID2D1Bitmap1_Map( target->readback, D2D1_MAP_OPTIONS_READ, map );
++}
++
++HRESULT composition_draw_shared_target( const WCHAR *name, ID3D11Device *device, UINT width, UINT height,
++        const D2D_MATRIX_3X2_F *matrix, ID3D11Texture2D **texture )
++{
++    D3D11_TEXTURE2D_DESC desc = {0};
++    D3D11_SUBRESOURCE_DATA data;
++    struct desktop_target *target;
++    D2D1_MAPPED_RECT map;
++    UINT64 stamp;
++    HRESULT hr;
++
++    *texture = NULL;
++    EnterCriticalSection( &shared_targets_cs );
++    if ((target = find_shared_target( name ))) InterlockedIncrement( &target->ref );
++    LeaveCriticalSection( &shared_targets_cs );
++    if (!target) return E_HANDLE;
++
++    EnterCriticalSection( &target->compositor->cs );
++    stamp = 0xcbf29ce484222325ull;
++    stamp = (stamp ^ target->compositor->commits) * 0x100000001b3ull;
++    stamp = (stamp ^ width ^ (UINT64)height << 32) * 0x100000001b3ull;
++    stamp = (stamp ^ *(const UINT32 *)&matrix->dx ^ (UINT64)*(const UINT32 *)&matrix->dy << 32) * 0x100000001b3ull;
++    stamp = (stamp ^ *(const UINT32 *)&matrix->_11 ^ (UINT64)*(const UINT32 *)&matrix->_22 << 32) * 0x100000001b3ull;
++    if (target->root) stamp = visual_stamp( target->root, stamp, 0 );
++    if (target->backdrop) stamp = (stamp ^ (UINT_PTR)target->backdrop) * 0x100000001b3ull;
++    if (target->layer_texture && target->layer_device == device && target->layer_stamp == stamp)
++    {
++        ID3D11Texture2D_AddRef( *texture = target->layer_texture );
++        hr = S_OK;
++    }
++    else if (!target->root && !target->backdrop) hr = S_FALSE;
++    else if (SUCCEEDED(hr = shared_target_draw( target, width, height, matrix, &map )))
++    {
++        desc.Width = width;
++        desc.Height = height;
++        desc.MipLevels = desc.ArraySize = 1;
++        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        desc.SampleDesc.Count = 1;
++        desc.Usage = D3D11_USAGE_IMMUTABLE;
++        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        data.pSysMem = map.bits;
++        data.SysMemPitch = map.pitch;
++        data.SysMemSlicePitch = 0;
++        hr = ID3D11Device_CreateTexture2D( device, &desc, &data, texture );
++        ID2D1Bitmap1_Unmap( target->readback );
++        if (SUCCEEDED(hr))
++        {
++            if (target->layer_texture) ID3D11Texture2D_Release( target->layer_texture );
++            if (target->layer_device) ID3D11Device_Release( target->layer_device );
++            ID3D11Texture2D_AddRef( target->layer_texture = *texture );
++            ID3D11Device_AddRef( target->layer_device = device );
++            target->layer_stamp = stamp;
++        }
++    }
++    LeaveCriticalSection( &target->compositor->cs );
++    TRACE( "target %p (%s), %ux%u at (%.1f,%.1f): hr %#lx.\n", target, debugstr_w( name ), width, height,
++           matrix->dx, matrix->dy, hr );
++    IDesktopWindowTarget_Release( &target->IDesktopWindowTarget_iface );
++    if (hr == S_FALSE) return E_FAIL;
++    return hr;
++}
++
+ /***********************************************************************
+  *          __wine_composition_set_commit_callback (dcomp.@)
+  *
+@@ -3923,6 +4131,15 @@ static ULONG WINAPI desktop_target_Release( IDesktopWindowTarget *iface )
+         EnterCriticalSection( &impl->compositor->cs );
+         list_remove( &impl->entry );
+         LeaveCriticalSection( &impl->compositor->cs );
++        if (impl->shared_state)
++        {
++            EnterCriticalSection( &shared_targets_cs );
++            list_remove( &impl->shared_entry );
++            LeaveCriticalSection( &shared_targets_cs );
++            shared_visual_unmap_state( impl->shared_state );
++        }
++        if (impl->layer_texture) ID3D11Texture2D_Release( impl->layer_texture );
++        if (impl->layer_device) ID3D11Device_Release( impl->layer_device );
+         if (impl->root) IVisual_Release( &impl->root->IVisual_iface );
+         if (impl->backdrop) ICompositionBrush_Release( impl->backdrop );
+         if (impl->bitmap) ID2D1Bitmap1_Release( impl->bitmap );
+@@ -4690,8 +4907,15 @@ static HRESULT WINAPI compositor_partner_OpenSharedTargetFromHandle( void *iface
+     target->ref = 1;
+     target->compositor = impl;
+     ICompositor_AddRef( &impl->ICompositor_iface );
+-    /* not one of the compositor's window targets: nothing draws it yet */
++    /* not one of the compositor's window targets: dcomp draws it where the shared visual is */
+     list_init( &target->entry );
++    list_init( &target->shared_entry );
++    if ((target->shared_state = shared_visual_map_state( target->shared_handle )))
++    {
++        EnterCriticalSection( &shared_targets_cs );
++        list_add_tail( &shared_targets, &target->shared_entry );
++        LeaveCriticalSection( &shared_targets_cs );
++    }
+     *out = &target->IVisualTargetPartner_iface;
+     return S_OK;
+ }
+diff --git a/dlls/dcomp/composition_private.h b/dlls/dcomp/composition_private.h
+index 979a1dd..519eabb 100644
+--- a/dlls/dcomp/composition_private.h
++++ b/dlls/dcomp/composition_private.h
+@@ -121,6 +121,10 @@ extern IActivationFactory *compositor_controller_factory;
+ /* device.c: claims a shared visual handle for a target, giving a duplicate of it, and releases it */
+ HRESULT shared_visual_claim_target( HANDLE handle, HANDLE *claimed );
+ void shared_visual_release_target( HANDLE claimed );
++void *shared_visual_map_state( HANDLE handle );
++void shared_visual_unmap_state( void *state );
++const WCHAR *shared_visual_state_name( const void *state );
++void shared_visual_wake_host( const void *state );
+ 
+ /* shapes.c: ShapeVisual's shapes (wine-sg 6265) */
+ static const GUID IID_IShapeVisual_x = { 0xf2bd13c3, 0xba7e, 0x4b0f, { 0x91, 0x26, 0xff, 0xb7, 0x53, 0x6b, 0x81, 0x76 } };
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 018f416..3140661 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -67,6 +67,8 @@ struct dc_layer
+     D2D_RECT_F clip;
+     float opacity;
+     BOOL opaque, linear;
++    const WCHAR *shared_name;   /* while collected: the tree of the Windows.UI.Composition target shown
++                                 * in a shared visual (by that visual's name) goes here */
+ };
+ 
+ struct dc_composer;
+@@ -79,5 +81,15 @@ HWND dc_surface_get_window(IUnknown *content);
+ /* Windows.UI.Composition's partner (composition.c): claims a shared visual handle for a target */
+ HRESULT shared_visual_claim_target(HANDLE handle, HANDLE *claimed);
+ void shared_visual_release_target(HANDLE claimed);
++void *shared_visual_map_state(HANDLE handle);
++void shared_visual_unmap_state(void *state);
++const WCHAR *shared_visual_state_name(const void *state);
++void shared_visual_wake_host(const void *state);
++
++/* the tree of the Windows.UI.Composition target opened from the shared visual NAME (composition.c),
++ * drawn in the coordinates of the window the visual is in: a texture of DEVICE, WIDTH by HEIGHT */
++BOOL composition_has_shared_target(const WCHAR *name);
++HRESULT composition_draw_shared_target(const WCHAR *name, ID3D11Device *device, UINT width, UINT height,
++        const D2D_MATRIX_3X2_F *matrix, ID3D11Texture2D **texture);
+ 
+ #endif
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index e6df0c5..faa0429 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -75,6 +75,8 @@ struct shared_visual_state
+     DWORD magic;        /* SHARED_VISUAL_MAGIC */
+     LONG bound;         /* a visual shows it: one opened from the handle, or the one it was made for */
+     LONG targeted;      /* a Windows.UI.Composition target was opened from it */
++    WCHAR host_wake[64];    /* the wake event of the watch that composes the tree it is in, if one does:
++                             * a commit of that target wakes it to compose the tree again */
+ };
+ 
+ #define SHARED_VISUAL_MAGIC 0x56444753 /* "SGDV" */
+@@ -166,6 +168,52 @@ struct shared_watch
+     HWND container;
+ };
+ 
++/* The targets of this process whose trees show a Windows.UI.Composition target in a shared visual,
++ * composed at their commits: a commit of that target composes them again (a watch is woken instead). */
++struct shared_host
++{
++    WCHAR name[64];
++    struct composition_target *target;
++};
++static struct shared_host shared_hosts[16];
++static CRITICAL_SECTION shared_hosts_cs;
++static CRITICAL_SECTION_DEBUG shared_hosts_cs_debug =
++{
++    0, 0, &shared_hosts_cs,
++    { &shared_hosts_cs_debug.ProcessLocksList, &shared_hosts_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": shared_hosts_cs") }
++};
++static CRITICAL_SECTION shared_hosts_cs = { &shared_hosts_cs_debug, -1, 0, 0, 0, 0 };
++
++static void shared_host_set(const WCHAR *name, struct composition_target *target)
++{
++    unsigned int i, free_slot = ARRAY_SIZE(shared_hosts);
++
++    EnterCriticalSection(&shared_hosts_cs);
++    for (i = 0; i < ARRAY_SIZE(shared_hosts); ++i)
++    {
++        if (shared_hosts[i].target && !wcscmp(shared_hosts[i].name, name)) break;
++        if (!shared_hosts[i].target && free_slot == ARRAY_SIZE(shared_hosts)) free_slot = i;
++    }
++    if (i == ARRAY_SIZE(shared_hosts)) i = free_slot;
++    if (i < ARRAY_SIZE(shared_hosts))
++    {
++        lstrcpynW(shared_hosts[i].name, name, ARRAY_SIZE(shared_hosts[i].name));
++        shared_hosts[i].target = target;
++    }
++    LeaveCriticalSection(&shared_hosts_cs);
++}
++
++static void shared_host_remove(struct composition_target *target)
++{
++    unsigned int i;
++
++    EnterCriticalSection(&shared_hosts_cs);
++    for (i = 0; i < ARRAY_SIZE(shared_hosts); ++i)
++        if (shared_hosts[i].target == target) shared_hosts[i].target = NULL;
++    LeaveCriticalSection(&shared_hosts_cs);
++}
++
+ /* A visual has one vtable: IDCompositionVisual2's methods, IDCompositionVisualDebug's and
+  * IDCompositionVisual3's, then those of a private interface {2c4eef28-1bc0-4736-b7dd-b62692f9bd67}
+  * that WinUI's composition layer sets a visual's size, relative size and input sink with. */
+@@ -995,6 +1043,7 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+ 
+     if (!refcount)
+     {
++        shared_host_remove(target);
+         EnterCriticalSection(&device->cs);
+         for (entry = &device->targets; *entry; entry = &(*entry)->next)
+         {
+@@ -1141,6 +1190,10 @@ static DWORD WINAPI glass_frame_changed(void *arg)
+ 
+ static void commit_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
+         LONGLONG now, struct shared_watch *watch);
++static BOOL tree_has_shared_target(const struct composition_visual *visual, struct shared_watch *watch,
++        unsigned int depth);
++static BOOL compose_target(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
++        LONGLONG now, struct shared_watch *watch);
+ 
+ static BOOL CALLBACK register_container_class(INIT_ONCE *once, void *param, void **context)
+ {
+@@ -1231,8 +1284,22 @@ static DWORD WINAPI shared_watch_thread(void *arg)
+         TRACE("watch of %s: window %p, root %p.\n", debugstr_w(watch->state->wake_name), window, root);
+         if (window && IsWindow(window))
+         {
++            BOOL composed = FALSE;
++
+             QueryPerformanceCounter(&now);
+-            commit_visual(window, root, &matrix, now.QuadPart, watch);
++            /* A tree that shows a Windows.UI.Composition target of this process is put together with
++             * it into one picture, as the desktop window manager does: a window shows one composition
++             * swap chain here. */
++            EnterCriticalSection(&device->cs);
++            if (watch->target && watch->target->root == root && tree_has_shared_target(root, watch, 0))
++                composed = compose_target(watch->target, window, &matrix, now.QuadPart, watch);
++            else if (watch->target && watch->target->composer)
++            {
++                dc_composer_destroy(watch->target->composer);
++                watch->target->composer = NULL;
++            }
++            LeaveCriticalSection(&device->cs);
++            if (!composed) commit_visual(window, root, &matrix, now.QuadPart, watch);
+         }
+         IDCompositionVisual2_Release(&root->IDCompositionVisual2_iface);
+     }
+@@ -1255,6 +1322,9 @@ static void place_visual(HWND window, struct composition_visual *visual, const D
+     visual_local_matrix(visual, now, &local);
+     dc_matrix_multiply(&local, parent_matrix, matrix);
+     if (visual->input_sink_window) visual_register_input_sink(visual, window, matrix, now);
++    if (visual->shared && watch && wcscmp(visual->shared->wake_name, watch->state->wake_name)
++            && wcscmp(visual->shared->host_wake, watch->state->wake_name))
++        lstrcpynW(visual->shared->host_wake, watch->state->wake_name, ARRAY_SIZE(visual->shared->host_wake));
+     /* Tell whoever shows a tree in this visual where it is now. A shared visual can be in the
+      * tree of another one (a target opened from a handle whose root is itself a shared visual):
+      * the watch drawing that tree tells it, when it moved, but never its own. */
+@@ -1375,15 +1445,31 @@ static void rect_transform_bounds(const D2D_RECT_F *rect, const D2D_MATRIX_3X2_F
+ 
+ /* The layers a visual and its children draw, lowest first: the visual's content, then its
+  * children in order, each with the opacity and clip of the visual and its parents. */
++static struct dc_layer *layer_list_add(struct layer_list *list)
++{
++    if (list->count == list->capacity)
++    {
++        unsigned int capacity = max(8, list->capacity * 2);
++        struct dc_layer *layers;
++
++        if (!(layers = realloc(list->layers, capacity * sizeof(*layers))))
++            return NULL;
++        list->layers = layers;
++        list->capacity = capacity;
++    }
++    memset(&list->layers[list->count], 0, sizeof(list->layers[0]));
++    return &list->layers[list->count];
++}
++
+ static void collect_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
+-        LONGLONG now, struct layer_list *list, D2D_RECT_F clip, float opacity, BOOL linear)
++        LONGLONG now, struct layer_list *list, D2D_RECT_F clip, float opacity, BOOL linear, struct shared_watch *watch)
+ {
+     D2D_MATRIX_3X2_F matrix;
+     D2D_RECT_F rect, bounds;
+     struct dc_layer *layer;
+     unsigned int i;
+ 
+-    place_visual(window, visual, parent_matrix, now, NULL, &matrix);
++    place_visual(window, visual, parent_matrix, now, watch, &matrix);
+     if (!visual->visible)
+         return;
+     opacity *= visual->opacity_animation ? dc_animation_value(visual->opacity_animation, now) : visual->opacity;
+@@ -1407,17 +1493,8 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+ 
+     if (visual->content)
+     {
+-        if (list->count == list->capacity)
+-        {
+-            unsigned int capacity = max(8, list->capacity * 2);
+-            struct dc_layer *layers;
+-
+-            if (!(layers = realloc(list->layers, capacity * sizeof(*layers))))
+-                return;
+-            list->layers = layers;
+-            list->capacity = capacity;
+-        }
+-        layer = &list->layers[list->count];
++        if (!(layer = layer_list_add(list)))
++            return;
+         if ((layer->texture = dc_surface_get_texture(visual->content, &layer->device, &layer->width, &layer->height,
+                 &layer->opaque)))
+         {
+@@ -1430,14 +1507,77 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+         /* the surface is shown in the tree's picture, not by a swap chain of its own */
+         dc_surface_hide_presenter(visual->content);
+     }
++    /* A Windows.UI.Composition target of this process opened from the visual's handle shows its tree
++     * in the visual (a window's system backdrop, under its content): drawn when the layers are. */
++    if (visual->shared && (!watch || wcscmp(visual->shared->wake_name, watch->state->wake_name))
++            && composition_has_shared_target(visual->shared->wake_name) && (layer = layer_list_add(list)))
++    {
++        layer->matrix = matrix;
++        layer->clip = clip;
++        layer->opacity = opacity;
++        layer->linear = linear;
++        layer->shared_name = visual->shared->wake_name;
++        ++list->count;
++    }
+     for (i = 0; i < visual->child_count; ++i)
+-        collect_visual(window, visual->children[i], &matrix, now, list, clip, opacity, linear);
++        collect_visual(window, visual->children[i], &matrix, now, list, clip, opacity, linear, watch);
+ }
+ 
+-/* Draws a target whose contents are surfaces into one picture; FALSE if the tree is not one. */
+-static BOOL compose_target(struct composition_target *target, LONGLONG now)
++/* Does the tree show a Windows.UI.Composition target of this process in a shared visual? */
++static BOOL tree_has_shared_target(const struct composition_visual *visual, struct shared_watch *watch,
++        unsigned int depth)
++{
++    unsigned int i;
++
++    if (depth > 256) return FALSE;
++    if (visual->shared && (!watch || wcscmp(visual->shared->wake_name, watch->state->wake_name))
++            && composition_has_shared_target(visual->shared->wake_name))
++        return TRUE;
++    for (i = 0; i < visual->child_count; ++i)
++        if (tree_has_shared_target(visual->children[i], watch, depth + 1)) return TRUE;
++    return FALSE;
++}
++
++/* The trees of the Windows.UI.Composition targets in the list, drawn with the device of its surfaces
++ * in the window's coordinates; those that draw nothing leave the list. */
++static void draw_shared_layers(HWND window, struct layer_list *list, ID3D11Device *fallback)
++{
++    ID3D11Device *device = fallback;
++    unsigned int i, j;
++    RECT rect;
++
++    for (i = 0; i < list->count; ++i)
++        if (list->layers[i].device) { device = list->layers[i].device; break; }
++    GetClientRect(window, &rect);
++    for (i = j = 0; i < list->count; ++i)
++    {
++        struct dc_layer *layer = &list->layers[i];
++
++        if (layer->shared_name)
++        {
++            const D2D_MATRIX_3X2_F matrix = layer->matrix;
++
++            layer->texture = NULL;
++            if (!device || rect.right <= 0 || rect.bottom <= 0 || FAILED(composition_draw_shared_target(
++                    layer->shared_name, device, rect.right, rect.bottom, &matrix, &layer->texture)))
++                continue;
++            ID3D11Device_AddRef(layer->device = device);
++            layer->width = rect.right;
++            layer->height = rect.bottom;
++            layer->matrix = (D2D_MATRIX_3X2_F){ { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
++            layer->opaque = FALSE;
++            layer->shared_name = NULL;
++        }
++        list->layers[j++] = *layer;
++    }
++    list->count = j;
++}
++
++/* Draws a target whose contents are surfaces into one picture, in WINDOW with MATRIX (a target for a
++ * shared visual: where that visual is); FALSE if the tree is not one. */
++static BOOL compose_target(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
++        LONGLONG now, struct shared_watch *watch)
+ {
+-    static const D2D_MATRIX_3X2_F identity = { { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
+     const D2D_RECT_F everywhere = { -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX };
+     struct layer_list list = {0};
+     BOOL has_content = FALSE;
+@@ -1459,11 +1599,15 @@ static BOOL compose_target(struct composition_target *target, LONGLONG now)
+     if (!target->composer && !(target->composer = dc_composer_create()))
+         return FALSE;
+ 
+-    collect_visual(target->window, target->root, &identity, now, &list, everywhere, 1.0f, FALSE);
+-    TRACE("target %p, window %p: %u surfaces.\n", target, target->window, list.count);
+-    if ((chain = dc_composer_draw(target->composer, target->window, list.layers, list.count)))
++    collect_visual(window, target->root, matrix, now, &list, everywhere, 1.0f, FALSE, watch);
++    if (!watch)
++        for (i = 0; i < list.count; ++i)
++            if (list.layers[i].shared_name) shared_host_set(list.layers[i].shared_name, target);
++    draw_shared_layers(window, &list, NULL);
++    TRACE("target %p, window %p: %u surfaces.\n", target, window, list.count);
++    if ((chain = dc_composer_draw(target->composer, window, list.layers, list.count)))
+     {
+-        show_swap_chain(target->window, chain, 0.0f, 0.0f);
++        show_swap_chain(window, chain, 0.0f, 0.0f);
+         IUnknown_Release(chain);
+     }
+     for (i = 0; i < list.count; ++i)
+@@ -1495,7 +1639,7 @@ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+     {
+         if (target->watch)
+             SetEvent(target->watch->kick);
+-        else if (target->root && !compose_target(target, now.QuadPart))
++        else if (target->root && !compose_target(target, target->window, &identity, now.QuadPart, NULL))
+             commit_visual(target->window, target->root, &identity, now.QuadPart, NULL);
+     }
+     device->frame_id++;
+@@ -2065,6 +2209,63 @@ HRESULT shared_visual_claim_target(HANDLE handle, HANDLE *claimed)
+     return hr;
+ }
+ 
++/* the state of a shared visual handle, for a Windows.UI.Composition target opened from it */
++void *shared_visual_map_state(HANDLE handle)
++{
++    return map_shared_visual(handle);
++}
++
++void shared_visual_unmap_state(void *state)
++{
++    if (state) UnmapViewOfFile(state);
++}
++
++const WCHAR *shared_visual_state_name(const void *state)
++{
++    return ((const struct shared_visual_state *)state)->wake_name;
++}
++
++/* the target committed: the watch that composes the tree it is shown in draws it again */
++void shared_visual_wake_host(const void *state)
++{
++    const struct shared_visual_state *shared = state;
++    WCHAR name[64];
++    HANDLE event;
++
++    static const D2D_MATRIX_3X2_F identity = { { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
++    struct composition_target *target = NULL;
++    LARGE_INTEGER now;
++    unsigned int i;
++    LONG ref;
++
++    memcpy(name, shared->host_wake, sizeof(name));
++    name[ARRAY_SIZE(name) - 1] = 0;
++    if (name[0])
++    {
++        if (!(event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name))) return;
++        SetEvent(event);
++        CloseHandle(event);
++        return;
++    }
++    /* a target of this process composes it at its commits: compose it now */
++    EnterCriticalSection(&shared_hosts_cs);
++    for (i = 0; i < ARRAY_SIZE(shared_hosts); ++i)
++    {
++        if (!shared_hosts[i].target || wcscmp(shared_hosts[i].name, shared->wake_name)) continue;
++        target = shared_hosts[i].target;
++        do if (!(ref = target->refcount)) { target = NULL; break; }
++        while (InterlockedCompareExchange(&target->refcount, ref + 1, ref) != ref);
++        break;
++    }
++    LeaveCriticalSection(&shared_hosts_cs);
++    if (!target) return;
++    QueryPerformanceCounter(&now);
++    EnterCriticalSection(&target->device->cs);
++    if (target->root && target->composer) compose_target(target, target->window, &identity, now.QuadPart, NULL);
++    LeaveCriticalSection(&target->device->cs);
++    IDCompositionTarget_Release(&target->IDCompositionTarget_iface);
++}
++
+ void shared_visual_release_target(HANDLE claimed)
+ {
+     struct shared_visual_state *state;
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index e336393..2a13646 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -22,6 +22,13 @@
+ #include "d3d11_1.h"
+ #include "dxgi1_2.h"
+ #include "dcomp.h"
++#include "winstring.h"
++#include "roapi.h"
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_System
++#include "windows.foundation.h"
++#include "windows.system.h"
++#include "dispatcherqueue.h"
+ #include "wine/test.h"
+ 
+ static void check_interfaces(IUnknown *device, const char *creator, BOOL device2, BOOL device3)
+@@ -679,6 +686,158 @@ done:
+     pump(100);
+ }
+ 
++static const GUID IID_desktop_device_partner;
++typedef HRESULT (WINAPI *partner_open_shared)(IUnknown *iface, HANDLE handle, REFIID iid, void **out);
++
++/* Windows.UI.Composition, through its vtables */
++static const GUID IID_ICompositorPartner_dc = {0x9cbd9312, 0x070d, 0x4588, {0x9b, 0xf3, 0xbb, 0xf5, 0x28, 0xcf, 0x3e, 0x84}};
++static const GUID IID_ICompositor_dc = {0xb403ca50, 0x7f8c, 0x4e83, {0x98, 0x5f, 0xcc, 0x45, 0x06, 0x00, 0x36, 0xd8}};
++static const GUID IID_ICompositionTarget_dc = {0xa1bea8ba, 0xd726, 0x4663, {0x81, 0x29, 0x6b, 0x5e, 0x79, 0x27, 0xff, 0xa6}};
++static const GUID IID_ISpriteVisual_dc = {0x08e05581, 0x1ad1, 0x4f97, {0x97, 0x57, 0x40, 0x2d, 0x76, 0xe4, 0x23, 0x3b}};
++static const GUID IID_IVisual_dc = {0x117e202d, 0xa859, 0x4c89, {0x87, 0x3b, 0xc2, 0xaa, 0x56, 0x67, 0x88, 0xe3}};
++static const GUID IID_ICompositionBrush_dc = {0xab0d7608, 0x30c0, 0x40e9, {0xb5, 0x68, 0xb6, 0x0a, 0x6b, 0xd1, 0xfb, 0x46}};
++struct wuc_color { BYTE a, r, g, b; };
++struct wuc_size { float x, y; };
++#define VTBL(obj) (*(void ***)(obj))
++typedef HRESULT (WINAPI *wuc_create)(void *iface, void **out);
++typedef HRESULT (WINAPI *wuc_create_color_brush)(void *iface, struct wuc_color color, void **out);
++typedef HRESULT (WINAPI *wuc_put)(void *iface, void *value);
++typedef HRESULT (WINAPI *wuc_put_color)(void *iface, struct wuc_color color);
++typedef HRESULT (WINAPI *wuc_put_size)(void *iface, struct wuc_size size);
++typedef HRESULT (WINAPI *wuc_open_shared_target)(void *iface, HANDLE handle, void **target);
++
++/* A Windows.UI.Composition target opened from a shared visual handle shows its tree in the
++ * DirectComposition visual opened from that handle (how a window's system backdrop is put
++ * under its content): where that visual is, in its place among its siblings, and again when
++ * only the Windows.UI.Composition side commits a change. */
++static void test_shared_target(struct d3d *d3d)
++{
++    static const float white[4] = { 1, 1, 1, 1 };
++    DispatcherQueueOptions options = { sizeof(options), DQTYPE_THREAD_CURRENT, DQTAT_COM_STA };
++    void *wuc_partner = NULL, *wuc_target = NULL, *compositor = NULL, *wuc_compositor = NULL;
++    void *sprite = NULL, *sprite_visual = NULL, *color_brush = NULL, *brush = NULL, *target_iface = NULL;
++    HRESULT (WINAPI *create_handle)(HANDLE *);
++    IDCompositionVisual2 *root, *a, *w, *shared;
++    IDCompositionSurface *sa, *sw;
++    IDispatcherQueueController *controller;
++    IDCompositionDesktopDevice *dcomp;
++    IActivationFactory *factory;
++    IDCompositionTarget *target;
++    IUnknown *partner;
++    HANDLE handle;
++    HSTRING str;
++    HRESULT hr;
++    HWND hwnd;
++
++    create_handle = (void *)GetProcAddress(GetModuleHandleA("dcomp.dll"), (const char *)1040);
++    hr = RoInitialize(RO_INIT_SINGLETHREADED);
++    ok(hr == S_OK, "RoInitialize: got %#lx.\n", hr);
++    hr = CreateDispatcherQueueController(options, (PDISPATCHERQUEUECONTROLLER *)&controller);
++    ok(hr == S_OK, "CreateDispatcherQueueController: got %#lx.\n", hr);
++    WindowsCreateString(L"Windows.UI.Composition.Compositor", 33, &str);
++    hr = RoGetActivationFactory(str, &IID_IActivationFactory, (void **)&factory);
++    WindowsDeleteString(str);
++    ok(hr == S_OK, "RoGetActivationFactory: got %#lx.\n", hr);
++    if (FAILED(hr))
++    {
++        IDispatcherQueueController_Release(controller);
++        RoUninitialize();
++        return;
++    }
++    hr = IActivationFactory_ActivateInstance(factory, (IInspectable **)&compositor);
++    ok(hr == S_OK, "ActivateInstance: got %#lx.\n", hr);
++    IActivationFactory_Release(factory);
++    IUnknown_QueryInterface((IUnknown *)compositor, &IID_ICompositor_dc, &wuc_compositor);
++    hr = IUnknown_QueryInterface((IUnknown *)compositor, &IID_ICompositorPartner_dc, &wuc_partner);
++    ok(hr == S_OK, "ICompositorPartner: got %#lx.\n", hr);
++
++    hwnd = create_popup(0, "shared target", RGB(0, 0, 255));
++    pump(150);
++    hr = DCompositionCreateDevice3((IUnknown *)d3d->dxgi, &IID_IDCompositionDesktopDevice, (void **)&dcomp);
++    ok(hr == S_OK, "DCompositionCreateDevice3: got %#lx.\n", hr);
++    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(dcomp, hwnd, TRUE, &target);
++    ok(hr == S_OK, "CreateTargetForHwnd: got %#lx.\n", hr);
++    IDCompositionDesktopDevice_QueryInterface(dcomp, &IID_desktop_device_partner, (void **)&partner);
++
++    root = surface_visual(dcomp, NULL, 0, 0);
++    sa = create_filled_surface(d3d, dcomp, 100, 100, red);
++    a = surface_visual(dcomp, sa, 0, 0);
++    sw = create_filled_surface(d3d, dcomp, 50, 50, white);
++    w = surface_visual(dcomp, sw, 180, 50);
++    hr = create_handle(&handle);
++    ok(hr == S_OK, "DCompositionCreateSharedVisualHandle: got %#lx.\n", hr);
++    hr = ((partner_open_shared)VTBL(partner)[29])(partner, handle, &IID_IDCompositionVisual2, (void **)&shared);
++    ok(hr == S_OK, "open shared visual: got %#lx.\n", hr);
++    IDCompositionVisual2_SetOffsetX(shared, 150.0f);
++    IDCompositionVisual2_SetOffsetY(shared, 20.0f);
++    /* over the red surface, under the white one */
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)a, FALSE, NULL);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)shared, FALSE, NULL);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)w, FALSE, NULL);
++    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)root);
++
++    /* a 60x60 sprite in the target opened from the handle */
++    hr = ((wuc_open_shared_target)VTBL(wuc_partner)[9])(wuc_partner, handle, &wuc_target);
++    ok(hr == S_OK, "OpenSharedTargetFromHandle: got %#lx.\n", hr);
++    IUnknown_QueryInterface((IUnknown *)wuc_target, &IID_ICompositionTarget_dc, &target_iface);
++    hr = ((wuc_create)VTBL(wuc_compositor)[22])(wuc_compositor, &sprite);
++    ok(hr == S_OK, "CreateSpriteVisual: got %#lx.\n", hr);
++    hr = ((wuc_create_color_brush)VTBL(wuc_compositor)[8])(wuc_compositor, (struct wuc_color){ 255, 0x80, 0x40, 0x20 },
++            &color_brush);
++    ok(hr == S_OK, "CreateColorBrushWithColor: got %#lx.\n", hr);
++    IUnknown_QueryInterface((IUnknown *)color_brush, &IID_ICompositionBrush_dc, &brush);
++    IUnknown_QueryInterface((IUnknown *)sprite, &IID_ISpriteVisual_dc, &sprite_visual);
++    ((wuc_put)VTBL(sprite_visual)[7])(sprite_visual, brush);
++    IUnknown_Release((IUnknown *)sprite_visual);
++    IUnknown_QueryInterface((IUnknown *)sprite, &IID_IVisual_dc, &sprite_visual);
++    ((wuc_put_size)VTBL(sprite_visual)[36])(sprite_visual, (struct wuc_size){ 60.0f, 60.0f });
++    hr = ((wuc_put)VTBL(target_iface)[7])(target_iface, sprite_visual);
++    ok(hr == S_OK, "put_Root: got %#lx.\n", hr);
++
++    hr = IDCompositionDesktopDevice_Commit(dcomp);
++    ok(hr == S_OK, "Commit: got %#lx.\n", hr);
++    pump(400);
++    check_pixel(hwnd, 50, 50, RGB(255, 0, 0));
++    check_pixel(hwnd, 155, 25, RGB(0x80, 0x40, 0x20));
++    check_pixel(hwnd, 205, 45, RGB(0x80, 0x40, 0x20));
++    check_pixel(hwnd, 190, 60, RGB(255, 255, 255));
++    check_pixel(hwnd, 220, 90, RGB(255, 255, 255));
++    check_pixel(hwnd, 215, 30, RGB(0, 0, 255));
++    check_pixel(hwnd, 155, 85, RGB(0, 0, 255));
++    check_pixel(hwnd, 300, 150, RGB(0, 0, 255));
++
++    /* a change committed by Windows.UI.Composition alone */
++    ((wuc_put_color)VTBL(color_brush)[7])(color_brush, (struct wuc_color){ 255, 0, 0xff, 0 });
++    pump(400);
++    check_pixel(hwnd, 155, 25, RGB(0, 255, 0));
++    check_pixel(hwnd, 190, 60, RGB(255, 255, 255));
++
++    ((wuc_put)VTBL(target_iface)[7])(target_iface, NULL);
++    IUnknown_Release((IUnknown *)sprite_visual);
++    IUnknown_Release((IUnknown *)brush);
++    IUnknown_Release((IUnknown *)color_brush);
++    IUnknown_Release((IUnknown *)sprite);
++    IUnknown_Release((IUnknown *)target_iface);
++    IUnknown_Release((IUnknown *)wuc_target);
++    IDCompositionTarget_Release(target);
++    IDCompositionVisual2_Release(shared);
++    IDCompositionVisual2_Release(w);
++    IDCompositionVisual2_Release(a);
++    IDCompositionVisual2_Release(root);
++    IDCompositionSurface_Release(sw);
++    IDCompositionSurface_Release(sa);
++    IUnknown_Release(partner);
++    IDCompositionDesktopDevice_Release(dcomp);
++    CloseHandle(handle);
++    DestroyWindow(hwnd);
++    pump(100);
++    IUnknown_Release((IUnknown *)wuc_partner);
++    IUnknown_Release((IUnknown *)wuc_compositor);
++    IUnknown_Release((IUnknown *)compositor);
++    IDispatcherQueueController_Release(controller);
++    RoUninitialize();
++}
++
+ static void test_composition(void)
+ {
+     WNDCLASSA wc = { 0 };
+@@ -703,6 +862,7 @@ static void test_composition(void)
+     test_toplevel_target(&d3d, TRUE);
+     test_toplevel_target(&d3d, FALSE);
+     test_surface_tree(&d3d);
++    test_shared_target(&d3d);
+     release_d3d(&d3d);
+ done:
+     UnregisterClassA("dcomp_test", NULL);
+@@ -713,7 +873,6 @@ static const GUID IID_desktop_device_partner = {0xd14b6158, 0xc3fa, 0x4bce, {0x9
+ 
+ typedef HRESULT (WINAPI *partner_create_shared_visual)(IUnknown *iface, REFIID iid, void **out);
+ typedef HRESULT (WINAPI *partner_create_shared_visual_handle)(IUnknown *iface, IUnknown *visual, HANDLE *handle);
+-typedef HRESULT (WINAPI *partner_open_shared)(IUnknown *iface, HANDLE handle, REFIID iid, void **out);
+ 
+ /* A handle from DCompositionCreateSharedVisualHandle (ordinal 1040) opens once as the visual
+  * that shows it and as often as wanted as a target shown in that visual; a visual's own handle
