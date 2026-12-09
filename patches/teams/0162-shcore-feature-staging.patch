@@ -1,0 +1,178 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] shcore: Add GetFeatureVariant, RecordFeatureUsage and RecordFeatureError.
+
+The feature staging API set (api-ms-win-core-featurestaging-l1-1-0 and
+l1-1-1) is shcore's on Windows, with all six functions. Wine lacked these
+three, so a delay-loaded call to RecordFeatureUsage raised the delay-load
+failure and ended the process (seen from a thread pool callback of a
+direct manipulation component).
+
+For a feature it does not know, Windows' GetFeatureVariant returns 0 with
+payload 0 and no notification and leaves the last error alone; the two
+record functions record into telemetry and change nothing visible. No
+feature is known here, so these are the answers. featurestagingapi.h
+gains FEATURE_ERROR and the prototypes.
+
+The new shcore test passes on Windows 11 24H2 and on Wine (233 checks).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/shcore/main.c b/dlls/shcore/main.c
+index 6d7ef6b..6ccb17a 100644
+--- a/dlls/shcore/main.c
++++ b/dlls/shcore/main.c
+@@ -2794,6 +2794,35 @@ FEATURE_ENABLED_STATE WINAPI GetFeatureEnabledState(UINT32 feature, FEATURE_CHAN
+     return FEATURE_ENABLED_STATE_DEFAULT;
+ }
+ 
++/*************************************************************************
++ * GetFeatureVariant        [SHCORE.@]
++ */
++UINT32 WINAPI GetFeatureVariant(UINT32 feature, FEATURE_CHANGE_TIME change_time, UINT32 *payload, BOOL *has_notification)
++{
++    /* no feature has a variant here: Windows' answer for a feature it does not know */
++    TRACE("(%u, %u, %p, %p)\n", feature, change_time, payload, has_notification);
++    *payload = 0;
++    *has_notification = FALSE;
++    return 0;
++}
++
++/*************************************************************************
++ * RecordFeatureUsage        [SHCORE.@]
++ */
++void WINAPI RecordFeatureUsage(UINT32 feature, UINT32 kind, UINT32 addend, const char *origin)
++{
++    /* usage goes to Windows' telemetry; there is nothing to record it in */
++    TRACE("(%u, %u, %u, %s)\n", feature, kind, addend, debugstr_a(origin));
++}
++
++/*************************************************************************
++ * RecordFeatureError        [SHCORE.@]
++ */
++void WINAPI RecordFeatureError(UINT32 feature, const FEATURE_ERROR *error)
++{
++    TRACE("(%u, %p): hr %#lx\n", feature, error, error->hr);
++}
++
+ /*************************************************************************
+  * RegisterScaleChangeEvent        [SHCORE.@]
+  */
+diff --git a/dlls/shcore/shcore.spec b/dlls/shcore/shcore.spec
+index 8a681cd..cbc7b5a 100644
+--- a/dlls/shcore/shcore.spec
++++ b/dlls/shcore/shcore.spec
+@@ -10,7 +10,7 @@
+ @ stdcall GetDpiForMonitor(long long ptr ptr)
+ @ stdcall GetDpiForShellUIComponent(long)
+ @ stdcall GetFeatureEnabledState(long long)
+-# @ stub GetFeatureVariant
++@ stdcall GetFeatureVariant(long long ptr ptr)
+ @ stdcall GetProcessDpiAwareness(long ptr)
+ @ stdcall GetProcessReference(ptr)
+ @ stdcall GetScaleFactorForDevice(long)
+@@ -30,8 +30,8 @@
+ @ stdcall IsOS(long)
+ # @ stub IsProcessInIsolatedContainer
+ # @ stub IsProcessInWDAGContainer
+-# @ stub RecordFeatureError
+-# @ stub RecordFeatureUsage
++@ stdcall RecordFeatureError(long ptr)
++@ stdcall RecordFeatureUsage(long long long str)
+ @ stdcall RegisterScaleChangeEvent(ptr ptr)
+ @ stdcall RegisterScaleChangeNotifications(long ptr long ptr)
+ @ stdcall RevokeScaleChangeNotifications(long long)
+diff --git a/dlls/shcore/tests/shcore.c b/dlls/shcore/tests/shcore.c
+index 539c2e5..f17c952 100644
+--- a/dlls/shcore/tests/shcore.c
++++ b/dlls/shcore/tests/shcore.c
+@@ -777,6 +777,48 @@ static void test_stream_size(void)
+     DeleteFileA(filename);
+ }
+ 
++static void test_feature_staging(void)
++{
++    UINT32 (WINAPI *pGetFeatureVariant)(UINT32, int, UINT32 *, BOOL *);
++    int (WINAPI *pGetFeatureEnabledState)(UINT32, int);
++    void (WINAPI *pRecordFeatureUsage)(UINT32, UINT32, UINT32, const char *);
++    void (WINAPI *pRecordFeatureError)(UINT32, const void *);
++    struct { HRESULT hr; void *rest[13]; } error = { E_FAIL };
++    UINT32 payload, ret;
++    HMODULE mod;
++    BOOL notification;
++
++    mod = LoadLibraryA("api-ms-win-core-featurestaging-l1-1-0.dll");
++    if (!mod)
++    {
++        win_skip("no feature staging\n");
++        return;
++    }
++    pGetFeatureVariant = (void *)GetProcAddress(mod, "GetFeatureVariant");
++    pGetFeatureEnabledState = (void *)GetProcAddress(mod, "GetFeatureEnabledState");
++    pRecordFeatureUsage = (void *)GetProcAddress(mod, "RecordFeatureUsage");
++    pRecordFeatureError = (void *)GetProcAddress(mod, "RecordFeatureError");
++    ok(pGetFeatureVariant && pGetFeatureEnabledState && pRecordFeatureUsage && pRecordFeatureError,
++       "missing exports %p %p %p %p\n", pGetFeatureVariant, pGetFeatureEnabledState, pRecordFeatureUsage, pRecordFeatureError);
++    if (!pGetFeatureVariant || !pRecordFeatureUsage || !pRecordFeatureError) return;
++
++    payload = 0xdead;
++    notification = 7;
++    SetLastError(0xdeadbeef);
++    ret = pGetFeatureVariant(12345678, 0, &payload, &notification);
++    ok(!ret, "got %u\n", ret);
++    ok(!payload, "got payload %#x\n", payload);
++    ok(!notification, "got notification %d\n", notification);
++    ok(GetLastError() == 0xdeadbeef, "got error %lu\n", GetLastError());
++    ok(pGetFeatureEnabledState(12345678, 0) == 0, "not the default state\n");
++
++    SetLastError(0xdeadbeef);
++    pRecordFeatureUsage(12345678, 0, 1, "test");
++    pRecordFeatureUsage(12345678, 1, 1, NULL);
++    pRecordFeatureError(12345678, &error);
++    ok(GetLastError() == 0xdeadbeef, "got error %lu\n", GetLastError());
++}
++
+ START_TEST(shcore)
+ {
+     HMODULE hshcore = LoadLibraryA("shcore.dll");
+@@ -802,4 +844,5 @@ START_TEST(shcore)
+     test_SHRegGetPath();
+     test_SHCopyKey();
+     test_stream_size();
++    test_feature_staging();
+ }
+diff --git a/include/featurestagingapi.h b/include/featurestagingapi.h
+index 9a9237e..525a575 100644
+--- a/include/featurestagingapi.h
++++ b/include/featurestagingapi.h
+@@ -42,6 +42,31 @@ typedef enum FEATURE_ENABLED_STATE
+     FEATURE_ENABLED_STATE_ENABLED
+ } FEATURE_ENABLED_STATE;
+ 
++typedef struct FEATURE_ERROR
++{
++    HRESULT hr;
++    UINT16 lineNumber;
++    PCSTR file;
++    PCSTR process;
++    PCSTR module;
++    UINT32 callerReturnAddressOffset;
++    PCSTR callerModule;
++    PCSTR message;
++    UINT16 originLineNumber;
++    PCSTR originFile;
++    PCSTR originModule;
++    UINT32 originCallerReturnAddressOffset;
++    PCSTR originCallerModule;
++    PCSTR originName;
++} FEATURE_ERROR;
++
++FEATURE_ENABLED_STATE WINAPI GetFeatureEnabledState(UINT32,FEATURE_CHANGE_TIME);
++UINT32 WINAPI GetFeatureVariant(UINT32,FEATURE_CHANGE_TIME,UINT32*,BOOL*);
++void WINAPI RecordFeatureError(UINT32,const FEATURE_ERROR*);
++void WINAPI RecordFeatureUsage(UINT32,UINT32,UINT32,PCSTR);
++void WINAPI SubscribeFeatureStateChangeNotification(FEATURE_STATE_CHANGE_SUBSCRIPTION*,FEATURE_STATE_CHANGE_CALLBACK*,void*);
++void WINAPI UnsubscribeFeatureStateChangeNotification(FEATURE_STATE_CHANGE_SUBSCRIPTION);
++
+ #ifdef __cplusplus
+ }
+ #endif
