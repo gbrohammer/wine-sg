@@ -1,0 +1,243 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] appxdeploymentclient: Remove an old package folder as Windows does; restart in the system directory.
+
+A program restarted after an update was started with the deployment host's current directory, which
+it had from the caller: an updater started by the application inherits the package's folder, so the
+restarted program kept the old version's folder in use and it could not be deleted. Windows 11
+26100 restarts it in the system directory; the host now runs in the system directory too, as the
+deployment service does.
+
+Windows also removes an old version's folder while a process that outlives the package (started
+from it without its identity) has it as its current directory: that process's handle to the folder
+is closed, its handles to files in it stay open, and the folder is moved to WindowsApps\Deleted as
+<folder name><GUID> and deleted there; what cannot be deleted yet stays there for a later removal
+(AppXDeploymentServer events 472 and 471). Removal and cleanup now do the same: other processes'
+handles to directories in the folder are closed (DuplicateHandle with DUPLICATE_CLOSE_SOURCE), the
+folder is moved and deleted, and leftovers in Deleted are deleted again.
+
+test/msixupdate-gate.sh: 38 checks pass, with the same results on Windows. Mutants:
+SG_MUTANT_AX_CALLER_CWD (2 failures), SG_MUTANT_AX_KEEP_HANDLES (3). pkgupdate, msix, msix2, appx,
+msixapps and sparse gates pass.
+---
+diff --git a/dlls/appxdeploymentclient/async.c b/dlls/appxdeploymentclient/async.c
+index be9c2f4..4e9c40f 100644
+--- a/dlls/appxdeploymentclient/async.c
++++ b/dlls/appxdeploymentclient/async.c
+@@ -484,7 +484,12 @@ static BOOL start_host( struct deploy_operation *impl )
+     si.hStdInput = in_read;
+     si.hStdOutput = out_write;
+     si.hStdError = GetStdHandle( STD_ERROR_HANDLE );
+-    if (!CreateProcessW( NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi ))
++    /* in the system directory, as the deployment service runs: the caller's may be a package folder
++     * the operation deletes */
++#ifdef SG_MUTANT_AX_CALLER_CWD
++    system[0] = 0;
++#endif
++    if (!CreateProcessW( NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, system[0] ? system : NULL, &si, &pi ))
+     {
+         WARN( "the deployment host could not be started: %lu\n", GetLastError() );
+         goto done;
+diff --git a/dlls/appxdeploymentclient/deploy.c b/dlls/appxdeploymentclient/deploy.c
+index 8c37b6e..4fc7be8 100644
+--- a/dlls/appxdeploymentclient/deploy.c
++++ b/dlls/appxdeploymentclient/deploy.c
+@@ -86,6 +86,7 @@
+ /* main.c defines the GUIDs of what private.h includes; these are this file's */
+ #include "initguid.h"
+ #include "tlhelp32.h"
++#include "winternl.h"
+ #include "appmodel.h"
+ #include "sddl.h"
+ #include "wincrypt.h"
+@@ -2181,6 +2182,150 @@ static void delete_tree( const WCHAR *dir )
+     free( path );
+ }
+ 
++/* whether PATH (as GetFinalPathNameByHandle gives it, \\?\ prefixed) is FOLDER or below it */
++static BOOL path_in_folder( const WCHAR *path, const WCHAR *folder )
++{
++    size_t len = wcslen( folder );
++
++    if (!wcsncmp( path, L"\\\\?\\", 4 )) path += 4;
++    if (!wcsncmp( folder, L"\\\\?\\", 4 )) { folder += 4; len -= 4; }
++    while (len && folder[len - 1] == '\\') len--;
++    return !wcsnicmp( path, folder, len ) && (!path[len] || path[len] == '\\');
++}
++
++/* Other processes' handles to FOLDER or a directory below it are closed, as Windows' deployment
++ * service does before it moves a package folder away: a process that outlives the package (started
++ * from it without its identity) may have it as its current directory, whose handle does not share
++ * delete. Its handles to files stay open. */
++static void close_directory_handles( const WCHAR *folder )
++{
++    SYSTEM_HANDLE_INFORMATION_EX *info = NULL;
++    ULONG size = 0x10000, i;
++    USHORT file_type = 0;
++    HANDLE self_dir, process = NULL, dup;
++    ULONG_PTR process_id = 0, self = GetCurrentProcessId();
++    NTSTATUS status;
++    WCHAR *path;
++
++    self_dir = CreateFileW( folder, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
++    if (self_dir == INVALID_HANDLE_VALUE) return;
++    if (!(path = malloc( LONG_PATH * sizeof(WCHAR) ))) goto done;
++    for (;;)
++    {
++        free( info );
++        if (!(info = malloc( size ))) goto done;
++        status = NtQuerySystemInformation( SystemExtendedHandleInformation, info, size, NULL );
++        if (status != 0xc0000004 /* STATUS_INFO_LENGTH_MISMATCH */ && status != 0xc0000023 /* STATUS_BUFFER_TOO_SMALL */) break;
++        size *= 2;
++    }
++    if (status) goto done;
++    /* the type of a file object: our own handle to the folder */
++    for (i = 0; i < info->NumberOfHandles; i++)
++        if (info->Handles[i].UniqueProcessId == self && (HANDLE)info->Handles[i].HandleValue == self_dir)
++            file_type = info->Handles[i].ObjectTypeIndex;
++    if (!file_type) goto done;
++    for (i = 0; i < info->NumberOfHandles; i++)
++    {
++        SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX *h = &info->Handles[i];
++        DWORD attrs;
++
++        if (h->UniqueProcessId == self || h->ObjectTypeIndex != file_type) continue;
++        if (h->UniqueProcessId != process_id)
++        {
++            if (process) CloseHandle( process );
++            process_id = h->UniqueProcessId;
++            process = OpenProcess( PROCESS_DUP_HANDLE, FALSE, process_id );
++        }
++        if (!process) continue;
++        if (!DuplicateHandle( process, (HANDLE)h->HandleValue, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS ))
++            continue;
++        /* a current directory's handle may not even read attributes: the path's are taken */
++        if (GetFinalPathNameByHandleW( dup, path, LONG_PATH, 0 ) && path_in_folder( path, folder ) &&
++            (attrs = GetFileAttributesW( path )) != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))
++        {
++            TRACE( "closing process %04Ix's handle %#Ix to %s\n", process_id, h->HandleValue, debugstr_w( path ) );
++            CloseHandle( dup );
++            DuplicateHandle( process, (HANDLE)h->HandleValue, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE );
++            continue;
++        }
++        CloseHandle( dup );
++    }
++done:
++    if (process) CloseHandle( process );
++    free( info );
++    free( path );
++    CloseHandle( self_dir );
++}
++
++/* What is left in the Deleted folder beside FOLDER from earlier removals is deleted again. */
++static void delete_leftovers( const WCHAR *deleted )
++{
++    WIN32_FIND_DATAW fd;
++    WCHAR *path;
++    HANDLE find;
++
++    if (!(path = malloc( LONG_PATH * sizeof(WCHAR) ))) return;
++    swprintf( path, LONG_PATH, L"%s\\*", deleted );
++    if ((find = FindFirstFileW( path, &fd )) != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            if (!wcscmp( fd.cFileName, L"." ) || !wcscmp( fd.cFileName, L".." )) continue;
++            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
++            swprintf( path, LONG_PATH, L"%s\\%s", deleted, fd.cFileName );
++            delete_tree( path );
++        } while (FindNextFileW( find, &fd ));
++        FindClose( find );
++    }
++    free( path );
++}
++
++/* A package folder that is no longer needed goes as on Windows: other processes' directory handles
++ * into it are closed, it is moved to the Deleted folder beside it (WindowsApps\Deleted, as
++ * <folder name><GUID>), and deleted there; what cannot be deleted yet stays there and is deleted
++ * by a later removal. When it cannot be moved, it is deleted in place. */
++static void retire_package_folder( const WCHAR *folder )
++{
++    WCHAR deleted[MAX_PATH], target[MAX_PATH], guid[40];
++    const WCHAR *name;
++    GUID id;
++
++    if (!folder || !folder[0]) return;
++    if (GetFileAttributesW( folder ) == INVALID_FILE_ATTRIBUTES) return;
++    if (!(name = wcsrchr( folder, '\\' )) || name == folder || name - folder >= MAX_PATH - 9)
++    {
++        delete_tree( folder );
++        return;
++    }
++#ifndef SG_MUTANT_AX_KEEP_HANDLES
++    close_directory_handles( folder );
++#endif
++    memcpy( deleted, folder, (name - folder) * sizeof(WCHAR) );
++    wcscpy( deleted + (name - folder), L"\\Deleted" );
++    CreateDirectoryW( deleted, NULL );
++    if (FAILED(CoCreateGuid( &id )) || !StringFromGUID2( &id, guid, ARRAY_SIZE(guid) ) ||
++        wcslen( deleted ) + wcslen( name ) + 37 >= ARRAY_SIZE(target))
++    {
++        delete_tree( folder );
++        return;
++    }
++    guid[37] = 0;   /* without the braces, lower case */
++    wcslwr( guid + 1 );
++    swprintf( target, ARRAY_SIZE(target), L"%s%s%s", deleted, name, guid + 1 );
++    if (MoveFileExW( folder, target, 0 ))
++    {
++        TRACE( "moved %s to %s\n", debugstr_w( folder ), debugstr_w( target ) );
++        delete_tree( target );
++    }
++    else
++    {
++        WARN( "%s could not be moved to %s: %lu\n", debugstr_w( folder ), debugstr_w( target ), GetLastError() );
++        delete_tree( folder );
++    }
++    delete_leftovers( deleted );
++}
++
+ /* ---- the users of a machine ------------------------------------------------------------------ */
+ 
+ /* The SID of the calling user, as a string (allocated). */
+@@ -2375,7 +2520,7 @@ static HRESULT remove_record( const WCHAR *full_name, WCHAR **error_text )
+         if (folders.data) processes_in_folders( &folders, TRUE );
+ #endif
+         free( folders.data );
+-        delete_tree( rec.install_location );
++        retire_package_folder( rec.install_location );
+     }
+     RegCloseKey( key );
+     package_record_free( &rec );
+@@ -3891,7 +4036,7 @@ HRESULT cleanup_user_work( const WCHAR *list, DeploymentOptions options, WCHAR *
+             RegDeleteTreeW( packages, p );
+ #ifndef SG_MUTANT_AX_CLEANUPFILES
+             if (rec.install_location && !rec.development_mode && !other_users_have_besides( p, sid ))
+-                delete_tree( rec.install_location );
++                retire_package_folder( rec.install_location );
+ #endif
+             package_record_free( &rec );
+         }
+@@ -4201,7 +4346,12 @@ static BOOL shutdown_for_update( const struct strlist *names, const struct strli
+ static void finish_update( struct update_shutdown *sd, const struct strlist *old_folders, const WCHAR *location )
+ {
+     const WCHAR *image, *args;
++    WCHAR system[MAX_PATH];
+ 
++    if (!GetSystemDirectoryW( system, ARRAY_SIZE(system) )) system[0] = 0;
++#ifdef SG_MUTANT_AX_CALLER_CWD
++    system[0] = 0;
++#endif
+     for (image = sd->restart.data; image && *image; image = args + wcslen( args ) + 1)
+     {
+         const WCHAR *f, *program = image;
+@@ -4226,7 +4376,8 @@ static void finish_update( struct update_shutdown *sd, const struct strlist *old
+         if (!(cmdline = malloc( len * sizeof(WCHAR) ))) continue;
+         swprintf( cmdline, len, L"\"%s\" %s", program, args );
+         TRACE( "restarting %s\n", debugstr_w( cmdline ) );
+-        if (CreateProcessW( program, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ))
++        /* in the system directory, as on Windows (not in the old version's folder, nor the caller's) */
++        if (CreateProcessW( program, cmdline, NULL, NULL, FALSE, 0, NULL, system[0] ? system : NULL, &si, &pi ))
+         {
+             CloseHandle( pi.hThread );
+             CloseHandle( pi.hProcess );
