@@ -1,0 +1,187 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Wait until a presented frame is in an offscreen surface's window before showing it.
+
+A frame given to vkQueuePresentKHR is not in the surface's X window when the
+call returns: Mesa's X11 swap chains send it to the X server from a thread of
+their own once the GPU has finished it (at the next vertical blank for FIFO),
+and may hold more than one. An offscreen surface (a DirectComposition layer
+with alpha, a child window at another DPI, a glass popup) is copied or
+composed into its top-level's X window right after the present, so it showed
+an older frame; its last change -- a caret, a click's highlight, a typed
+character, the end of a scroll -- appeared only when something presented or
+painted again, up to seconds later. Chromium's WebView2 page, presented
+through a composition swap chain with alpha, felt laggy to type and click in.
+
+Each offscreen surface now selects the Present extension's CompleteNotify on
+its X window, on an XCB connection of its own (libxcb and libxcb-present are
+loaded at run time), counts the frames given and the frames put into the
+window, and waits until they match, for at most 100 ms (then the counts are
+realigned). Damage events cannot be used for this: they do not tell frames
+apart, and with two frames in flight the copy still read the older one.
+
+Checked by sampling the layer's X window and the top-level's every 50 ms
+while typing, clicking and scrolling: before, about one change in four
+reached the top-level 60-830 ms late, and the caret's blink every third
+time; after, 545 of 545 changes within one sample. 2759 waits: all frames
+completed, 2757 within 17 ms, none timed out.
+---
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index 99fa50b..1a3db5a 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -29,6 +29,7 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <dlfcn.h>
++#include <poll.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -39,6 +40,8 @@
+ #include <X11/Xatom.h>
+ #include "x11drv.h"
+ #include "xcomposite.h"
++#include <xcb/xcb.h>
++#include <xcb/present.h>
+ 
+ #include "wine/vulkan.h"
+ #include "wine/vulkan_driver.h"
+@@ -87,6 +90,11 @@ struct x11drv_vulkan_surface
+     /* the X window frames went to last, and its depth (see target_window_depth) */
+     Window target_window;
+     int target_depth;
++    /* reports when a presented frame is in WINDOW (see wait_frame_landed) */
++    xcb_connection_t *present_conn;
++    xcb_special_event_t *present_events;
++    UINT64 frames_presented;
++    UINT64 frames_completed;
+ };
+ 
+ /* Stained Glass OS (wine-sg 1523): a child window's frames are rendered
+@@ -712,8 +720,11 @@ static HRGN exclude_alpha_layers_above( HWND hwnd, HWND toplevel, HRGN region, c
+     return region;
+ }
+ 
++static void (*pxcb_disconnect)( xcb_connection_t * );
++
+ static void vulkan_surface_destroy( HWND hwnd, struct x11drv_vulkan_surface *surface )
+ {
++    if (surface->present_conn) pxcb_disconnect( surface->present_conn );
+     surface_forget_shown( surface );
+     layer_publish( hwnd, surface, FALSE );
+     if (surface->blend || surface->alpha)
+@@ -911,6 +922,104 @@ static void X11DRV_vulkan_surface_update( HWND hwnd, void *private )
+     vulkan_surface_update_offscreen( hwnd, surface );
+ }
+ 
++/* A frame given to vkQueuePresentKHR is not yet in the surface's X window when
++ * it returns: Mesa's X11 swap chains send it to the X server from a thread of
++ * their own once the GPU has finished it, at the next vertical blank for FIFO,
++ * and may hold more than one. Copied or composed into the top-level right
++ * away, an offscreen surface showed an older frame, and its last change (a
++ * caret, a click's highlight, a typed character) only when something presented
++ * or painted again -- up to seconds later. The Present extension sends one
++ * CompleteNotify for each frame put into the window; counted on a connection
++ * of the surface's own, the frames given are waited for, at most 100 ms. */
++static xcb_connection_t *(*pxcb_connect)( const char *, int * );
++static void (*pxcb_disconnect)( xcb_connection_t * );
++static int (*pxcb_connection_has_error)( xcb_connection_t * );
++static int (*pxcb_flush)( xcb_connection_t * );
++static int (*pxcb_get_file_descriptor)( xcb_connection_t * );
++static uint32_t (*pxcb_generate_id)( xcb_connection_t * );
++static xcb_special_event_t *(*pxcb_register_for_special_xge)( xcb_connection_t *, xcb_extension_t *, uint32_t, uint32_t * );
++static xcb_generic_event_t *(*pxcb_poll_for_special_event)( xcb_connection_t *, xcb_special_event_t * );
++static xcb_void_cookie_t (*pxcb_present_select_input)( xcb_connection_t *, xcb_present_event_t, xcb_window_t, uint32_t );
++static xcb_extension_t *pxcb_present_id;
++
++static BOOL load_xcb_present(void)
++{
++    static int loaded = -1;
++    void *xcb, *present;
++
++    if (loaded != -1) return loaded;
++    loaded = 0;
++    if (!(xcb = dlopen( "libxcb.so.1", RTLD_NOW ))) return FALSE;
++    if (!(present = dlopen( "libxcb-present.so.0", RTLD_NOW ))) return FALSE;
++#define LOAD(lib, f) if (!(p##f = dlsym( lib, #f ))) return FALSE
++    LOAD( xcb, xcb_connect );
++    LOAD( xcb, xcb_disconnect );
++    LOAD( xcb, xcb_connection_has_error );
++    LOAD( xcb, xcb_flush );
++    LOAD( xcb, xcb_get_file_descriptor );
++    LOAD( xcb, xcb_generate_id );
++    LOAD( xcb, xcb_register_for_special_xge );
++    LOAD( xcb, xcb_poll_for_special_event );
++    LOAD( present, xcb_present_select_input );
++    LOAD( present, xcb_present_id );
++#undef LOAD
++    loaded = 1;
++    return TRUE;
++}
++
++static void watch_frames( struct x11drv_vulkan_surface *surface )
++{
++    uint32_t eid;
++
++    if (surface->present_conn || !surface->window || !load_xcb_present()) return;
++    surface->present_conn = pxcb_connect( DisplayString( gdi_display ), NULL );
++    if (pxcb_connection_has_error( surface->present_conn ))
++    {
++        pxcb_disconnect( surface->present_conn );
++        surface->present_conn = NULL;
++        return;
++    }
++    eid = pxcb_generate_id( surface->present_conn );
++    surface->present_events = pxcb_register_for_special_xge( surface->present_conn, pxcb_present_id, eid, NULL );
++    pxcb_present_select_input( surface->present_conn, eid, surface->window, XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY );
++    pxcb_flush( surface->present_conn );
++    TRACE( "watching frames in %lx\n", surface->window );
++}
++
++static void wait_frame_landed( struct x11drv_vulkan_surface *surface )
++{
++    xcb_generic_event_t *event;
++    ULONGLONG end;
++
++    watch_frames( surface );
++    if (!surface->present_events) return;
++    surface->frames_presented++;
++    end = NtGetTickCount() + 100;
++    for (;;)
++    {
++        struct pollfd pfd = { .fd = pxcb_get_file_descriptor( surface->present_conn ), .events = POLLIN };
++        LONGLONG left;
++
++        while ((event = pxcb_poll_for_special_event( surface->present_conn, surface->present_events )))
++        {
++            xcb_present_complete_notify_event_t *complete = (void *)event;
++            if (complete->event_type == XCB_PRESENT_EVENT_COMPLETE_NOTIFY &&
++                complete->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP)
++                surface->frames_completed++;
++            free( event );
++        }
++        if (surface->frames_completed >= surface->frames_presented) break;
++        if (pxcb_connection_has_error( surface->present_conn ) || (left = end - NtGetTickCount()) <= 0)
++        {
++            TRACE( "%lx: frame %s not shown within 100 ms\n", surface->window,
++                   wine_dbgstr_longlong( surface->frames_presented ) );
++            surface->frames_completed = surface->frames_presented;
++            break;
++        }
++        poll( &pfd, 1, left );
++    }
++}
++
+ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult result )
+ {
+     struct x11drv_vulkan_surface *surface = private;
+@@ -925,6 +1034,9 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+     vulkan_surface_update_offscreen( hwnd, surface );
+ 
+     if (!surface->offscreen) return;
++#ifndef SG_MUTANT_VK_NO_FRAME_WAIT
++    if (result >= VK_SUCCESS) wait_frame_landed( surface );
++#endif
+     if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) return;
+     /* a top-level without an X window (another process's hidden one, such as
+      * a hidden WebView host): nothing shows the frame */
