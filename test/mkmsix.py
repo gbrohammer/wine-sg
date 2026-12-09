@@ -153,9 +153,9 @@ def cmd_package(a):
     for spec in a.file:
         src, dst = spec.split(':', 1)
         with open(src, 'rb') as f:
-            files.append((dst, f.read(), zipfile.ZIP_DEFLATED))
+            files.append((dst, f.read(), zipfile.ZIP_STORED if a.stored else zipfile.ZIP_DEFLATED))
     files.append(('Assets\\logo.png', LOGO, zipfile.ZIP_STORED))
-    files.append(('AppxManifest.xml', manifest(a), zipfile.ZIP_DEFLATED))
+    files.append(('AppxManifest.xml', manifest(a), zipfile.ZIP_STORED if a.stored else zipfile.ZIP_DEFLATED))
     write_zip(a.out, files, CONTENT_TYPES)
 
 
@@ -196,6 +196,9 @@ def main():
     p.add_argument('--arch', default='x64')
     p.add_argument('--publisher', default=PUBLISHER)
     p.add_argument('--framework', action='store_true')
+    # payload stored, not deflated: Windows' block map needs each deflated block's own size (blocks
+    # compressed one by one), which this writer does not do; a package for Windows is written so
+    p.add_argument('--stored', action='store_true')
     p.add_argument('--display-name')
     p.add_argument('--resource-id')
     p.add_argument('--language', action='append', default=[])
