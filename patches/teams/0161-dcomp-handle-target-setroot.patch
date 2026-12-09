@@ -1,0 +1,348 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Make the handle target (ordinal 1038) an IDCompositionTarget that sets roots.
+
+Ordinal 1038 is DCompositionCreateTargetForHandle: it takes a shared visual
+handle and returns an object that is an IDCompositionTarget. Its SetRoot
+opens the handle's target through the root visual's device partner
+(OpenSharedVisualTarget) when it is first needed, sets the visual on it,
+reopens it for a visual of another device, and releases it for NULL. A
+visual that is not a composition visual gives E_INVALIDARG, a handle that
+is not a shared visual handle E_HANDLE (when a root is set). Ours was an
+object with no interface a caller could use, so a second island's content
+never reached its target.
+
+Visuals now keep a reference to their device, which the target needs to
+find the partner. The tests pass on Windows 11 24H2 (476) and show no new
+failures on Wine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/dcomp/dcomp.spec b/dlls/dcomp/dcomp.spec
+index 34664d4..ac0ab34 100644
+--- a/dlls/dcomp/dcomp.spec
++++ b/dlls/dcomp/dcomp.spec
+@@ -3,7 +3,7 @@
+ 1028 stub @
+ 1031 stub @
+ 1033 stub @
+-1038 stdcall -noname DCompositionCreateSharedResource(ptr ptr)
++1038 stdcall -noname DCompositionCreateTargetForHandle(ptr ptr)
+ 1039 stub @
+ 1040 stdcall DCompositionCreateSharedVisualHandle(ptr)
+ 1041 stub @
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 3140661..3b55692 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -77,6 +77,9 @@ void dc_composer_destroy(struct dc_composer *composer);
+ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const struct dc_layer *layers,
+         unsigned int count);
+ HWND dc_surface_get_window(IUnknown *content);
++HRESULT dc_visual_open_target(IDCompositionVisual *visual, HANDLE handle, IUnknown **device,
++        IDCompositionTarget **target);
++IUnknown *dc_visual_device(IDCompositionVisual *visual);
+ 
+ /* Windows.UI.Composition's partner (composition.c): claims a shared visual handle for a target */
+ HRESULT shared_visual_claim_target(HANDLE handle, HANDLE *claimed);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index faa0429..f878b0d 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -123,6 +123,7 @@ struct composition_visual
+     HANDLE input_sink;  /* a duplicate of the composition input sink given */
+     HWND input_sink_window;   /* the sink's window, which the mouse over the visual goes to */
+     HWND input_sink_target;   /* the window the visual put it in, as its "__wine_input_sink" property */
++    struct composition_device *device;   /* the device that made it (referenced) */
+ };
+ 
+ struct composition_target
+@@ -500,6 +501,7 @@ static ULONG STDMETHODCALLTYPE visual_Release(IDCompositionVisual2 *iface)
+         if (visual->input_sink) CloseHandle(visual->input_sink);
+         visual_unregister_input_sink(visual);
+         if (visual->shared_section) CloseHandle(visual->shared_section);
++        if (visual->device) IDCompositionDevice_Release(&visual->device->IDCompositionDevice_iface);
+         free(visual->children);
+         free(visual);
+     }
+@@ -1767,6 +1769,8 @@ static HRESULT STDMETHODCALLTYPE device_CreateVisual(IDCompositionDevice *iface,
+     visual->opacity = 1.0f;
+     visual->visible = TRUE;
+     visual->refcount = 1;
++    visual->device = impl_from_IDCompositionDevice(iface);
++    IDCompositionDevice_AddRef(iface);
+     *out = (IDCompositionVisual *)&visual->IDCompositionVisual2_iface;
+     return S_OK;
+ }
+@@ -2440,6 +2444,34 @@ static HRESULT STDMETHODCALLTYPE partner_OpenSharedVisualTarget(IDCompositionDes
+     return hr;
+ }
+ 
++/* For DCompositionCreateTargetForHandle's targets: the device a visual of ours was made on (any
++ * device: each has the partner interface inside, as on Windows), and a target for a shared
++ * visual handle opened on it. */
++HRESULT dc_visual_open_target(IDCompositionVisual *visual, HANDLE handle, IUnknown **device,
++        IDCompositionTarget **target)
++{
++    struct composition_visual *impl = unsafe_impl_from_IDCompositionVisual(visual);
++    HRESULT hr;
++
++    *device = NULL;
++    *target = NULL;
++    if (!impl || !impl->device) return E_INVALIDARG;
++    if (FAILED(hr = partner_OpenSharedVisualTarget(&impl->device->IDCompositionDesktopDevice_iface, handle,
++            &IID_IDCompositionTarget, (void **)target)))
++        return hr;
++    *device = (IUnknown *)&impl->device->IDCompositionDevice_iface;
++    IUnknown_AddRef(*device);
++    return S_OK;
++}
++
++/* the device a visual of ours was made on, not referenced (NULL for another visual) */
++IUnknown *dc_visual_device(IDCompositionVisual *visual)
++{
++    struct composition_visual *impl = unsafe_impl_from_IDCompositionVisual(visual);
++
++    return impl ? (IUnknown *)&impl->device->IDCompositionDevice_iface : NULL;
++}
++
+ /* The rest of the partner interface: method names and signatures from dcomp's public symbols,
+  * answers as Windows 11 gives them. */
+ static HRESULT STDMETHODCALLTYPE partner_CreateAnimationTrigger(IDCompositionDesktopDevice *iface, IUnknown **out)
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 3f15fdf..0caf841 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -670,97 +670,112 @@ HWND dc_surface_get_window(IUnknown *content)
+     return surface ? surface->window : NULL;
+ }
+ 
+-/* ---- shared resources ---------------------------------------------------------- */
++/* ---- targets for shared visual handles ---------------------------------------- */
+ 
+-/* Ordinal 1038: a reference to a shared resource handle (a duplicate of it), as an object. */
+-struct shared_resource
++/* Ordinal 1038 (DCompositionCreateTargetForHandle): a target for a shared visual handle (a
++ * duplicate of it, any handle). As on Windows, the handle is opened only when a root is set, as a
++ * target on the root's device; a root of another device opens it again there, and a NULL root
++ * closes it. */
++struct handle_target
+ {
+-    IUnknown IUnknown_iface;
++    IDCompositionTarget IDCompositionTarget_iface;
+     LONG refcount;
+     HANDLE handle;
++    IUnknown *device;               /* the device the target was opened on */
++    IDCompositionTarget *target;
+ };
+ 
+-static struct shared_resource *impl_from_shared_resource(IUnknown *iface)
++static struct handle_target *impl_from_handle_target(IDCompositionTarget *iface)
+ {
+-    return CONTAINING_RECORD(iface, struct shared_resource, IUnknown_iface);
++    return CONTAINING_RECORD(iface, struct handle_target, IDCompositionTarget_iface);
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE shared_resource_QueryInterface(IUnknown *iface, REFIID iid, void **out)
++static HRESULT STDMETHODCALLTYPE handle_target_QueryInterface(IDCompositionTarget *iface, REFIID iid, void **out)
+ {
+     TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
+ 
+     if (!out)
+         return E_INVALIDARG;
+-    if (IsEqualGUID(iid, &IID_IUnknown))
++    if (IsEqualGUID(iid, &IID_IDCompositionTarget) || IsEqualGUID(iid, &IID_IUnknown))
+     {
+-        IUnknown_AddRef(iface);
++        IDCompositionTarget_AddRef(iface);
+         *out = iface;
+         return S_OK;
+     }
+-    FIXME("%s not implemented.\n", debugstr_guid(iid));
++    WARN("%s not implemented.\n", debugstr_guid(iid));
+     *out = NULL;
+     return E_NOINTERFACE;
+ }
+ 
+-static ULONG STDMETHODCALLTYPE shared_resource_AddRef(IUnknown *iface)
++static ULONG STDMETHODCALLTYPE handle_target_AddRef(IDCompositionTarget *iface)
+ {
+-    struct shared_resource *resource = impl_from_shared_resource(iface);
++    struct handle_target *resource = impl_from_handle_target(iface);
+     ULONG refcount = InterlockedIncrement(&resource->refcount);
+ 
+     TRACE("%p increasing refcount to %lu.\n", resource, refcount);
+     return refcount;
+ }
+ 
+-static ULONG STDMETHODCALLTYPE shared_resource_Release(IUnknown *iface)
++static void handle_target_close(struct handle_target *resource)
+ {
+-    struct shared_resource *resource = impl_from_shared_resource(iface);
++    if (!resource->target) return;
++    IDCompositionTarget_SetRoot(resource->target, NULL);
++    IDCompositionTarget_Release(resource->target);
++    resource->target = NULL;
++    IUnknown_Release(resource->device);
++    resource->device = NULL;
++}
++
++static ULONG STDMETHODCALLTYPE handle_target_Release(IDCompositionTarget *iface)
++{
++    struct handle_target *resource = impl_from_handle_target(iface);
+     ULONG refcount = InterlockedDecrement(&resource->refcount);
+ 
+     TRACE("%p decreasing refcount to %lu.\n", resource, refcount);
+     if (!refcount)
+     {
++        if (resource->target) IDCompositionTarget_Release(resource->target);
++        if (resource->device) IUnknown_Release(resource->device);
+         CloseHandle(resource->handle);
+         free(resource);
+     }
+     return refcount;
+ }
+ 
+-#define SHARED_RESOURCE_STUB(n) \
+-    static HRESULT STDMETHODCALLTYPE shared_resource_method##n(IUnknown *iface, void *a, void *b, void *c) \
+-    { \
+-        FIXME("iface %p, method %u, %p, %p, %p stub!\n", iface, n, a, b, c); \
+-        return E_NOTIMPL; \
+-    }
+-SHARED_RESOURCE_STUB(3)
+-SHARED_RESOURCE_STUB(4)
+-SHARED_RESOURCE_STUB(5)
+-SHARED_RESOURCE_STUB(6)
+-SHARED_RESOURCE_STUB(7)
+-
+-static const struct
++static HRESULT STDMETHODCALLTYPE handle_target_SetRoot(IDCompositionTarget *iface, IDCompositionVisual *visual)
+ {
+-    IUnknownVtbl unknown;
+-    HRESULT (STDMETHODCALLTYPE *methods[5])(IUnknown *iface, void *a, void *b, void *c);
++    struct handle_target *resource = impl_from_handle_target(iface);
++    IUnknown *device;
++    HRESULT hr;
++
++    TRACE("iface %p, visual %p.\n", iface, visual);
++
++    if (!visual)
++    {
++        handle_target_close(resource);
++        return S_OK;
++    }
++    if (!(device = dc_visual_device(visual)))
++        return E_INVALIDARG;
++    if (resource->target && resource->device != device)
++        handle_target_close(resource);
++    if (!resource->target && FAILED(hr = dc_visual_open_target(visual, resource->handle,
++            &resource->device, &resource->target)))
++        return hr;
++    return IDCompositionTarget_SetRoot(resource->target, visual);
+ }
+-shared_resource_vtbl =
++
++static const IDCompositionTargetVtbl handle_target_vtbl =
+ {
+-    {
+-        shared_resource_QueryInterface,
+-        shared_resource_AddRef,
+-        shared_resource_Release,
+-    },
+-    {
+-        shared_resource_method3,
+-        shared_resource_method4,
+-        shared_resource_method5,
+-        shared_resource_method6,
+-        shared_resource_method7,
+-    },
++    handle_target_QueryInterface,
++    handle_target_AddRef,
++    handle_target_Release,
++    handle_target_SetRoot,
+ };
+ 
+-HRESULT WINAPI DCompositionCreateSharedResource(HANDLE handle, IUnknown **out)
++HRESULT WINAPI DCompositionCreateTargetForHandle(HANDLE handle, IUnknown **out)
+ {
+-    struct shared_resource *resource;
++    struct handle_target *resource;
+     HANDLE dup;
+ 
+     TRACE("handle %p, out %p.\n", handle, out);
+@@ -775,9 +790,9 @@ HRESULT WINAPI DCompositionCreateSharedResource(HANDLE handle, IUnknown **out)
+         CloseHandle(dup);
+         return E_OUTOFMEMORY;
+     }
+-    resource->IUnknown_iface.lpVtbl = &shared_resource_vtbl.unknown;
++    resource->IDCompositionTarget_iface.lpVtbl = &handle_target_vtbl;
+     resource->refcount = 1;
+     resource->handle = dup;
+-    *out = &resource->IUnknown_iface;
++    *out = (IUnknown *)&resource->IDCompositionTarget_iface;
+     return S_OK;
+ }
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index 2a13646..59f4029 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -945,7 +945,7 @@ static void test_shared_visual(void)
+     IUnknown_Release(visual);
+     CloseHandle(handle2);
+ 
+-    /* ordinal 1038 keeps a handle, any handle */
++    /* ordinal 1038 keeps a handle, any handle, as a target that opens it when given a root */
+     hr = create_resource(NULL, &unk);
+     ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
+     hr = create_resource(handle, NULL);
+@@ -955,8 +955,51 @@ static void test_shared_visual(void)
+     hr = IUnknown_QueryInterface(unk, &IID_IUnknown, (void **)&visual);
+     ok(hr == S_OK && visual == unk, "got %#lx.\n", hr);
+     IUnknown_Release(visual);
++    hr = IUnknown_QueryInterface(unk, &IID_IDCompositionTarget, (void **)&target);
++    ok(hr == S_OK && target == unk, "got %#lx.\n", hr);
++    hr = IDCompositionTarget_SetRoot((IDCompositionTarget *)target, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionDesktopDevice_CreateVisual((IDCompositionDesktopDevice *)device, (IDCompositionVisual2 **)&visual);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionTarget_SetRoot((IDCompositionTarget *)target, (IDCompositionVisual *)visual);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionTarget_SetRoot((IDCompositionTarget *)target, (IDCompositionVisual *)visual);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionDesktopDevice_Commit((IDCompositionDesktopDevice *)device);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionTarget_SetRoot((IDCompositionTarget *)target, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    IUnknown_Release(target);
++    ok(!IUnknown_Release(unk), "object left.\n");
++
++    /* the handle is opened when a root is set */
++    hr = create_resource(GetCurrentProcess(), &unk);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionTarget_SetRoot((IDCompositionTarget *)unk, NULL);
++    ok(hr == S_OK, "got %#lx.\n", hr);
++    hr = IDCompositionTarget_SetRoot((IDCompositionTarget *)unk, (IDCompositionVisual *)visual);
++    ok(hr == E_HANDLE, "got %#lx.\n", hr);
+     ok(!IUnknown_Release(unk), "object left.\n");
+ 
++    /* a visual of a device without the partner interface */
++    {
++        IDCompositionDevice *plain;
++        IDCompositionVisual *plain_visual;
++
++        hr = DCompositionCreateDevice2(NULL, &IID_IDCompositionDevice, (void **)&plain);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        hr = IDCompositionDevice_CreateVisual(plain, &plain_visual);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        hr = create_resource(handle, &unk);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        hr = IDCompositionTarget_SetRoot((IDCompositionTarget *)unk, plain_visual);
++        ok(hr == S_OK, "got %#lx.\n", hr);
++        ok(!IUnknown_Release(unk), "object left.\n");
++        IDCompositionVisual_Release(plain_visual);
++        IDCompositionDevice_Release(plain);
++    }
++    IUnknown_Release(visual);
++
+     hr = IDCompositionDesktopDevice_Commit((IDCompositionDesktopDevice *)device);
+     ok(hr == S_OK, "got %#lx.\n", hr);
+     CloseHandle(handle);
