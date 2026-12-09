@@ -29,6 +29,8 @@ typedef struct { InspVtbl i;
                  HRESULT (WINAPI *FindPackageByPackageFullName)(void *, HSTRING, void **); } ManagerVtbl;
 typedef struct { InspVtbl i; void *RemovePackageWithOptionsAsync, *StagePackageWithOptionsAsync, *RegisterPackageByFullNameAsync;
                  HRESULT (WINAPI *FindPackagesWithPackageTypes)(void *, UINT32, void **); } Manager2Vtbl;
+typedef struct { InspVtbl i; void *AddToVolumeAndOptional, *StageToVolumeAndOptional;
+                 HRESULT (WINAPI *RegisterPackageByFamilyNameAndOptionalPackagesAsync)(void *, HSTRING, void *, UINT32, void *, void *, void **); } Manager5Vtbl;
 typedef struct { InspVtbl i; void *Provision, *AddByAppInstaller, *RequestAddByAppInstaller, *AddToVolumeAndRelatedSet,
                  *StageToVolumeAndRelatedSet;
                  HRESULT (WINAPI *RequestAddPackageAsync)(void *, void *, void *, UINT32, void *, void *, void *, void **); } Manager6Vtbl;
@@ -56,6 +58,7 @@ static const GUID IID_IActivationFactory_ = {0x00000035,0,0,{0xc0,0,0,0,0,0,0,0x
 static const GUID IID_IAsyncInfo_ = {0x00000036,0,0,{0xc0,0,0,0,0,0,0,0x46}};
 static const GUID IID_IPackageManager_ = {0x9a7d4b65,0x5e8f,0x4fc7,{0xa2,0xe5,0x7f,0x69,0x25,0xcb,0x8b,0x53}};
 static const GUID IID_IPackageManager2_ = {0xf7aad08d,0x0840,0x46f2,{0xb5,0xd8,0xca,0xd4,0x76,0x93,0xa0,0x95}};
+static const GUID IID_IPackageManager5_ = {0x711f3117,0x1afd,0x4313,{0x97,0x8c,0x9b,0xb6,0xe1,0xb8,0x64,0xa7}};
 static const GUID IID_IPackageManager6_ = {0x0847e909,0x53cd,0x4e4f,{0x83,0x2e,0x57,0xd1,0x80,0xf6,0xe4,0x47}};
 static const GUID IID_IPackage2_ = {0xa6612fb6,0x7688,0x4ace,{0x95,0xfb,0x35,0x95,0x38,0xe7,0xaa,0x01}};
 static const GUID IID_IPackage3_ = {0x5f738b61,0xf86a,0x4917,{0x93,0xd1,0xf1,0xee,0x9d,0x3b,0x35,0xd9}};
@@ -379,6 +382,39 @@ int main( int argc, char **argv )
         hr = VT(m2, Manager2AllVtbl)->RegisterPackageByFullNameAsync( m2, H( argv[2] ), list.count ? &list : NULL, 0, &op );
         printf( "RegisterPackageByFullNameAsync=0x%08lx\n", (unsigned long)hr );
         return SUCCEEDED(hr) ? wait_op( "Register", op ) : 1;
+    }
+    if (argc == 4 && (!strcmp( argv[1], "regfamily" ) || !strcmp( argv[1], "regfamilynowait" )))
+    {
+        /* regfamily FAMILY OPTIONS: RegisterPackageByFamilyNameAndOptionalPackagesAsync; the nowait form
+         * releases the operation and exits at once, as an updater that fires and forgets does */
+        void *m5 = NULL;
+        VT(manager, InspVtbl)->QI( manager, &IID_IPackageManager5_, &m5 );
+        if (!m5) { printf( "IPackageManager5=none\n" ); return 1; }
+        hr = VT(m5, Manager5Vtbl)->RegisterPackageByFamilyNameAndOptionalPackagesAsync( m5, H( argv[2] ), NULL,
+                strtoul( argv[3], NULL, 0 ), NULL, NULL, &op );
+        printf( "RegisterPackageByFamilyNameAndOptionalPackagesAsync=0x%08lx\n", (unsigned long)hr );
+        fflush( stdout );
+        if (!strcmp( argv[1], "regfamilynowait" ))
+        {
+            if (op) VT(op, InspVtbl)->Release( op );
+            ExitProcess( SUCCEEDED(hr) ? 0 : 1 );
+        }
+        return SUCCEEDED(hr) ? wait_op( "Register", op ) : 1;
+    }
+    if (argc == 3 && !strcmp( argv[1], "family" ))
+    {
+        /* family FAMILY: the user's packages of a family (GetPackagesByPackageFamily, which a standard
+         * user may call on Windows, unlike FindPackageByPackageFullName) */
+        WCHAR family[256], *names[16], buffer[4096];
+        UINT32 count = ARRAYSIZE(names), length = ARRAYSIZE(buffer), i;
+        LONG ret;
+
+        MultiByteToWideChar( CP_ACP, 0, argv[2], -1, family, ARRAYSIZE(family) );
+        ret = GetPackagesByPackageFamily( family, &count, names, &length, buffer );
+        printf( "GetPackagesByPackageFamily=%ld\nPackages=", ret );
+        for (i = 0; !ret && i < count; i++) printf( "%s%ls", i ? " " : "", names[i] );
+        printf( "\n" );
+        return 0;
     }
     if (argc == 3 && !strcmp( argv[1], "remove" ))
     {
