@@ -1,0 +1,483 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.web: Give received bodies and content headers Windows' shape.
+
+Checked against Windows 11 with a loopback server and real servers:
+
+- A response's content headers (Content-Type, Content-Length,
+  Last-Modified, Expires and the other Content-* headers) belong to its
+  content only; the response header collection leaves them out.
+- A received body is an HttpStreamContent, and its content headers are
+  those the server sent: no Content-Length is made up when there was none,
+  so ContentLength is null.
+- AutomaticDecompression (on by default) asks for gzip and deflate and
+  decodes the body; a decoded body has no Content-Encoding or
+  Content-Length.
+- The Content-Length of a content made from a buffer or a string is an
+  entry of its header collection from the start (Lookup, HasKey, Size),
+  not only after ContentLength was read.
+- HttpClient(filter) asks the filter for IHttpFilter, whichever of its
+  interfaces was passed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.web/http_client.c b/dlls/windows.web/http_client.c
+index fe83fab..5494546 100644
+--- a/dlls/windows.web/http_client.c
++++ b/dlls/windows.web/http_client.c
+@@ -728,7 +728,11 @@ static HRESULT WINAPI http_client_factory_Create( IHttpClientFactory *iface, IHt
+     TRACE( "iface %p, filter %p, out %p.\n", iface, filter, out );
+ 
+     if (!filter) return E_INVALIDARG;
+-    if (FAILED( hr = create_http_client( filter, &client ) )) return hr;
++    /* as Windows: the filter is asked for IHttpFilter, whichever of its interfaces was given */
++    if (FAILED( hr = IHttpFilter_QueryInterface( filter, &IID_IHttpFilter, (void **)&filter ) )) return hr;
++    hr = create_http_client( filter, &client );
++    IHttpFilter_Release( filter );
++    if (FAILED( hr )) return hr;
+     /* HttpClient's default interface is IHttpClient; the projection treats the
+      * returned runtimeclass pointer as such. */
+     *out = client;
+diff --git a/dlls/windows.web/http_content.c b/dlls/windows.web/http_content.c
+index 5b4014f..b3dce7e 100644
+--- a/dlls/windows.web/http_content.c
++++ b/dlls/windows.web/http_content.c
+@@ -22,9 +22,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(web);
+ 
+ enum content_kind
+ {
+-    CONTENT_STRING,     /* HttpStringContent, and a received body */
++    CONTENT_STRING,     /* HttpStringContent */
+     CONTENT_BUFFER,     /* HttpBufferContent */
+-    CONTENT_STREAM,     /* HttpStreamContent */
++    CONTENT_STREAM,     /* HttpStreamContent, and a received body */
+     CONTENT_FORM,       /* HttpFormUrlEncodedContent */
+ };
+ 
+@@ -486,10 +486,12 @@ static HRESULT content_new( enum content_kind kind, BYTE *data, UINT32 len, cons
+     return S_OK;
+ }
+ 
+-/* Build a content object from raw bytes (takes ownership of data). */
++/* A received body (takes ownership of data). As on Windows it is an
++ * HttpStreamContent, and its content headers are only those the server sent:
++ * no Content-Length is made up for it. */
+ HRESULT http_content_create( BYTE *data, UINT32 len, const WCHAR *media_type, IHttpContent **out )
+ {
+-    return content_new( CONTENT_STRING, data, len, media_type, out );
++    return content_new( CONTENT_STREAM, data, len, media_type, out );
+ }
+ 
+ /* Encode a string into a fresh content object. encoding is a UnicodeEncoding
+diff --git a/dlls/windows.web/http_content_headers.c b/dlls/windows.web/http_content_headers.c
+index 624dd22..450d00e 100644
+--- a/dlls/windows.web/http_content_headers.c
++++ b/dlls/windows.web/http_content_headers.c
+@@ -1658,6 +1658,15 @@ static const WCHAR *canonical_name( const WCHAR *name, enum entry_kind *kind )
+     return NULL;
+ }
+ 
++/* whether a header belongs to the content (Content-*, Expires, Last-Modified) */
++BOOL http_is_content_header( const WCHAR *name, size_t len )
++{
++    unsigned int i;
++    for (i = 0; i < ARRAY_SIZE(known_headers); i++)
++        if (wcslen( known_headers[i].name ) == len && !wcsnicmp( name, known_headers[i].name, len )) return TRUE;
++    return FALSE;
++}
++
+ static void entry_clear( struct entry *e )
+ {
+     free( e->name );
+@@ -2813,6 +2822,19 @@ HRESULT http_content_headers_create( UINT64 length, const WCHAR *media_type, IIn
+     /* ~0: the length is not known, as for a stream */
+     impl->has_length = length != ~(UINT64)0;
+     impl->length = impl->has_length ? length : 0;
++    if (impl->has_length)
++    {
++        /* as Windows: the body's length is a header of the collection from the start */
++        WCHAR text[24];
++        struct entry *e;
++
++        swprintf( text, ARRAY_SIZE(text), L"%I64u", impl->length );
++        if (!(e = headers_add( impl, L"Content-Length", ENT_TEXT )) || !(e->text = wdup( text )))
++        {
++            IHttpContentHeaderCollection_Release( &impl->IHttpContentHeaderCollection_iface );
++            return E_OUTOFMEMORY;
++        }
++    }
+     if (media_type && *media_type) headers_set( impl, L"Content-Type", media_type, TRUE, FALSE );
+     *out = (IInspectable *)&impl->IHttpContentHeaderCollection_iface;
+     return S_OK;
+diff --git a/dlls/windows.web/http_filter.c b/dlls/windows.web/http_filter.c
+index 0d694d5..5ae68a3 100644
+--- a/dlls/windows.web/http_filter.c
++++ b/dlls/windows.web/http_filter.c
+@@ -647,6 +647,54 @@ static PCCERT_CONTEXT certificate_context( IInspectable *certificate )
+     return context;
+ }
+ 
++/* A body that was decoded no longer has the encoding or length the server
++ * sent: as Windows, Content-Encoding and Content-Length are dropped. */
++static BOOL is_decoded_encoding( const WCHAR *value, size_t len )
++{
++    while (len && (*value == ' ' || *value == '\t')) { value++; len--; }
++    while (len && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
++    return (len == 4 && !wcsnicmp( value, L"gzip", 4 )) || (len == 6 && !wcsnicmp( value, L"x-gzip", 6 )) ||
++           (len == 7 && !wcsnicmp( value, L"deflate", 7 ));
++}
++
++static WCHAR *find_colon( WCHAR *line, size_t len )
++{
++    size_t i;
++    for (i = 0; i < len; i++) if (line[i] == ':') return line + i;
++    return NULL;
++}
++
++static void drop_decoded_headers( WCHAR *raw )
++{
++    WCHAR *p = raw, *out = raw;
++    BOOL decoded = FALSE;
++
++    for (p = raw; *p; )
++    {
++        WCHAR *eol = wcschr( p, '\n' ), *colon;
++        size_t len = eol ? eol - p : wcslen( p );
++        if ((colon = find_colon( p, len )) && colon - p == 16 && !wcsnicmp( p, L"Content-Encoding", 16 ))
++        {
++            size_t vlen = p + len - colon - 1;
++            while (vlen && colon[vlen] == '\r') vlen--;
++            if (is_decoded_encoding( colon + 1, vlen )) decoded = TRUE;
++        }
++        p = eol ? eol + 1 : p + len;
++    }
++    if (!decoded) return;
++    for (p = raw; *p; )
++    {
++        WCHAR *eol = wcschr( p, '\n' ), *colon;
++        size_t len = eol ? eol - p + 1 : wcslen( p );
++        BOOL drop = (colon = find_colon( p, len )) &&
++                    ((colon - p == 16 && !wcsnicmp( p, L"Content-Encoding", 16 )) ||
++                     (colon - p == 14 && !wcsnicmp( p, L"Content-Length", 14 )));
++        if (!drop) { memmove( out, p, len * sizeof(WCHAR) ); out += len; }
++        p += len;
++    }
++    *out = 0;
++}
++
+ static HRESULT filter_do_winhttp( struct http_filter *filter, const WCHAR *method, const WCHAR *url,
+         IHttpRequestHeaderCollection *headers, const BYTE *body, DWORD body_len,
+         const WCHAR *content_type, const WCHAR *content_headers, DWORD *status_out, BYTE **data_out, DWORD *len_out,
+@@ -673,6 +721,12 @@ static HRESULT filter_do_winhttp( struct http_filter *filter, const WCHAR *metho
+     if (!(request = WinHttpOpenRequest( connect, method, path,
+                                         filter->max_version == HttpVersion_Http10 ? L"HTTP/1.0" : NULL,
+                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags ))) goto done;
++    if (filter->automatic_decompression)
++    {
++        /* as Windows: gzip and deflate bodies are asked for and decoded */
++        DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
++        WinHttpSetOption( request, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression) );
++    }
+     if (filter->max_version == HttpVersion_Http20)
+     {
+         DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
+@@ -788,6 +842,7 @@ static HRESULT filter_do_winhttp( struct http_filter *filter, const WCHAR *metho
+         if (hlen && (*raw_headers_out = malloc( hlen )))
+             WinHttpQueryHeaders( request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
+                                  *raw_headers_out, &hlen, WINHTTP_NO_HEADER_INDEX );
++        if (*raw_headers_out && filter->automatic_decompression) drop_decoded_headers( *raw_headers_out );
+     }
+ 
+     for (;;)
+diff --git a/dlls/windows.web/http_response_headers.c b/dlls/windows.web/http_response_headers.c
+index 952afab..41a6541 100644
+--- a/dlls/windows.web/http_response_headers.c
++++ b/dlls/windows.web/http_response_headers.c
+@@ -337,7 +337,8 @@ HRESULT http_response_headers_create( const WCHAR *raw, IHttpResponseHeaderColle
+         size_t linelen = eol ? (size_t)(eol - p) : wcslen( p );
+         while (linelen && (p[linelen-1] == '\r')) linelen--;
+         colon = wmemchr( p, ':', linelen );
+-        if (colon && colon > p)
++        /* as Windows: the content headers are the content's, not the response's */
++        if (colon && colon > p && !http_is_content_header( p, colon - p ))
+         {
+             struct rheader *grown = realloc( impl->headers, (impl->count + 1) * sizeof(*grown) );
+             const WCHAR *vs = colon + 1;
+diff --git a/dlls/windows.web/private.h b/dlls/windows.web/private.h
+index b1cfb03..3d4ddb2 100644
+--- a/dlls/windows.web/private.h
++++ b/dlls/windows.web/private.h
+@@ -112,6 +112,7 @@ UINT32 http_cert_errors_security_flags( IVector_ChainValidationResult *errors );
+ 
+ extern HRESULT http_content_headers_create( UINT64 length, const WCHAR *media_type, IInspectable **out );
+ extern void http_content_headers_merge_raw( IInspectable *headers, const WCHAR *raw );
++extern BOOL http_is_content_header( const WCHAR *name, size_t len );
+ extern WCHAR *http_content_headers_lines( IInspectable *headers );
+ extern WCHAR *http_content_headers_type( IInspectable *headers );
+ extern void http_content_set_raw_headers( IHttpContent *iface, const WCHAR *raw );
+diff --git a/dlls/windows.web/tests/web.c b/dlls/windows.web/tests/web.c
+index d1e7fd5..47d97a8 100644
+--- a/dlls/windows.web/tests/web.c
++++ b/dlls/windows.web/tests/web.c
+@@ -494,14 +494,18 @@ static void test_request_headers(void)
+     IHttpRequestMessageFactory_Release( request_factory );
+ }
+ 
+-/* a loopback HTTP server: answers each request with 404 once the gate is open */
++/* a loopback HTTP server: answers each request with 404 (or server_reply) once the gate is open */
+ static HANDLE server_gate;
+ static char server_request[4096];
+ static SOCKET server_socket;
++static const char *server_reply;
++static int server_reply_len;
+ 
+ static DWORD WINAPI server_thread( void *arg )
+ {
+-    static const char reply[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
++    static const char not_found[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
++    const char *reply = server_reply ? server_reply : not_found;
++    int reply_len = server_reply ? server_reply_len : sizeof(not_found) - 1;
+     int count = (INT_PTR)arg;
+ 
+     while (count--)
+@@ -517,7 +521,7 @@ static DWORD WINAPI server_thread( void *arg )
+             len += ret;
+         }
+         WaitForSingleObject( server_gate, 5000 );
+-        send( s, reply, sizeof(reply) - 1, 0 );
++        send( s, reply, reply_len, 0 );
+         shutdown( s, SD_SEND );
+         while (recv( s, server_request + len, 1, 0 ) > 0 && len < sizeof(server_request) - 1);
+         closesocket( s );
+@@ -1149,6 +1153,223 @@ static void test_content(void)
+     IHttpStringContentFactory_Release( string_factory );
+ }
+ 
++/* a received body: its content and response headers, as the server sent them */
++static IHttpResponseMessage *get_response( IHttpClient *client, const char *reply, int reply_len )
++{
++    struct completed_handler handler;
++    IHttpResponseMessage *response = NULL;
++    IHttpRequestMessage *request;
++    HANDLE thread;
++    async_op *op;
++    HRESULT hr;
++    int port;
++
++    server_reply = reply;
++    server_reply_len = reply_len;
++    port = start_server( 1, &thread );
++    request = create_request( port, L"/content" );
++    hr = IHttpClient_SendRequestAsync( client, (IInspectable *)request, (IInspectable **)&op );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    init_handler( &handler );
++    hr = op->lpVtbl->put_Completed( op, &handler.IUnknown_iface );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !WaitForSingleObject( handler.event, 5000 ), "not completed.\n" );
++    ok( handler.status == Completed, "got status %d.\n", handler.status );
++    hr = op->lpVtbl->GetResults( op, &response );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    op->lpVtbl->Release( op );
++    IHttpRequestMessage_Release( request );
++    WaitForSingleObject( thread, 5000 );
++    CloseHandle( thread );
++    CloseHandle( handler.event );
++    closesocket( server_socket );
++    server_reply = NULL;
++    return response;
++}
++
++#define check_map_entry( map, name, expect ) check_map_entry_( __LINE__, map, name, expect )
++static void check_map_entry_( int line, IMap_HSTRING_HSTRING *map, const WCHAR *name, const WCHAR *expect )
++{
++    HSTRING key = hs( name ), value = NULL;
++    HRESULT hr = IMap_HSTRING_HSTRING_Lookup( map, key, &value );
++
++    if (!expect) ok_( __FILE__, line )( hr == E_BOUNDS, "%s: got hr %#lx.\n", debugstr_w( name ), hr );
++    else
++    {
++        ok_( __FILE__, line )( hr == S_OK, "%s: got hr %#lx.\n", debugstr_w( name ), hr );
++        ok_( __FILE__, line )( !wcscmp( WindowsGetStringRawBuffer( value, NULL ), expect ), "%s: got %s.\n",
++                               debugstr_w( name ), debugstr_hstring( value ) );
++    }
++    WindowsDeleteString( key );
++    WindowsDeleteString( value );
++}
++
++#define check_received_content( response, length, computed, header_map ) check_received_content_( __LINE__, response, length, computed, header_map )
++static void check_received_content_( int line, IHttpResponseMessage *response, UINT64 length, UINT64 computed,
++                            IMap_HSTRING_HSTRING **header_map )
++{
++    IHttpContentHeaderCollection *headers;
++    __FIReference_1_UINT64 *ref = NULL;
++    IHttpContent *content;
++    boolean success;
++    UINT64 value;
++    HSTRING name;
++    HRESULT hr;
++
++    hr = IHttpResponseMessage_get_Content( response, &content );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpContent_GetRuntimeClassName( content, &name );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    ok_( __FILE__, line )( !wcscmp( WindowsGetStringRawBuffer( name, NULL ), L"Windows.Web.Http.HttpStreamContent" ),
++                           "got class %s.\n", debugstr_hstring( name ) );
++    WindowsDeleteString( name );
++    hr = IHttpContent_get_Headers( content, (IInspectable **)&headers );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpContentHeaderCollection_get_ContentLength( headers, &ref );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    if (length == ~(UINT64)0) ok_( __FILE__, line )( !ref, "got a length.\n" );
++    else
++    {
++        ok_( __FILE__, line )( !!ref, "got no length.\n" );
++        value = 0;
++        if (ref) __FIReference_1_UINT64_get_Value( ref, &value );
++        ok_( __FILE__, line )( value == length, "got length %I64u.\n", value );
++    }
++    if (ref) __FIReference_1_UINT64_Release( ref );
++    hr = IHttpContent_TryComputeLength( content, &value, &success );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    ok_( __FILE__, line )( success && value == computed, "got %d, %I64u.\n", success, value );
++    hr = IHttpContentHeaderCollection_QueryInterface( headers, &IID_IMap_HSTRING_HSTRING, (void **)header_map );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    IHttpContentHeaderCollection_Release( headers );
++    IHttpContent_Release( content );
++}
++
++static void test_response_content(void)
++{
++    static const char with_length[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n"
++                                      "Last-Modified: Tue, 08 Dec 2026 18:09:00 GMT\r\nX-Test: a\r\nConnection: close\r\n\r\nno";
++    static const char without_length[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Test: b\r\nConnection: close\r\n\r\nhello";
++    static const char gzip[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: 30\r\n"
++                               "Connection: close\r\n\r\n"
++                               "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xcb\x48\xcd\xc9\xc9\x57\x28\xcf\xcc\x4b\x05\x00"
++                               "\x83\x52\x37\xb3\x0a\x00\x00\x00";
++    IHttpResponseHeaderCollection *headers;
++    IMap_HSTRING_HSTRING *map, *content_map;
++    IHttpResponseMessage *response;
++    IActivationFactory *factory;
++    IHttpClient *client;
++    HSTRING str;
++    HRESULT hr;
++
++    server_gate = CreateEventW( NULL, TRUE, TRUE, NULL );
++    str = hs( L"Windows.Web.Http.HttpClient" );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IActivationFactory_ActivateInstance( factory, (IInspectable **)&client );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IActivationFactory_Release( factory );
++
++    /* the content headers are the content's, not the response's */
++    response = get_response( client, with_length, sizeof(with_length) - 1 );
++    if (!response) goto done;
++    hr = IHttpResponseMessage_get_Headers( response, &headers );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpResponseHeaderCollection_QueryInterface( headers, &IID_IMap_HSTRING_HSTRING, (void **)&map );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_map_entry( map, L"X-Test", L"a" );
++    check_map_entry( map, L"Content-Length", NULL );
++    check_map_entry( map, L"Content-Type", NULL );
++    check_map_entry( map, L"Last-Modified", NULL );
++    IMap_HSTRING_HSTRING_Release( map );
++    IHttpResponseHeaderCollection_Release( headers );
++    check_received_content( response, 2, 2, &content_map );
++    check_map_entry( content_map, L"Content-Length", L"2" );
++    check_map_entry( content_map, L"Last-Modified", L"Tue, 08 Dec 2026 18:09:00 GMT" );
++    check_map_entry( content_map, L"X-Test", NULL );
++    IMap_HSTRING_HSTRING_Release( content_map );
++    IHttpResponseMessage_Release( response );
++
++    /* no length is made up for a body sent without one */
++    response = get_response( client, without_length, sizeof(without_length) - 1 );
++    if (!response) goto done;
++    check_received_content( response, ~(UINT64)0, 5, &content_map );
++    check_map_entry( content_map, L"Content-Length", NULL );
++    IMap_HSTRING_HSTRING_Release( content_map );
++    IHttpResponseMessage_Release( response );
++
++    /* a compressed body is asked for and decoded, without its encoding and length */
++    response = get_response( client, gzip, sizeof(gzip) - 1 );
++    ok( !!strstr( server_request, "\r\nAccept-Encoding: gzip, deflate" ), "got request %s.\n", debugstr_a( server_request ) );
++    if (!response) goto done;
++    check_received_content( response, ~(UINT64)0, 10, &content_map );
++    check_map_entry( content_map, L"Content-Encoding", NULL );
++    check_map_entry( content_map, L"Content-Length", NULL );
++    check_map_entry( content_map, L"Content-Type", L"text/plain" );
++    IMap_HSTRING_HSTRING_Release( content_map );
++    IHttpResponseMessage_Release( response );
++
++done:
++    IHttpClient_Release( client );
++    CloseHandle( server_gate );
++}
++
++/* a body's own length is a header of its collection: Lookup finds it */
++static void test_content_length_entry(void)
++{
++    IHttpBufferContentFactory *buffer_factory = get_factory( L"Windows.Web.Http.HttpBufferContent", &IID_IHttpBufferContentFactory );
++    IHttpStringContentFactory *string_factory = get_factory( L"Windows.Web.Http.HttpStringContent", &IID_IHttpStringContentFactory );
++    IHttpContentHeaderCollection *headers;
++    IMap_HSTRING_HSTRING *map;
++    IHttpContent *content;
++    IBuffer *buffer;
++    boolean found;
++    UINT32 size;
++    HSTRING str;
++    HRESULT hr;
++
++    if (!buffer_factory || !string_factory) return;
++    buffer = make_buffer( "hello" );
++    hr = IHttpBufferContentFactory_CreateFromBuffer( buffer_factory, buffer, &content );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpContent_get_Headers( content, (IInspectable **)&headers );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpContentHeaderCollection_QueryInterface( headers, &IID_IMap_HSTRING_HSTRING, (void **)&map );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_map_entry( map, L"content-length", L"5" );
++    check_map_entry( map, L"Content-Length", L"5" );
++    str = hs( L"Content-Length" );
++    found = FALSE;
++    hr = IMap_HSTRING_HSTRING_HasKey( map, str, &found );
++    ok( hr == S_OK && found, "got hr %#lx, found %d.\n", hr, found );
++    WindowsDeleteString( str );
++    size = 0;
++    hr = IMap_HSTRING_HSTRING_get_Size( map, &size );
++    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
++    IMap_HSTRING_HSTRING_Release( map );
++    IHttpContentHeaderCollection_Release( headers );
++    IHttpContent_Release( content );
++    IBuffer_Release( buffer );
++
++    str = hs( L"abc" );
++    hr = IHttpStringContentFactory_CreateFromString( string_factory, str, &content );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    hr = IHttpContent_get_Headers( content, (IInspectable **)&headers );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpContentHeaderCollection_QueryInterface( headers, &IID_IMap_HSTRING_HSTRING, (void **)&map );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_map_entry( map, L"content-length", L"3" );
++    check_map_entry( map, L"content-type", L"text/plain; charset=UTF-8" );
++    IMap_HSTRING_HSTRING_Release( map );
++    IHttpContentHeaderCollection_Release( headers );
++    IHttpContent_Release( content );
++
++    IHttpStringContentFactory_Release( string_factory );
++    IHttpBufferContentFactory_Release( buffer_factory );
++}
++
+ START_TEST(web)
+ {
+     HRESULT hr;
+@@ -1160,6 +1381,8 @@ START_TEST(web)
+     test_JsonValueStatics();
+     test_request_headers();
+     test_client_async();
++    test_response_content();
++    test_content_length_entry();
+     test_content();
+ 
+     RoUninitialize();
