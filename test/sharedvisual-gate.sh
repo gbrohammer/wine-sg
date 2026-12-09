@@ -9,8 +9,12 @@
 #   the partner is the desktop device (not the version 1 device), a handle only for a visual;
 #   the child's window goes into the host's window, visible, where its process put it on screen;
 #   it follows the host window when that moves, and its container goes with the target.
+#   With the target on a child window (a XAML island's bridge), the container goes into the
+#   top-level window, not into the bridge (which closes itself over a child window it does not
+#   know), and hit-testing passes over it (a visual takes no input on Windows).
 #   WINE=/opt/wine-sg/bin/wine test/sharedvisual-gate.sh
-# Mutants (dlls/dcomp/device.c): SG_MUTANT_DC_NO_PARTNER, SG_MUTANT_DC_SHARED_NO_EMBED.
+# Mutants (dlls/dcomp/device.c): SG_MUTANT_DC_NO_PARTNER, SG_MUTANT_DC_SHARED_NO_EMBED,
+# SG_MUTANT_DC_EMBED_IN_CHILD, SG_MUTANT_DC_CONTAINER_HIT.
 set -u
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 WINE="${WINE:-/opt/wine-sg/bin/wine}"
@@ -51,7 +55,9 @@ expect PopupChild 1 "the window goes into the host's window"
 expect PopupVisible 1 "shown"
 expect PopupRect "110,140 300x200" "where its process put it on the screen"
 host=$(printf '%s\n' "$out" | sed -n 's/^Host=//p')
-expect ContainerParent "$host" "inside the host's window (its container's parent)"
+expect ContainerParent "$host" "inside the host's top-level window (its container's parent), not the visual's window"
+expect PaneChildren 0 "the visual's window gets no window of ours (a content bridge closes over an unknown child)"
+expect HitPane 1 "the pointer over the visual goes to the visual's window, not to the shown window"
 expect ContainerOrigin "0,0" "the host window moved: the container follows (origin stays the screen's)"
 expect ContainerGone 1 "the container goes with the target"
 [ "$RC" = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
