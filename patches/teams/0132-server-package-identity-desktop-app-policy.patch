@@ -1,0 +1,213 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: A child has its parent's package identity only when its desktop app policy keeps it.
+
+On Windows a process started by a packaged application, from a program outside the package, has no
+package identity unless PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY keeps it in the package:
+BREAKAWAY_DISABLE_PROCESS_TREE gives it the parent's identity and makes its own children inherit it
+too, until one is created with BREAKAWAY_ENABLE_PROCESS_TREE; BREAKAWAY_OVERRIDE gives it to the
+child alone. A process started inside a package by Invoke-CommandInDesktopPackage is in such a tree
+already, which is where the earlier rule (every child inherits) was measured. WebView2 starts its
+browser process with BREAKAWAY_DISABLE_PROCESS_TREE, so the browser and its helpers have the
+application's identity, as before.
+
+Measured on Windows 11 26100 with an activated package whose program starts helpers plainly, with
+BREAKAWAY_DISABLE_PROCESS_TREE and with BREAKAWAY_OVERRIDE (test/msixupdate-gate.sh). The server
+now keeps whether a process's children stay in its package. The kernel32 version test checks both
+an activated application and a tree; on Windows it runs as a tree inside
+Invoke-CommandInDesktopPackage. With SG_MUTANT_PACKAGE_INHERIT_ALWAYS (the old rule) it fails 6
+checks.
+---
+diff --git a/dlls/kernel32/tests/version.c b/dlls/kernel32/tests/version.c
+index bbee17b..213c255 100644
+--- a/dlls/kernel32/tests/version.c
++++ b/dlls/kernel32/tests/version.c
+@@ -1244,12 +1244,15 @@ static void test_pe_os_version(void)
+     }
+ }
+ 
+-/* Package identity of processes started by a packaged process: each has its parent's, as do their
+- * own children, unless created with PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY's
+- * BREAKAWAY_ENABLE_PROCESS_TREE, which leaves it and its children without one. The children are
+- * started from a program outside the package. On Windows the packaged part runs when the test is
+- * started inside a package (Invoke-CommandInDesktopPackage); on Wine the test deploys a package of
+- * its own and starts a copy of itself from the package's folder. */
++/* Package identity of processes started by a packaged process, from a program outside the package,
++ * by PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY. A child created with BREAKAWAY_DISABLE_PROCESS_TREE
++ * has its parent's, and so do its own children (a tree); one created with BREAKAWAY_OVERRIDE has it
++ * alone; BREAKAWAY_ENABLE_PROCESS_TREE leaves a child and its children without one. Without a policy
++ * the child of a process in a tree has its identity, the child of an activated application none.
++ * On Windows the packaged part runs when the test is started inside a package
++ * (Invoke-CommandInDesktopPackage starts it in a tree); on Wine the test deploys a package of its
++ * own and starts a copy of itself from the package's folder, as an activated application, which
++ * then starts itself again in a tree. */
+ #define TEST_PACKAGE L"WineTest.PackageIdentity_1.0.0.0_x64__8wekyb3d8bbwe"
+ 
+ 
+@@ -1328,23 +1331,51 @@ static void test_package_child( int argc, char **argv )
+     start_package_child( mainargv[0], ~0u, argv[4], NULL, strcmp( argv[4], "none" ) ? package : NULL );
+ }
+ 
+-/* the packaged part: children from program (outside the package) */
+-static void test_package_parent( const char *program )
++/* the packaged part: children from program (outside the package); tree: started in a tree */
++static void test_package_parent( const char *program, BOOL tree )
+ {
+     WCHAR package[256];
+-    char packageA[256];
++    char packageA[256], self[MAX_PATH], cmd[MAX_PATH * 3];
+     UINT32 len = ARRAY_SIZE(package);
++    const char *inherited;
+     LONG ret;
+ 
+     ret = pGetCurrentPackageFullName( &len, package );
+     ok( !ret, "got %ld\n", ret );
+     if (ret) return;
+     WideCharToMultiByte( CP_ACP, 0, package, -1, packageA, sizeof(packageA), NULL, NULL );
++    inherited = tree ? packageA : "none";
+ 
+-    start_package_child( program, ~0u, packageA, packageA, package );
+-    start_package_child( program, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE, packageA, packageA, package );
++    winetest_push_context( tree ? "tree" : "activated" );
++    start_package_child( program, ~0u, inherited, inherited, tree ? package : NULL );
++    start_package_child( program, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE, packageA, inherited, package );
+     start_package_child( program, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE, packageA, packageA, package );
+     start_package_child( program, PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE, "none", "none", NULL );
++    winetest_pop_context();
++    if (tree) return;
++
++    /* this program again, in a tree */
++    GetModuleFileNameA( NULL, self, sizeof(self) );
++    sprintf( cmd, "\"%s\" version package_parent_tree \"%s\"", self, program );
++    {
++        STARTUPINFOEXA si = {{ sizeof(si) }};
++        PROCESS_INFORMATION pi;
++        DWORD policy = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE;
++        SIZE_T size = 0;
++
++        InitializeProcThreadAttributeList( NULL, 1, 0, &size );
++        si.lpAttributeList = HeapAlloc( GetProcessHeap(), 0, size );
++        InitializeProcThreadAttributeList( si.lpAttributeList, 1, 0, &size );
++        UpdateProcThreadAttribute( si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
++                                   &policy, sizeof(policy), NULL, NULL );
++        ok( CreateProcessA( NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo, &pi ),
++            "CreateProcess failed, error %lu\n", GetLastError() );
++        DeleteProcThreadAttributeList( si.lpAttributeList );
++        HeapFree( GetProcessHeap(), 0, si.lpAttributeList );
++        wait_child_process( pi.hProcess );
++        CloseHandle( pi.hProcess );
++        CloseHandle( pi.hThread );
++    }
+ }
+ 
+ static void test_package_inheritance(void)
+@@ -1375,7 +1406,8 @@ static void test_package_inheritance(void)
+     }
+     else
+     {
+-        test_package_parent( argv[0] );
++        /* started inside a package by Invoke-CommandInDesktopPackage, in a tree */
++        test_package_parent( argv[0], TRUE );
+         return;
+     }
+ 
+@@ -1420,7 +1452,8 @@ START_TEST(version)
+     if (argc >= 4)
+     {
+         if (!strcmp(argv[2], "package_child")) test_package_child(argc, argv);
+-        if (!strcmp(argv[2], "package_parent")) test_package_parent(argv[3]);
++        if (!strcmp(argv[2], "package_parent")) test_package_parent(argv[3], FALSE);
++        if (!strcmp(argv[2], "package_parent_tree")) test_package_parent(argv[3], TRUE);
+         if (!strcmp(argv[2], "pe_os_version"))
+         {
+             unsigned int test;
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+index c3cbf45..eee2c48 100644
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -1693,10 +1693,10 @@ static BOOL server_process_package( HANDLE process, WCHAR *full_name, DWORD size
+ }
+ 
+ /* A process has the package identity of the package whose folder holds its program (or whose
+- * external location holds it and whose manifest it names). Any other process started by a packaged
+- * process has its parent's, as on Windows: Teams' WebView2 (msedgewebview2.exe from the Evergreen
+- * runtime) runs with MSTeams_8wekyb3d8bbwe's, unless it was created to break away
+- * (PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY). The server keeps the identity and passes it on. */
++ * external location holds it and whose manifest it names). A process outside the package has its
++ * parent's when the server passed it on: as on Windows, only when the parent's desktop app policy
++ * kept it in the package (BREAKAWAY_DISABLE_PROCESS_TREE or BREAKAWAY_OVERRIDE), or the parent is
++ * in such a tree. WebView2's browser process is started so. */
+ static BOOL CALLBACK init_current_package( INIT_ONCE *once, void *param, void **context )
+ {
+     const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+diff --git a/server/process.c b/server/process.c
+index a4b3c71..02c0095 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -741,6 +741,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->package         = NULL;
+     process->package_len     = 0;
+     process->package_breakaway = 0;
++    process->package_tree    = 0;
+     memset( &process->image_info, 0, sizeof(process->image_info) );
+     list_init( &process->rawinput_entry );
+     list_init( &process->kernel_object );
+@@ -1551,14 +1552,27 @@ DECL_HANDLER(new_process)
+         process->child_policy = policy.child_policy | PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+     process->mitigation[0] = policy.mitigation[0];
+     process->mitigation[1] = policy.mitigation[1];
+-    /* a packaged process's children have its package identity, as on Windows, unless created
+-     * to break away from it (PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY); the desktop's shell,
+-     * which Windows does not start from a program, has none */
++    /* A packaged process's children have its package identity only when created to stay in its
++     * package, as on Windows (PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY): BREAKAWAY_DISABLE_PROCESS_TREE
++     * for the child and, until one breaks away, its descendants (WebView2 starts its browser so);
++     * BREAKAWAY_OVERRIDE for the child alone.  Without a policy the child of an activated
++     * application has none; of a process in such a tree, its parent's.  BREAKAWAY_ENABLE_PROCESS_TREE
++     * leaves the child and its descendants without one, whatever their programs' folders.  The
++     * desktop's shell, which Windows does not start from a program, has none. */
+     if (req->flags & PROCESS_CREATE_FLAGS_WINE_DESKTOP_SHELL) ;
+     else if (parent->package_len && (policy.desktop_app_policy & PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE))
+         process->package_breakaway = 1;   /* nor does its program's folder give it one */
+-    else if (parent->package_len && (process->package = memdup( parent->package, parent->package_len )))
++    else if (parent->package_len &&
++#ifndef SG_MUTANT_PACKAGE_INHERIT_ALWAYS
++             (parent->package_tree || (policy.desktop_app_policy & (PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE |
++                                                                     PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE))) &&
++#endif
++             (process->package = memdup( parent->package, parent->package_len )))
++    {
+         process->package_len = parent->package_len;
++        process->package_tree = parent->package_tree ||
++                                (policy.desktop_app_policy & PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE);
++    }
+     else if (!parent->package_len) process->package_breakaway = parent->package_breakaway;
+ 
+     job = parent->job;
+@@ -1791,6 +1805,7 @@ DECL_HANDLER(set_process_package)
+     free( process->package );
+     process->package = name;
+     process->package_len = len;
++    if (!len) process->package_tree = 0;
+ }
+ 
+ /* retrieve the package identity of a process */
+@@ -2138,6 +2153,7 @@ DECL_HANDLER(make_process_system)
+         process->package = NULL;
+         process->package_len = 0;
+         process->package_breakaway = 0;
++        process->package_tree = 0;
+         if (!--user_processes && !shutdown_stage && master_socket_timeout != TIMEOUT_INFINITE)
+             shutdown_timeout = add_timeout_user( master_socket_timeout, server_shutdown_timeout, NULL );
+     }
+diff --git a/server/process.h b/server/process.h
+index a071f93..0a30de2 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -95,6 +95,7 @@ struct process
+     WCHAR               *package;         /* package identity's full name, inherited by child processes */
+     data_size_t          package_len;     /* its length in bytes */
+     int                  package_breakaway; /* created (or its ancestor) to break away from a package */
++    int                  package_tree;    /* its children stay in its package (BREAKAWAY_DISABLE_PROCESS_TREE) */
+ };
+ 
+ /* process functions */
