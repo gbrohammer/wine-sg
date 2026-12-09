@@ -1,0 +1,154 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] user32: Add TransformPoint (ordinal 2557).
+
+Windows 11's user32 exports TransformPoint(POINT *, DPI_AWARENESS_CONTEXT
+from, DPI_AWARENESS_CONTEXT to) by ordinal only (named in its public
+symbols); Wine had a stub there, and the windowing layer of a UI
+framework that calls it ended with an unimplemented-function exception.
+
+As on Windows, an invalid context fails with ERROR_INVALID_PARAMETER and
+leaves the point; contexts of the same DPI leave it and succeed;
+otherwise each coordinate becomes MulDiv(v, dpi_from, dpi_to), where
+unaware contexts (also GDI-scaled and the raw values) count as 96 DPI
+and the aware ones as the system DPI.
+
+The new test (777 checks over 7 contexts, both ways, and 5 points)
+passes on Windows 11 at 163 DPI and on Wine.
+---
+diff --git a/dlls/user32/sysparams.c b/dlls/user32/sysparams.c
+index d6602be..2a5101d 100644
+--- a/dlls/user32/sysparams.c
++++ b/dlls/user32/sysparams.c
+@@ -800,6 +800,38 @@ BOOL WINAPI IsValidDpiAwarenessContext( DPI_AWARENESS_CONTEXT context )
+     return is_valid_dpi_awareness_context( value, 0 );
+ }
+ 
++/***********************************************************************
++ *              TransformPoint   (USER32.2557)
++ *
++ * Scales a point by the ratio of the DPI of the first context to that of the
++ * second, as Windows does; unaware contexts count as 96 DPI and the aware ones
++ * as the system DPI.
++ */
++BOOL WINAPI TransformPoint( POINT *pt, DPI_AWARENESS_CONTEXT from, DPI_AWARENESS_CONTEXT to )
++{
++    UINT value_from = get_ntuser_dpi_context( from ), value_to = get_ntuser_dpi_context( to );
++    UINT dpi_from, dpi_to;
++
++    TRACE( "%p, %p, %p\n", pt, from, to );
++
++    if (!is_valid_dpi_awareness_context( value_from, 0 ) || !is_valid_dpi_awareness_context( value_to, 0 ))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (NTUSER_DPI_CONTEXT_GET_AWARENESS( value_from ) == DPI_AWARENESS_UNAWARE) dpi_from = USER_DEFAULT_SCREEN_DPI;
++    else dpi_from = current_system_dpi();
++    if (NTUSER_DPI_CONTEXT_GET_AWARENESS( value_to ) == DPI_AWARENESS_UNAWARE) dpi_to = USER_DEFAULT_SCREEN_DPI;
++    else dpi_to = current_system_dpi();
++
++    if (dpi_from != dpi_to)
++    {
++        pt->x = MulDiv( pt->x, dpi_from, dpi_to );
++        pt->y = MulDiv( pt->y, dpi_from, dpi_to );
++    }
++    return TRUE;
++}
++
+ /***********************************************************************
+  *              SetProcessDPIAware   (USER32.@)
+  */
+diff --git a/dlls/user32/tests/sysparams.c b/dlls/user32/tests/sysparams.c
+index 3a53d29..76ad9e5 100644
+--- a/dlls/user32/tests/sysparams.c
++++ b/dlls/user32/tests/sysparams.c
+@@ -4587,6 +4587,68 @@ static void test_LOGFONT_charset(void)
+     ok(ncm.lfSmCaptionFont.lfCharSet == DEFAULT_CHARSET, "got %d\n", ncm.lfSmCaptionFont.lfCharSet);
+ }
+ 
++static void test_TransformPoint(void)
++{
++    static const struct
++    {
++        DPI_AWARENESS_CONTEXT context;
++        BOOL unaware;
++    }
++    contexts[] =
++    {
++        { DPI_AWARENESS_CONTEXT_UNAWARE, TRUE },
++        { DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, FALSE },
++        { DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, FALSE },
++        { DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, FALSE },
++        { DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED, TRUE },
++        { (DPI_AWARENESS_CONTEXT)0x6010, TRUE },
++        { (DPI_AWARENESS_CONTEXT)0x12, FALSE },
++    };
++    static const POINT points[] = { {0, 0}, {100, 50}, {1000, 700}, {-50, -50}, {5000, 5000} };
++    BOOL (WINAPI *pTransformPoint)(POINT *, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT);
++    UINT i, j, k, dpi, dpi_from, dpi_to;
++    POINT pt;
++    BOOL ret;
++
++    pTransformPoint = (void *)GetProcAddress( GetModuleHandleA( "user32.dll" ), MAKEINTRESOURCEA(2557) );
++    if (!pTransformPoint || !pGetDpiForSystem)
++    {
++        win_skip( "TransformPoint is not available.\n" );
++        return;
++    }
++    dpi = pGetDpiForSystem();
++
++    for (i = 0; i < ARRAY_SIZE(contexts); i++)
++    {
++        for (j = 0; j < ARRAY_SIZE(contexts); j++)
++        {
++            dpi_from = contexts[i].unaware ? USER_DEFAULT_SCREEN_DPI : dpi;
++            dpi_to = contexts[j].unaware ? USER_DEFAULT_SCREEN_DPI : dpi;
++            for (k = 0; k < ARRAY_SIZE(points); k++)
++            {
++                pt = points[k];
++                SetLastError( 0xdeadbeef );
++                ret = pTransformPoint( &pt, contexts[i].context, contexts[j].context );
++                ok( ret, "%u %u %u: got %d\n", i, j, k, ret );
++                ok( GetLastError() == 0xdeadbeef, "%u %u %u: got error %lu\n", i, j, k, GetLastError() );
++                ok( pt.x == MulDiv( points[k].x, dpi_from, dpi_to ) && pt.y == MulDiv( points[k].y, dpi_from, dpi_to ),
++                    "%u %u %u: got %s\n", i, j, k, wine_dbgstr_point( &pt ) );
++            }
++        }
++        pt = points[1];
++        SetLastError( 0xdeadbeef );
++        ret = pTransformPoint( &pt, contexts[i].context, (DPI_AWARENESS_CONTEXT)-6 );
++        ok( !ret, "%u: got %d\n", i, ret );
++        ok( GetLastError() == ERROR_INVALID_PARAMETER, "%u: got error %lu\n", i, GetLastError() );
++        ok( pt.x == points[1].x && pt.y == points[1].y, "%u: got %s\n", i, wine_dbgstr_point( &pt ) );
++        SetLastError( 0xdeadbeef );
++        ret = pTransformPoint( &pt, NULL, contexts[i].context );
++        ok( !ret, "%u: got %d\n", i, ret );
++        ok( GetLastError() == ERROR_INVALID_PARAMETER, "%u: got error %lu\n", i, GetLastError() );
++        ok( pt.x == points[1].x && pt.y == points[1].y, "%u: got %s\n", i, wine_dbgstr_point( &pt ) );
++    }
++}
++
+ START_TEST(sysparams)
+ {
+     int argc;
+@@ -4655,6 +4717,7 @@ START_TEST(sysparams)
+     test_GetDpiFromDpiAwarenessContext();
+     test_AreDpiAwarenessContextsEqual();
+     test_GetAwarenessFromDpiAwarenessContext();
++    test_TransformPoint();
+ 
+     change_counter = 0;
+     change_last_param = 0;
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index 22dd65a..5b9a10e 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -68,7 +68,7 @@
+ 2554 stub @
+ 2555 stub @
+ 2556 stub @
+-2557 stub @
++2557 stdcall -noname TransformPoint(ptr long long)
+ 2558 stub @
+ 2559 stub @
+ 2560 stub @
