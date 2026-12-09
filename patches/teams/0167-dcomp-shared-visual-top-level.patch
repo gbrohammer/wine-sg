@@ -1,0 +1,59 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Put a shared visual's window beside the target's child window, and let input through.
+
+A shared visual opened in another process shows that process's window
+(CreateSurfaceFromHwnd) inside a container window in the target's window.
+When the target is on a child window that hosts content (the Windows App
+SDK's DesktopChildSiteBridge, a XAML island), the bridge enumerates its
+child windows when one of its parents moves or is closed, and closes itself
+when it finds a class it does not know: the island was gone and the next
+close of its window read a null island. On Windows a visual adds no window
+there. The container now goes into the top-level window. It is also layered
+and transparent, so the pointer over the visual goes to the window under it,
+as a visual takes no input on Windows.
+
+Gate: make test-sharedvisual (target on a child window: container's parent,
+no window in the child, WindowFromPoint). Mutants SG_MUTANT_DC_EMBED_IN_CHILD
+and SG_MUTANT_DC_CONTAINER_HIT fail it.
+---
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index f878b0d..327ab96 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1221,6 +1221,12 @@ static void embed_window(struct shared_watch *watch, HWND window, HWND source)
+ 
+ #ifdef SG_MUTANT_DC_SHARED_NO_EMBED
+     return;
++#endif
++    /* The container goes into the top-level window, beside the visual's window: a window that
++     * hosts content (the Windows App SDK's DesktopChildSiteBridge) closes itself when it finds a
++     * child window it does not know, and on Windows the visual adds no window there. */
++#ifndef SG_MUTANT_DC_EMBED_IN_CHILD
++    window = GetAncestor(window, GA_ROOT);
+ #endif
+     if (watch->container && GetAncestor(watch->container, GA_PARENT) != window)
+     {
+@@ -1230,13 +1236,22 @@ static void embed_window(struct shared_watch *watch, HWND window, HWND source)
+     if (!watch->container)
+     {
+         InitOnceExecuteOnce(&once, register_container_class, NULL, NULL);
++        /* A visual takes no input on Windows: the pointer goes to the window under it, whose
++         * program passes it on (WebView2's CompositionController::SendMouseInput). Layered and
++         * transparent, the container and what it holds are passed over by hit-testing. */
++#ifdef SG_MUTANT_DC_CONTAINER_HIT
+         if (!(watch->container = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY,
+-                L"__wine_dcomp_shared_visual", NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
++#else
++        if (!(watch->container = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY,
++#endif
++                L"__wine_dcomp_shared_visual", NULL, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                 0, 0, 1, 1, window, NULL, GetModuleHandleW(L"dcomp.dll"), NULL)))
+         {
+             WARN("No container in window %p, error %lu.\n", window, GetLastError());
+             return;
+         }
++        SetLayeredWindowAttributes(watch->container, 0, 255, LWA_ALPHA);
++        ShowWindow(watch->container, SW_SHOWNA);
+     }
+     origin.x = origin.y = 0;
+     ClientToScreen(window, &origin);
