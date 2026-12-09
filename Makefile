@@ -2163,7 +2163,7 @@ deps:
 	sudo apt-get build-dep -y wine
 	sudo apt-get install -y gcc-mingw-w64-i686 gcc-mingw-w64-x86-64 \
 	                        mingw-w64-tools libsane-dev \
-	                        librsvg2-bin icoutils imagemagick
+	                        librsvg2-bin icoutils imagemagick fontforge
 
 clean:
 	rm -rf build/obj

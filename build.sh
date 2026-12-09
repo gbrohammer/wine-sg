@@ -72,8 +72,25 @@ prepare_tree() {
     generate_dark_scheme "$tmp/wine-$WINE_VERSION"
     generate_rounded_schemes "$tmp/wine-$WINE_VERSION"
     generate_era_schemes "$tmp/wine-$WINE_VERSION"
+    generate_series_fonts "$tmp/wine-$WINE_VERSION"
     mv "$tmp/wine-$WINE_VERSION" "$dest"
     rmdir "$tmp"
+}
+
+# Fonts the series adds as fontforge sources (fonts/*.sfd with no .ttf beside
+# them; e.g. segoeicons.sfd, written by fonts/genicons.py): the tarball has
+# pre-built .ttf files only for Wine's own fonts, and a normal (non
+# maintainer-mode) build installs the .ttf from the source tree. They are
+# built here as maintainer mode would, with fonts/genttf.ff. Without
+# fontforge the install has no file to install, so a failure stops here.
+generate_series_fonts() {
+    local tree=$1 sfd
+    for sfd in "$tree"/fonts/*.sfd; do
+        [[ -f "${sfd%.sfd}.ttf" ]] && continue
+        command -v fontforge >/dev/null || { log "  ERROR: fontforge is needed for $(basename "$sfd") (make deps)"; return 1; }
+        log "  building $(basename "${sfd%.sfd}.ttf")"
+        fontforge -script "$tree/fonts/genttf.ff" "$sfd" "${sfd%.sfd}.ttf" >/dev/null 2>&1
+    done
 }
 
 # The Light visual style ships pre-rendered .bmp/.cur/.ico, and a normal (non
