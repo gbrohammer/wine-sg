@@ -1,0 +1,557 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.ui: Implement IXmlDocumentIO2 and Windows' XmlDocument load rules.
+
+XmlDocument lacked IXmlDocumentIO2, so documents read from a buffer
+(LoadXmlFromBuffer, LoadXmlFromBufferWithSettings) could not be loaded at
+all. The bytes go to MSXML as a stream, so the encoding comes from a byte
+order mark or the XML declaration, as on Windows.
+
+Loads now follow Windows' rules, checked against Windows 11:
+- A document type declaration fails the load with 0xc00ce584 unless the
+  settings set ProhibitDtd to false; LoadXml without settings always uses
+  the defaults, whatever an earlier load used.
+- Whitespace is kept by default (ElementContentWhiteSpace is true, the
+  maximum element depth 256), and GetXml returns it unchanged.
+- A failed load leaves the document empty.
+
+msxml3: an MSXML 6 document that keeps its whitespace is written as it is
+by the xml property: no indentation and no line breaks around the root, as
+Windows' msxml6 does (the existing todo_wine test now passes).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/msxml3/domdoc.c b/dlls/msxml3/domdoc.c
+index 8f24ee5..1b7bb9b 100644
+--- a/dlls/msxml3/domdoc.c
++++ b/dlls/msxml3/domdoc.c
+@@ -1673,6 +1673,20 @@ static HRESULT WINAPI domdoc_get_xml(
+     if(!buf)
+         return E_OUTOFMEMORY;
+ 
++    if (This->properties->preserving && This->properties->version == MSXML6)
++    {
++        xmlNodePtr child;
++
++        /* as Windows: an MSXML 6 document that keeps its whitespace is written as
++         * it is, with no indentation or line breaks between its top-level nodes */
++        for (child = get_doc(This)->children; child; child = child->next)
++            xmlNodeDump(buf, get_doc(This), child, 0, 0);
++        *p = xmlBufferLength(buf) ? EnsureCorrectEOL(bstr_from_xmlChar(xmlBufferContent(buf)))
++                                  : SysAllocStringLen(NULL, 0);
++        xmlBufferFree(buf);
++        return *p ? S_OK : E_OUTOFMEMORY;
++    }
++
+     options = XML_SAVE_NO_DECL;
+ #ifndef SG_MUTANT_DOM_NOFORMAT
+     if (!This->no_format)
+diff --git a/dlls/msxml3/node.c b/dlls/msxml3/node.c
+index cbf2041..d83dc31 100644
+--- a/dlls/msxml3/node.c
++++ b/dlls/msxml3/node.c
+@@ -1089,7 +1089,9 @@ HRESULT node_get_xml(xmlnode *This, BOOL ensure_eol, BSTR *ret)
+         This->node->nsDef = scope_ns;
+     }
+ 
+-    size = xmlNodeDump(xml_buf, This->node->doc, This->node, 0, 1);
++    /* an MSXML 6 document that keeps its whitespace is written as it is */
++    size = xmlNodeDump(xml_buf, This->node->doc, This->node, 0,
++                       xmldoc_version(This->node->doc) != MSXML6 || !is_preserving_whitespace(This->node));
+ 
+     if (scope_ns)
+     {
+diff --git a/dlls/msxml3/tests/domdoc.c b/dlls/msxml3/tests/domdoc.c
+index 96182c1..e06ba4f 100644
+--- a/dlls/msxml3/tests/domdoc.c
++++ b/dlls/msxml3/tests/domdoc.c
+@@ -13038,9 +13038,16 @@ static void test_newline_normalization(void)
+         if (IsEqualGUID(table->clsid, &CLSID_DOMDocument60))
+         {
+             /* DOMDocument60 does the newline normalization but does not insert line breaks around the root node */
+-            todo_wine
+             ok(!lstrcmpW(s, L"<?xml version=\"1.0\"?><root>foo\r\n\r\n\r\n\r\nbar</root>"),
+                "got %s\n", wine_dbgstr_w(s));
++            SysFreeString(s);
++
++            /* nor indents elements that have only elements */
++            hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a><b/><c><d/></c></a>"), &b);
++            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++            hr = IXMLDOMDocument_get_xml(doc, &s);
++            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++            ok(!lstrcmpW(s, L"<a><b/><c><d/></c></a>"), "got %s\n", wine_dbgstr_w(s));
+         }
+         else
+         {
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index c84f99a..e20c289 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -22,6 +22,8 @@
+ 
+ #include <stdarg.h>
+ 
++#define WIDL_using_Windows_Storage_Streams
++
+ #define COBJMACROS
+ #include "windef.h"
+ #include "winbase.h"
+diff --git a/dlls/windows.ui/tests/xmldom.c b/dlls/windows.ui/tests/xmldom.c
+index 602fd1c..a1f4b16 100644
+--- a/dlls/windows.ui/tests/xmldom.c
++++ b/dlls/windows.ui/tests/xmldom.c
+@@ -26,12 +26,16 @@
+ #include "roapi.h"
+ 
+ #define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Storage_Streams
+ #define WIDL_using_Windows_Foundation_Collections
+ #include "windows.foundation.h"
++#include "windows.storage.streams.h"
+ #define WIDL_using_Windows_UI
+ #include "windows.ui.h"
+ #define WIDL_using_Windows_UI_ViewManagement
+ #include "windows.ui.viewmanagement.h"
++#define WIDL_using_Windows_Security_Cryptography
++#include "windows.security.cryptography.h"
+ #define WIDL_using_Windows_Data_Xml_Dom
+ #include "windows.data.xml.dom.h"
+ #define WIDL_using_Windows_UI_Notifications
+@@ -508,6 +512,156 @@ static void test_template_append(void)
+     IXmlDocument_Release( xml );
+ }
+ 
++static IBuffer *make_buffer( const void *data, UINT32 len )
++{
++    HSTRING name = hs( L"Windows.Security.Cryptography.CryptographicBuffer" );
++    ICryptographicBufferStatics *statics;
++    IBuffer *buffer = NULL;
++    HRESULT hr;
++
++    hr = RoGetActivationFactory( name, &IID_ICryptographicBufferStatics, (void **)&statics );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    hr = ICryptographicBufferStatics_CreateFromByteArray( statics, len, (BYTE *)data, &buffer );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ICryptographicBufferStatics_Release( statics );
++    WindowsDeleteString( name );
++    return buffer;
++}
++
++static IXmlLoadSettings *new_load_settings(void)
++{
++    HSTRING name = hs( RuntimeClass_Windows_Data_Xml_Dom_XmlLoadSettings );
++    IXmlLoadSettings *settings = NULL;
++    IInspectable *inspectable;
++    HRESULT hr;
++
++    hr = RoActivateInstance( name, &inspectable );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IXmlLoadSettings, (void **)&settings );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    IInspectable_Release( inspectable );
++    WindowsDeleteString( name );
++    return settings;
++}
++
++#define check_root( doc, expect ) check_root_( __LINE__, doc, expect )
++static void check_root_( int line, IXmlDocument *doc, const WCHAR *expect )
++{
++    IXmlNodeSerializer *serializer;
++    IXmlElement *element = NULL;
++    HSTRING xml = NULL;
++    HRESULT hr;
++
++    hr = IXmlDocument_get_DocumentElement( doc, &element );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx\n", hr );
++    if (!expect)
++    {
++        ok_( __FILE__, line )( !element, "got element %p\n", element );
++        if (element) IXmlElement_Release( element );
++        return;
++    }
++    ok_( __FILE__, line )( !!element, "got no element\n" );
++    if (!element) return;
++    IXmlElement_QueryInterface( element, &IID_IXmlNodeSerializer, (void **)&serializer );
++    hr = IXmlNodeSerializer_GetXml( serializer, &xml );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx\n", hr );
++    check_str_( line, xml, expect );
++    WindowsDeleteString( xml );
++    IXmlNodeSerializer_Release( serializer );
++    IXmlElement_Release( element );
++}
++
++static void test_load(void)
++{
++    static const char utf8[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a><b>\xc3\xa9</b></a>";
++    static const char doctype[] = "<?xml version=\"1.0\"?><!DOCTYPE a PUBLIC \"-//Test//DTD A 1.0//EN\" \"http://example.com/a.dtd\"><a><b>x</b></a>";
++    static const char malformed[] = "<a><b></a>";
++    static const WCHAR utf16[] = L"\xfeff<?xml version=\"1.0\" encoding=\"UTF-16\"?><a><b>w</b></a>";
++    IXmlLoadSettings *settings = new_load_settings();
++    IXmlDocument *doc = new_document();
++    IXmlDocumentIO2 *io2;
++    IXmlDocumentIO *io;
++    boolean value;
++    UINT32 depth;
++    IBuffer *buffer;
++    HSTRING str;
++    HRESULT hr;
++
++    hr = IXmlLoadSettings_get_ProhibitDtd( settings, &value );
++    ok( hr == S_OK && value == TRUE, "got hr %#lx, value %d\n", hr, value );
++    hr = IXmlLoadSettings_get_ElementContentWhiteSpace( settings, &value );
++    ok( hr == S_OK && value == TRUE, "got hr %#lx, value %d\n", hr, value );
++    hr = IXmlLoadSettings_get_MaxElementDepth( settings, &depth );
++    ok( hr == S_OK && depth == 256, "got hr %#lx, depth %u\n", hr, depth );
++
++    hr = IXmlDocument_QueryInterface( doc, &IID_IXmlDocumentIO, (void **)&io );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    hr = IXmlDocument_QueryInterface( doc, &IID_IXmlDocumentIO2, (void **)&io2 );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++
++    /* the encoding comes from the bytes */
++    buffer = make_buffer( utf8, sizeof(utf8) - 1 );
++    hr = IXmlDocumentIO2_LoadXmlFromBuffer( io2, buffer );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_root( doc, L"<a><b>\xe9</b></a>" );
++    IBuffer_Release( buffer );
++
++    buffer = make_buffer( utf16, sizeof(utf16) - sizeof(WCHAR) );
++    hr = IXmlDocumentIO2_LoadXmlFromBuffer( io2, buffer );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_root( doc, L"<a><b>w</b></a>" );
++    IBuffer_Release( buffer );
++
++    /* a failed load leaves the document empty */
++    buffer = make_buffer( malformed, sizeof(malformed) - 1 );
++    hr = IXmlDocumentIO2_LoadXmlFromBuffer( io2, buffer );
++    ok( hr == 0xc00ce56d, "got hr %#lx\n", hr );
++    check_root( doc, NULL );
++    IBuffer_Release( buffer );
++
++    buffer = make_buffer( "", 0 );
++    hr = IXmlDocumentIO2_LoadXmlFromBuffer( io2, buffer );
++    ok( hr == 0xc00ce558, "got hr %#lx\n", hr );
++    check_root( doc, NULL );
++    IBuffer_Release( buffer );
++
++    /* a document type declaration needs settings that allow it */
++    buffer = make_buffer( doctype, sizeof(doctype) - 1 );
++    hr = IXmlDocumentIO2_LoadXmlFromBuffer( io2, buffer );
++    ok( hr == 0xc00ce584, "got hr %#lx\n", hr );
++    check_root( doc, NULL );
++    hr = IXmlDocumentIO2_LoadXmlFromBufferWithSettings( io2, buffer, settings );
++    ok( hr == 0xc00ce584, "got hr %#lx\n", hr );
++    hr = IXmlLoadSettings_put_ProhibitDtd( settings, FALSE );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    hr = IXmlDocumentIO2_LoadXmlFromBufferWithSettings( io2, buffer, settings );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_root( doc, L"<a><b>x</b></a>" );
++    IBuffer_Release( buffer );
++
++    str = hs( L"<!DOCTYPE a><a/>" );
++    hr = IXmlDocumentIO_LoadXmlWithSettings( io, str, settings );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_root( doc, L"<a/>" );
++    /* a load without settings uses the defaults */
++    hr = IXmlDocumentIO_LoadXml( io, str );
++    ok( hr == 0xc00ce584, "got hr %#lx\n", hr );
++    check_root( doc, NULL );
++    WindowsDeleteString( str );
++
++    /* whitespace is kept by default */
++    str = hs( L"<a>\n <b>x</b>\n</a>" );
++    hr = IXmlDocumentIO_LoadXml( io, str );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_root( doc, L"<a>\r\n <b>x</b>\r\n</a>" );
++    WindowsDeleteString( str );
++
++    IXmlDocumentIO2_Release( io2 );
++    IXmlDocumentIO_Release( io );
++    IXmlDocument_Release( doc );
++    IXmlLoadSettings_Release( settings );
++}
++
+ START_TEST(xmldom)
+ {
+     HRESULT hr;
+@@ -520,6 +674,7 @@ START_TEST(xmldom)
+     test_prefix();
+     test_schedule();
+     test_template_append();
++    test_load();
+ 
+     RoUninitialize();
+ }
+diff --git a/dlls/windows.ui/xmldom.c b/dlls/windows.ui/xmldom.c
+index dbe7751..deb83cb 100644
+--- a/dlls/windows.ui/xmldom.c
++++ b/dlls/windows.ui/xmldom.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "private.h"
++#include "shlwapi.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -37,6 +38,7 @@ struct xml_node
+     IXmlAttribute IXmlAttribute_iface;
+     IXmlDocument IXmlDocument_iface;
+     IXmlDocumentIO IXmlDocumentIO_iface;
++    IXmlDocumentIO2 IXmlDocumentIO2_iface;
+     IXmlProcessingInstruction IXmlProcessingInstruction_iface;
+     IXmlDocumentType IXmlDocumentType_iface;
+     LONG ref;
+@@ -272,6 +274,8 @@ static HRESULT WINAPI xml_node_QueryInterface( IXmlNode *iface, REFIID iid, void
+         *out = &impl->IXmlDocument_iface;
+     else if (IsEqualGUID( iid, &IID_IXmlDocumentIO ) && impl->type == NODE_DOCUMENT)
+         *out = &impl->IXmlDocumentIO_iface;
++    else if (IsEqualGUID( iid, &IID_IXmlDocumentIO2 ) && impl->type == NODE_DOCUMENT)
++        *out = &impl->IXmlDocumentIO2_iface;
+     else if (IsEqualGUID( iid, &IID_IXmlProcessingInstruction ) && impl->type == NODE_PROCESSING_INSTRUCTION)
+         *out = &impl->IXmlProcessingInstruction_iface;
+     else if (IsEqualGUID( iid, &IID_IXmlDocumentType ) && impl->type == NODE_DOCUMENT_TYPE)
+@@ -329,7 +333,8 @@ static HRESULT WINAPI xml_node_GetIids( IXmlNode *iface, ULONG *iid_count, IID *
+     case NODE_CDATA_SECTION:
+         list[n++] = &IID_IXmlCharacterData; list[n++] = &IID_IXmlText; list[n++] = &IID_IXmlCDataSection; break;
+     case NODE_COMMENT: list[n++] = &IID_IXmlCharacterData; list[n++] = &IID_IXmlComment; break;
+-    case NODE_DOCUMENT: list[n++] = &IID_IXmlDocument; list[n++] = &IID_IXmlDocumentIO; break;
++    case NODE_DOCUMENT:
++        list[n++] = &IID_IXmlDocument; list[n++] = &IID_IXmlDocumentIO; list[n++] = &IID_IXmlDocumentIO2; break;
+     case NODE_DOCUMENT_FRAGMENT: list[n++] = &IID_IXmlDocumentFragment; break;
+     case NODE_ENTITY_REFERENCE: list[n++] = &IID_IXmlEntityReference; break;
+     case NODE_PROCESSING_INSTRUCTION: list[n++] = &IID_IXmlProcessingInstruction; break;
+@@ -799,13 +804,24 @@ static UINT compact_xml( WCHAR *str, UINT len )
+ static HRESULT WINAPI xml_node_serializer_GetXml( IXmlNodeSerializer *iface, HSTRING *outer_xml )
+ {
+     struct xml_node *impl = impl_from_IXmlNodeSerializer( iface );
++    VARIANT_BOOL preserving = VARIANT_FALSE;
++    IXMLDOMDocument2 *doc;
+     HRESULT hr;
+     BSTR str;
++    UINT len;
+ 
+     TRACE( "iface %p, outer_xml %p.\n", iface, outer_xml );
+ 
+     if (FAILED(hr = IXMLDOMNode_get_xml( impl->node, &str ))) return hr;
+-    hr = WindowsCreateString( str, str ? compact_xml( str, SysStringLen( str ) ) : 0, outer_xml );
++    len = SysStringLen( str );
++    /* a document that keeps its whitespace comes back unindented */
++    if ((doc = owner_document( impl->node )))
++    {
++        IXMLDOMDocument2_get_preserveWhiteSpace( doc, &preserving );
++        IXMLDOMDocument2_Release( doc );
++    }
++    if (str && !preserving) len = compact_xml( str, len );
++    hr = WindowsCreateString( str, len, outer_xml );
+     SysFreeString( str );
+     return hr;
+ }
+@@ -1835,20 +1851,22 @@ static const struct IXmlDocumentVtbl xml_document_vtbl =
+ 
+ DEFINE_IINSPECTABLE( xml_document_io, IXmlDocumentIO, struct xml_node, IXmlNode_iface )
+ 
+-static HRESULT WINAPI xml_document_io_LoadXml( IXmlDocumentIO *iface, HSTRING xml )
++#define XML_E_DTD_PROHIBITED 0xc00ce584
++
++/* load the document from a BSTR (loadXML) or a stream (load); a parse error
++ * is the method's result, as on Windows */
++static HRESULT load_document( struct xml_node *impl, VARIANT *source, BOOL prohibit_dtd )
+ {
+-    struct xml_node *impl = impl_from_IXmlDocumentIO( iface );
+     IXMLDOMDocument *doc = dom_document( impl );
+-    BSTR str = bstr_from_hstring( xml );
++    IXMLDOMDocumentType *type = NULL;
+     IXMLDOMParseError *error;
+     VARIANT_BOOL ok = VARIANT_FALSE;
+     LONG code = 0;
+     HRESULT hr;
+ 
+-    TRACE( "iface %p, xml %s.\n", iface, debugstr_hstring( xml ) );
+-
+-    hr = IXMLDOMDocument_loadXML( doc, str, &ok );
+-    SysFreeString( str );
++    if (!doc) return E_FAIL;
++    if (V_VT( source ) == VT_BSTR) hr = IXMLDOMDocument_loadXML( doc, V_BSTR( source ), &ok );
++    else hr = IXMLDOMDocument_load( doc, *source, &ok );
+     if (hr == S_FALSE || ok != VARIANT_TRUE)
+     {
+         if (SUCCEEDED(IXMLDOMDocument_get_parseError( doc, &error )))
+@@ -1859,23 +1877,36 @@ static HRESULT WINAPI xml_document_io_LoadXml( IXmlDocumentIO *iface, HSTRING xm
+         WARN( "parse error %#lx\n", code );
+         hr = code ? code : E_FAIL;
+     }
++    else if (prohibit_dtd && IXMLDOMDocument_get_doctype( doc, &type ) == S_OK && type)
++    {
++        /* as Windows: a document type declaration fails the load unless the
++         * settings allow it */
++        IXMLDOMDocumentType_Release( type );
++        WARN( "document type declaration prohibited\n" );
++        hr = XML_E_DTD_PROHIBITED;
++    }
++    if (FAILED(hr))
++    {
++        /* a failed load leaves the document empty */
++        BSTR empty = SysAllocString( L"" );
++        IXMLDOMDocument_loadXML( doc, empty, &ok );
++        SysFreeString( empty );
++    }
+     IXMLDOMDocument_Release( doc );
+     return hr;
+ }
+ 
+-static HRESULT WINAPI xml_document_io_LoadXmlWithSettings( IXmlDocumentIO *iface, HSTRING xml, IXmlLoadSettings *load_settings )
++/* the parser properties of XmlLoadSettings (the defaults without settings) */
++static HRESULT apply_load_settings( struct xml_node *impl, IXmlLoadSettings *load_settings, BOOL *prohibit_dtd )
+ {
+-    struct xml_node *impl = impl_from_IXmlDocumentIO( iface );
+     IXMLDOMDocument2 *doc = owner_document( impl->node );
+     static const WCHAR *names[] = { L"ProhibitDTD", L"ResolveExternals", L"ValidateOnParse" };
+     boolean flags[3] = { TRUE, FALSE, FALSE };
+-    boolean preserve_white = FALSE;
+-    UINT32 depth = 0;
++    boolean preserve_white = TRUE;
++    UINT32 depth = 256;
+     VARIANT var;
+     int i;
+ 
+-    TRACE( "iface %p, xml %s, load_settings %p.\n", iface, debugstr_hstring( xml ), load_settings );
+-
+     if (!doc) return E_FAIL;
+     if (load_settings)
+     {
+@@ -1903,7 +1934,41 @@ static HRESULT WINAPI xml_document_io_LoadXmlWithSettings( IXmlDocumentIO *iface
+         SysFreeString( name );
+     }
+     IXMLDOMDocument2_Release( doc );
+-    return xml_document_io_LoadXml( iface, xml );
++    *prohibit_dtd = flags[0];
++    return S_OK;
++}
++
++/* each load uses its settings, or the defaults without them */
++static HRESULT load_string( struct xml_node *impl, HSTRING xml, IXmlLoadSettings *load_settings )
++{
++    BOOL prohibit_dtd;
++    VARIANT source;
++    HRESULT hr;
++
++    if (FAILED(hr = apply_load_settings( impl, load_settings, &prohibit_dtd ))) return hr;
++    V_VT( &source ) = VT_BSTR;
++    V_BSTR( &source ) = bstr_from_hstring( xml );
++    hr = load_document( impl, &source, prohibit_dtd );
++    SysFreeString( V_BSTR( &source ) );
++    return hr;
++}
++
++static HRESULT WINAPI xml_document_io_LoadXml( IXmlDocumentIO *iface, HSTRING xml )
++{
++    struct xml_node *impl = impl_from_IXmlDocumentIO( iface );
++
++    TRACE( "iface %p, xml %s.\n", iface, debugstr_hstring( xml ) );
++
++    return load_string( impl, xml, NULL );
++}
++
++static HRESULT WINAPI xml_document_io_LoadXmlWithSettings( IXmlDocumentIO *iface, HSTRING xml, IXmlLoadSettings *load_settings )
++{
++    struct xml_node *impl = impl_from_IXmlDocumentIO( iface );
++
++    TRACE( "iface %p, xml %s, load_settings %p.\n", iface, debugstr_hstring( xml ), load_settings );
++
++    return load_string( impl, xml, load_settings );
+ }
+ 
+ static HRESULT WINAPI xml_document_io_SaveToFileAsync( IXmlDocumentIO *iface, __x_ABI_CWindows_CStorage_CIStorageFile *file,
+@@ -1953,6 +2018,84 @@ static const struct IXmlDocumentIOVtbl xml_document_io_vtbl =
+     xml_document_io_SaveToFileAsync,
+ };
+ 
++/*
++ * IXmlDocumentIO2: the document from a buffer's bytes, in the encoding they
++ * declare (a byte order mark, the XML declaration, or UTF-8)
++ */
++
++/* robuffer.h: an IBuffer's bytes */
++typedef struct IBufferByteAccess IBufferByteAccess;
++typedef struct IBufferByteAccessVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IBufferByteAccess *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IBufferByteAccess *iface );
++    ULONG (WINAPI *Release)( IBufferByteAccess *iface );
++    HRESULT (WINAPI *Buffer)( IBufferByteAccess *iface, BYTE **value );
++} IBufferByteAccessVtbl;
++struct IBufferByteAccess { const IBufferByteAccessVtbl *lpVtbl; };
++static const GUID IID_IBufferByteAccess_xml = { 0x905a0fef, 0xbc53, 0x11df, { 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda } };
++
++DEFINE_IINSPECTABLE( xml_document_io2, IXmlDocumentIO2, struct xml_node, IXmlNode_iface )
++
++static HRESULT load_buffer( struct xml_node *impl, IBuffer *buffer, IXmlLoadSettings *load_settings )
++{
++    BOOL prohibit_dtd;
++    IBufferByteAccess *access;
++    IStream *stream = NULL;
++    UINT32 length = 0;
++    BYTE *bytes = NULL;
++    VARIANT source;
++    HRESULT hr;
++
++    if (!buffer) return E_INVALIDARG;
++    if (FAILED(hr = apply_load_settings( impl, load_settings, &prohibit_dtd ))) return hr;
++    if (FAILED(hr = IBuffer_get_Length( buffer, &length ))) return hr;
++    if (FAILED(hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess_xml, (void **)&access ))) return hr;
++    /* a stream, so that the parser detects the encoding from the bytes */
++    if (SUCCEEDED(hr = access->lpVtbl->Buffer( access, &bytes )) &&
++        !(stream = SHCreateMemStream( length ? bytes : NULL, length ))) hr = E_OUTOFMEMORY;
++    access->lpVtbl->Release( access );
++    if (FAILED(hr)) return hr;
++    V_VT( &source ) = VT_UNKNOWN;
++    V_UNKNOWN( &source ) = (IUnknown *)stream;
++    hr = load_document( impl, &source, prohibit_dtd );
++    IStream_Release( stream );
++    return hr;
++}
++
++static HRESULT WINAPI xml_document_io2_LoadXmlFromBuffer( IXmlDocumentIO2 *iface, IBuffer *buffer )
++{
++    struct xml_node *impl = impl_from_IXmlDocumentIO2( iface );
++
++    TRACE( "iface %p, buffer %p.\n", iface, buffer );
++
++    return load_buffer( impl, buffer, NULL );
++}
++
++static HRESULT WINAPI xml_document_io2_LoadXmlFromBufferWithSettings( IXmlDocumentIO2 *iface, IBuffer *buffer,
++                                                                     IXmlLoadSettings *load_settings )
++{
++    struct xml_node *impl = impl_from_IXmlDocumentIO2( iface );
++
++    TRACE( "iface %p, buffer %p, load_settings %p.\n", iface, buffer, load_settings );
++
++    return load_buffer( impl, buffer, load_settings );
++}
++
++static const struct IXmlDocumentIO2Vtbl xml_document_io2_vtbl =
++{
++    xml_document_io2_QueryInterface,
++    xml_document_io2_AddRef,
++    xml_document_io2_Release,
++    /* IInspectable methods */
++    xml_document_io2_GetIids,
++    xml_document_io2_GetRuntimeClassName,
++    xml_document_io2_GetTrustLevel,
++    /* IXmlDocumentIO2 methods */
++    xml_document_io2_LoadXmlFromBuffer,
++    xml_document_io2_LoadXmlFromBufferWithSettings,
++};
++
+ /*
+  * IXmlDomImplementation, IXmlProcessingInstruction, IXmlDocumentType
+  */
+@@ -2366,6 +2509,7 @@ static HRESULT xml_node_create( IXMLDOMNode *node, REFIID iid, void **out )
+     impl->IXmlAttribute_iface.lpVtbl = &xml_attribute_vtbl;
+     impl->IXmlDocument_iface.lpVtbl = &xml_document_vtbl;
+     impl->IXmlDocumentIO_iface.lpVtbl = &xml_document_io_vtbl;
++    impl->IXmlDocumentIO2_iface.lpVtbl = &xml_document_io2_vtbl;
+     impl->IXmlProcessingInstruction_iface.lpVtbl = &xml_processing_instruction_vtbl;
+     impl->IXmlDocumentType_iface.lpVtbl = &xml_document_type_vtbl;
+     impl->ref = 1;
