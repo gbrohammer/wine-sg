@@ -1,0 +1,81 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Take the focus the window manager offers to a window still minimized for Wine.
+
+When a minimized window is brought back from the taskbar, the window manager
+restores it and sends WM_TAKE_FOCUS, and the request can arrive before Wine
+has handled the restore. can_activate_window() refused the window for its
+WS_MINIMIZE style alone, in both the main path and the fallback, so
+XSetInputFocus was never called. Wine then restored and activated the
+window itself, but the X focus stayed with the window manager's own
+window: the window was shown active, X received the keys and Wine none,
+until the user clicked another window and back.
+
+A window the window manager offers the focus is one it shows, so in the
+WM_TAKE_FOCUS handler a minimized window now passes the other activation
+checks (visible, not a child, not WS_EX_NOACTIVATE or disabled, not the
+desktop) and gets the focus.
+
+Checked on KWin (XWayland) with a trace and two read-only watchers (X input
+focus and _NET_ACTIVE_WINDOW from XI2 raw key counts; Wine's foreground and
+a low-level keyboard hook's counts). Before: after a restore from the
+taskbar, WM_TAKE_FOCUS for a window with style 0x34cf0000 set no X focus,
+_NET_ACTIVE_WINDOW named the window, the X focus stayed on the window
+manager's 1x1 InputOnly window and no key reached Wine. After: two
+restores from minimized took the focus (new trace line), and all seven of
+the window's WM_TAKE_FOCUS requests set the X focus.
+---
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index a78f85c..789f372 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -612,6 +612,32 @@ static inline BOOL can_activate_window( HWND hwnd )
+ }
+ 
+ 
++/* A window the window manager offers the focus (WM_TAKE_FOCUS) is one it
++ * shows: it may still be minimized for Wine when the offer comes before Wine has
++ * handled the restore (the user brought it back from the taskbar), and was then
++ * refused for that alone. Wine restored and activated it afterwards, but the X
++ * focus stayed with the window manager: the window looked active and took no
++ * typing until it was clicked away from and back to. */
++static BOOL can_take_focus( HWND hwnd )
++{
++#ifndef SG_MUTANT_TAKE_FOCUS_MINIMIZED
++    LONG style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
++
++    if (style & WS_MINIMIZE)
++    {
++        BOOL ret;
++        /* the rest of can_activate_window's checks, minimized or not */
++        ret = (style & WS_VISIBLE) && (style & (WS_POPUP|WS_CHILD)) != WS_CHILD &&
++              !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE) &&
++              hwnd != NtUserGetDesktopWindow() && !(style & WS_DISABLED);
++        if (ret) TRACE( "%p: offered the focus while minimized: taken\n", hwnd );
++        return ret;
++    }
++#endif
++    return can_activate_window( hwnd );
++}
++
++
+ /* Stained Glass: in a virtual desktop, the topmost windows (the taskbar) back
+  * over a window that took the focus, in Wine's own order -- stacking it right
+  * below the lowest of them was not enough when the X order had drifted from
+@@ -846,7 +872,7 @@ static void handle_wm_protocols( HWND hwnd, XClientMessageEvent *event )
+                 NtUserIsWindowEnabled( hwnd ), NtUserIsWindowVisible( hwnd ), (int)NtUserGetWindowLongW( hwnd, GWL_STYLE ),
+                 get_focus(), get_active_window(), last_focus );
+ 
+-        if (can_activate_window(hwnd))
++        if (can_take_focus( hwnd ))
+         {
+             /* simulate a mouse click on the menu to find out
+              * whether the window wants to be activated */
+@@ -886,7 +912,7 @@ static void handle_wm_protocols( HWND hwnd, XClientMessageEvent *event )
+         if (hwnd) hwnd = NtUserGetAncestor( hwnd, GA_ROOT );
+         if (!hwnd) hwnd = get_active_window();
+         if (!hwnd) hwnd = last_focus;
+-        if (hwnd && can_activate_window(hwnd)) set_focus( event->display, hwnd, event_time );
++        if (hwnd && can_take_focus( hwnd )) set_focus( event->display, hwnd, event_time );
+     }
+     else if (protocol == x11drv_atom(_NET_WM_PING))
+     {
