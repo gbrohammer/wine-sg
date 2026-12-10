@@ -1,0 +1,906 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.ui: Add Windows.Devices.Haptics.InputHapticsManager.
+
+Windows 11 registers InputHapticsManager in Windows.UI.dll. Wine had no
+such class, so activating it failed with REGDB_E_CLASSNOTREG. Its
+statics give one InputHapticsManager per thread, which reports
+no haptic feedback devices, as Windows does on a machine without a
+haptic pen or touchpad. Tested against Windows 11 with the new tests.
+---
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index d3b6585..c0b1efb 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -15,6 +15,7 @@ SOURCES = \
+ 	dispatcher.c \
+ 	display.c \
+ 	display_classes.idl \
++	haptics.c \
+ 	thread_corewindow.c \
+ 	toast_classes.idl \
+ 	xmldom_classes.idl \
+diff --git a/dlls/windows.ui/haptics.c b/dlls/windows.ui/haptics.c
+new file mode 100644
+index 0000000..3ede39e
+--- /dev/null
++++ b/dlls/windows.ui/haptics.c
+@@ -0,0 +1,457 @@
++/*
++ * Windows.Devices.Haptics.InputHapticsManager
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* As on Windows each thread has one manager, made when the thread first asks for it and kept
++ * until the thread ends; TryGetForThread finds another thread's. The API is supported, but no
++ * input device here has haptic feedback: there is no current controller, sending a waveform or
++ * stopping feedback answers FALSE, and an override needs a controller. Managers are agile and
++ * weak reference sources. */
++
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
++#define WIDL_using_Windows_Devices_Haptics
++#include "private.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++#include "windows.devices.haptics.h"
++
++#include "initguid.h"
++DEFINE_GUID(IID___x_ABI_CWindows_CDevices_CHaptics_CIInputHapticsManager, 0x040e91df, 0xbb3a, 0x507c, 0x9e,0x25, 0xa2,0xd2,0xc6,0x85,0xb2,0xe5);
++DEFINE_GUID(IID___x_ABI_CWindows_CDevices_CHaptics_CIInputHapticsManagerStatics, 0x7bb40f77, 0xe187, 0x5322, 0x84,0x4e, 0xaa,0x58,0x22,0x3c,0x28,0x1a);
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++struct haptics_manager
++{
++    IInputHapticsManager IInputHapticsManager_iface;
++    LONG ref;
++    struct list entry;
++    DWORD thread_id;
++    struct weak_source weak_source;
++    IUnknown *ftm;
++};
++
++static CRITICAL_SECTION managers_cs;
++static CRITICAL_SECTION_DEBUG managers_cs_debug =
++{
++    0, 0, &managers_cs,
++    { &managers_cs_debug.ProcessLocksList, &managers_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": managers_cs") }
++};
++static CRITICAL_SECTION managers_cs = { &managers_cs_debug, -1, 0, 0, 0, 0 };
++static struct list managers = LIST_INIT( managers );
++static DWORD manager_slot = FLS_OUT_OF_INDEXES;
++
++static inline struct haptics_manager *impl_from_IInputHapticsManager( IInputHapticsManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct haptics_manager, IInputHapticsManager_iface );
++}
++
++static HRESULT WINAPI manager_QueryInterface( IInputHapticsManager *iface, REFIID iid, void **out )
++{
++    struct haptics_manager *impl = impl_from_IInputHapticsManager( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInputHapticsManager ))
++        *out = &impl->IInputHapticsManager_iface;
++    else if (weak_source_query( &impl->weak_source, iid, out ) ||
++             ftm_query( &impl->ftm, (IUnknown *)&impl->IInputHapticsManager_iface, iid, out ))
++        return S_OK;
++
++    if (!*out)
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI manager_AddRef( IInputHapticsManager *iface )
++{
++    struct haptics_manager *impl = impl_from_IInputHapticsManager( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI manager_Release( IInputHapticsManager *iface )
++{
++    struct haptics_manager *impl = impl_from_IInputHapticsManager( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        weak_source_detach( &impl->weak_source );
++        if (impl->ftm) IUnknown_Release( impl->ftm );
++        free( impl );
++    }
++    return ref;
++}
++
++static const GUID IID_IWeakReferenceSource_ = {0x00000038, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++
++static HRESULT WINAPI manager_GetIids( IInputHapticsManager *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IInputHapticsManager;
++    (*iids)[1] = IID_IWeakReferenceSource_;
++    *count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_GetRuntimeClassName( IInputHapticsManager *iface, HSTRING *name )
++{
++    return inspectable_name( RuntimeClass_Windows_Devices_Haptics_InputHapticsManager, name );
++}
++
++static HRESULT WINAPI manager_GetTrustLevel( IInputHapticsManager *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_get_ThreadId( IInputHapticsManager *iface, UINT32 *value )
++{
++    struct haptics_manager *impl = impl_from_IInputHapticsManager( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = impl->thread_id;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_get_CurrentHapticsControllerDeviceType( IInputHapticsManager *iface, HapticDeviceType *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = HapticDeviceType_None;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_get_CurrentHapticsController( IInputHapticsManager *iface, ISimpleHapticsController **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT send_waveform( DOUBLE intensity, boolean *result )
++{
++    if (!result) return E_POINTER;
++    *result = FALSE;
++    if (!(intensity >= 0.0 && intensity <= 1.0)) return E_INVALIDARG;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_TrySendHapticWaveform( IInputHapticsManager *iface, UINT16 waveform, UINT16 fallback,
++                                                     boolean *result )
++{
++    TRACE( "iface %p, waveform %#x, fallback %#x, result %p.\n", iface, waveform, fallback, result );
++    return send_waveform( 1.0, result );
++}
++
++static HRESULT WINAPI manager_TrySendHapticWaveformWithIntensity( IInputHapticsManager *iface, UINT16 waveform,
++                                                                  UINT16 fallback, DOUBLE intensity, boolean *result )
++{
++    TRACE( "iface %p, waveform %#x, fallback %#x, intensity %f, result %p.\n", iface, waveform, fallback, intensity, result );
++    return send_waveform( intensity, result );
++}
++
++static HRESULT WINAPI manager_TrySendHapticWaveformForDuration( IInputHapticsManager *iface, UINT16 waveform,
++        UINT16 fallback, DOUBLE intensity, TimeSpan duration, boolean *result )
++{
++    TRACE( "iface %p, waveform %#x, fallback %#x, intensity %f, duration %I64d, result %p.\n",
++           iface, waveform, fallback, intensity, duration.Duration, result );
++    return send_waveform( intensity, result );
++}
++
++static HRESULT WINAPI manager_TrySendHapticWaveformForPlayCount( IInputHapticsManager *iface, UINT16 waveform,
++        UINT16 fallback, DOUBLE intensity, INT32 count, TimeSpan pause, boolean *result )
++{
++    TRACE( "iface %p, waveform %#x, fallback %#x, intensity %f, count %d, pause %I64d, result %p.\n",
++           iface, waveform, fallback, intensity, count, pause.Duration, result );
++    return send_waveform( intensity, result );
++}
++
++static HRESULT WINAPI manager_TryStopFeedback( IInputHapticsManager *iface, boolean *result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    *result = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_SetOverrideHapticsController( IInputHapticsManager *iface, HapticDeviceType type,
++        ISimpleHapticsController *controller, HapticsControllerOverrideToken *token )
++{
++    TRACE( "iface %p, type %d, controller %p, token %p.\n", iface, type, controller, token );
++
++    if (!token) return E_POINTER;
++    if (!controller) return E_INVALIDARG;
++    /* no device here gives out a controller to override with */
++    FIXME( "controller %p not used.\n", controller );
++    token->Value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_ClearOverrideHapticsController( IInputHapticsManager *iface, HapticsControllerOverrideToken token )
++{
++    TRACE( "iface %p, token %I64d.\n", iface, token.Value );
++    return S_OK;
++}
++
++static const IInputHapticsManagerVtbl manager_vtbl =
++{
++    manager_QueryInterface,
++    manager_AddRef,
++    manager_Release,
++    manager_GetIids,
++    manager_GetRuntimeClassName,
++    manager_GetTrustLevel,
++    manager_get_ThreadId,
++    manager_get_CurrentHapticsControllerDeviceType,
++    manager_get_CurrentHapticsController,
++    manager_TrySendHapticWaveform,
++    manager_TrySendHapticWaveformWithIntensity,
++    manager_TrySendHapticWaveformForDuration,
++    manager_TrySendHapticWaveformForPlayCount,
++    manager_TryStopFeedback,
++    manager_SetOverrideHapticsController,
++    manager_ClearOverrideHapticsController,
++};
++
++/* at a thread's end: its manager goes */
++static void WINAPI thread_ended( void *data )
++{
++    struct haptics_manager *impl = data;
++
++    if (!impl) return;
++    EnterCriticalSection( &managers_cs );
++    list_remove( &impl->entry );
++    LeaveCriticalSection( &managers_cs );
++    IInputHapticsManager_Release( &impl->IInputHapticsManager_iface );
++}
++
++static struct haptics_manager *find_manager( DWORD thread_id )
++{
++    struct haptics_manager *impl;
++
++    LIST_FOR_EACH_ENTRY( impl, &managers, struct haptics_manager, entry )
++        if (impl->thread_id == thread_id) return impl;
++    return NULL;
++}
++
++/* statics */
++
++struct haptics_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IInputHapticsManagerStatics IInputHapticsManagerStatics_iface;
++    IUnknown *ftm;
++};
++
++static struct haptics_statics haptics_statics;
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &haptics_statics.IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IInputHapticsManagerStatics ))
++        *out = &haptics_statics.IInputHapticsManagerStatics_iface;
++    else if (ftm_query( &haptics_statics.ftm, (IUnknown *)&haptics_statics.IActivationFactory_iface, iid, out ))
++        return S_OK;
++
++    if (!*out)
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IActivationFactory;
++    (*iids)[1] = IID_IInputHapticsManagerStatics;
++    *count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    *name = NULL;
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    if (!instance) return E_POINTER;
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++#define STATICS_FORWARD( name, ... ) \
++    factory_##name( &haptics_statics.IActivationFactory_iface, __VA_ARGS__ )
++
++static HRESULT WINAPI statics_QueryInterface( IInputHapticsManagerStatics *iface, REFIID iid, void **out )
++{
++    return STATICS_FORWARD( QueryInterface, iid, out );
++}
++
++static ULONG WINAPI statics_AddRef( IInputHapticsManagerStatics *iface ) { return 2; }
++static ULONG WINAPI statics_Release( IInputHapticsManagerStatics *iface ) { return 1; }
++
++static HRESULT WINAPI statics_GetIids( IInputHapticsManagerStatics *iface, ULONG *count, IID **iids )
++{
++    return STATICS_FORWARD( GetIids, count, iids );
++}
++
++static HRESULT WINAPI statics_GetRuntimeClassName( IInputHapticsManagerStatics *iface, HSTRING *name )
++{
++    return STATICS_FORWARD( GetRuntimeClassName, name );
++}
++
++static HRESULT WINAPI statics_GetTrustLevel( IInputHapticsManagerStatics *iface, TrustLevel *level )
++{
++    return STATICS_FORWARD( GetTrustLevel, level );
++}
++
++static HRESULT WINAPI statics_IsSupported( IInputHapticsManagerStatics *iface, boolean *result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    *result = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_IsHapticDevicePresent( IInputHapticsManagerStatics *iface, boolean *result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    *result = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_GetForCurrentThread( IInputHapticsManagerStatics *iface, IInputHapticsManager **result )
++{
++    struct haptics_manager *impl;
++    DWORD slot;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++
++    EnterCriticalSection( &managers_cs );
++    if (manager_slot == FLS_OUT_OF_INDEXES && (slot = FlsAlloc( thread_ended )) != FLS_OUT_OF_INDEXES)
++        manager_slot = slot;
++    if (!(impl = find_manager( GetCurrentThreadId() )) && (impl = calloc( 1, sizeof(*impl) )))
++    {
++        impl->IInputHapticsManager_iface.lpVtbl = &manager_vtbl;
++        impl->ref = 1;
++        impl->thread_id = GetCurrentThreadId();
++        weak_source_init( &impl->weak_source, (IUnknown *)&impl->IInputHapticsManager_iface, &impl->ref );
++        list_add_tail( &managers, &impl->entry );
++        if (manager_slot != FLS_OUT_OF_INDEXES) FlsSetValue( manager_slot, impl );
++    }
++    if (impl) IInputHapticsManager_AddRef( (*result = &impl->IInputHapticsManager_iface) );
++    LeaveCriticalSection( &managers_cs );
++
++    return impl ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI statics_TryGetForThread( IInputHapticsManagerStatics *iface, UINT32 thread_id,
++                                               IInputHapticsManager **result )
++{
++    struct haptics_manager *impl;
++
++    TRACE( "iface %p, thread_id %#x, result %p.\n", iface, thread_id, result );
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    EnterCriticalSection( &managers_cs );
++    if ((impl = find_manager( thread_id )))
++        IInputHapticsManager_AddRef( (*result = &impl->IInputHapticsManager_iface) );
++    LeaveCriticalSection( &managers_cs );
++    return S_OK;
++}
++
++static const IInputHapticsManagerStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    statics_IsSupported,
++    statics_IsHapticDevicePresent,
++    statics_GetForCurrentThread,
++    statics_TryGetForThread,
++};
++
++static struct haptics_statics haptics_statics = {{&factory_vtbl}, {&statics_vtbl}};
++
++IActivationFactory *input_haptics_manager_factory = &haptics_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index adaf3d0..aa955f0 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -73,6 +73,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, L"Windows.UI.ViewManagement.Core.CoreInputView" ))
+         IActivationFactory_QueryInterface( core_input_view_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, L"Windows.Devices.Haptics.InputHapticsManager" ))
++        IActivationFactory_QueryInterface( input_haptics_manager_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (!wcscmp( buffer, L"Windows.Devices.Input.KeyboardCapabilities" ))
+         IActivationFactory_QueryInterface( keyboard_capabilities_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.ui/pen_classes.idl b/dlls/windows.ui/pen_classes.idl
+index 242767d..6254e5d 100644
+--- a/dlls/windows.ui/pen_classes.idl
++++ b/dlls/windows.ui/pen_classes.idl
+@@ -20,7 +20,7 @@
+  */
+ 
+ /* Stained Glass OS: the registration of Windows.Devices.Input.PenDevice (pendevice.c, wine-sg 9801) and of the
+- * input capabilities classes (capabilities.c) */
++ * input capabilities classes (capabilities.c) and of Windows.Devices.Haptics.InputHapticsManager (haptics.c) */
+ 
+ #pragma makedep register
+ 
+@@ -57,3 +57,14 @@ namespace Windows.Devices.Input {
+      marshaling_behavior(agile), threading(both)]
+     runtimeclass TouchCapabilities { [default] interface Windows.Devices.Input.ITouchCapabilities; }
+ }
++
++namespace Windows.Devices.Haptics {
++    [contract(Windows.Foundation.UniversalApiContract, 19.0), uuid(040e91df-bb3a-507c-9e25-a2d2c685b2e5)]
++    interface IInputHapticsManager : IInspectable {}
++    [contract(Windows.Foundation.UniversalApiContract, 19.0), uuid(7bb40f77-e187-5322-844e-aa58223c281a)]
++    interface IInputHapticsManagerStatics : IInspectable {}
++    [contract(Windows.Foundation.UniversalApiContract, 19.0), marshaling_behavior(agile),
++     static(Windows.Devices.Haptics.IInputHapticsManagerStatics, Windows.Foundation.UniversalApiContract, 19.0),
++     threading(both)]
++    runtimeclass InputHapticsManager { [default] interface Windows.Devices.Haptics.IInputHapticsManager; }
++}
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index fd5a788..1d60d03 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -58,6 +58,7 @@ extern IActivationFactory *inputpane_factory;
+ extern IActivationFactory *display_information_factory;
+ extern IActivationFactory *pen_device_factory;
+ extern IActivationFactory *keyboard_capabilities_factory, *mouse_capabilities_factory, *touch_capabilities_factory;
++extern IActivationFactory *input_haptics_manager_factory;
+ extern IActivationFactory *core_input_view_factory;
+ extern IActivationFactory *xml_document_factory;
+ extern IActivationFactory *xml_load_settings_factory;
+diff --git a/dlls/windows.ui/tests/Makefile.in b/dlls/windows.ui/tests/Makefile.in
+index db28b0f..50ed9c1 100644
+--- a/dlls/windows.ui/tests/Makefile.in
++++ b/dlls/windows.ui/tests/Makefile.in
+@@ -4,5 +4,6 @@ IMPORTS = combase advapi32 user32 ole32
+ SOURCES = \
+ 	applicationview.c \
+ 	capabilities.c \
++	haptics.c \
+ 	uisettings.c \
+ 	xmldom.c
+diff --git a/dlls/windows.ui/tests/haptics.c b/dlls/windows.ui/tests/haptics.c
+new file mode 100644
+index 0000000..fbdf4f5
+--- /dev/null
++++ b/dlls/windows.ui/tests/haptics.c
+@@ -0,0 +1,257 @@
++/*
++ * Windows.Devices.Haptics.InputHapticsManager tests
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "winstring.h"
++
++#include "initguid.h"
++#include "roapi.h"
++#include "activation.h"
++
++#define WINDOWS_FOUNDATION_UNIVERSALAPICONTRACT_VERSION 0x130000
++#define WIDL_using_Windows_Foundation
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Devices_Haptics
++#include "windows.devices.haptics.h"
++
++#include "wine/test.h"
++
++static const GUID IID_IWeakReferenceSource_ = {0x00000038, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++
++static IInputHapticsManagerStatics *statics;
++static IInputHapticsManager *main_manager;
++
++static void check_manager( IInputHapticsManager *manager, DWORD thread )
++{
++    HapticsControllerOverrideToken token = {77};
++    ISimpleHapticsController *controller;
++    HapticDeviceType type;
++    TimeSpan span = {1000000};
++    IUnknown *unk;
++    boolean result;
++    UINT32 tid;
++    ULONG count;
++    HSTRING name;
++    IID *iids;
++    HRESULT hr;
++
++    hr = IInputHapticsManager_GetIids( manager, &count, &iids );
++    ok( hr == S_OK, "GetIids returned %#lx.\n", hr );
++    ok( count == 2, "got %lu iids.\n", count );
++    if (count == 2)
++    {
++        ok( IsEqualGUID( &iids[0], &IID_IInputHapticsManager ), "got iid %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IWeakReferenceSource_ ), "got iid %s.\n", debugstr_guid( &iids[1] ) );
++    }
++    CoTaskMemFree( iids );
++    hr = IInputHapticsManager_GetRuntimeClassName( manager, &name );
++    ok( hr == S_OK, "GetRuntimeClassName returned %#lx.\n", hr );
++    ok( !wcscmp( WindowsGetStringRawBuffer( name, NULL ), L"Windows.Devices.Haptics.InputHapticsManager" ),
++        "got %s.\n", debugstr_w( WindowsGetStringRawBuffer( name, NULL ) ) );
++    WindowsDeleteString( name );
++    hr = IInputHapticsManager_QueryInterface( manager, &IID_IAgileObject, (void **)&unk );
++    ok( hr == S_OK, "QueryInterface IAgileObject returned %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++    hr = IInputHapticsManager_QueryInterface( manager, &IID_IMarshal, (void **)&unk );
++    ok( hr == S_OK, "QueryInterface IMarshal returned %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++    hr = IInputHapticsManager_QueryInterface( manager, &IID_IWeakReferenceSource_, (void **)&unk );
++    ok( hr == S_OK, "QueryInterface IWeakReferenceSource returned %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++
++    hr = IInputHapticsManager_get_ThreadId( manager, &tid );
++    ok( hr == S_OK, "get_ThreadId returned %#lx.\n", hr );
++    ok( tid == thread, "got thread %#x, expected %#lx.\n", tid, thread );
++    type = 9;
++    hr = IInputHapticsManager_get_CurrentHapticsControllerDeviceType( manager, &type );
++    ok( hr == S_OK, "get_CurrentHapticsControllerDeviceType returned %#lx.\n", hr );
++    ok( type == HapticDeviceType_None, "got type %d.\n", type );
++    controller = (void *)0xdeadbeef;
++    hr = IInputHapticsManager_get_CurrentHapticsController( manager, &controller );
++    ok( hr == S_OK, "get_CurrentHapticsController returned %#lx.\n", hr );
++    ok( !controller, "got controller %p.\n", controller );
++
++    result = 9;
++    hr = IInputHapticsManager_TrySendHapticWaveform( manager, 0x1003, 0x1003, &result );
++    ok( hr == S_OK, "TrySendHapticWaveform returned %#lx.\n", hr );
++    ok( !result, "got result %d.\n", result );
++    result = 9;
++    hr = IInputHapticsManager_TrySendHapticWaveformWithIntensity( manager, 0x1003, 0x1003, 0.5, &result );
++    ok( hr == S_OK, "TrySendHapticWaveformWithIntensity returned %#lx.\n", hr );
++    ok( !result, "got result %d.\n", result );
++    result = 9;
++    hr = IInputHapticsManager_TrySendHapticWaveformWithIntensity( manager, 0x1003, 0x1003, 2.0, &result );
++    ok( hr == E_INVALIDARG, "TrySendHapticWaveformWithIntensity returned %#lx.\n", hr );
++    ok( !result, "got result %d.\n", result );
++    result = 9;
++    hr = IInputHapticsManager_TrySendHapticWaveformForDuration( manager, 0x1003, 0x1003, 0.5, span, &result );
++    ok( hr == S_OK, "TrySendHapticWaveformForDuration returned %#lx.\n", hr );
++    ok( !result, "got result %d.\n", result );
++    result = 9;
++    hr = IInputHapticsManager_TrySendHapticWaveformForPlayCount( manager, 0x1003, 0x1003, 0.5, 2, span, &result );
++    ok( hr == S_OK, "TrySendHapticWaveformForPlayCount returned %#lx.\n", hr );
++    ok( !result, "got result %d.\n", result );
++    result = 9;
++    hr = IInputHapticsManager_TryStopFeedback( manager, &result );
++    ok( hr == S_OK, "TryStopFeedback returned %#lx.\n", hr );
++    ok( !result, "got result %d.\n", result );
++
++    hr = IInputHapticsManager_SetOverrideHapticsController( manager, HapticDeviceType_Mouse, NULL, &token );
++    ok( hr == E_INVALIDARG, "SetOverrideHapticsController returned %#lx.\n", hr );
++    ok( token.Value == 77, "got token %I64d.\n", token.Value );
++    hr = IInputHapticsManager_ClearOverrideHapticsController( manager, token );
++    ok( hr == S_OK, "ClearOverrideHapticsController returned %#lx.\n", hr );
++}
++
++static IInputHapticsManager *check_current_thread(void)
++{
++    IInputHapticsManager *manager, *manager2, *manager3;
++    HRESULT hr;
++
++    hr = IInputHapticsManagerStatics_GetForCurrentThread( statics, &manager );
++    ok( hr == S_OK, "GetForCurrentThread returned %#lx.\n", hr );
++    if (FAILED(hr)) return NULL;
++    hr = IInputHapticsManagerStatics_GetForCurrentThread( statics, &manager2 );
++    ok( hr == S_OK, "GetForCurrentThread returned %#lx.\n", hr );
++    ok( manager2 == manager, "got another manager.\n" );
++    IInputHapticsManager_Release( manager2 );
++    hr = IInputHapticsManagerStatics_TryGetForThread( statics, GetCurrentThreadId(), &manager3 );
++    ok( hr == S_OK, "TryGetForThread returned %#lx.\n", hr );
++    ok( manager3 == manager, "got another manager.\n" );
++    if (manager3) IInputHapticsManager_Release( manager3 );
++    check_manager( manager, GetCurrentThreadId() );
++    return manager;
++}
++
++static DWORD WINAPI sta_thread( void *arg )
++{
++    IInputHapticsManager *manager, *other;
++    HWND hwnd;
++    HRESULT hr;
++
++    CoInitializeEx( NULL, COINIT_APARTMENTTHREADED );
++    hr = IInputHapticsManagerStatics_TryGetForThread( statics, PtrToUlong( arg ), &other );
++    ok( hr == S_OK, "TryGetForThread returned %#lx.\n", hr );
++    ok( other == main_manager, "got manager %p, expected %p.\n", other, main_manager );
++    if (other) IInputHapticsManager_Release( other );
++
++    manager = check_current_thread();
++    ok( manager != main_manager, "got the main thread's manager.\n" );
++    hwnd = CreateWindowW( L"static", L"test", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL );
++    other = check_current_thread();
++    ok( other == manager, "got another manager with a window.\n" );
++    if (other) IInputHapticsManager_Release( other );
++    DestroyWindow( hwnd );
++    if (manager) IInputHapticsManager_Release( manager );
++    CoUninitialize();
++    return 0;
++}
++
++static void test_InputHapticsManager(void)
++{
++    static const WCHAR *class_name = L"Windows.Devices.Haptics.InputHapticsManager";
++    IInputHapticsManager *manager;
++    IActivationFactory *factory;
++    IInspectable *inspectable;
++    boolean result;
++    IUnknown *unk;
++    HANDLE thread;
++    DWORD tid;
++    HSTRING str;
++    ULONG count;
++    IID *iids;
++    HRESULT hr;
++
++    hr = WindowsCreateString( class_name, wcslen( class_name ), &str );
++    ok( hr == S_OK, "WindowsCreateString returned %#lx.\n", hr );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK || broken( hr == REGDB_E_CLASSNOTREG ), "RoGetActivationFactory returned %#lx.\n", hr );
++    if (FAILED(hr))
++    {
++        win_skip( "%s runtimeclass not registered.\n", wine_dbgstr_w( class_name ) );
++        return;
++    }
++
++    hr = IActivationFactory_GetIids( factory, &count, &iids );
++    ok( hr == S_OK, "GetIids returned %#lx.\n", hr );
++    ok( count == 2, "got %lu iids.\n", count );
++    if (count == 2)
++    {
++        ok( IsEqualGUID( &iids[0], &IID_IActivationFactory ), "got iid %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IInputHapticsManagerStatics ), "got iid %s.\n", debugstr_guid( &iids[1] ) );
++    }
++    CoTaskMemFree( iids );
++    str = (HSTRING)0xdeadbeef;
++    hr = IActivationFactory_GetRuntimeClassName( factory, &str );
++    ok( hr == E_ILLEGAL_METHOD_CALL, "GetRuntimeClassName returned %#lx.\n", hr );
++    ok( !str, "got name %p.\n", str );
++    inspectable = (void *)0xdeadbeef;
++    hr = IActivationFactory_ActivateInstance( factory, &inspectable );
++    ok( hr == E_NOTIMPL, "ActivateInstance returned %#lx.\n", hr );
++    ok( !inspectable, "got instance %p.\n", inspectable );
++    hr = IActivationFactory_QueryInterface( factory, &IID_IAgileObject, (void **)&unk );
++    ok( hr == S_OK, "QueryInterface IAgileObject returned %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++    hr = IActivationFactory_QueryInterface( factory, &IID_IMarshal, (void **)&unk );
++    ok( hr == S_OK, "QueryInterface IMarshal returned %#lx.\n", hr );
++    if (SUCCEEDED(hr)) IUnknown_Release( unk );
++    hr = IActivationFactory_QueryInterface( factory, &IID_IWeakReferenceSource_, (void **)&unk );
++    ok( hr == E_NOINTERFACE, "QueryInterface IWeakReferenceSource returned %#lx.\n", hr );
++    hr = IActivationFactory_QueryInterface( factory, &IID_IInputHapticsManagerStatics, (void **)&statics );
++    ok( hr == S_OK, "QueryInterface IInputHapticsManagerStatics returned %#lx.\n", hr );
++    IActivationFactory_Release( factory );
++    if (FAILED(hr)) return;
++
++    result = 9;
++    hr = IInputHapticsManagerStatics_IsSupported( statics, &result );
++    ok( hr == S_OK, "IsSupported returned %#lx.\n", hr );
++    ok( result == TRUE, "got result %d.\n", result );
++    result = 9;
++    hr = IInputHapticsManagerStatics_IsHapticDevicePresent( statics, &result );
++    ok( hr == S_OK, "IsHapticDevicePresent returned %#lx.\n", hr );
++    ok( result == FALSE || result == TRUE, "got result %d.\n", result );
++    manager = (void *)0xdeadbeef;
++    hr = IInputHapticsManagerStatics_TryGetForThread( statics, 0, &manager );
++    ok( hr == S_OK, "TryGetForThread returned %#lx.\n", hr );
++    ok( !manager, "got manager %p.\n", manager );
++
++    tid = GetCurrentThreadId();
++    main_manager = check_current_thread();
++    thread = CreateThread( NULL, 0, sta_thread, ULongToPtr( tid ), 0, NULL );
++    ok( !WaitForSingleObject( thread, 5000 ), "thread did not end.\n" );
++    CloseHandle( thread );
++    if (main_manager) IInputHapticsManager_Release( main_manager );
++    IInputHapticsManagerStatics_Release( statics );
++}
++
++START_TEST(haptics)
++{
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "RoInitialize returned %#lx.\n", hr );
++    test_InputHapticsManager();
++    RoUninitialize();
++}
+diff --git a/include/windows.devices.haptics.idl b/include/windows.devices.haptics.idl
+index 506525a..d09d7ba 100644
+--- a/include/windows.devices.haptics.idl
++++ b/include/windows.devices.haptics.idl
+@@ -26,8 +26,13 @@ import "windows.foundation.idl";
+ namespace Windows.Devices.Haptics {
+     interface ISimpleHapticsControllerFeedback;
+     interface ISimpleHapticsController;
++    interface IInputHapticsManager;
++    interface IInputHapticsManagerStatics;
++    typedef enum HapticDeviceType HapticDeviceType;
++    typedef struct HapticsControllerOverrideToken HapticsControllerOverrideToken;
+     runtimeclass SimpleHapticsControllerFeedback;
+     runtimeclass SimpleHapticsController;
++    runtimeclass InputHapticsManager;
+ 
+     declare {
+         interface Windows.Foundation.Collections.IIterator<Windows.Devices.Haptics.SimpleHapticsController *>;
+@@ -91,4 +96,75 @@ namespace Windows.Devices.Haptics {
+     {
+         [default] interface Windows.Devices.Haptics.ISimpleHapticsController;
+     }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 19.0)
++    ]
++    enum HapticDeviceType
++    {
++        None = 0,
++        Generic = 1,
++        Pen = 2,
++        Touchpad = 3,
++        Mouse = 4,
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 19.0)
++    ]
++    struct HapticsControllerOverrideToken
++    {
++        INT64 Value;
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 19.0),
++        exclusiveto(Windows.Devices.Haptics.InputHapticsManager),
++        uuid(040e91df-bb3a-507c-9e25-a2d2c685b2e5)
++    ]
++    interface IInputHapticsManager : IInspectable
++    {
++        [propget] HRESULT ThreadId([out, retval] UINT32 *value);
++        [propget] HRESULT CurrentHapticsControllerDeviceType([out, retval] Windows.Devices.Haptics.HapticDeviceType *value);
++        [propget] HRESULT CurrentHapticsController([out, retval] Windows.Devices.Haptics.SimpleHapticsController **value);
++        [overload("TrySendHapticWaveform")]
++        HRESULT TrySendHapticWaveform([in] UINT16 waveform, [in] UINT16 waveform_fallback, [out, retval] boolean *result);
++        [overload("TrySendHapticWaveform")]
++        HRESULT TrySendHapticWaveformWithIntensity([in] UINT16 waveform, [in] UINT16 waveform_fallback,
++                [in] DOUBLE intensity, [out, retval] boolean *result);
++        HRESULT TrySendHapticWaveformForDuration([in] UINT16 waveform, [in] UINT16 waveform_fallback,
++                [in] DOUBLE intensity, [in] Windows.Foundation.TimeSpan play_duration, [out, retval] boolean *result);
++        HRESULT TrySendHapticWaveformForPlayCount([in] UINT16 waveform, [in] UINT16 waveform_fallback,
++                [in] DOUBLE intensity, [in] INT32 play_count, [in] Windows.Foundation.TimeSpan replay_pause_interval,
++                [out, retval] boolean *result);
++        HRESULT TryStopFeedback([out, retval] boolean *result);
++        HRESULT SetOverrideHapticsController([in] Windows.Devices.Haptics.HapticDeviceType device_type,
++                [in] Windows.Devices.Haptics.SimpleHapticsController *controller,
++                [out, retval] Windows.Devices.Haptics.HapticsControllerOverrideToken *token);
++        HRESULT ClearOverrideHapticsController([in] Windows.Devices.Haptics.HapticsControllerOverrideToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 19.0),
++        exclusiveto(Windows.Devices.Haptics.InputHapticsManager),
++        uuid(7bb40f77-e187-5322-844e-aa58223c281a)
++    ]
++    interface IInputHapticsManagerStatics : IInspectable
++    {
++        HRESULT IsSupported([out, retval] boolean *result);
++        HRESULT IsHapticDevicePresent([out, retval] boolean *result);
++        HRESULT GetForCurrentThread([out, retval] Windows.Devices.Haptics.InputHapticsManager **result);
++        HRESULT TryGetForThread([in] UINT32 thread_id, [out, retval] Windows.Devices.Haptics.InputHapticsManager **result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 19.0),
++        marshaling_behavior(agile),
++        static(Windows.Devices.Haptics.IInputHapticsManagerStatics, Windows.Foundation.UniversalApiContract, 19.0),
++        threading(both)
++    ]
++    runtimeclass InputHapticsManager
++    {
++        [default] interface Windows.Devices.Haptics.IInputHapticsManager;
++    }
+ }
