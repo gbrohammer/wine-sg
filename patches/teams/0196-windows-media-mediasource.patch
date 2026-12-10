@@ -1,0 +1,1676 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media: Add MediaSource, opened through FFmpeg.
+
+Windows.Media.Core.MediaSource made with CreateFromUri: its state, duration,
+IMediaPlaybackSource, IClosable, agility and weak references, and OpenAsync,
+which opens the source (files, http, https and HLS streams) with FFmpeg's
+libavformat in a Unix library and reads its duration. Opening fails as on
+Windows: a missing file with HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), HTTP
+errors with their HTTP_E_STATUS_* codes, anything else that cannot be read
+with MF_E_UNSUPPORTED_BYTESTREAM_TYPE.
+
+FFmpeg's log goes to the media debug channel, from Wine threads only (its own
+decoding threads cannot write Wine's debug output). windows.media.core.idl
+gets IMediaSource2 to 4, IMediaSourceStatics and IMediaPlaybackSource;
+windows.media.mediaproperties.idl no longer imports it (an import cycle).
+---
+diff --git a/dlls/windows.media/Makefile.in b/dlls/windows.media/Makefile.in
+index dbe9679..007a30b 100644
+--- a/dlls/windows.media/Makefile.in
++++ b/dlls/windows.media/Makefile.in
+@@ -1,7 +1,14 @@
+ MODULE  = windows.media.dll
+-IMPORTS = combase advapi32
++UNIXLIB = windows.media.so
++IMPORTS = combase advapi32 shlwapi
++UNIX_CFLAGS = $(FFMPEG_CFLAGS)
++UNIX_LIBS = $(FFMPEG_LIBS)
+ 
+ SOURCES = \
++	async.c \
+ 	captions.c \
+ 	classes.idl \
+-	main.c
++	main.c \
++	mediasource.c \
++	unixlib.c \
++	weakref.c
+diff --git a/dlls/windows.media/async.c b/dlls/windows.media/async.c
+new file mode 100644
+index 0000000..042967b
+--- /dev/null
++++ b/dlls/windows.media/async.c
+@@ -0,0 +1,398 @@
++/* WinRT Windows.Media asynchronous actions
++ *
++ * Copyright 2022 Bernhard Kölbl for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(media);
++
++#define Closed 4
++#define HANDLER_NOT_SET ((void *)~(ULONG_PTR)0)
++
++/*
++ *
++ * IAsyncAction
++ *
++ */
++
++struct async_void
++{
++    IAsyncAction IAsyncAction_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++
++    IAsyncActionCompletedHandler *handler;
++    BOOLEAN handler_called;
++    UINT32 id;
++
++    async_action_callback callback;
++    TP_WORK *async_run_work;
++    IInspectable *invoker;
++
++    CRITICAL_SECTION cs;
++    AsyncStatus status;
++    HRESULT hr;
++};
++
++static inline struct async_void *impl_from_IAsyncAction( IAsyncAction *iface )
++{
++    return CONTAINING_RECORD(iface, struct async_void, IAsyncAction_iface);
++}
++
++static HRESULT WINAPI async_void_QueryInterface( IAsyncAction *iface, REFIID iid, void **out )
++{
++    struct async_void *impl = impl_from_IAsyncAction(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) ||
++        IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, &IID_IAsyncAction))
++    {
++        IInspectable_AddRef((*out = &impl->IAsyncAction_iface));
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, &IID_IAsyncInfo))
++    {
++        IInspectable_AddRef((*out = &impl->IAsyncInfo_iface));
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI async_void_AddRef( IAsyncAction *iface )
++{
++    struct async_void *impl = impl_from_IAsyncAction(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI async_void_Release( IAsyncAction *iface )
++{
++    struct async_void *impl = impl_from_IAsyncAction(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        IAsyncInfo_Close(&impl->IAsyncInfo_iface);
++
++        if (impl->invoker)
++            IInspectable_Release(impl->invoker);
++        if (impl->handler && impl->handler != HANDLER_NOT_SET)
++            IAsyncActionCompletedHandler_Release(impl->handler);
++
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection(&impl->cs);
++        free(impl);
++    }
++
++    return ref;
++}
++
++static HRESULT WINAPI async_void_GetIids( IAsyncAction *iface, ULONG *iid_count, IID **iids )
++{
++    TRACE("iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids);
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IAsyncAction;
++    (*iids)[1] = IID_IAsyncInfo;
++    *iid_count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_void_GetRuntimeClassName( IAsyncAction *iface, HSTRING *class_name )
++{
++    TRACE("iface %p, class_name %p.\n", iface, class_name);
++    return WindowsCreateString( L"Windows.Foundation.IAsyncAction", 31, class_name );
++}
++
++static HRESULT WINAPI async_void_GetTrustLevel( IAsyncAction *iface, TrustLevel *trust_level )
++{
++    TRACE("iface %p, trust_level %p.\n", iface, trust_level);
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_void_put_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler *handler )
++{
++    struct async_void *impl = impl_from_IAsyncAction(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p, handler %p.\n", iface, handler);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status == Closed)
++        hr = E_ILLEGAL_METHOD_CALL;
++    else if (impl->handler != HANDLER_NOT_SET)
++        hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    /*
++        impl->handler can only be set once with async_void_put_Completed,
++        so by default we set a non HANDLER_NOT_SET value, in this case handler.
++    */
++    else if ((impl->handler = handler))
++    {
++        IAsyncActionCompletedHandler_AddRef(impl->handler);
++
++        if (impl->status > Started)
++        {
++            IAsyncAction *action = &impl->IAsyncAction_iface;
++            AsyncStatus status = impl->status;
++            impl->handler_called = TRUE; /* Prevent concurrent invoke. */
++            LeaveCriticalSection(&impl->cs);
++
++            IAsyncActionCompletedHandler_AddRef(handler); /* held while the handler runs */
++            IAsyncActionCompletedHandler_Invoke(handler, action, status);
++            IAsyncActionCompletedHandler_Release(handler);
++
++            return S_OK;
++        }
++    }
++    LeaveCriticalSection(&impl->cs);
++
++    return hr;
++}
++
++static HRESULT WINAPI async_void_get_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler **handler )
++{
++    struct async_void *impl = impl_from_IAsyncAction(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p, handler %p.\n", iface, handler);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status == Closed)
++        hr = E_ILLEGAL_METHOD_CALL;
++    *handler = (impl->handler != HANDLER_NOT_SET) ? impl->handler : NULL;
++    if (*handler) IAsyncActionCompletedHandler_AddRef(*handler);
++    LeaveCriticalSection(&impl->cs);
++
++    return hr;
++}
++
++static HRESULT WINAPI async_void_GetResults( IAsyncAction *iface )
++{
++    /* According to the docs, this function doesn't return anything, so it's left empty. */
++    TRACE("iface %p.\n", iface);
++    return S_OK;
++}
++
++static const struct IAsyncActionVtbl async_void_vtbl =
++{
++    /* IUnknown methods */
++    async_void_QueryInterface,
++    async_void_AddRef,
++    async_void_Release,
++    /* IInspectable methods */
++    async_void_GetIids,
++    async_void_GetRuntimeClassName,
++    async_void_GetTrustLevel,
++    /* IAsyncAction methods */
++    async_void_put_Completed,
++    async_void_get_Completed,
++    async_void_GetResults
++};
++
++/*
++ *
++ * IAsyncInfo for IAsyncAction
++ *
++ */
++
++DEFINE_IINSPECTABLE_(async_void_info, IAsyncInfo, struct async_void, impl_from_async_void_IAsyncInfo, IAsyncInfo_iface, &impl->IAsyncAction_iface)
++
++static HRESULT WINAPI async_void_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    struct async_void *impl = impl_from_async_void_IAsyncInfo(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p, id %p.\n", iface, id);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status == Closed)
++        hr = E_ILLEGAL_METHOD_CALL;
++    *id = impl->id;
++    LeaveCriticalSection(&impl->cs);
++
++    return hr;
++}
++
++static HRESULT WINAPI async_void_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct async_void *impl = impl_from_async_void_IAsyncInfo(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p, status %p.\n", iface, status);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status == Closed)
++        hr = E_ILLEGAL_METHOD_CALL;
++    *status = impl->status;
++    LeaveCriticalSection(&impl->cs);
++
++    return hr;
++}
++
++static HRESULT WINAPI async_void_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error_code )
++{
++    struct async_void *impl = impl_from_async_void_IAsyncInfo(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p, error_code %p.\n", iface, error_code);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status == Closed)
++        *error_code = hr = E_ILLEGAL_METHOD_CALL;
++    else
++        *error_code = impl->hr;
++    LeaveCriticalSection(&impl->cs);
++
++    return hr;
++}
++
++static HRESULT WINAPI async_void_info_Cancel( IAsyncInfo *iface )
++{
++    struct async_void *impl = impl_from_async_void_IAsyncInfo(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p.\n", iface);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status == Started)
++        impl->status = Canceled;
++    LeaveCriticalSection(&impl->cs);
++
++    return hr;
++}
++
++static HRESULT WINAPI async_void_info_Close( IAsyncInfo *iface )
++{
++    struct async_void *impl = impl_from_async_void_IAsyncInfo(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p.\n", iface);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status == Started)
++        hr = E_ILLEGAL_STATE_CHANGE;
++    else if (impl->status != Closed)
++    {
++        CloseThreadpoolWork(impl->async_run_work);
++        impl->async_run_work = NULL;
++        impl->status = Closed;
++    }
++    LeaveCriticalSection(&impl->cs);
++
++    return hr;
++}
++
++static const struct IAsyncInfoVtbl async_void_info_vtbl =
++{
++    /* IUnknown methods */
++    async_void_info_QueryInterface,
++    async_void_info_AddRef,
++    async_void_info_Release,
++    /* IInspectable methods */
++    async_void_info_GetIids,
++    async_void_info_GetRuntimeClassName,
++    async_void_info_GetTrustLevel,
++    /* IAsyncInfo */
++    async_void_info_get_Id,
++    async_void_info_get_Status,
++    async_void_info_get_ErrorCode,
++    async_void_info_Cancel,
++    async_void_info_Close
++};
++
++static void CALLBACK async_void_run_cb(TP_CALLBACK_INSTANCE *instance, void *data, TP_WORK *work)
++{
++    IAsyncAction *action = data;
++    struct async_void *impl = impl_from_IAsyncAction(action);
++    HRESULT hr;
++
++    hr = impl->callback(impl->invoker);
++
++    EnterCriticalSection(&impl->cs);
++    if (impl->status < Closed)
++        impl->status = FAILED(hr) ? Error : Completed;
++
++    impl->hr = hr;
++
++    if (impl->handler != NULL && impl->handler != HANDLER_NOT_SET && !impl->handler_called)
++    {
++        IAsyncActionCompletedHandler *handler = impl->handler;
++        AsyncStatus status = impl->status;
++        impl->handler_called = TRUE; /* Prevent concurrent invoke. */
++        LeaveCriticalSection(&impl->cs);
++
++        IAsyncActionCompletedHandler_AddRef(handler); /* held while the handler runs */
++        IAsyncActionCompletedHandler_Invoke(handler, action, status);
++        IAsyncActionCompletedHandler_Release(handler);
++    }
++    else LeaveCriticalSection(&impl->cs);
++
++    IAsyncAction_Release(action);
++}
++
++HRESULT async_action_create( IInspectable *invoker, async_action_callback callback, UINT32 id, IAsyncAction **out )
++{
++    struct async_void *impl;
++
++    TRACE("invoker %p, callback %p, out %p.\n", invoker, callback, out);
++
++    if (!(impl = calloc(1, sizeof(*impl))))
++    {
++        *out = NULL;
++        return E_OUTOFMEMORY;
++    }
++
++    impl->IAsyncAction_iface.lpVtbl = &async_void_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &async_void_info_vtbl;
++    impl->ref = 1;
++
++    impl->handler = HANDLER_NOT_SET;
++    impl->id = id;
++    impl->callback = callback;
++    impl->status = Started;
++
++    if (!(impl->async_run_work = CreateThreadpoolWork(async_void_run_cb, &impl->IAsyncAction_iface, NULL)))
++    {
++        free(impl);
++        return HRESULT_FROM_WIN32(GetLastError());
++    }
++
++    if (invoker) IInspectable_AddRef((impl->invoker = invoker));
++
++    InitializeCriticalSectionEx(&impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": async_action.cs");
++
++    /* AddRef to keep the obj alive in the callback. */
++    IAsyncAction_AddRef(&impl->IAsyncAction_iface);
++    SubmitThreadpoolWork(impl->async_run_work);
++
++    *out = &impl->IAsyncAction_iface;
++    TRACE("created %p\n", *out);
++    return S_OK;
++}
+diff --git a/dlls/windows.media/classes.idl b/dlls/windows.media/classes.idl
+index 12424bb..2976abe 100644
+--- a/dlls/windows.media/classes.idl
++++ b/dlls/windows.media/classes.idl
+@@ -20,4 +20,5 @@
+ 
+ #pragma makedep register
+ 
++#include "windows.media.core.idl"
+ #include "windows.media.closedcaptioning.idl"
+diff --git a/dlls/windows.media/main.c b/dlls/windows.media/main.c
+index cc25bf6..233ff7d 100644
+--- a/dlls/windows.media/main.c
++++ b/dlls/windows.media/main.c
+@@ -19,11 +19,22 @@
+ 
+ #include "initguid.h"
+ #include "private.h"
++#include "unixlib.h"
+ 
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(media);
+ 
++BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
++{
++    if (reason == DLL_PROCESS_ATTACH)
++    {
++        DisableThreadLibraryCalls( instance );
++        if (!__wine_init_unix_call()) WINE_UNIX_CALL( unix_source_init, NULL );
++    }
++    return TRUE;
++}
++
+ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
+ {
+     /* There are no COM classes here, only runtime classes. */
+@@ -44,6 +55,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+ 
+     if (!wcscmp( buffer, RuntimeClass_Windows_Media_ClosedCaptioning_ClosedCaptionProperties ))
+         IActivationFactory_QueryInterface( captions_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_Media_Core_MediaSource ))
++        IActivationFactory_QueryInterface( media_source_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/windows.media/mediasource.c b/dlls/windows.media/mediasource.c
+new file mode 100644
+index 0000000..44fe567
+--- /dev/null
++++ b/dlls/windows.media/mediasource.c
+@@ -0,0 +1,601 @@
++/* WinRT Windows.Media.Core.MediaSource Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "unixlib.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(media);
++
++/* A media source made from a URI: it keeps the URI, which a media player opens. */
++struct media_source
++{
++    IMediaSource2 IMediaSource2_iface;
++    IMediaSource3 IMediaSource3_iface;
++    IMediaSource4 IMediaSource4_iface;
++    IMediaPlaybackSource IMediaPlaybackSource_iface;
++    IClosable IClosable_iface;
++    struct media_weak_source weak;
++    LONG ref;
++
++    IUriRuntimeClass *uri;
++    MediaSourceState state;
++    INT64 duration;
++};
++
++static inline struct media_source *impl_from_IMediaSource2( IMediaSource2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct media_source, IMediaSource2_iface );
++}
++
++static HRESULT WINAPI media_source_QueryInterface( IMediaSource2 *iface, REFIID iid, void **out )
++{
++    struct media_source *impl = impl_from_IMediaSource2( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMediaSource2 ))
++        *out = &impl->IMediaSource2_iface;
++    else if (IsEqualGUID( iid, &IID_IMediaSource3 ))
++        *out = &impl->IMediaSource3_iface;
++    else if (IsEqualGUID( iid, &IID_IMediaSource4 ))
++        *out = &impl->IMediaSource4_iface;
++    else if (IsEqualGUID( iid, &IID_IMediaPlaybackSource ))
++        *out = &impl->IMediaPlaybackSource_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else if (media_weak_query( &impl->weak, iid, out ))
++        return S_OK;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI media_source_AddRef( IMediaSource2 *iface )
++{
++    struct media_source *impl = impl_from_IMediaSource2( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI media_source_Release( IMediaSource2 *iface )
++{
++    struct media_source *impl = impl_from_IMediaSource2( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        media_weak_detach( &impl->weak );
++        if (impl->uri) IUriRuntimeClass_Release( impl->uri );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI media_source_GetIids( IMediaSource2 *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI media_source_GetRuntimeClassName( IMediaSource2 *iface, HSTRING *class_name )
++{
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++    return WindowsCreateString( RuntimeClass_Windows_Media_Core_MediaSource,
++                                wcslen( RuntimeClass_Windows_Media_Core_MediaSource ), class_name );
++}
++
++static HRESULT WINAPI media_source_GetTrustLevel( IMediaSource2 *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source_add_OpenOperationCompleted( IMediaSource2 *iface, IInspectable *handler,
++                                                               EventRegistrationToken *token )
++{
++    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
++    token->value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source_remove_OpenOperationCompleted( IMediaSource2 *iface, EventRegistrationToken token )
++{
++    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source_get_CustomProperties( IMediaSource2 *iface, IInspectable **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI media_source_get_Duration( IMediaSource2 *iface, IReference_TimeSpan **value )
++{
++    struct media_source *impl = impl_from_IMediaSource2( iface );
++    IPropertyValueStatics *statics;
++    IInspectable *boxed;
++    TimeSpan duration;
++    HSTRING str;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    *value = NULL;
++    /* not known before the source is opened */
++    if (impl->state != MediaSourceState_Opened || !impl->duration) return S_OK;
++
++    duration.Duration = impl->duration;
++    WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue, wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &str );
++    hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics );
++    WindowsDeleteString( str );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = IPropertyValueStatics_CreateTimeSpan( statics, duration, &boxed )))
++    {
++        hr = IInspectable_QueryInterface( boxed, &IID_IReference_TimeSpan, (void **)value );
++        IInspectable_Release( boxed );
++    }
++    IPropertyValueStatics_Release( statics );
++    return hr;
++}
++
++static HRESULT WINAPI media_source_get_IsOpen( IMediaSource2 *iface, boolean *value )
++{
++    struct media_source *impl = impl_from_IMediaSource2( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->state == MediaSourceState_Opened;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source_get_ExternalTimedTextSources( IMediaSource2 *iface, IInspectable **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI media_source_get_ExternalTimedMetadataTracks( IMediaSource2 *iface, IInspectable **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static const struct IMediaSource2Vtbl media_source_vtbl =
++{
++    media_source_QueryInterface,
++    media_source_AddRef,
++    media_source_Release,
++    media_source_GetIids,
++    media_source_GetRuntimeClassName,
++    media_source_GetTrustLevel,
++    media_source_add_OpenOperationCompleted,
++    media_source_remove_OpenOperationCompleted,
++    media_source_get_CustomProperties,
++    media_source_get_Duration,
++    media_source_get_IsOpen,
++    media_source_get_ExternalTimedTextSources,
++    media_source_get_ExternalTimedMetadataTracks,
++};
++
++DEFINE_IINSPECTABLE( media_source3, IMediaSource3, struct media_source, IMediaSource2_iface )
++
++static HRESULT WINAPI media_source3_add_StateChanged( IMediaSource3 *iface, IInspectable *handler, EventRegistrationToken *token )
++{
++    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
++    token->value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source3_remove_StateChanged( IMediaSource3 *iface, EventRegistrationToken token )
++{
++    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source3_get_State( IMediaSource3 *iface, MediaSourceState *value )
++{
++    struct media_source *impl = impl_from_IMediaSource3( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl->state;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source3_Reset( IMediaSource3 *iface )
++{
++    struct media_source *impl = impl_from_IMediaSource3( iface );
++    TRACE( "iface %p.\n", iface );
++    impl->state = MediaSourceState_Initial;
++    return S_OK;
++}
++
++static const struct IMediaSource3Vtbl media_source3_vtbl =
++{
++    media_source3_QueryInterface,
++    media_source3_AddRef,
++    media_source3_Release,
++    media_source3_GetIids,
++    media_source3_GetRuntimeClassName,
++    media_source3_GetTrustLevel,
++    media_source3_add_StateChanged,
++    media_source3_remove_StateChanged,
++    media_source3_get_State,
++    media_source3_Reset,
++};
++
++DEFINE_IINSPECTABLE( media_source4, IMediaSource4, struct media_source, IMediaSource2_iface )
++
++static HRESULT WINAPI media_source4_get_AdaptiveMediaSource( IMediaSource4 *iface, IInspectable **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source4_get_MediaStreamSource( IMediaSource4 *iface, IInspectable **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source4_get_MseStreamSource( IMediaSource4 *iface, IInspectable **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source4_get_Uri( IMediaSource4 *iface, IUriRuntimeClass **value )
++{
++    struct media_source *impl = impl_from_IMediaSource4( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if ((*value = impl->uri)) IUriRuntimeClass_AddRef( *value );
++    return S_OK;
++}
++
++/* FFmpeg reads local files by their Unix name */
++static char *unix_url_from_file_url( const WCHAR *url )
++{
++    WCHAR path[MAX_PATH];
++    DWORD len = ARRAY_SIZE(path);
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING nt_name;
++    ULONG size = 256;
++    char *buffer = NULL;
++    NTSTATUS status;
++
++    if (FAILED(PathCreateFromUrlW( url, path, &len, 0 ))) return NULL;
++    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL )) return NULL;
++    InitializeObjectAttributes( &attr, &nt_name, 0, 0, NULL );
++    for (;;)
++    {
++        if (!(buffer = malloc( size + 5 ))) break;
++        memcpy( buffer, "file:", 5 );
++        if (!(status = wine_nt_to_unix_file_name( &attr, buffer + 5, &size, FILE_OPEN ))) break;
++        free( buffer );
++        buffer = NULL;
++        if (status != STATUS_BUFFER_TOO_SMALL) break;
++    }
++    RtlFreeUnicodeString( &nt_name );
++    return buffer;
++}
++
++static char *url_from_uri( IUriRuntimeClass *uri )
++{
++    HSTRING str, scheme;
++    const WCHAR *buffer;
++    char *url = NULL;
++    UINT32 len;
++    int size;
++
++    if (FAILED(IUriRuntimeClass_get_AbsoluteUri( uri, &str ))) return NULL;
++    buffer = WindowsGetStringRawBuffer( str, &len );
++    if (SUCCEEDED(IUriRuntimeClass_get_SchemeName( uri, &scheme )))
++    {
++        if (!wcsicmp( WindowsGetStringRawBuffer( scheme, NULL ), L"file" )) url = unix_url_from_file_url( buffer );
++        WindowsDeleteString( scheme );
++    }
++    if (!url && (size = WideCharToMultiByte( CP_UTF8, 0, buffer, len, NULL, 0, NULL, NULL )) >= 0
++            && (url = malloc( size + 1 )))
++    {
++        WideCharToMultiByte( CP_UTF8, 0, buffer, len, url, size, NULL, NULL );
++        url[size] = 0;
++    }
++    WindowsDeleteString( str );
++    return url;
++}
++
++static HRESULT open_source_async( IInspectable *invoker )
++{
++    struct media_source *impl = impl_from_IMediaSource2( (IMediaSource2 *)invoker );
++    struct source_open_params params = {0};
++    NTSTATUS status;
++
++    if (!(params.url = url_from_uri( impl->uri ))) return E_OUTOFMEMORY;
++    status = WINE_UNIX_CALL( unix_source_open, &params );
++    free( (char *)params.url );
++
++    if (status)
++    {
++        impl->state = MediaSourceState_Failed;
++        return params.error;
++    }
++    impl->duration = params.duration;
++    impl->state = MediaSourceState_Opened;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_source4_OpenAsync( IMediaSource4 *iface, IAsyncAction **operation )
++{
++    struct media_source *impl = impl_from_IMediaSource4( iface );
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (!operation) return E_POINTER;
++    if (!impl->uri)
++    {
++        FIXME( "only sources made from a URI can be opened\n" );
++        return E_NOTIMPL;
++    }
++    impl->state = MediaSourceState_Opening;
++    return async_action_create( (IInspectable *)&impl->IMediaSource2_iface, open_source_async, 0, operation );
++}
++
++static const struct IMediaSource4Vtbl media_source4_vtbl =
++{
++    media_source4_QueryInterface,
++    media_source4_AddRef,
++    media_source4_Release,
++    media_source4_GetIids,
++    media_source4_GetRuntimeClassName,
++    media_source4_GetTrustLevel,
++    media_source4_get_AdaptiveMediaSource,
++    media_source4_get_MediaStreamSource,
++    media_source4_get_MseStreamSource,
++    media_source4_get_Uri,
++    media_source4_OpenAsync,
++};
++
++DEFINE_IINSPECTABLE( playback_source, IMediaPlaybackSource, struct media_source, IMediaSource2_iface )
++
++static const struct IMediaPlaybackSourceVtbl playback_source_vtbl =
++{
++    playback_source_QueryInterface,
++    playback_source_AddRef,
++    playback_source_Release,
++    playback_source_GetIids,
++    playback_source_GetRuntimeClassName,
++    playback_source_GetTrustLevel,
++};
++
++DEFINE_IINSPECTABLE( media_source_closable, IClosable, struct media_source, IMediaSource2_iface )
++
++static HRESULT WINAPI media_source_closable_Close( IClosable *iface )
++{
++    struct media_source *impl = impl_from_IClosable( iface );
++    TRACE( "iface %p.\n", iface );
++    impl->state = MediaSourceState_Closed;
++    return S_OK;
++}
++
++static const struct IClosableVtbl media_source_closable_vtbl =
++{
++    media_source_closable_QueryInterface,
++    media_source_closable_AddRef,
++    media_source_closable_Release,
++    media_source_closable_GetIids,
++    media_source_closable_GetRuntimeClassName,
++    media_source_closable_GetTrustLevel,
++    media_source_closable_Close,
++};
++
++static HRESULT media_source_create( IUriRuntimeClass *uri, IMediaSource2 **out )
++{
++    struct media_source *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IMediaSource2_iface.lpVtbl = &media_source_vtbl;
++    impl->IMediaSource3_iface.lpVtbl = &media_source3_vtbl;
++    impl->IMediaSource4_iface.lpVtbl = &media_source4_vtbl;
++    impl->IMediaPlaybackSource_iface.lpVtbl = &playback_source_vtbl;
++    impl->IClosable_iface.lpVtbl = &media_source_closable_vtbl;
++    impl->ref = 1;
++    media_weak_init( &impl->weak, (IInspectable *)&impl->IMediaSource2_iface, &impl->ref );
++    impl->state = MediaSourceState_Initial;
++    if ((impl->uri = uri)) IUriRuntimeClass_AddRef( uri );
++
++    *out = &impl->IMediaSource2_iface;
++    TRACE( "created %p\n", *out );
++    return S_OK;
++}
++
++struct media_source_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IMediaSourceStatics IMediaSourceStatics_iface;
++    LONG ref;
++};
++
++static inline struct media_source_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct media_source_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct media_source_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IMediaSourceStatics ))
++        *out = &impl->IMediaSourceStatics_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct media_source_statics *impl = impl_from_IActivationFactory( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct media_source_statics *impl = impl_from_IActivationFactory( iface );
++    return InterlockedDecrement( &impl->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* MediaSource is not activatable */
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IMediaSourceStatics, struct media_source_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_CreateFromAdaptiveMediaSource( IMediaSourceStatics *iface, IInspectable *source, IMediaSource2 **result )
++{
++    FIXME( "iface %p, source %p, result %p stub!\n", iface, source, result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateFromMediaStreamSource( IMediaSourceStatics *iface, IInspectable *source, IMediaSource2 **result )
++{
++    FIXME( "iface %p, source %p, result %p stub!\n", iface, source, result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateFromMseStreamSource( IMediaSourceStatics *iface, IInspectable *source, IMediaSource2 **result )
++{
++    FIXME( "iface %p, source %p, result %p stub!\n", iface, source, result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateFromIMediaSource( IMediaSourceStatics *iface, IMediaSource *source, IMediaSource2 **result )
++{
++    FIXME( "iface %p, source %p, result %p stub!\n", iface, source, result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateFromStorageFile( IMediaSourceStatics *iface, IStorageFile *file, IMediaSource2 **result )
++{
++    FIXME( "iface %p, file %p, result %p stub!\n", iface, file, result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateFromStream( IMediaSourceStatics *iface, IRandomAccessStream *stream, HSTRING type,
++                                                IMediaSource2 **result )
++{
++    FIXME( "iface %p, stream %p, type %s, result %p stub!\n", iface, stream, debugstr_hstring( type ), result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateFromStreamReference( IMediaSourceStatics *iface, IRandomAccessStreamReference *stream,
++                                                         HSTRING type, IMediaSource2 **result )
++{
++    FIXME( "iface %p, stream %p, type %s, result %p stub!\n", iface, stream, debugstr_hstring( type ), result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateFromUri( IMediaSourceStatics *iface, IUriRuntimeClass *uri, IMediaSource2 **result )
++{
++    TRACE( "iface %p, uri %p, result %p.\n", iface, uri, result );
++
++    if (!uri || !result) return E_POINTER;
++    return media_source_create( uri, result );
++}
++
++static const struct IMediaSourceStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    statics_CreateFromAdaptiveMediaSource,
++    statics_CreateFromMediaStreamSource,
++    statics_CreateFromMseStreamSource,
++    statics_CreateFromIMediaSource,
++    statics_CreateFromStorageFile,
++    statics_CreateFromStream,
++    statics_CreateFromStreamReference,
++    statics_CreateFromUri,
++};
++
++static struct media_source_statics media_source_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++    1,
++};
++
++IActivationFactory *media_source_factory = &media_source_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.media/private.h b/dlls/windows.media/private.h
+index f8756da..ab761b4 100644
+--- a/dlls/windows.media/private.h
++++ b/dlls/windows.media/private.h
+@@ -23,11 +23,16 @@
+ #include <stdarg.h>
+ 
+ #define COBJMACROS
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winstring.h"
++#include "winternl.h"
++#include "shlwapi.h"
+ 
+ #include "activation.h"
++#include "roapi.h"
+ 
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_Foundation_Collections
+@@ -36,8 +41,35 @@
+ #include "windows.ui.h"
+ #define WIDL_using_Windows_Media_ClosedCaptioning
+ #include "windows.media.closedcaptioning.h"
++#define WIDL_using_Windows_Storage
++#define WIDL_using_Windows_Storage_Streams
++#define WIDL_using_Windows_Media_Core
++#define WIDL_using_Windows_Media_Playback
++#include "windows.media.core.h"
++#include "mferror.h"
+ 
+ extern IActivationFactory *captions_factory;
++extern IActivationFactory *media_source_factory;
++
++typedef HRESULT (*async_action_callback)( IInspectable *invoker );
++HRESULT async_action_create( IInspectable *invoker, async_action_callback callback, UINT32 id, IAsyncAction **out );
++
++#include "weakreference.h"
++
++/* weakref.c: IWeakReferenceSource for an object; embed one, media_weak_init() it with the
++ * object's IInspectable and reference count, answer media_weak_query() in QueryInterface, and
++ * call media_weak_detach() when the last reference goes */
++struct media_weak;
++struct media_weak_source
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IInspectable *outer;
++    LONG *ref;
++    struct media_weak *weak;
++};
++extern void media_weak_init( struct media_weak_source *source, IInspectable *outer, LONG *ref );
++extern BOOL media_weak_query( struct media_weak_source *source, REFIID iid, void **out );
++extern void media_weak_detach( struct media_weak_source *source );
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.media/unixlib.c b/dlls/windows.media/unixlib.c
+new file mode 100644
+index 0000000..d5c1779
+--- /dev/null
++++ b/dlls/windows.media/unixlib.c
+@@ -0,0 +1,132 @@
++/*
++ * Media source opening through FFmpeg
++ *
++ * Opening a source reads enough of it to know its streams and duration, as
++ * Media Foundation's source resolver does.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <errno.h>
++
++#include <libavformat/avformat.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "unixlib.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(media);
++
++/* FFmpeg's messages go to the debug channel, not to the console */
++/* set on the threads that call in here: FFmpeg's own threads (frame decoding) are not Wine threads,
++ * and Wine's debug output can only be written from those */
++static __thread BOOL wine_thread;
++
++static void log_callback( void *ptr, int level, const char *fmt, va_list args )
++{
++    char buffer[512];
++
++    if (!wine_thread) return;
++    if (level > AV_LOG_WARNING ? !TRACE_ON(media) : !WARN_ON(media)) return;
++    vsnprintf( buffer, sizeof(buffer), fmt, args );
++    if (level > AV_LOG_WARNING) TRACE( "%s", buffer );
++    else WARN( "%s", buffer );
++}
++
++static NTSTATUS source_init( void *args )
++{
++    wine_thread = TRUE;
++    av_log_set_callback( log_callback );
++    avformat_network_init();
++    return STATUS_SUCCESS;
++}
++
++/* the error Media Foundation reports for the same failure */
++static HRESULT hresult_from_averror( int error )
++{
++    switch (error)
++    {
++    case AVERROR(ENOENT): return 0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
++    case AVERROR(EACCES): return 0x80070005; /* E_ACCESSDENIED */
++    case AVERROR_HTTP_BAD_REQUEST: return 0x80190190; /* HTTP_E_STATUS_BAD_REQUEST */
++    case AVERROR_HTTP_UNAUTHORIZED: return 0x80190191; /* HTTP_E_STATUS_DENIED */
++    case AVERROR_HTTP_FORBIDDEN: return 0x80190193; /* HTTP_E_STATUS_FORBIDDEN */
++    case AVERROR_HTTP_NOT_FOUND: return 0x80190194; /* HTTP_E_STATUS_NOT_FOUND */
++    case AVERROR_HTTP_OTHER_4XX: return 0x80190190;
++    case AVERROR_HTTP_SERVER_ERROR: return 0x801901f4; /* HTTP_E_STATUS_SERVER_ERROR */
++    default: return 0xc00d36c4; /* MF_E_UNSUPPORTED_BYTESTREAM_TYPE */
++    }
++}
++
++static NTSTATUS source_open( void *args )
++{
++    struct source_open_params *params = args;
++    AVFormatContext *format = NULL;
++    int ret;
++
++    wine_thread = TRUE;
++
++    if ((ret = avformat_open_input( &format, params->url, NULL, NULL )) < 0)
++    {
++        WARN( "failed to open %s, error %d\n", debugstr_a( params->url ), ret );
++        params->error = hresult_from_averror( ret );
++        return STATUS_UNSUCCESSFUL;
++    }
++    if ((ret = avformat_find_stream_info( format, NULL )) < 0)
++    {
++        WARN( "no stream info, error %d\n", ret );
++        params->error = hresult_from_averror( ret );
++        avformat_close_input( &format );
++        return STATUS_UNSUCCESSFUL;
++    }
++    params->duration = format->duration > 0 ? av_rescale_q( format->duration, AV_TIME_BASE_Q, (AVRational){1, 10000000} ) : 0;
++    avformat_close_input( &format );
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    source_init,
++    source_open,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_source_funcs_count);
++
++#ifdef _WIN64
++
++static NTSTATUS wow64_source_unsupported( void *args )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    source_init,
++    wow64_source_unsupported,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_source_funcs_count);
++
++#endif
+diff --git a/dlls/windows.media/unixlib.h b/dlls/windows.media/unixlib.h
+new file mode 100644
+index 0000000..75bec62
+--- /dev/null
++++ b/dlls/windows.media/unixlib.h
+@@ -0,0 +1,43 @@
++/*
++ * Media source opening through FFmpeg
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINDOWS_MEDIA_UNIXLIB_H
++#define __WINE_WINDOWS_MEDIA_UNIXLIB_H
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++
++struct source_open_params
++{
++    const char *url;        /* UTF-8 */
++    INT64 duration;         /* 100 ns units, 0 if unknown */
++    HRESULT error;          /* when it fails */
++};
++
++enum source_funcs
++{
++    unix_source_init,
++    unix_source_open,
++    unix_source_funcs_count,
++};
++
++#endif /* __WINE_WINDOWS_MEDIA_UNIXLIB_H */
+diff --git a/dlls/windows.media/weakref.c b/dlls/windows.media/weakref.c
+new file mode 100644
+index 0000000..16668bb
+--- /dev/null
++++ b/dlls/windows.media/weakref.c
+@@ -0,0 +1,183 @@
++/* Weak references for the module's runtime classes.
++ *
++ * Windows' objects of these classes answer IWeakReferenceSource (WRL objects do), and
++ * C++/WinRT code takes weak references to them without checking for failure.
++ *
++ * Copyright (C) 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the Free
++ * Software Foundation; either version 2.1 of the License, or (at your option)
++ * any later version.
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(media);
++
++/* a weak reference resolves while its object lives; the object clears it, under weak_cs, when
++ * its last reference goes */
++struct media_weak
++{
++    IWeakReference IWeakReference_iface;
++    LONG ref;
++    struct media_weak_source *source;
++};
++
++static CRITICAL_SECTION weak_cs;
++static CRITICAL_SECTION_DEBUG weak_cs_debug =
++{
++    0, 0, &weak_cs,
++    { &weak_cs_debug.ProcessLocksList, &weak_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": weak_cs") }
++};
++static CRITICAL_SECTION weak_cs = { &weak_cs_debug, -1, 0, 0, 0, 0 };
++
++static inline struct media_weak *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct media_weak, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        *out = iface;
++        IWeakReference_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IWeakReference( iface )->ref );
++}
++
++static ULONG WINAPI weak_Release( IWeakReference *iface )
++{
++    struct media_weak *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct media_weak *impl = impl_from_IWeakReference( iface );
++    IInspectable *object = NULL;
++    HRESULT hr;
++    LONG ref;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    EnterCriticalSection( &weak_cs );
++    if (impl->source)
++    {
++        /* a strong reference only while one remains, never from zero */
++        LONG *count = impl->source->ref;
++        while ((ref = *count) && InterlockedCompareExchange( count, ref + 1, ref ) != ref);
++        if (ref) object = impl->source->outer;
++    }
++    LeaveCriticalSection( &weak_cs );
++    if (!object) return S_OK;
++    hr = IInspectable_QueryInterface( object, iid, (void **)out );
++    IInspectable_Release( object );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_vtbl =
++{
++    weak_QueryInterface,
++    weak_AddRef,
++    weak_Release,
++    weak_Resolve,
++};
++
++static inline struct media_weak_source *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct media_weak_source, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_IWeakReferenceSource( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI weak_source_AddRef( IWeakReferenceSource *iface )
++{
++    return IInspectable_AddRef( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static ULONG WINAPI weak_source_Release( IWeakReferenceSource *iface )
++{
++    return IInspectable_Release( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static HRESULT WINAPI weak_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **out )
++{
++    struct media_weak_source *source = impl_from_IWeakReferenceSource( iface );
++    struct media_weak *weak;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    EnterCriticalSection( &weak_cs );
++    if (!(weak = source->weak))
++    {
++        if (!(weak = calloc( 1, sizeof(*weak) )))
++        {
++            LeaveCriticalSection( &weak_cs );
++            *out = NULL;
++            return E_OUTOFMEMORY;
++        }
++        weak->IWeakReference_iface.lpVtbl = &weak_vtbl;
++        weak->ref = 1;      /* the source's */
++        weak->source = source;
++        source->weak = weak;
++    }
++    IWeakReference_AddRef( &weak->IWeakReference_iface );
++    LeaveCriticalSection( &weak_cs );
++    *out = &weak->IWeakReference_iface;
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_source_vtbl =
++{
++    weak_source_QueryInterface,
++    weak_source_AddRef,
++    weak_source_Release,
++    weak_source_GetWeakReference,
++};
++
++void media_weak_init( struct media_weak_source *source, IInspectable *outer, LONG *ref )
++{
++    source->IWeakReferenceSource_iface.lpVtbl = &weak_source_vtbl;
++    source->outer = outer;
++    source->ref = ref;
++    source->weak = NULL;
++}
++
++BOOL media_weak_query( struct media_weak_source *source, REFIID iid, void **out )
++{
++    if (!IsEqualGUID( iid, &IID_IWeakReferenceSource )) return FALSE;
++    *out = &source->IWeakReferenceSource_iface;
++    IWeakReferenceSource_AddRef( &source->IWeakReferenceSource_iface );
++    return TRUE;
++}
++
++/* when the object's last reference has gone, before it is freed */
++void media_weak_detach( struct media_weak_source *source )
++{
++    struct media_weak *weak;
++
++    EnterCriticalSection( &weak_cs );
++    if ((weak = source->weak)) weak->source = NULL;
++    source->weak = NULL;
++    LeaveCriticalSection( &weak_cs );
++    if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/include/windows.media.core.idl b/include/windows.media.core.idl
+index 7eb30ca..c3d8df8 100644
+--- a/include/windows.media.core.idl
++++ b/include/windows.media.core.idl
+@@ -45,8 +45,40 @@ import "windows.storage.fileproperties.idl";
+ import "windows.storage.streams.idl";
+ import "windows.ui.idl";
+ 
++namespace Windows.Media.Playback {
++    interface IMediaPlaybackSource;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(ef9dc2bc-9317-4696-b051-2bad643177b5)
++    ]
++    interface IMediaPlaybackSource : IInspectable
++    {
++    }
++}
++
+ namespace Windows.Media.Core {
++    typedef enum MediaSourceState MediaSourceState;
++
+     interface IMediaSource;
++    interface IMediaSource2;
++    interface IMediaSource3;
++    interface IMediaSource4;
++    interface IMediaSourceStatics;
++
++    runtimeclass MediaSource;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0)
++    ]
++    enum MediaSourceState
++    {
++        Initial = 0,
++        Opening = 1,
++        Opened  = 2,
++        Failed  = 3,
++        Closed  = 4,
++    };
+ 
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+@@ -55,4 +87,91 @@ namespace Windows.Media.Core {
+     interface IMediaSource : IInspectable
+     {
+     }
++
++    /* types not declared yet are given as IInspectable */
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.MediaSource),
++        uuid(2eb61048-655f-4c37-b813-b4e45dfa0abe)
++    ]
++    interface IMediaSource2 : IInspectable
++        requires Windows.Media.Playback.IMediaPlaybackSource,
++                 Windows.Foundation.IClosable
++    {
++        [eventadd] HRESULT OpenOperationCompleted([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT OpenOperationCompleted([in] EventRegistrationToken token);
++        [propget] HRESULT CustomProperties([out, retval] IInspectable **value);
++        [propget] HRESULT Duration([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> **value);
++        [propget] HRESULT IsOpen([out, retval] boolean *value);
++        [propget] HRESULT ExternalTimedTextSources([out, retval] IInspectable **value);
++        [propget] HRESULT ExternalTimedMetadataTracks([out, retval] IInspectable **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.Media.Core.MediaSource),
++        uuid(b59f0d9b-4b6e-41ed-bbb4-7c7509a994ad)
++    ]
++    interface IMediaSource3 : IInspectable
++        requires Windows.Media.Core.IMediaSource2,
++                 Windows.Media.Playback.IMediaPlaybackSource,
++                 Windows.Foundation.IClosable
++    {
++        [eventadd] HRESULT StateChanged([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
++        [eventremove] HRESULT StateChanged([in] EventRegistrationToken token);
++        [propget] HRESULT State([out, retval] Windows.Media.Core.MediaSourceState *value);
++        HRESULT Reset();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.Media.Core.MediaSource),
++        uuid(bdafad57-8eff-4c63-85a6-84de0ae3e4f2)
++    ]
++    interface IMediaSource4 : IInspectable
++        requires Windows.Media.Core.IMediaSource3,
++                 Windows.Media.Core.IMediaSource2,
++                 Windows.Media.Playback.IMediaPlaybackSource,
++                 Windows.Foundation.IClosable
++    {
++        [propget] HRESULT AdaptiveMediaSource([out, retval] IInspectable **value);
++        [propget] HRESULT MediaStreamSource([out, retval] IInspectable **value);
++        [propget] HRESULT MseStreamSource([out, retval] IInspectable **value);
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri **value);
++        HRESULT OpenAsync([out, retval] Windows.Foundation.IAsyncAction **operation);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.MediaSource),
++        uuid(f77d6fa4-4652-410e-b1d8-e9a5e245a45c)
++    ]
++    interface IMediaSourceStatics : IInspectable
++    {
++        HRESULT CreateFromAdaptiveMediaSource([in] IInspectable *source, [out, retval] Windows.Media.Core.MediaSource **result);
++        HRESULT CreateFromMediaStreamSource([in] IInspectable *source, [out, retval] Windows.Media.Core.MediaSource **result);
++        HRESULT CreateFromMseStreamSource([in] IInspectable *source, [out, retval] Windows.Media.Core.MediaSource **result);
++        HRESULT CreateFromIMediaSource([in] Windows.Media.Core.IMediaSource *source, [out, retval] Windows.Media.Core.MediaSource **result);
++        HRESULT CreateFromStorageFile([in] Windows.Storage.IStorageFile *file, [out, retval] Windows.Media.Core.MediaSource **result);
++        HRESULT CreateFromStream([in] Windows.Storage.Streams.IRandomAccessStream *stream, [in] HSTRING content_type,
++                                 [out, retval] Windows.Media.Core.MediaSource **result);
++        HRESULT CreateFromStreamReference([in] Windows.Storage.Streams.IRandomAccessStreamReference *stream, [in] HSTRING content_type,
++                                          [out, retval] Windows.Media.Core.MediaSource **result);
++        HRESULT CreateFromUri([in] Windows.Foundation.Uri *uri, [out, retval] Windows.Media.Core.MediaSource **result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Media.Core.IMediaSourceStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass MediaSource
++    {
++        [default] interface Windows.Media.Core.IMediaSource2;
++        interface Windows.Foundation.IClosable;
++        interface Windows.Media.Playback.IMediaPlaybackSource;
++        [contract(Windows.Foundation.UniversalApiContract, 2.0)] interface Windows.Media.Core.IMediaSource3;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.Media.Core.IMediaSource4;
++    }
+ }
+diff --git a/include/windows.media.mediaproperties.idl b/include/windows.media.mediaproperties.idl
+index c9935ea..200d33f 100644
+--- a/include/windows.media.mediaproperties.idl
++++ b/include/windows.media.mediaproperties.idl
+@@ -25,7 +25,6 @@ import "asyncinfo.idl";
+ import "eventtoken.idl";
+ import "windowscontracts.idl";
+ import "windows.foundation.idl";
+-import "windows.media.core.idl";
+ import "windows.storage.idl";
+ import "windows.storage.streams.idl";
+ 
