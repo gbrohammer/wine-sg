@@ -1,0 +1,136 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mountmgr.sys: Answer IOCTL_STORAGE_GET_HOTPLUG_INFO and IOCTL_DISK_GET_MEDIA_TYPES.
+
+Both requests failed with STATUS_NOT_SUPPORTED. On Windows a fixed disk
+answers the hotplug request with nothing set and a removable or USB disk
+with its media removable or the device hot-pluggable; the media types
+request fails with STATUS_INVALID_DEVICE_REQUEST on a fixed disk and
+gives the geometry of a removable one. Tested against Windows 11 with
+the new kernel32 volume tests.
+---
+diff --git a/dlls/kernel32/tests/volume.c b/dlls/kernel32/tests/volume.c
+index 2c51f16..5e27afd 100644
+--- a/dlls/kernel32/tests/volume.c
++++ b/dlls/kernel32/tests/volume.c
+@@ -615,6 +615,53 @@ static void test_disk_extents(void)
+     CloseHandle( handle );
+ }
+ 
++static void test_disk_hotplug_info(void)
++{
++    STORAGE_HOTPLUG_INFO info;
++    DISK_GEOMETRY geometry[4];
++    char path[] = "\\\\.\\C:";
++    HANDLE handle;
++    DWORD size;
++    BOOL ret;
++
++    {
++        char windir[MAX_PATH];
++        GetWindowsDirectoryA(windir, ARRAY_SIZE(windir));
++        path[4] = windir[0];
++    }
++    handle = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
++    if (handle == INVALID_HANDLE_VALUE)
++    {
++        win_skip("can't open %s, error %lu\n", path, GetLastError());
++        return;
++    }
++
++    /* the system drive is on a fixed disk */
++    memset(&info, 0xcc, sizeof(info));
++    size = 0xdeadbeef;
++    ret = DeviceIoControl(handle, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &info, sizeof(info), &size, NULL);
++    ok(ret, "IOCTL_STORAGE_GET_HOTPLUG_INFO failed, error %lu\n", GetLastError());
++    ok(size == sizeof(info), "got size %lu\n", size);
++    ok(info.Size == sizeof(info), "got Size %lu\n", info.Size);
++    ok(!info.MediaRemovable, "got MediaRemovable %u\n", info.MediaRemovable);
++    ok(!info.MediaHotplug, "got MediaHotplug %u\n", info.MediaHotplug);
++    ok(!info.DeviceHotplug, "got DeviceHotplug %u\n", info.DeviceHotplug);
++    ok(!info.WriteCacheEnableOverride, "got WriteCacheEnableOverride %u\n", info.WriteCacheEnableOverride);
++
++    SetLastError(0xdeadbeef);
++    ret = DeviceIoControl(handle, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0, &info, sizeof(info) - 1, &size, NULL);
++    ok(!ret, "IOCTL_STORAGE_GET_HOTPLUG_INFO succeeded\n");
++    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got error %lu\n", GetLastError());
++
++    /* a fixed disk has no media types */
++    SetLastError(0xdeadbeef);
++    ret = DeviceIoControl(handle, IOCTL_DISK_GET_MEDIA_TYPES, NULL, 0, geometry, sizeof(geometry), &size, NULL);
++    ok(!ret, "IOCTL_DISK_GET_MEDIA_TYPES succeeded\n");
++    ok(GetLastError() == ERROR_INVALID_FUNCTION, "got error %lu\n", GetLastError());
++
++    CloseHandle(handle);
++}
++
+ static void test_disk_query_property(void)
+ {
+     STORAGE_PROPERTY_QUERY query = {0};
+@@ -1762,6 +1809,7 @@ START_TEST(volume)
+     test_enum_vols();
+     test_disk_extents();
+     test_disk_query_property();
++    test_disk_hotplug_info();
+     test_GetVolumePathNamesForVolumeNameA();
+     test_GetVolumePathNamesForVolumeNameW();
+     test_cdrom_ioctl();
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+index 7a2f5d3..154ad1a 100644
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -2084,6 +2084,55 @@ static NTSTATUS WINAPI harddisk_ioctl( DEVICE_OBJECT *device, IRP *irp )
+         }
+         break;
+     }
++    case IOCTL_STORAGE_GET_HOTPLUG_INFO:
++    {
++        STORAGE_HOTPLUG_INFO info = { sizeof(info) };
++        struct disk_info disk;
++
++        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(info))
++        {
++            status = STATUS_BUFFER_TOO_SMALL;
++            break;
++        }
++        /* as on Windows: nothing for a fixed disk; a removable one's media can be
++         * taken out, and a USB device can be unplugged */
++        if (get_disk_info( dev, &disk ))
++        {
++            info.MediaRemovable = !!disk.removable;
++            info.DeviceHotplug = disk.removable || disk.bus_type == BusTypeUsb;
++        }
++        else if (dev->devnum.DeviceType != FILE_DEVICE_DISK) info.MediaRemovable = TRUE;
++        memcpy( irp->AssociatedIrp.SystemBuffer, &info, sizeof(info) );
++        irp->IoStatus.Information = sizeof(info);
++        status = STATUS_SUCCESS;
++        break;
++    }
++    case IOCTL_DISK_GET_MEDIA_TYPES:
++    {
++        DISK_GEOMETRY info;
++        struct disk_info disk;
++
++        /* a fixed disk has no media types: Windows fails the request */
++        if (!get_disk_info( dev, &disk ) || !disk.removable)
++        {
++            status = STATUS_INVALID_DEVICE_REQUEST;
++            break;
++        }
++        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(info))
++        {
++            status = STATUS_BUFFER_TOO_SMALL;
++            break;
++        }
++        info.MediaType = RemovableMedia;
++        info.TracksPerCylinder = 255;
++        info.SectorsPerTrack = 63;
++        info.BytesPerSector = disk.sector_size;
++        info.Cylinders.QuadPart = disk.disk_size / (255 * 63 * (ULONGLONG)disk.sector_size);
++        memcpy( irp->AssociatedIrp.SystemBuffer, &info, sizeof(info) );
++        irp->IoStatus.Information = sizeof(info);
++        status = STATUS_SUCCESS;
++        break;
++    }
+     case IOCTL_STORAGE_QUERY_PROPERTY:
+         status = query_property( dev, irp );
+         break;
