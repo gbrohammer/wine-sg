@@ -1,0 +1,495 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Apply visuals' 3D transforms to their content.
+
+IDCompositionVisual3::SetTransform3D and SetTransform3DObject were
+accepted and ignored, so content placed through a 3D transform (a
+scale, a translation, a matrix or a group of them) was drawn at its
+untransformed position and size.
+
+The transform is flattened onto the plane of the content (z = 0), as
+it is seen without perspective, and used in place of the 2D transform:
+as on Windows a visual has one transform, so setting a 2D or a 3D one
+replaces whichever was set before, and the offset is applied after it.
+Translate, scale (about a centre), rotate (about an axis and a centre),
+matrix and group 3D transform objects are evaluated at the time drawn.
+
+The tests check the placement of visuals with a matrix, a group of
+objects, a clip under a scaled parent, a cleared 3D transform, and
+2D and 3D transforms set over each other; they pass on Windows 11.
+---
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index afbe72a..472b53c 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -42,6 +42,9 @@ BOOL dc_is_effect(IDCompositionEffect *effect);
+ float dc_animation_value(IDCompositionAnimation *animation, LONGLONG now);
+ void dc_transform_matrix(IUnknown *transform, LONGLONG now, D2D_MATRIX_3X2_F *matrix);
+ void dc_matrix_multiply(const D2D_MATRIX_3X2_F *a, const D2D_MATRIX_3X2_F *b, D2D_MATRIX_3X2_F *out);
++void dc_transform3d_matrix(IUnknown *transform, LONGLONG now, D2D_MATRIX_4X4_F *matrix);
++void dc_matrix4_multiply(const D2D_MATRIX_4X4_F *a, const D2D_MATRIX_4X4_F *b, D2D_MATRIX_4X4_F *out);
++void dc_matrix_flatten(const D2D_MATRIX_4X4_F *matrix4, D2D_MATRIX_3X2_F *matrix);
+ BOOL dc_finite(float value);
+ 
+ HRESULT dc_create_surface(IDXGIDevice *dxgi_device, UINT width, UINT height, DXGI_FORMAT format,
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 327ab96..625c75d 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -102,6 +102,9 @@ struct composition_visual
+     IDCompositionTransform *transform;
+     BOOL has_matrix;
+     D2D_MATRIX_3X2_F matrix;
++    IDCompositionTransform3D *transform3d;  /* IDCompositionVisual3's 3D transform: an object, */
++    BOOL has_matrix3d;                      /* or a matrix */
++    D2D_MATRIX_4X4_F matrix3d;
+     IDCompositionVisual *transform_parent;
+     IDCompositionEffect *effect;
+     IDCompositionClip *clip_object;
+@@ -305,12 +308,34 @@ static void visual_unregister_input_sink(struct composition_visual *visual)
+     visual->input_sink_target = NULL;
+ }
+ 
++/* A visual has one transform: setting a 2D or a 3D one, as a matrix or an object, replaces
++ * whichever was set before, as on Windows. */
++static void visual_clear_transforms(struct composition_visual *visual)
++{
++    if (visual->transform)
++        IDCompositionTransform_Release(visual->transform);
++    if (visual->transform3d)
++        IDCompositionTransform3D_Release(visual->transform3d);
++    visual->transform = NULL;
++    visual->transform3d = NULL;
++    visual->has_matrix = visual->has_matrix3d = FALSE;
++}
++
+ static void visual_local_matrix(const struct composition_visual *visual, LONGLONG now, D2D_MATRIX_3X2_F *local)
+ {
++    D2D_MATRIX_4X4_F m4;
++
+     if (visual->transform)
+         dc_transform_matrix((IUnknown *)visual->transform, now, local);
+     else if (visual->has_matrix)
+         *local = visual->matrix;
++    else if (visual->transform3d || visual->has_matrix3d)
++    {
++        /* what the 3D transform does to the plane of the content */
++        if (visual->transform3d) dc_transform3d_matrix((IUnknown *)visual->transform3d, now, &m4);
++        else m4 = visual->matrix3d;
++        dc_matrix_flatten(&m4, local);
++    }
+     else
+     {
+         local->m11 = local->m22 = 1.0f;
+@@ -490,6 +515,7 @@ static ULONG STDMETHODCALLTYPE visual_Release(IDCompositionVisual2 *iface)
+         if (visual->offset_x_animation) IDCompositionAnimation_Release(visual->offset_x_animation);
+         if (visual->offset_y_animation) IDCompositionAnimation_Release(visual->offset_y_animation);
+         if (visual->transform) IDCompositionTransform_Release(visual->transform);
++        if (visual->transform3d) IDCompositionTransform3D_Release(visual->transform3d);
+         if (visual->transform_parent) IDCompositionVisual_Release(visual->transform_parent);
+         if (visual->effect) IDCompositionEffect_Release(visual->effect);
+         if (visual->clip_object) IDCompositionClip_Release(visual->clip_object);
+@@ -575,10 +601,8 @@ static HRESULT STDMETHODCALLTYPE visual_SetTransformObject(IDCompositionVisual2
+     if (transform)
+         IDCompositionTransform_AddRef(transform);
+ #endif
+-    if (visual->transform)
+-        IDCompositionTransform_Release(visual->transform);
++    visual_clear_transforms(visual);
+     visual->transform = transform;
+-    visual->has_matrix = FALSE;
+     return S_OK;
+ }
+ 
+@@ -594,9 +618,7 @@ static HRESULT STDMETHODCALLTYPE visual_SetTransform(IDCompositionVisual2 *iface
+     for (i = 0; i < 6; ++i)
+         if (!dc_finite(((const float *)matrix->m)[i]))
+             return E_INVALIDARG;
+-    if (visual->transform)
+-        IDCompositionTransform_Release(visual->transform);
+-    visual->transform = NULL;
++    visual_clear_transforms(visual);
+     visual->matrix = *matrix;
+     visual->has_matrix = TRUE;
+     return S_OK;
+@@ -866,14 +888,34 @@ static HRESULT STDMETHODCALLTYPE visual_SetOpacity(IDCompositionVisual2 *iface,
+ 
+ static HRESULT STDMETHODCALLTYPE visual_SetTransform3DObject(IDCompositionVisual2 *iface, IDCompositionTransform3D *transform)
+ {
+-    if (transform) FIXME("iface %p, transform %p, ignoring the 3D transform.\n", iface, transform);
+-    else TRACE("iface %p, transform %p.\n", iface, transform);
++    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
++
++    TRACE("iface %p, transform %p.\n", iface, transform);
++
++    if (transform && !dc_is_transform((IUnknown *)transform))
++        return E_INVALIDARG;
++    if (transform)
++        IDCompositionTransform3D_AddRef(transform);
++    visual_clear_transforms(visual);
++    visual->transform3d = transform;
+     return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE visual_SetTransform3D(IDCompositionVisual2 *iface, const D2D_MATRIX_4X4_F *matrix)
+ {
+-    FIXME("iface %p, matrix %p, ignoring the 3D transform.\n", iface, matrix);
++    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
++    unsigned int i;
++
++    TRACE("iface %p, matrix %p.\n", iface, matrix);
++
++    if (!matrix)
++        return E_INVALIDARG;
++    for (i = 0; i < 16; ++i)
++        if (!dc_finite(((const float *)matrix->m)[i]))
++            return E_INVALIDARG;
++    visual_clear_transforms(visual);
++    visual->matrix3d = *matrix;
++    visual->has_matrix3d = TRUE;
+     return S_OK;
+ }
+ 
+diff --git a/dlls/dcomp/objects.c b/dlls/dcomp/objects.c
+index e0b1e93..eff2ff3 100644
+--- a/dlls/dcomp/objects.c
++++ b/dlls/dcomp/objects.c
+@@ -504,6 +504,131 @@ static void transform_destroy(struct dc_object *object)
+     free(transform);
+ }
+ 
++static void matrix4_identity(D2D_MATRIX_4X4_F *m)
++{
++    memset(m, 0, sizeof(*m));
++    m->_11 = m->_22 = m->_33 = m->_44 = 1.0f;
++}
++
++/* out = a * b (row vectors: a is applied first) */
++void dc_matrix4_multiply(const D2D_MATRIX_4X4_F *a, const D2D_MATRIX_4X4_F *b, D2D_MATRIX_4X4_F *out)
++{
++    D2D_MATRIX_4X4_F r;
++    unsigned int i, j;
++
++    for (i = 0; i < 4; ++i)
++        for (j = 0; j < 4; ++j)
++            r.m[i][j] = a->m[i][0] * b->m[0][j] + a->m[i][1] * b->m[1][j] + a->m[i][2] * b->m[2][j]
++                    + a->m[i][3] * b->m[3][j];
++    *out = r;
++}
++
++/* m, applied about the point (cx, cy, cz) */
++static void matrix4_about(D2D_MATRIX_4X4_F *m, float cx, float cy, float cz)
++{
++    D2D_MATRIX_4X4_F to_origin, back;
++
++    matrix4_identity(&to_origin);
++    to_origin._41 = -cx;
++    to_origin._42 = -cy;
++    to_origin._43 = -cz;
++    matrix4_identity(&back);
++    back._41 = cx;
++    back._42 = cy;
++    back._43 = cz;
++    dc_matrix4_multiply(&to_origin, m, m);
++    dc_matrix4_multiply(m, &back, m);
++}
++
++/* What a 3D transform does to the plane z = 0, where a visual's content lies, seen along z: for a
++ * point (x, y, 0, 1), x' = (x _11 + y _21 + _41) / w and y' likewise, with w = x _14 + y _24 + _44.
++ * Without perspective (_14 = _24 = 0) that is the affine matrix below; a perspective one is drawn
++ * with its affine part. */
++void dc_matrix_flatten(const D2D_MATRIX_4X4_F *m4, D2D_MATRIX_3X2_F *m)
++{
++    float w = m4->_44;
++
++    if (m4->_14 != 0.0f || m4->_24 != 0.0f)
++        FIXME("Perspective (%.8e, %.8e) is not drawn.\n", m4->_14, m4->_24);
++    if (w == 0.0f || !dc_finite(1.0f / w))
++    {
++        matrix_identity(m);
++        return;
++    }
++    m->_11 = m4->_11 / w;
++    m->_12 = m4->_12 / w;
++    m->_21 = m4->_21 / w;
++    m->_22 = m4->_22 / w;
++    m->_31 = m4->_41 / w;
++    m->_32 = m4->_42 / w;
++}
++
++/* a 3D transform's matrix, as Direct3D lays it out (row vectors) */
++void dc_transform3d_matrix(IUnknown *iface, LONGLONG now, D2D_MATRIX_4X4_F *m)
++{
++    struct dc_transform *t = unsafe_transform(iface);
++    float angle, x, y, z, len, c, s, k;
++    unsigned int i;
++
++    matrix4_identity(m);
++    if (!t)
++        return;
++    switch (t->kind)
++    {
++        case TRANSFORM_TRANSLATE3D:
++            m->_41 = value_get(&t->v[0], now);
++            m->_42 = value_get(&t->v[1], now);
++            m->_43 = value_get(&t->v[2], now);
++            break;
++        case TRANSFORM_SCALE3D:
++            m->_11 = value_get(&t->v[0], now);
++            m->_22 = value_get(&t->v[1], now);
++            m->_33 = value_get(&t->v[2], now);
++            matrix4_about(m, value_get(&t->v[3], now), value_get(&t->v[4], now), value_get(&t->v[5], now));
++            break;
++        case TRANSFORM_ROTATE3D:
++            /* counterclockwise about the axis, as D3DXMatrixRotationAxis */
++            angle = value_get(&t->v[0], now) * (float)M_PI / 180.0f;
++            x = value_get(&t->v[1], now);
++            y = value_get(&t->v[2], now);
++            z = value_get(&t->v[3], now);
++            if (!(len = sqrtf(x * x + y * y + z * z))) break;
++            x /= len; y /= len; z /= len;
++            c = cosf(angle);
++            s = sinf(angle);
++            k = 1.0f - c;
++            m->_11 = k * x * x + c;     m->_12 = k * x * y + s * z; m->_13 = k * x * z - s * y;
++            m->_21 = k * x * y - s * z; m->_22 = k * y * y + c;     m->_23 = k * y * z + s * x;
++            m->_31 = k * x * z + s * y; m->_32 = k * y * z - s * x; m->_33 = k * z * z + c;
++            matrix4_about(m, value_get(&t->v[4], now), value_get(&t->v[5], now), value_get(&t->v[6], now));
++            break;
++        case TRANSFORM_MATRIX3D:
++            for (i = 0; i < 16; ++i)
++                m->m[i / 4][i % 4] = value_get(&t->v[i], now);
++            break;
++        case TRANSFORM_GROUP3D:
++            for (i = 0; i < t->count; ++i)
++            {
++                D2D_MATRIX_4X4_F child;
++
++                dc_transform3d_matrix((IUnknown *)t->children[i], now, &child);
++                dc_matrix4_multiply(m, &child, m);
++            }
++            break;
++        default:
++        {
++            D2D_MATRIX_3X2_F m2;
++
++            /* a 2D transform: in the plane */
++            dc_transform_matrix(iface, now, &m2);
++            m->_11 = m2._11; m->_12 = m2._12;
++            m->_21 = m2._21; m->_22 = m2._22;
++            m->_41 = m2._31; m->_42 = m2._32;
++            break;
++        }
++    }
++}
++
+ void dc_transform_matrix(IUnknown *iface, LONGLONG now, D2D_MATRIX_3X2_F *m)
+ {
+     struct dc_transform *t = unsafe_transform(iface);
+@@ -554,8 +679,13 @@ void dc_transform_matrix(IUnknown *iface, LONGLONG now, D2D_MATRIX_3X2_F *m)
+         case TRANSFORM_ROTATE3D:
+         case TRANSFORM_MATRIX3D:
+         case TRANSFORM_GROUP3D:
+-            /* nothing here draws in three dimensions */
++        {
++            D2D_MATRIX_4X4_F m4;
++
++            dc_transform3d_matrix(iface, now, &m4);
++            dc_matrix_flatten(&m4, m);
+             break;
++        }
+         case TRANSFORM_GROUP:
+             for (i = 0; i < t->count; ++i)
+             {
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index 59f4029..8e565b5 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -686,6 +686,180 @@ done:
+     pump(100);
+ }
+ 
++/* IDCompositionVisual3's 3D transforms: the content lies in the plane z = 0, and what the
++ * transform does to that plane is what is shown, then the offset */
++static void test_transform3d(struct d3d *d3d)
++{
++    IDCompositionVisual2 *root, *a, *b, *c, *d, *e, *f, *g;
++    IDCompositionSurface *sa, *sb, *sd, *se, *sf, *sg;
++    D2D_MATRIX_3X2_F m2;
++    IDCompositionScaleTransform3D *scale;
++    IDCompositionTranslateTransform3D *translate;
++    IDCompositionTransform3D *group, *parts[2];
++    IDCompositionDesktopDevice *dcomp;
++    IDCompositionVisual3 *visual3;
++    IDCompositionTarget *target;
++    D2D_MATRIX_4X4_F m;
++    D2D_RECT_F clip;
++    HRESULT hr;
++    HWND hwnd;
++
++    hwnd = create_popup(0, "transform3d", RGB(0, 0, 255));
++    pump(150);
++    hr = DCompositionCreateDevice3((IUnknown *)d3d->dxgi, &IID_IDCompositionDesktopDevice, (void **)&dcomp);
++    ok(hr == S_OK, "DCompositionCreateDevice3: got %#lx.\n", hr);
++    if (FAILED(hr)) goto done;
++    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(dcomp, hwnd, TRUE, &target);
++    ok(hr == S_OK, "CreateTargetForHwnd: got %#lx.\n", hr);
++    root = surface_visual(dcomp, NULL, 0, 0);
++
++    /* a matrix: scale 2, then move by (10, 20); then the offset (5, 0) */
++    sa = create_filled_surface(d3d, dcomp, 20, 20, green);
++    a = surface_visual(dcomp, sa, 5, 0);
++    memset(&m, 0, sizeof(m));
++    m._11 = m._22 = 2.0f;
++    m._33 = m._44 = 1.0f;
++    m._41 = 10.0f;
++    m._42 = 20.0f;
++    IDCompositionVisual2_QueryInterface(a, &IID_IDCompositionVisual3, (void **)&visual3);
++    hr = IDCompositionVisual3_SetTransform3D(visual3, &m);
++    ok(hr == S_OK, "SetTransform3D: got %#lx.\n", hr);
++    IDCompositionVisual3_Release(visual3);
++
++    /* a group of objects: scale 3 about (10, 10), then move by (150, 0) */
++    sb = create_filled_surface(d3d, dcomp, 20, 20, red);
++    b = surface_visual(dcomp, sb, 0, 0);
++    hr = IDCompositionDesktopDevice_CreateScaleTransform3D(dcomp, &scale);
++    ok(hr == S_OK, "CreateScaleTransform3D: got %#lx.\n", hr);
++    IDCompositionScaleTransform3D_SetScaleX(scale, 3.0f);
++    IDCompositionScaleTransform3D_SetScaleY(scale, 3.0f);
++    IDCompositionScaleTransform3D_SetCenterX(scale, 10.0f);
++    IDCompositionScaleTransform3D_SetCenterY(scale, 10.0f);
++    hr = IDCompositionDesktopDevice_CreateTranslateTransform3D(dcomp, &translate);
++    ok(hr == S_OK, "CreateTranslateTransform3D: got %#lx.\n", hr);
++    IDCompositionTranslateTransform3D_SetOffsetX(translate, 150.0f);
++    parts[0] = (IDCompositionTransform3D *)scale;
++    parts[1] = (IDCompositionTransform3D *)translate;
++    hr = IDCompositionDesktopDevice_CreateTransform3DGroup(dcomp, parts, 2, &group);
++    ok(hr == S_OK, "CreateTransform3DGroup: got %#lx.\n", hr);
++    IDCompositionVisual2_QueryInterface(b, &IID_IDCompositionVisual3, (void **)&visual3);
++    hr = IDCompositionVisual3_SetTransform3DObject(visual3, group);
++    ok(hr == S_OK, "SetTransform3DObject: got %#lx.\n", hr);
++    IDCompositionVisual3_Release(visual3);
++
++    /* a clip on the child of a scaled visual is scaled with it */
++    c = surface_visual(dcomp, NULL, 0, 0);
++    memset(&m, 0, sizeof(m));
++    m._11 = m._22 = 2.0f;
++    m._33 = m._44 = 1.0f;
++    m._41 = 250.0f;
++    IDCompositionVisual2_QueryInterface(c, &IID_IDCompositionVisual3, (void **)&visual3);
++    IDCompositionVisual3_SetTransform3D(visual3, &m);
++    IDCompositionVisual3_Release(visual3);
++    sd = create_filled_surface(d3d, dcomp, 50, 50, green);
++    d = surface_visual(dcomp, sd, 0, 0);
++    clip.left = clip.top = 0.0f;
++    clip.right = 30.0f;
++    clip.bottom = 20.0f;
++    IDCompositionVisual2_SetClip(d, &clip);
++    IDCompositionVisual2_AddVisual(c, (IDCompositionVisual *)d, TRUE, NULL);
++
++    /* no 3D transform after one: as before */
++    se = create_filled_surface(d3d, dcomp, 20, 20, green);
++    e = surface_visual(dcomp, se, 0, 150);
++    IDCompositionVisual2_QueryInterface(e, &IID_IDCompositionVisual3, (void **)&visual3);
++    IDCompositionVisual3_SetTransform3D(visual3, &m);
++    IDCompositionVisual3_SetTransform3DObject(visual3, NULL);
++    IDCompositionVisual3_Release(visual3);
++
++    /* a visual has one transform: a 3D one (scale 2) set after a 2D one (move by 10) replaces it,
++     * and a 2D one set after a 3D one replaces that */
++    sf = create_filled_surface(d3d, dcomp, 20, 20, green);
++    f = surface_visual(dcomp, sf, 0, 100);
++    memset(&m2, 0, sizeof(m2));
++    m2._11 = m2._22 = 1.0f;
++    m2._31 = 10.0f;
++    IDCompositionVisual2_SetTransform(f, &m2);
++    memset(&m, 0, sizeof(m));
++    m._11 = m._22 = 2.0f;
++    m._33 = m._44 = 1.0f;
++    IDCompositionVisual2_QueryInterface(f, &IID_IDCompositionVisual3, (void **)&visual3);
++    IDCompositionVisual3_SetTransform3D(visual3, &m);
++    IDCompositionVisual3_Release(visual3);
++
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)a, TRUE, NULL);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)f, TRUE, NULL);
++    sg = create_filled_surface(d3d, dcomp, 20, 20, green);
++    g = surface_visual(dcomp, sg, 100, 100);
++    IDCompositionVisual2_QueryInterface(g, &IID_IDCompositionVisual3, (void **)&visual3);
++    IDCompositionVisual3_SetTransform3D(visual3, &m);
++    IDCompositionVisual3_Release(visual3);
++    IDCompositionVisual2_SetTransform(g, &m2);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)g, TRUE, NULL);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)b, TRUE, NULL);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)c, TRUE, NULL);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)e, TRUE, NULL);
++    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)root);
++    hr = IDCompositionDesktopDevice_Commit(dcomp);
++    ok(hr == S_OK, "Commit: got %#lx.\n", hr);
++    pump(250);
++
++    /* a: x * 2 + 10 + 5 for x in 0..20: 15-55, y 20-60 */
++    check_pixel(hwnd, 17, 22, RGB(0, 255, 0));
++    check_pixel(hwnd, 53, 57, RGB(0, 255, 0));
++    check_pixel(hwnd, 13, 40, RGB(0, 0, 255));
++    check_pixel(hwnd, 57, 40, RGB(0, 0, 255));
++    /* f: x * 2: 0-40, y 100 + 0..40 */
++    check_pixel(hwnd, 3, 103, RGB(0, 255, 0));
++    check_pixel(hwnd, 37, 137, RGB(0, 255, 0));
++    check_pixel(hwnd, 43, 110, RGB(0, 0, 255));
++    /* g: 100 + x + 10: 110-130, y 100-120 */
++    check_pixel(hwnd, 113, 103, RGB(0, 255, 0));
++    check_pixel(hwnd, 127, 117, RGB(0, 255, 0));
++    check_pixel(hwnd, 107, 110, RGB(0, 0, 255));
++    check_pixel(hwnd, 133, 110, RGB(0, 0, 255));
++    check_pixel(hwnd, 113, 125, RGB(0, 0, 255));
++    check_pixel(hwnd, 40, 17, RGB(0, 0, 255));
++    check_pixel(hwnd, 40, 63, RGB(0, 0, 255));
++    /* b: 3 * (x - 10) + 10 + 150: 130-190, y -20-40 */
++    check_pixel(hwnd, 133, 5, RGB(255, 0, 0));
++    check_pixel(hwnd, 187, 37, RGB(255, 0, 0));
++    check_pixel(hwnd, 127, 5, RGB(0, 0, 255));
++    check_pixel(hwnd, 193, 5, RGB(0, 0, 255));
++    check_pixel(hwnd, 160, 43, RGB(0, 0, 255));
++    /* d: 250 + 2 * (0..30), 2 * (0..20) */
++    check_pixel(hwnd, 253, 3, RGB(0, 255, 0));
++    check_pixel(hwnd, 307, 37, RGB(0, 255, 0));
++    check_pixel(hwnd, 313, 20, RGB(0, 0, 255));
++    check_pixel(hwnd, 280, 43, RGB(0, 0, 255));
++    /* e: 0-20, 150-170 */
++    check_pixel(hwnd, 17, 167, RGB(0, 255, 0));
++    check_pixel(hwnd, 23, 160, RGB(0, 0, 255));
++
++    IDCompositionTarget_Release(target);
++    IDCompositionTransform3D_Release(group);
++    IDCompositionTranslateTransform3D_Release(translate);
++    IDCompositionScaleTransform3D_Release(scale);
++    IDCompositionVisual2_Release(g);
++    IDCompositionVisual2_Release(f);
++    IDCompositionVisual2_Release(e);
++    IDCompositionVisual2_Release(d);
++    IDCompositionVisual2_Release(c);
++    IDCompositionVisual2_Release(b);
++    IDCompositionVisual2_Release(a);
++    IDCompositionVisual2_Release(root);
++    IDCompositionSurface_Release(sg);
++    IDCompositionSurface_Release(sf);
++    IDCompositionSurface_Release(se);
++    IDCompositionSurface_Release(sd);
++    IDCompositionSurface_Release(sb);
++    IDCompositionSurface_Release(sa);
++    IDCompositionDesktopDevice_Release(dcomp);
++done:
++    DestroyWindow(hwnd);
++    pump(100);
++}
++
+ static const GUID IID_desktop_device_partner;
+ typedef HRESULT (WINAPI *partner_open_shared)(IUnknown *iface, HANDLE handle, REFIID iid, void **out);
+ 
+@@ -862,6 +1036,7 @@ static void test_composition(void)
+     test_toplevel_target(&d3d, TRUE);
+     test_toplevel_target(&d3d, FALSE);
+     test_surface_tree(&d3d);
++    test_transform3d(&d3d);
+     test_shared_target(&d3d);
+     release_d3d(&d3d);
+ done:
