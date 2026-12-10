@@ -1,0 +1,407 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Show surface handle pictures from shared textures, and tell producers when they are seen.
+
+A surface handle (DCompositionCreateSurfaceHandle) carries pictures that
+the producer copies into the section, which the surfaces made from the
+handle upload. For a producer that has its pictures on the GPU, this
+means reading every picture back and uploading it again.
+
+Version 4 of the handle's header lets a producer in the same process
+name a shared Direct3D texture (made with an NT handle) per picture
+(__wine_dcomp_present_surface_handle_texture). The surfaces open it on
+their own device and copy it there; pictures in the section still work
+as before, and for surfaces in other processes.
+
+Each handle has an id (process and serial), so the surfaces showing it
+are found without asking the server, and the time a surface made from
+it was last drawn in sight (a layer in a visible window, inside its clip
+and the client area, not transparent), which producers read with
+__wine_dcomp_surface_handle_shown to stop while nobody sees them.
+
+Pictures that come through handles are drawn on a 30 Hz grid instead of
+up to every 15 ms each, so several producers share one redraw.
+
+Tested with dcomp's tests (566 and 66, no failures, as on Windows) and
+with a WinUI media player element showing a GPU-decoded video.
+---
+diff --git a/dlls/dcomp/dcomp.spec b/dlls/dcomp/dcomp.spec
+index 8913f06..e0a2467 100644
+--- a/dlls/dcomp/dcomp.spec
++++ b/dlls/dcomp/dcomp.spec
+@@ -18,6 +18,8 @@
+ @ stdcall DCompositionCreateDevice(ptr ptr ptr)
+ @ stdcall DCompositionCreateSurfaceHandle(long ptr ptr)
+ @ cdecl __wine_dcomp_present_surface_handle(ptr ptr long long long long)
++@ cdecl __wine_dcomp_present_surface_handle_texture(ptr long ptr long long long)
++@ cdecl __wine_dcomp_surface_handle_shown(ptr)
+ @ stub DeserializeEffectDescription
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index fe9e581..3604668 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -64,6 +64,7 @@ void dc_surface_hide_presenter(IUnknown *content);
+ ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device, UINT *width, UINT *height,
+         BOOL *opaque);
+ BOOL dc_surface_has_source(IUnknown *content);
++void dc_surface_mark_shown(IUnknown *content);
+ LONG dc_surface_generation(IUnknown *content);
+ ID3D11Texture2D *dc_surface_move_to_device(IUnknown *content, ID3D11Device *device);
+ 
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 7a5a3f2..c93b32a 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1731,6 +1731,32 @@ static void move_handle_layers(struct layer_list *list)
+     }
+ }
+ 
++/* Surfaces made from surface handles that are drawn where they can be seen tell their producers so:
++ * a video need not be decoded while it is out of sight. */
++static void mark_shown_layers(HWND window, const struct layer_list *list)
++{
++    D2D_RECT_F rect, bounds;
++    RECT client;
++    unsigned int i;
++
++    if (!GetClientRect(window, &client) || IsIconic(window) || !IsWindowVisible(window)) return;
++    for (i = 0; i < list->count; ++i)
++    {
++        const struct dc_layer *layer = &list->layers[i];
++
++        if (!layer->content || layer->opacity <= 0.0f || !dc_surface_has_source(layer->content)) continue;
++        rect.left = rect.top = 0.0f;
++        rect.right = layer->width;
++        rect.bottom = layer->height;
++        rect_transform_bounds(&rect, &layer->matrix, &bounds);
++        bounds.left = max(max(bounds.left, layer->clip.left), (float)client.left);
++        bounds.top = max(max(bounds.top, layer->clip.top), (float)client.top);
++        bounds.right = min(min(bounds.right, layer->clip.right), (float)client.right);
++        bounds.bottom = min(min(bounds.bottom, layer->clip.bottom), (float)client.bottom);
++        if (bounds.left < bounds.right && bounds.top < bounds.bottom) dc_surface_mark_shown(layer->content);
++    }
++}
++
+ static BOOL compose_target(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
+         LONGLONG now, struct shared_watch *watch)
+ {
+@@ -1762,6 +1788,7 @@ static BOOL compose_target(struct composition_target *target, HWND window, const
+             if (list.layers[i].shared_name) shared_host_set(list.layers[i].shared_name, target);
+     draw_shared_layers(window, &list, NULL);
+     move_handle_layers(&list);
++    mark_shown_layers(window, &list);
+     TRACE("target %p, window %p: %u surfaces.\n", target, window, list.count);
+     if ((chain = dc_composer_draw(target->composer, window, list.layers, list.count)))
+     {
+@@ -1787,13 +1814,26 @@ static void device_redraw(struct composition_device *device);
+ static DWORD WINAPI redraw_thread(void *arg)
+ {
+     struct composition_device *device, *found;
++    LARGE_INTEGER freq, now;
++    LONGLONG tick;
+     LONG ref;
+ 
+     SetThreadDescription(GetCurrentThread(), L"wine_dcomp_redraw");
++    QueryPerformanceFrequency(&freq);
+     for (;;)
+     {
+         WaitForSingleObject(redraw_event, INFINITE);
+-        Sleep(15);
++        /* Pictures put into surface handles are videos, at 30 frames a second or fewer: the devices
++         * showing them are drawn on a 30 Hz grid. A frame then waits for at most one tick, always
++         * the same time for a video at that rate, and other pictures that came meanwhile are drawn
++         * with it, instead of the whole window being drawn again for each. */
++        QueryPerformanceCounter(&now);
++        tick = (now.QuadPart * 30 / freq.QuadPart + 1) * freq.QuadPart / 30;
++        do
++        {
++            QueryPerformanceCounter(&now);
++            if (now.QuadPart < tick) Sleep(max(1, (tick - now.QuadPart) * 1000 / freq.QuadPart));
++        } while (now.QuadPart < tick);
+         for (;;)
+         {
+             found = NULL;
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 2964adf..3cd2cc0 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -37,7 +37,7 @@
+ #include "winbase.h"
+ #include "winternl.h"
+ #include "objidl.h"
+-#include "d3d11.h"
++#include "d3d11_1.h"
+ #include "dxgi1_2.h"
+ #include "dcomp.h"
+ #include "wine/debug.h"
+@@ -79,6 +79,8 @@ struct surface_partner_vtbl
+ };
+ struct surface_partner { const struct surface_partner_vtbl *lpVtbl; };
+ 
++#define DC_SURFACE_HANDLE_TEXTURES 3 /* shared textures a surface handle's pictures may be in */
++
+ struct composition_surface
+ {
+     IDCompositionVirtualSurface IDCompositionVirtualSurface_iface;
+@@ -102,11 +104,20 @@ struct composition_surface
+     HANDLE source;  /* the surface handle a surface made with CreateSurfaceFromHandle shows */
+     void *source_device;    /* the composition device that made it, drawn again on new pixels */
+     LONG source_serial;
++    LONG64 source_id;       /* the handle's id, telling it apart without a server call; 0 if none */
++    struct dc_surface_handle_data *source_header; /* mapped while the surface lives */
++    struct
++    {
++        UINT64 handle;              /* the producer's handle of the shared texture */
++        ID3D11Texture2D *texture;   /* opened on the surface's device */
++    } source_textures[DC_SURFACE_HANDLE_TEXTURES];
+     struct list source_entry;
+     LONG generation;        /* changes when what it holds changes */
+ };
+ 
+ static const IDCompositionVirtualSurfaceVtbl virtual_surface_vtbl;
++static void surface_release_source_textures(struct composition_surface *surface);
++static void redraw_handle_surfaces(HANDLE handle, LONG64 id);
+ 
+ /* the surfaces of this process made from surface handles */
+ static struct list handle_surfaces = LIST_INIT(handle_surfaces);
+@@ -207,6 +218,8 @@ static ULONG WINAPI surface_Release(IDCompositionVirtualSurface *iface)
+             list_remove(&surface->source_entry);
+             LeaveCriticalSection(&handle_surfaces_cs);
+             CloseHandle(surface->source);
++            if (surface->source_header) UnmapViewOfFile(surface->source_header);
++            surface_release_source_textures(surface);
+         }
+         if (surface->chain) IDXGISwapChain1_Release(surface->chain);
+         if (surface->texture) ID3D11Texture2D_Release(surface->texture);
+@@ -790,8 +803,16 @@ struct dc_surface_handle_data
+     UINT width, height;     /* of the last picture */
+     LONG serial;            /* pictures put in so far; the last is in slot serial & 1 */
+     BOOL opaque;
++    LONG64 id;              /* version 3: unique to the section */
++    ULONGLONG shown;        /* version 3: when a surface made from it was last drawn in sight
++                             * (GetTickCount64), for the producer to stop while it is not */
++    LONG slot_texture[2];   /* version 4: 1 + the shared texture that holds a slot's picture
++                             * instead of the slot (__wine_dcomp_present_surface_handle_texture) */
++    UINT64 textures[DC_SURFACE_HANDLE_TEXTURES]; /* version 4: their NT handles, in the process of the id */
+ };
+ 
++static LONG next_handle_id;
++
+ HRESULT WINAPI DCompositionCreateSurfaceHandle(DWORD access, SECURITY_ATTRIBUTES *sa, HANDLE *handle)
+ {
+     struct dc_surface_handle_data *data;
+@@ -811,7 +832,8 @@ HRESULT WINAPI DCompositionCreateSurfaceHandle(DWORD access, SECURITY_ATTRIBUTES
+         return HRESULT_FROM_WIN32(err);
+     }
+     data->magic = DC_SURFACE_HANDLE_MAGIC;
+-    data->version = 2;
++    data->version = 4;
++    data->id = ((LONG64)GetCurrentProcessId() << 32) | (ULONG)InterlockedIncrement(&next_handle_id);
+     UnmapViewOfFile(data);
+     *handle = section;
+     return S_OK;
+@@ -823,10 +845,8 @@ HRESULT CDECL __wine_dcomp_present_surface_handle(HANDLE handle, const void *bit
+         UINT width, UINT height, BOOL opaque)
+ {
+     struct dc_surface_handle_data *data;
+-    struct composition_surface *surface;
+     BYTE *slot;
+-    void *devices[16];
+-    unsigned int count = 0, i;
++    LONG64 id;
+     UINT y;
+ 
+     TRACE("handle %p, bits %p, pitch %u, %ux%u, opaque %d.\n", handle, bits, pitch, width, height, opaque);
+@@ -843,22 +863,104 @@ HRESULT CDECL __wine_dcomp_present_surface_handle(HANDLE handle, const void *bit
+     slot = (BYTE *)data + DC_SURFACE_HANDLE_HEADER + ((data->serial + 1) & 1) * DC_SURFACE_HANDLE_SLOT;
+     for (y = 0; y < height; ++y)
+         memcpy(slot + y * width * 4, (const BYTE *)bits + y * pitch, width * 4);
++    if (data->version >= 4) data->slot_texture[(data->serial + 1) & 1] = 0;
++    data->width = width;
++    data->height = height;
++    data->opaque = opaque;
++    InterlockedIncrement(&data->serial);
++    id = data->version >= 3 ? data->id : 0;
++    UnmapViewOfFile(data);
++    redraw_handle_surfaces(handle, id);
++    return S_OK;
++}
++
++/* The picture is in a shared Direct3D texture (made with an NT handle) of this process, the surfaces
++ * made from the handle copy it on the GPU. Only for surfaces in this process: with surfaces in others
++ * pictures go through __wine_dcomp_present_surface_handle. */
++HRESULT CDECL __wine_dcomp_present_surface_handle_texture(HANDLE handle, UINT index, HANDLE texture,
++        UINT width, UINT height, BOOL opaque)
++{
++    struct dc_surface_handle_data *data;
++    LONG slot;
++    LONG64 id;
++
++    TRACE("handle %p, index %u, texture %p, %ux%u, opaque %d.\n", handle, index, texture, width, height, opaque);
++
++    if (!texture || index >= DC_SURFACE_HANDLE_TEXTURES || !width || !height
++            || width > DC_SURFACE_HANDLE_MAX || height > DC_SURFACE_HANDLE_MAX)
++        return E_INVALIDARG;
++    if (!(data = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(*data))))
++        return E_INVALIDARG;
++    if (data->magic != DC_SURFACE_HANDLE_MAGIC || data->version < 4 || (DWORD)(data->id >> 32) != GetCurrentProcessId())
++    {
++        UnmapViewOfFile(data);
++        return E_NOTIMPL;
++    }
++    slot = (data->serial + 1) & 1;
++    data->textures[index] = (UINT_PTR)texture;
++    data->slot_texture[slot] = index + 1;
+     data->width = width;
+     data->height = height;
+     data->opaque = opaque;
+     InterlockedIncrement(&data->serial);
++    id = data->id;
+     UnmapViewOfFile(data);
++    redraw_handle_surfaces(handle, id);
++    return S_OK;
++}
++
++/* the composition devices showing the handle draw again */
++static void redraw_handle_surfaces(HANDLE handle, LONG64 id)
++{
++    struct composition_surface *surface;
++    void *devices[16];
++    unsigned int count = 0, i;
+ 
+     EnterCriticalSection(&handle_surfaces_cs);
+     LIST_FOR_EACH_ENTRY(surface, &handle_surfaces, struct composition_surface, source_entry)
+     {
+-        if (!surface->source_device || NtCompareObjects(surface->source, handle)) continue;
++        if (!surface->source_device) continue;
++        if (id && surface->source_id ? surface->source_id != id : !!NtCompareObjects(surface->source, handle)) continue;
+         for (i = 0; i < count; ++i) if (devices[i] == surface->source_device) break;
+         if (i == count && count < ARRAY_SIZE(devices)) devices[count++] = surface->source_device;
+     }
+     LeaveCriticalSection(&handle_surfaces_cs);
+     for (i = 0; i < count; ++i) dc_device_redraw_later(devices[i]);
+-    return S_OK;
++}
++
++static void surface_release_source_textures(struct composition_surface *surface)
++{
++    unsigned int i;
++
++    for (i = 0; i < DC_SURFACE_HANDLE_TEXTURES; ++i)
++    {
++        if (surface->source_textures[i].texture) ID3D11Texture2D_Release(surface->source_textures[i].texture);
++        surface->source_textures[i].texture = NULL;
++        surface->source_textures[i].handle = 0;
++    }
++}
++
++/* a shared texture the producer put a picture in, opened on the surface's device */
++static ID3D11Texture2D *surface_open_source_texture(struct composition_surface *surface, LONG index, UINT64 handle)
++{
++    ID3D11Device1 *device1;
++    ID3D11Texture2D *texture;
++    HRESULT hr;
++
++    if (surface->source_textures[index].handle == handle) return surface->source_textures[index].texture;
++    if (surface->source_textures[index].texture) ID3D11Texture2D_Release(surface->source_textures[index].texture);
++    surface->source_textures[index].texture = NULL;
++    surface->source_textures[index].handle = handle;
++    if (FAILED(hr = ID3D11Device_QueryInterface(surface->device, &IID_ID3D11Device1, (void **)&device1))) return NULL;
++    hr = ID3D11Device1_OpenSharedResource1(device1, (HANDLE)(UINT_PTR)handle, &IID_ID3D11Texture2D, (void **)&texture);
++    ID3D11Device1_Release(device1);
++    if (FAILED(hr))
++    {
++        WARN("surface %p: could not open shared texture %#I64x, hr %#lx.\n", surface, handle, hr);
++        return NULL;
++    }
++    TRACE("surface %p: shared texture %ld is %p.\n", surface, index, texture);
++    return surface->source_textures[index].texture = texture;
+ }
+ 
+ /* Brings a surface made from a surface handle up to date with the handle's last picture. */
+@@ -889,15 +991,24 @@ static void surface_update_from_source(struct composition_surface *surface)
+         }
+         if (width == surface->width && height == surface->height)
+         {
++            ID3D11Texture2D *shared = NULL;
++            LONG index = data->version >= 4 ? data->slot_texture[serial & 1] - 1 : -1;
++
++            if (index >= 0 && index < DC_SURFACE_HANDLE_TEXTURES && (DWORD)(data->id >> 32) == GetCurrentProcessId())
++                shared = surface_open_source_texture(surface, index, data->textures[index]);
+             surface->alpha_mode = data->opaque ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
+             box.left = box.top = box.front = 0;
+             box.right = width;
+             box.bottom = height;
+             box.back = 1;
+             multithread = dc_lock_device_context(surface->context);
+-            ID3D11DeviceContext_UpdateSubresource(surface->context, (ID3D11Resource *)surface->texture, 0, &box,
+-                    (const BYTE *)data + DC_SURFACE_HANDLE_HEADER + (serial & 1) * DC_SURFACE_HANDLE_SLOT,
+-                    width * 4, 0);
++            if (shared)
++                ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)surface->texture, 0,
++                        0, 0, 0, (ID3D11Resource *)shared, 0, &box);
++            else if (index < 0)
++                ID3D11DeviceContext_UpdateSubresource(surface->context, (ID3D11Resource *)surface->texture, 0, &box,
++                        (const BYTE *)data + DC_SURFACE_HANDLE_HEADER + (serial & 1) * DC_SURFACE_HANDLE_SLOT,
++                        width * 4, 0);
+             if (multithread) dc_unlock_device_context(multithread);
+             surface->source_serial = serial;
+             surface->dirty = TRUE;
+@@ -914,6 +1025,7 @@ HRESULT dc_create_surface_from_handle(IDXGIDevice *dxgi_device, void *device, HA
+     const struct dc_surface_handle_data *data;
+     struct composition_surface *impl;
+     UINT width, height;
++    LONG64 id;
+     HRESULT hr;
+ 
+     if (!out)
+@@ -934,6 +1046,7 @@ HRESULT dc_create_surface_from_handle(IDXGIDevice *dxgi_device, void *device, HA
+     }
+     width = data->width ? data->width : 1;
+     height = data->height ? data->height : 1;
++    id = data->version >= 3 ? data->id : 0;
+     UnmapViewOfFile(data);
+     if (FAILED(hr = dc_create_surface(dxgi_device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
+             DXGI_ALPHA_MODE_PREMULTIPLIED, FALSE, out)))
+@@ -943,6 +1056,8 @@ HRESULT dc_create_surface_from_handle(IDXGIDevice *dxgi_device, void *device, HA
+             DUPLICATE_SAME_ACCESS))
+     {
+         impl->source_device = device;
++        impl->source_id = id;
++        if (id) impl->source_header = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(struct dc_surface_handle_data));
+         EnterCriticalSection(&handle_surfaces_cs);
+         list_add_tail(&handle_surfaces, &impl->source_entry);
+         LeaveCriticalSection(&handle_surfaces_cs);
+@@ -1159,6 +1274,7 @@ ID3D11Texture2D *dc_surface_move_to_device(IUnknown *content, ID3D11Device *devi
+         ID3D11Device_AddRef(surface->device = device);
+         IDXGIDevice_AddRef(surface->dxgi_device = dxgi_device);
+         ID3D11Device_GetImmediateContext(device, &surface->context);
++        surface_release_source_textures(surface);
+         if (SUCCEEDED(surface_create_texture(surface, surface->width, surface->height, &texture)))
+             surface->texture = texture;
+         surface->source_serial--;   /* the picture is put in again */
+@@ -1181,3 +1297,23 @@ LONG dc_surface_generation(IUnknown *content)
+ 
+     return surface ? (surface->generation << 1) | 1 : 0;   /* never 0 for a surface */
+ }
++
++/* A surface made from a surface handle was drawn where it can be seen. */
++void dc_surface_mark_shown(IUnknown *content)
++{
++    struct composition_surface *surface = unsafe_impl_from_surface(content);
++
++    if (surface && surface->source_header) surface->source_header->shown = GetTickCount64();
++}
++
++/* When a surface made from the handle was last drawn in sight; 0 if never, or not known. */
++ULONGLONG CDECL __wine_dcomp_surface_handle_shown(HANDLE handle)
++{
++    struct dc_surface_handle_data *data;
++    ULONGLONG shown = 0;
++
++    if (!(data = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(*data)))) return 0;
++    if (data->magic == DC_SURFACE_HANDLE_MAGIC && data->version >= 3) shown = data->shown;
++    UnmapViewOfFile(data);
++    return shown;
++}
