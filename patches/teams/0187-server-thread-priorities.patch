@@ -1,0 +1,326 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: Apply thread priorities to the host threads.
+
+Windows schedules threads by priority, so a thread a program raised
+(an audio thread at THREAD_PRIORITY_TIME_CRITICAL, a multimedia class
+scheduler thread) runs before the system's normal threads. Wine kept the
+priority only for the program to read back, and every thread ran at the
+host's default, so audio threads stalled while the machine was busy
+(audible as dropouts while compiling).
+
+The server now turns each thread's priority, from its process's class
+and its own level, into a nice value of the host thread when it starts
+and whenever either changes: below normal raises it, above normal lowers
+it, within RLIMIT_NICE or through RealtimeKit on the system bus when
+that limit does not allow it. Realtime scheduling is not used.
+---
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 02a203c..927f590 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -32,6 +32,7 @@ SOURCES = \
+ 	region.c \
+ 	registry.c \
+ 	request.c \
++	scheduler.c \
+ 	semaphore.c \
+ 	serial.c \
+ 	signal.c \
+@@ -50,6 +51,8 @@ SOURCES = \
+ 	wineserver.man.in \
+ 	winstation.c
+ 
++UNIX_CFLAGS = $(DBUS_CFLAGS)
++
+ UNIX_LIBS = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
+ 
+ unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
+diff --git a/server/process.c b/server/process.c
+index 02c0095..d05db01 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1997,7 +1997,14 @@ DECL_HANDLER(set_process_info)
+ 
+     if ((process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
+     {
+-        if (req->mask & SET_PROCESS_INFO_PRIORITY) process->priority = req->priority;
++        if (req->mask & SET_PROCESS_INFO_PRIORITY)
++        {
++            struct thread *thread;
++
++            process->priority = req->priority;
++            LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
++                apply_thread_priority( thread );
++        }
+         if (req->mask & SET_PROCESS_INFO_AFFINITY) set_process_affinity( process, req->affinity );
+         /* a process restricts itself; a restriction is never lifted */
+         if (req->mask & SET_PROCESS_INFO_CHILD_POLICY) process->child_policy |= req->child_policy;
+diff --git a/server/scheduler.c b/server/scheduler.c
+new file mode 100644
+index 0000000..b2e6261
+--- /dev/null
++++ b/server/scheduler.c
+@@ -0,0 +1,204 @@
++/*
++ * Thread priorities on the host scheduler
++ *
++ * Copyright 2026 Stained Glass contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Windows schedules a thread by its priority: its process's priority class
++ * plus the thread's own relative priority (1 to 15, or 16 to 31 in the
++ * realtime class). A thread the program raised, such as an audio thread at
++ * THREAD_PRIORITY_TIME_CRITICAL (15) or a multimedia class scheduler thread,
++ * runs before every normal thread of the system.
++ *
++ * Here each priority becomes a nice value of the thread: below normal raises
++ * it (always allowed), above normal lowers it. Lowering needs RLIMIT_NICE;
++ * without it RealtimeKit, which sound servers use for their own threads, is
++ * asked on the system bus. Realtime scheduling is not used: a realtime
++ * thread that does not block would hold a CPU. */
++
++#include "config.h"
++
++#include <errno.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/time.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#include <dlfcn.h>
++#ifdef SONAME_LIBDBUS_1
++#include <dbus/dbus.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++
++#include "object.h"
++#include "process.h"
++#include "thread.h"
++
++/* the Windows priority of a thread, from its process's class and its own */
++static int get_base_priority( const struct thread *thread )
++{
++    static const int class_base[] = { 8, 4, 8, 13, 24, 6, 10 };
++    unsigned int class = thread->process->priority;
++    int base = class < ARRAY_SIZE(class_base) ? class_base[class] : 8;
++    int realtime = class == PROCESS_PRIOCLASS_REALTIME;
++
++    if (thread->priority == THREAD_PRIORITY_TIME_CRITICAL) return realtime ? 31 : 15;
++    if (thread->priority == THREAD_PRIORITY_IDLE) return realtime ? 16 : 1;
++    base += thread->priority;
++    if (realtime) return max( 16, min( 31, base ));
++    return max( 1, min( 15, base ));
++}
++
++/* nice values for Windows priorities 1 to 15; the realtime range takes 15's */
++static const int priority_nice[16] = { 0, 19, 15, 12, 10, 7, 5, 2, 0, -2, -5, -7, -9, -11, -13, -15 };
++
++#ifdef SONAME_LIBDBUS_1
++
++#define DBUS_FUNCS \
++    DO_FUNC(dbus_bus_get_private); \
++    DO_FUNC(dbus_connection_send_with_reply_and_block); \
++    DO_FUNC(dbus_connection_set_exit_on_disconnect); \
++    DO_FUNC(dbus_error_free); \
++    DO_FUNC(dbus_error_init); \
++    DO_FUNC(dbus_message_append_args); \
++    DO_FUNC(dbus_message_get_args); \
++    DO_FUNC(dbus_message_iter_get_arg_type); \
++    DO_FUNC(dbus_message_iter_get_basic); \
++    DO_FUNC(dbus_message_iter_init); \
++    DO_FUNC(dbus_message_iter_recurse); \
++    DO_FUNC(dbus_message_new_method_call); \
++    DO_FUNC(dbus_message_unref)
++
++#define DO_FUNC(f) static typeof(f) * p_##f
++DBUS_FUNCS;
++#undef DO_FUNC
++
++static DBusConnection *rtkit_connection;
++static int rtkit_state;  /* 0 not tried, 1 usable, -1 not available */
++static int rtkit_min_nice = -15;
++
++#define RTKIT_NAME "org.freedesktop.RealtimeKit1"
++#define RTKIT_PATH "/org/freedesktop/RealtimeKit1"
++#define RTKIT_TIMEOUT 500  /* ms; the server waits for the answer */
++
++static int rtkit_get_int_property( const char *name, int *value )
++{
++    const char *interface = RTKIT_NAME;
++    DBusMessage *msg, *reply;
++    DBusMessageIter iter, variant;
++    DBusError error;
++    int ret = 0;
++
++    if (!(msg = p_dbus_message_new_method_call( RTKIT_NAME, RTKIT_PATH, "org.freedesktop.DBus.Properties", "Get" )))
++        return 0;
++    p_dbus_message_append_args( msg, DBUS_TYPE_STRING, &interface, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID );
++    p_dbus_error_init( &error );
++    reply = p_dbus_connection_send_with_reply_and_block( rtkit_connection, msg, RTKIT_TIMEOUT, &error );
++    p_dbus_message_unref( msg );
++    if (reply)
++    {
++        if (p_dbus_message_iter_init( reply, &iter ) && p_dbus_message_iter_get_arg_type( &iter ) == DBUS_TYPE_VARIANT)
++        {
++            p_dbus_message_iter_recurse( &iter, &variant );
++            if (p_dbus_message_iter_get_arg_type( &variant ) == DBUS_TYPE_INT32)
++            {
++                p_dbus_message_iter_get_basic( &variant, value );
++                ret = 1;
++            }
++        }
++        p_dbus_message_unref( reply );
++    }
++    p_dbus_error_free( &error );
++    return ret;
++}
++
++static int rtkit_init(void)
++{
++    DBusError error;
++    void *lib;
++
++    if (rtkit_state) return rtkit_state > 0;
++    rtkit_state = -1;
++    if (!(lib = dlopen( SONAME_LIBDBUS_1, RTLD_NOW ))) return 0;
++#define DO_FUNC(f) if (!(p_##f = dlsym( lib, #f ))) return 0
++    DBUS_FUNCS;
++#undef DO_FUNC
++    p_dbus_error_init( &error );
++    rtkit_connection = p_dbus_bus_get_private( DBUS_BUS_SYSTEM, &error );
++    p_dbus_error_free( &error );
++    if (!rtkit_connection) return 0;
++    p_dbus_connection_set_exit_on_disconnect( rtkit_connection, FALSE );
++    rtkit_get_int_property( "MinNiceLevel", &rtkit_min_nice );
++    if (debug_level) fprintf( stderr, "wineserver: RealtimeKit lowest nice value %d\n", rtkit_min_nice );
++    rtkit_state = 1;
++    return 1;
++}
++
++static int rtkit_set_nice( const struct thread *thread, int nice )
++{
++    dbus_uint64_t pid = thread->process->unix_pid, tid = thread->unix_tid;
++    dbus_int32_t value;
++    DBusMessage *msg, *reply;
++    DBusError error;
++
++    if (!rtkit_init()) return 0;
++    value = max( nice, rtkit_min_nice );
++    if (!(msg = p_dbus_message_new_method_call( RTKIT_NAME, RTKIT_PATH, RTKIT_NAME, "MakeThreadHighPriorityWithPID" )))
++        return 0;
++    p_dbus_message_append_args( msg, DBUS_TYPE_UINT64, &pid, DBUS_TYPE_UINT64, &tid,
++                                DBUS_TYPE_INT32, &value, DBUS_TYPE_INVALID );
++    p_dbus_error_init( &error );
++    reply = p_dbus_connection_send_with_reply_and_block( rtkit_connection, msg, RTKIT_TIMEOUT, &error );
++    p_dbus_message_unref( msg );
++    if (!reply && debug_level)
++        fprintf( stderr, "wineserver: RealtimeKit refused nice %d for %04x: %s\n", value, thread->id, error.message );
++    if (reply) p_dbus_message_unref( reply );
++    p_dbus_error_free( &error );
++    return reply != NULL;
++}
++
++#else
++
++static int rtkit_set_nice( const struct thread *thread, int nice )
++{
++    return 0;
++}
++
++#endif
++
++/* apply a thread's Windows priority to its host thread */
++void apply_thread_priority( struct thread *thread )
++{
++    int priority, nice;
++
++    if (thread->unix_tid == -1 || thread->state == TERMINATED) return;
++    priority = get_base_priority( thread );
++    nice = priority_nice[min( priority, 15 )];
++    if (nice == thread->unix_nice) return;
++
++    if (!setpriority( PRIO_PROCESS, thread->unix_tid, nice ) || ((errno == EACCES || errno == EPERM) &&
++        nice < 0 && rtkit_set_nice( thread, nice )))
++        thread->unix_nice = nice;
++    else if (debug_level)
++        fprintf( stderr, "wineserver: cannot set nice %d for %04x: %s\n", nice, thread->id, strerror( errno ));
++}
+diff --git a/server/thread.c b/server/thread.c
+index 73ac7bd..0cfd67c 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -245,6 +245,7 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->exit_code       = 0;
+     thread->exit_requested  = 0;
+     thread->priority        = 0;
++    thread->unix_nice       = 0;
+     thread->suspend         = 0;
+     thread->dbg_hidden      = 0;
+     thread->desktop_users   = 0;
+@@ -658,7 +659,10 @@ static void set_thread_info( struct thread *thread,
+         if ((req->priority >= min && req->priority <= max) ||
+             req->priority == THREAD_PRIORITY_IDLE ||
+             req->priority == THREAD_PRIORITY_TIME_CRITICAL)
++        {
+             thread->priority = req->priority;
++            apply_thread_priority( thread );
++        }
+         else
+             set_error( STATUS_INVALID_PARAMETER );
+     }
+@@ -1478,6 +1482,7 @@ DECL_HANDLER(init_first_thread)
+ 
+     current->unix_pid = process->unix_pid = req->unix_pid;
+     current->unix_tid = req->unix_tid;
++    apply_thread_priority( current );
+ 
+     if (!process->parent_id)
+         process->affinity = current->affinity = get_thread_affinity( current );
+@@ -1508,6 +1513,7 @@ DECL_HANDLER(init_thread)
+ 
+     current->unix_pid = current->process->unix_pid;
+     current->unix_tid = req->unix_tid;
++    apply_thread_priority( current );
+     current->teb      = req->teb;
+     current->entry_point = req->entry;
+ 
+diff --git a/server/thread.h b/server/thread.h
+index 076d28f..5fe6502 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -87,6 +87,7 @@ struct thread
+     client_ptr_t           entry_point;   /* entry point (in client address space) */
+     affinity_t             affinity;      /* affinity mask */
+     int                    priority;      /* priority level */
++    int                    unix_nice;     /* nice value of the host thread */
+     int                    suspend;       /* suspend count */
+     int                    dbg_hidden;    /* hidden from debugger */
+     obj_handle_t           desktop;       /* desktop handle */
+@@ -109,6 +110,7 @@ extern struct thread *create_thread( int fd, struct process *process,
+ extern struct thread *get_thread_from_id( thread_id_t id );
+ extern struct thread *get_thread_from_handle( obj_handle_t handle, unsigned int access );
+ extern struct thread *get_thread_from_tid( int tid );
++extern void apply_thread_priority( struct thread *thread );
+ extern struct thread *get_thread_from_pid( int pid );
+ extern struct thread *get_wait_queue_thread( struct wait_queue_entry *entry );
+ extern enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry );
