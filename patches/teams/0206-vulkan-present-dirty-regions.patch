@@ -1,0 +1,488 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u, winex11: Show only the changed parts of a Vulkan frame.
+
+A present with VK_KHR_incremental_present names the rectangles of the
+image that changed. win32u passes them to the driver's
+vulkan_surface_presented (WINE_VULKAN_DRIVER_VERSION 36). For an
+unscaled frame winex11 copies only those parts into the top-level's X
+window, and composes again only those parts of the layers with alpha.
+
+Every part of a frame is now composed in one batch: one temporary
+picture per part, the source formats looked up once, one XSync at the
+end. Before, each part needed its own round trips, so the X server could
+pass the window's damage to the compositor several times for one frame.
+
+With three 30 fps videos in a window of 2880x1562, the X server's and
+the compositor's CPU use went down by about 40%.
+---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 0807b79..a62ea57 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -467,6 +467,46 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     return res;
+ }
+ 
++static void bounds_add( RECT *bounds, const RECT *rect )
++{
++    bounds->left = min( bounds->left, rect->left );
++    bounds->top = min( bounds->top, rect->top );
++    bounds->right = max( bounds->right, rect->right );
++    bounds->bottom = max( bounds->bottom, rect->bottom );
++}
++
++/* The rectangles of swap chain INDEX's image that VK_KHR_incremental_present says changed, or NULL
++ * when it does not say (all of it). More than SIZE: their bounds. */
++static RECT *present_dirty_rects( const VkPresentInfoKHR *present_info, UINT index, RECT *rects, UINT size, UINT *count )
++{
++    const VkBaseInStructure *next;
++    const VkPresentRegionKHR *region;
++    UINT i;
++
++    *count = 0;
++    for (next = present_info->pNext; next; next = next->pNext)
++        if (next->sType == VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR) break;
++    if (!next) return NULL;
++    if (index >= ((const VkPresentRegionsKHR *)next)->swapchainCount || !((const VkPresentRegionsKHR *)next)->pRegions)
++        return NULL;
++    region = &((const VkPresentRegionsKHR *)next)->pRegions[index];
++    if (!region->rectangleCount || !region->pRectangles) return NULL;
++    for (i = 0; i < region->rectangleCount; i++)
++    {
++        const VkRectLayerKHR *r = &region->pRectangles[i];
++        RECT rect = { r->offset.x, r->offset.y, r->offset.x + r->extent.width, r->offset.y + r->extent.height };
++
++        if (*count < size) rects[(*count)++] = rect;
++        else bounds_add( &rects[0], &rect );
++    }
++    if (region->rectangleCount > size)
++    {
++        for (i = 1; i < size; i++) bounds_add( &rects[0], &rects[i] );
++        *count = 1;
++    }
++    return rects;
++}
++
+ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *present_info )
+ {
+     struct vulkan_queue *queue = vulkan_queue_from_handle( client_queue );
+@@ -498,8 +538,10 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         VkResult swapchain_res = present_info->pResults ? present_info->pResults[i] : res;
+         struct surface *surface = swapchain->surface;
+         RECT client_rect;
++        UINT dirty_count;
++        RECT dirty_buffer[16], *dirty = present_dirty_rects( present_info, i, dirty_buffer, ARRAY_SIZE(dirty_buffer), &dirty_count );
+ 
+-        driver_funcs->p_vulkan_surface_presented( surface->hwnd, surface->driver_private, swapchain_res );
++        driver_funcs->p_vulkan_surface_presented( surface->hwnd, surface->driver_private, swapchain_res, dirty, dirty_count );
+ 
+         if (swapchain_res < VK_SUCCESS) continue;
+         if (!NtUserGetClientRect( surface->hwnd, &client_rect, NtUserGetDpiForWindow( surface->hwnd ) ))
+@@ -612,7 +654,7 @@ static void nulldrv_vulkan_surface_update( HWND hwnd, void *private )
+ {
+ }
+ 
+-static void nulldrv_vulkan_surface_presented( HWND hwnd, void *private, VkResult result )
++static void nulldrv_vulkan_surface_presented( HWND hwnd, void *private, VkResult result, const RECT *dirty, UINT count )
+ {
+ }
+ 
+@@ -686,10 +728,10 @@ static void lazydrv_vulkan_surface_update( HWND hwnd, void *private )
+     return driver_funcs->p_vulkan_surface_update( hwnd, private );
+ }
+ 
+-static void lazydrv_vulkan_surface_presented( HWND hwnd, void *private, VkResult result )
++static void lazydrv_vulkan_surface_presented( HWND hwnd, void *private, VkResult result, const RECT *dirty, UINT count )
+ {
+     vulkan_driver_load();
+-    driver_funcs->p_vulkan_surface_presented( hwnd, private, result );
++    driver_funcs->p_vulkan_surface_presented( hwnd, private, result, dirty, count );
+ }
+ 
+ static VkBool32 lazydrv_vkGetPhysicalDeviceWin32PresentationSupportKHR( VkPhysicalDevice device, uint32_t queue )
+diff --git a/dlls/winemac.drv/vulkan.c b/dlls/winemac.drv/vulkan.c
+index 8b375b6..ba316fa 100644
+--- a/dlls/winemac.drv/vulkan.c
++++ b/dlls/winemac.drv/vulkan.c
+@@ -183,7 +183,7 @@ static void macdrv_vulkan_surface_update(HWND hwnd, void *private)
+ {
+ }
+ 
+-static void macdrv_vulkan_surface_presented(HWND hwnd, void *private, VkResult result)
++static void macdrv_vulkan_surface_presented(HWND hwnd, void *private, VkResult result, const RECT *dirty, UINT count)
+ {
+ }
+ 
+diff --git a/dlls/winewayland.drv/vulkan.c b/dlls/winewayland.drv/vulkan.c
+index 3ac2367..83b53b1 100644
+--- a/dlls/winewayland.drv/vulkan.c
++++ b/dlls/winewayland.drv/vulkan.c
+@@ -119,7 +119,7 @@ static void wayland_vulkan_surface_update(HWND hwnd, void *private)
+ {
+ }
+ 
+-static void wayland_vulkan_surface_presented(HWND hwnd, void *private, VkResult result)
++static void wayland_vulkan_surface_presented(HWND hwnd, void *private, VkResult result, const RECT *dirty, UINT count)
+ {
+     HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
+     ensure_window_surface_contents(toplevel);
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index 34367a4..90711ca 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -646,13 +646,14 @@ static void describe_layers( const struct layers *layers, struct layer_desc *des
+  * window surface painted: what is under a visual with alpha changed, or the
+  * visual did. The layers are named on WINDOW for the window surface's flush,
+  * which composes them over what it puts under them (bitblt.c). */
+-static void compose_layers( HWND toplevel, Window window, const RECT *area )
++static void compose_layers( HWND toplevel, Window window, const RECT *areas, UINT area_count )
+ {
+     struct layers layers = { 0 };
+     struct layer_desc desc;
+     struct xrender_layer all[MAX_LAYERS + 1];
+-    HRGN regions[MAX_LAYERS];
+-    unsigned int i, base = 0;
++    HRGN regions[MAX_LAYERS], *clips = NULL;
++    RECT *rects = NULL;
++    unsigned int i, base = 0, n = 0;
+ 
+     add_layers( toplevel, toplevel, &layers );
+     describe_layers( &layers, &desc, regions );
+@@ -663,19 +664,42 @@ static void compose_layers( HWND toplevel, Window window, const RECT *area )
+     if (read_window_gdi_layer( gdi_display, window, &all[0] )) base = 1;
+     memcpy( all + base, layers.layer, layers.count * sizeof(*all) );
+ 
++    /* all of the frame's parts are composed in one go, so that they show together */
++    if (!(rects = malloc( layers.count * area_count * sizeof(*rects) )) ||
++        !(clips = malloc( layers.count * area_count * sizeof(*clips) )))
++    {
++        free( rects );
++        for (i = 0; i < layers.count; i++) if (regions[i]) NtGdiDeleteObjectApp( regions[i] );
++        return;
++    }
+     for (i = 0; i < layers.count; i++)
+     {
+         RECT rect;
++        UINT j;
+ 
+-        if (!layers.layer[i].alpha || !intersect_rect( &rect, &layers.layer[i].rect, area )) continue;
+-        if (regions[i])
+-            NtGdiOffsetRgn( regions[i], layers.layer[i].rect.left - rect.left, layers.layer[i].rect.top - rect.top );
+-        TRACE( "%p: %s from %u layers into %lx%s\n", layers.hwnd[i], wine_dbgstr_rect( &rect ), layers.count,
+-               window, base ? " over its window surface" : "" );
+-        /* the layers above it count too: they are blended over it */
+-        xrender_compose_layers( window, &rect, regions[i], all, layers.count + base );
++        if (!layers.layer[i].alpha) continue;
++        for (j = 0; j < area_count; j++)
++        {
++            if (!intersect_rect( &rect, &layers.layer[i].rect, &areas[j] )) continue;
++            clips[n] = 0;
++            /* the region is relative to the composed rectangle's corner */
++            if (regions[i])
++            {
++                clips[n] = NtGdiCreateRectRgn( 0, 0, 0, 0 );
++                NtGdiCombineRgn( clips[n], regions[i], 0, RGN_COPY );
++                NtGdiOffsetRgn( clips[n], layers.layer[i].rect.left - rect.left, layers.layer[i].rect.top - rect.top );
++            }
++            TRACE( "%p: %s from %u layers into %lx%s\n", layers.hwnd[i], wine_dbgstr_rect( &rect ), layers.count,
++                   window, base ? " over its window surface" : "" );
++            /* the layers above it count too: they are blended over it */
++            rects[n++] = rect;
++        }
+     }
++    if (n) xrender_compose_layers_areas( window, rects, clips, n, all, layers.count + base );
++    for (i = 0; i < n; i++) if (clips[i]) NtGdiDeleteObjectApp( clips[i] );
+     for (i = 0; i < layers.count; i++) if (regions[i]) NtGdiDeleteObjectApp( regions[i] );
++    free( rects );
++    free( clips );
+ }
+ 
+ /* HWND's layer went: the top-level's window names the rest */
+@@ -686,7 +710,7 @@ static void layers_changed( HWND hwnd )
+     Window window;
+ 
+     if (toplevel && (window = X11DRV_get_whole_window( toplevel )))
+-        compose_layers( toplevel, window, &empty );
++        compose_layers( toplevel, window, &empty, 1 );
+ }
+ 
+ /* REGION (HWND's visible part, relative to RECT's corner; 0: all of RECT)
+@@ -1020,14 +1044,62 @@ static void wait_frame_landed( struct x11drv_vulkan_surface *surface )
+     }
+ }
+ 
+-static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult result )
++/* where the frame changed, in the top-level's X window: DIRTY (in the frame) at RECT_DST, or all of
++ * RECT_DST when the frame is scaled or the present did not say */
++static UINT presented_areas( const struct x11drv_vulkan_surface *surface, const RECT *rect_dst,
++                             const RECT *dirty, UINT count, RECT *areas, UINT size )
++{
++    UINT i, n = 0;
++
++    if (!dirty || !count || count > size || rect_dst->right - rect_dst->left != surface->rect.right ||
++        rect_dst->bottom - rect_dst->top != surface->rect.bottom)
++    {
++        areas[0] = *rect_dst;
++        return 1;
++    }
++    for (i = 0; i < count; i++)
++    {
++        RECT area = dirty[i];
++
++        OffsetRect( &area, rect_dst->left, rect_dst->top );
++        if (intersect_rect( &areas[n], &area, rect_dst )) n++;
++    }
++    return n;
++}
++
++/* REGION (relative to RECT_DST's corner, 0: all of it) limited to AREAS */
++static HRGN clip_to_areas( HRGN region, const RECT *rect_dst, const RECT *areas, UINT count )
++{
++    HRGN dirty, rect;
++    UINT i;
++
++    if (count == 1 && EqualRect( &areas[0], rect_dst )) return region;
++    dirty = NtGdiCreateRectRgn( 0, 0, 0, 0 );
++    for (i = 0; i < count; i++)
++    {
++        rect = NtGdiCreateRectRgn( areas[i].left - rect_dst->left, areas[i].top - rect_dst->top,
++                                   areas[i].right - rect_dst->left, areas[i].bottom - rect_dst->top );
++        NtGdiCombineRgn( dirty, dirty, rect, RGN_OR );
++        NtGdiDeleteObjectApp( rect );
++    }
++    if (region)
++    {
++        NtGdiCombineRgn( region, region, dirty, RGN_AND );
++        NtGdiDeleteObjectApp( dirty );
++        return region;
++    }
++    return dirty;
++}
++
++static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult result, const RECT *dirty, UINT dirty_count )
+ {
+     struct x11drv_vulkan_surface *surface = private;
+     HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+     struct x11drv_win_data *data;
+-    RECT rect_dst, rect;
++    RECT rect_dst, rect, areas[16];
+     Drawable window;
+     HRGN region;
++    UINT area_count;
+     HDC hdc;
+ 
+     /* the window is gone (the present fails as out of date): nothing to show */
+@@ -1075,12 +1147,14 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+         }
+     }
+ 
++    /* only what changed is put into the window and composed again */
++    area_count = presented_areas( surface, &rect_dst, dirty, dirty_count, areas, ARRAY_SIZE(areas) );
+     if (!surface->alpha) region = exclude_alpha_layers_above( hwnd, toplevel, region, &rect_dst );
+     if (surface->alpha)
+     {
+         /* blended over the layers under it, on the X server */
+         surface_forget_shown( surface );
+-        compose_layers( toplevel, window, &rect_dst );
++        compose_layers( toplevel, window, areas, area_count );
+         if (region) NtGdiDeleteObjectApp( region );
+         NtUserReleaseDC( hwnd, hdc );
+         return;
+@@ -1101,7 +1175,7 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+             copy_shown_frame( surface );
+         }
+         else surface_forget_shown( surface );
+-        compose_layers( toplevel, window, &rect_dst );
++        compose_layers( toplevel, window, areas, area_count );
+         if (region) NtGdiDeleteObjectApp( region );
+         NtUserReleaseDC( hwnd, hdc );
+         return;
+@@ -1109,6 +1183,7 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+ #endif
+     if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
+         set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
++    region = clip_to_areas( region, &rect_dst, areas, area_count );
+     if (region) NtGdiExtSelectClipRgn( surface->hdc_dst, region, RGN_COPY );
+ 
+     NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
+@@ -1122,7 +1197,7 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
+     else
+         surface_forget_shown( surface );
+     /* a layer with alpha over this one is blended over the new frame */
+-    compose_layers( toplevel, window, &rect_dst );
++    compose_layers( toplevel, window, areas, area_count );
+ 
+     if (region) NtGdiDeleteObjectApp( region );
+     if (hdc) NtUserReleaseDC( hwnd, hdc );
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 9cd443c..925c012 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -301,6 +301,8 @@ struct xrender_layer
+     RECT     rect;       /* where it is, in the destination's coordinates */
+     BOOL     alpha;      /* premultiplied alpha: blended, not copied */
+ };
++extern BOOL xrender_compose_layers_areas( Window window, const RECT *rects, const HRGN *regions, unsigned int area_count,
++                                          const struct xrender_layer *layers, unsigned int count );
+ extern BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+                                     const struct xrender_layer *layers, unsigned int count );
+ extern BOOL xrender_compose_layers_clip( Window window, const RECT *rect, Region clip,
+diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
+index 3cd877e..53d31f3 100644
+--- a/dlls/winex11.drv/xrender.c
++++ b/dlls/winex11.drv/xrender.c
+@@ -2384,54 +2384,88 @@ BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN reg
+ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+                              const struct xrender_layer *layers, unsigned int count )
+ {
+-    Region clip = x_region_from_rgn( region, rect );
+-    BOOL ret = xrender_compose_layers_clip( window, rect, clip, layers, count );
+-
+-    if (clip) XDestroyRegion( clip );
+-    return ret;
++    return xrender_compose_layers_areas( window, rect, &region, 1, layers, count );
+ }
+ 
++static BOOL compose_areas( Window window, const RECT *rects, const Region *clips, unsigned int area_count,
++                           const struct xrender_layer *layers, unsigned int count );
++
+ /* the same, clipped by CLIP (in WINDOW's coordinates; 0: none) */
+ BOOL xrender_compose_layers_clip( Window window, const RECT *rect, Region clip,
+                                   const struct xrender_layer *layers, unsigned int count )
+ {
+-    int width = rect->right - rect->left, height = rect->bottom - rect->top;
++    return compose_areas( window, rect, &clip, 1, layers, count );
++}
++
++/* the same for AREA_COUNT rectangles (each clipped by its region, relative to its corner) in one
++ * go: the server gets the frame's parts together, and shows them at once */
++BOOL xrender_compose_layers_areas( Window window, const RECT *rects, const HRGN *regions, unsigned int area_count,
++                                   const struct xrender_layer *layers, unsigned int count )
++{
++    Region clips[16];
++    unsigned int i, done = 0;
++    BOOL ret = TRUE;
++
++    while (done < area_count)
++    {
++        unsigned int n = min( area_count - done, ARRAY_SIZE(clips) );
++
++        for (i = 0; i < n; i++) clips[i] = x_region_from_rgn( regions[done + i], &rects[done + i] );
++        if (!compose_areas( window, rects + done, clips, n, layers, count )) ret = FALSE;
++        for (i = 0; i < n; i++) if (clips[i]) XDestroyRegion( clips[i] );
++        done += n;
++    }
++    return ret;
++}
++
++static BOOL compose_areas( Window window, const RECT *rects, const Region *clips, unsigned int area_count,
++                           const struct xrender_layer *layers, unsigned int count )
++{
+     XRenderPictFormat *dst_format, *src_format[MAX_LAYERS + 1]; /* and the window surface's image */
+     static const XRenderColor black = { 0, 0, 0, 0xffff }, clear = { 0, 0, 0, 0 };
+     XRenderPictureAttributes pa;
+-    Picture dst_pict, tmp_pict, src_pict;
++    Picture dst_pict, tmp_pict, src_pict[MAX_LAYERS + 1];
+     Pixmap tmp;
+-    unsigned int i;
++    unsigned int i, a;
+ 
+-    if (!xrender_up || width <= 0 || height <= 0) return FALSE;
++    if (!xrender_up || !area_count) return FALSE;
+     if (!(dst_format = format_for_drawable( window ))) return FALSE;
+     count = min( count, ARRAY_SIZE(src_format) );
+     /* format_for_drawable expects its own errors: not inside ours */
+     for (i = 0; i < count; i++) src_format[i] = format_for_drawable( layers[i].drawable );
+     pa.subwindow_mode = IncludeInferiors;
+     X11DRV_expect_error( gdi_display, format_error, NULL );
+-    tmp = XCreatePixmap( gdi_display, window, width, height, dst_format->depth );
+-    tmp_pict = pXRenderCreatePicture( gdi_display, tmp, dst_format, 0, &pa );
+-    /* a window with alpha (a sheet of glass): what no layer covers is transparent */
+-    pXRenderFillRectangle( gdi_display, PictOpSrc, tmp_pict, dst_format->depth == 32 ? &clear : &black,
+-                           0, 0, width, height );
+     for (i = 0; i < count; i++)
+-    {
+-        RECT r;
+-        if (!src_format[i] || !intersect_rect( &r, &layers[i].rect, rect )) continue;
+-        src_pict = pXRenderCreatePicture( gdi_display, layers[i].drawable, src_format[i], CPSubwindowMode, &pa );
+-        pXRenderComposite( gdi_display, layers[i].alpha ? PictOpOver : PictOpSrc, src_pict, 0, tmp_pict,
+-                           r.left - layers[i].rect.left, r.top - layers[i].rect.top, 0, 0,
+-                           r.left - rect->left, r.top - rect->top, r.right - r.left, r.bottom - r.top );
+-        pXRenderFreePicture( gdi_display, src_pict );
+-    }
+-    dst_pict = pXRenderCreatePicture( gdi_display, window, dst_format, 0, &pa );
+-    if (clip) pXRenderSetPictureClipRegion( gdi_display, dst_pict, clip );
+-    pXRenderComposite( gdi_display, PictOpSrc, tmp_pict, 0, dst_pict, 0, 0, 0, 0,
+-                       rect->left, rect->top, width, height );
+-    pXRenderFreePicture( gdi_display, dst_pict );
+-    pXRenderFreePicture( gdi_display, tmp_pict );
+-    XFreePixmap( gdi_display, tmp );
++        src_pict[i] = src_format[i] ? pXRenderCreatePicture( gdi_display, layers[i].drawable, src_format[i],
++                                                              CPSubwindowMode, &pa ) : 0;
++    for (a = 0; a < area_count; a++)
++    {
++        const RECT *rect = &rects[a];
++        int width = rect->right - rect->left, height = rect->bottom - rect->top;
++
++        if (width <= 0 || height <= 0) continue;
++        tmp = XCreatePixmap( gdi_display, window, width, height, dst_format->depth );
++        tmp_pict = pXRenderCreatePicture( gdi_display, tmp, dst_format, 0, &pa );
++        /* a window with alpha (a sheet of glass): what no layer covers is transparent */
++        pXRenderFillRectangle( gdi_display, PictOpSrc, tmp_pict, dst_format->depth == 32 ? &clear : &black,
++                               0, 0, width, height );
++        for (i = 0; i < count; i++)
++        {
++            RECT r;
++            if (!src_pict[i] || !intersect_rect( &r, &layers[i].rect, rect )) continue;
++            pXRenderComposite( gdi_display, layers[i].alpha ? PictOpOver : PictOpSrc, src_pict[i], 0, tmp_pict,
++                               r.left - layers[i].rect.left, r.top - layers[i].rect.top, 0, 0,
++                               r.left - rect->left, r.top - rect->top, r.right - r.left, r.bottom - r.top );
++        }
++        dst_pict = pXRenderCreatePicture( gdi_display, window, dst_format, 0, &pa );
++        if (clips[a]) pXRenderSetPictureClipRegion( gdi_display, dst_pict, clips[a] );
++        pXRenderComposite( gdi_display, PictOpSrc, tmp_pict, 0, dst_pict, 0, 0, 0, 0,
++                           rect->left, rect->top, width, height );
++        pXRenderFreePicture( gdi_display, dst_pict );
++        pXRenderFreePicture( gdi_display, tmp_pict );
++        XFreePixmap( gdi_display, tmp );
++    }
++    for (i = 0; i < count; i++) if (src_pict[i]) pXRenderFreePicture( gdi_display, src_pict[i] );
+     XSync( gdi_display, False );
+     if (X11DRV_check_error())
+     {
+@@ -2449,6 +2483,12 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+     return FALSE;
+ }
+ 
++BOOL xrender_compose_layers_areas( Window window, const RECT *rects, const HRGN *regions, unsigned int area_count,
++                                   const struct xrender_layer *layers, unsigned int count )
++{
++    return FALSE;
++}
++
+ BOOL xrender_compose_layers_clip( Window window, const RECT *rect, Region clip,
+                                   const struct xrender_layer *layers, unsigned int count )
+ {
+diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
+index 4b4908f..bedf893 100644
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -46,7 +46,7 @@ struct vulkan_client_object
+ #include "wine/rbtree.h"
+ 
+ /* Wine internal vulkan driver version, needs to be bumped upon vulkan_funcs changes. */
+-#define WINE_VULKAN_DRIVER_VERSION 35
++#define WINE_VULKAN_DRIVER_VERSION 36
+ 
+ struct vulkan_object
+ {
+@@ -179,7 +179,8 @@ struct vulkan_driver_funcs
+     void (*p_vulkan_surface_destroy)(HWND, void *);
+     void (*p_vulkan_surface_detach)(HWND, void *);
+     void (*p_vulkan_surface_update)(HWND, void *);
+-    void (*p_vulkan_surface_presented)(HWND, void *, VkResult);
++    /* the frame changed only in DIRTY's COUNT rectangles (in the swap chain's image) when DIRTY is set */
++    void (*p_vulkan_surface_presented)(HWND, void *, VkResult, const RECT *dirty, UINT count);
+ 
+     VkBool32 (*p_vkGetPhysicalDeviceWin32PresentationSupportKHR)(VkPhysicalDevice, uint32_t);
+     const char *(*p_get_host_surface_extension)(void);
