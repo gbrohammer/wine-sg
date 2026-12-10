@@ -2,7 +2,10 @@
 # wine-sg-install: install a Windows application into the wine-sg prefix,
 # downloading it from its publisher.
 #
-#   wine-sg-install teams     Microsoft Teams (and the WebView2 runtime it needs)
+#   wine-sg-install [--no-start] teams         Microsoft Teams (and the WebView2 runtime it needs)
+#   wine-sg-install [--no-start] apple-music   Apple Music, from the Microsoft Store
+#
+# --no-start installs without starting the application afterwards.
 #
 # The prefix is WINEPREFIX, by default ~/.local/share/wine-sg/prefix. Downloads go to
 # ~/.cache/wine-sg and are deleted once installed.
@@ -11,13 +14,33 @@ ROOT=$(dirname "$(dirname "$(readlink -f "$0")")")
 . "$ROOT/lib/wine-sg/prefix-setup.sh"
 
 usage() {
-    echo "usage: wine-sg-install teams" >&2
+    echo "usage: wine-sg-install [--no-start] teams|apple-music" >&2
     exit 2
 }
 
 say() { echo "wine-sg-install: $*" >&2; }
 
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/wine-sg"
+
+START=1
+
+# start ALIAS NAME: start an installed application through its alias, unless --no-start
+start_app() {
+    [ "$START" = 1 ] || { say "$2 is installed; start it from the application menu ($2)"; return 0; }
+    say "starting $2; from now on start it from the application menu ($2)"
+    win=$(WINEDEBUG=-all "$WINE" winepath -w "$1")
+    WINEDEBUG=-all setsid "$WINE" "$win" >/dev/null 2>&1 < /dev/null &
+}
+
+# add_packages MAIN [DEPENDENCY...]: add an MSIX package through PackageManager, as Windows does
+add_packages() {
+    set -- $(for f in "$@"; do WINEDEBUG=-all "$WINE" winepath -w "$f"; done)
+    out=$(WINEDEBUG=-all "$WINE" "$ROOT/lib/wine-sg/msix-install.exe" add "$@" 2>&1) || true
+    case $out in
+    *AddStatus=1*) return 0 ;;
+    *) printf '%s\n' "$out" >&2; return 1 ;;
+    esac
+}
 
 # download URL FILE: fetch into the cache, resuming a partial download
 download() {
@@ -54,24 +77,59 @@ install_teams() {
     else
         download "$TEAMS_URL" MSTeams-x64.msix
         say "installing Teams"
-        msix=$(WINEDEBUG=-all "$WINE" winepath -w "$CACHE/MSTeams-x64.msix")
-        out=$(WINEDEBUG=-all "$WINE" "$ROOT/lib/wine-sg/msix-install.exe" add "$msix" 2>&1) || true
-        case $out in
-        *AddStatus=1*) ;;
-        *) printf '%s\n' "$out" >&2; say "adding the Teams package failed"; exit 1 ;;
-        esac
+        add_packages "$CACHE/MSTeams-x64.msix" || { say "adding the Teams package failed"; exit 1; }
         rm -f "$CACHE/MSTeams-x64.msix"
         alias=$(find "$c/users" -path '*/AppData/Local/Microsoft/WindowsApps/ms-teams.exe' -print -quit 2>/dev/null)
         [ -n "$alias" ] || { say "the Teams package has no ms-teams.exe alias"; exit 1; }
     fi
 
-    say "starting Teams; from now on start it from the application menu (Microsoft Teams)"
-    win=$(WINEDEBUG=-all "$WINE" winepath -w "$alias")
-    WINEDEBUG=-all setsid "$WINE" "$win" >/dev/null 2>&1 < /dev/null &
+    start_app "$alias" "Microsoft Teams"
 }
 
+# Apple Music's Store product; the Store's delivery service gives its bundle and the
+# VCLibs frameworks it depends on (no account needed)
+APPLE_MUSIC_PRODUCT=9PFHDD62MXS1
+
+install_apple_music() {
+    command -v python3 >/dev/null || { say "python3 is needed"; exit 1; }
+    ensure_prefix
+    c="$WINEPREFIX/drive_c"
+
+    # The Store's current package needs Windows 11 24H2 (MinVersion 10.0.26100)
+    build=$(WINEDEBUG=-all "$WINE" reg query 'HKLM\Software\Microsoft\Windows NT\CurrentVersion' /v CurrentBuild 2>/dev/null |
+        tr -d '\r' | awk '$1 == "CurrentBuild" { print $3 }')
+    if [ "${build:-0}" -lt 26100 ]; then
+        say "setting the prefix to Windows 11"
+        WINEDEBUG=-all "$WINE" winecfg /v win11
+        WINEDEBUG=-all "$ROOT/bin/wineserver" -w
+    fi
+
+    alias=$(find "$c/users" -path '*/AppData/Local/Microsoft/WindowsApps/AppleMusic.exe' -print -quit 2>/dev/null)
+    if [ -n "$alias" ]; then
+        say "Apple Music is installed"
+    else
+        dir="$CACHE/apple-music"
+        rm -rf "$dir"
+        say "downloading Apple Music from the Microsoft Store's delivery service"
+        python3 -I "$ROOT/lib/wine-sg/store-download.py" "$APPLE_MUSIC_PRODUCT" "$dir" >&2 ||
+            { say "the download failed"; exit 1; }
+        main=$(find "$dir" -maxdepth 1 -name 'AppleInc.AppleMusicWin_*' -print -quit)
+        [ -n "$main" ] || { say "the Store gave no Apple Music package"; exit 1; }
+        say "installing Apple Music"
+        add_packages "$main" $(find "$dir" -maxdepth 1 -type f ! -name 'AppleInc.AppleMusicWin_*' | sort) ||
+            { say "adding the Apple Music package failed"; exit 1; }
+        rm -rf "$dir"
+        alias=$(find "$c/users" -path '*/AppData/Local/Microsoft/WindowsApps/AppleMusic.exe' -print -quit 2>/dev/null)
+        [ -n "$alias" ] || { say "the Apple Music package has no AppleMusic.exe alias"; exit 1; }
+    fi
+
+    start_app "$alias" "Apple Music"
+}
+
+[ "${1:-}" = --no-start ] && { START=0; shift; }
 [ $# -eq 1 ] || usage
 case $1 in
 teams) install_teams ;;
+apple-music) install_apple_music ;;
 *) usage ;;
 esac

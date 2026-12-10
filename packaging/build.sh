@@ -124,6 +124,8 @@ mkdir -p "$R/lib/wine-sg" "$R/share/wine-sg" "$STAGE/usr/bin"
 x86_64-w64-mingw32-gcc -O2 -o "$R/lib/wine-sg/msix-install.exe" "$REPO/test/msix-probe.c" -lruntimeobject -lshlwapi
 x86_64-w64-mingw32-strip "$R/lib/wine-sg/msix-install.exe"
 install -m 644 "$HERE/bin/prefix-setup.sh" "$R/lib/wine-sg/"
+install -m 755 "$HERE/bin/store-download.py" "$R/lib/wine-sg/"
+install -m 644 "$HERE/certs/MicRooCerAut2011.pem" "$R/share/wine-sg/"
 install -m 755 "$HERE/bin/wine-sg" "$HERE/bin/wine-sg-install" "$R/bin/"
 ln -sf "$P/bin/wine-sg" "$STAGE/usr/bin/wine-sg"
 ln -sf "$P/bin/wine-sg-install" "$STAGE/usr/bin/wine-sg-install"
