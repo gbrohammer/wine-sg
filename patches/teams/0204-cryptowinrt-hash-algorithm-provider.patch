@@ -1,0 +1,1001 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] cryptowinrt: Add HashAlgorithmProvider and HashAlgorithmNames.
+
+Windows.Security.Cryptography.Core's hash providers, over bcrypt: MD5,
+SHA1, SHA256, SHA384 and SHA512, whole (HashData) or in parts
+(CreateHash, Append, GetValueAndReset), and the algorithm names.
+
+They answer as on Windows 11: names are case-sensitive, an unknown name
+fails with HRESULT_FROM_WIN32(ERROR_NOT_FOUND), the MAC algorithms'
+names with E_NOTIMPL, a NULL buffer hashes as an empty one, a hash
+starts over after GetValueAndReset, providers and hashes are agile and
+have weak references, and the factories have no runtime class name.
+
+A probe of all of this gives the same output on Windows 11 and on Wine.
+---
+diff --git a/dlls/cryptowinrt/Makefile.in b/dlls/cryptowinrt/Makefile.in
+index 8d9d23a..5fe7f42 100644
+--- a/dlls/cryptowinrt/Makefile.in
++++ b/dlls/cryptowinrt/Makefile.in
+@@ -5,5 +5,7 @@ SOURCES = \
+ 	async.c \
+ 	classes.idl \
+ 	credentials.c \
++	hash.c \
+ 	main.c \
+-	provider.idl
++	provider.idl \
++	weakref.c
+diff --git a/dlls/cryptowinrt/classes.idl b/dlls/cryptowinrt/classes.idl
+index 62272d2..b36446a 100644
+--- a/dlls/cryptowinrt/classes.idl
++++ b/dlls/cryptowinrt/classes.idl
+@@ -20,3 +20,4 @@
+ 
+ #include "windows.security.cryptography.idl"
+ #include "windows.security.credentials.idl"
++#include "windows.security.cryptography.core.idl"
+diff --git a/dlls/cryptowinrt/hash.c b/dlls/cryptowinrt/hash.c
+new file mode 100644
+index 0000000..f6d7813
+--- /dev/null
++++ b/dlls/cryptowinrt/hash.c
+@@ -0,0 +1,553 @@
++/* Windows.Security.Cryptography.Core: HashAlgorithmNames, HashAlgorithmProvider, CryptographicHash
++ *
++ * Copyright 2026 Stained Glass OS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "bcrypt.h"
++#define WIDL_using_Windows_Security_Cryptography_Core
++#include "windows.security.cryptography.core.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(crypto);
++
++/* As on Windows: the algorithm names are matched exactly (upper case), an unknown one gives
++ * ERROR_NOT_FOUND, no buffer hashes as an empty one, and a provider and a hash also answer
++ * IWeakReferenceSource. */
++static const struct algorithm
++{
++    const WCHAR *name;
++    const WCHAR *bcrypt;
++    UINT32 length;
++}
++algorithms[] =
++{
++    { L"MD5",    BCRYPT_MD5_ALGORITHM,    16 },
++    { L"SHA1",   BCRYPT_SHA1_ALGORITHM,   20 },
++    { L"SHA256", BCRYPT_SHA256_ALGORITHM, 32 },
++    { L"SHA384", BCRYPT_SHA384_ALGORITHM, 48 },
++    { L"SHA512", BCRYPT_SHA512_ALGORITHM, 64 },
++};
++
++static HRESULT hstring_create( const WCHAR *str, HSTRING *out )
++{
++    if (!out) return E_POINTER;
++    return WindowsCreateString( str, wcslen( str ), out );
++}
++
++static HRESULT bcrypt_hresult( NTSTATUS status )
++{
++    if (!status) return S_OK;
++    if (status == STATUS_NO_MEMORY) return E_OUTOFMEMORY;
++    return HRESULT_FROM_NT( status );
++}
++
++/* a running hash of an algorithm */
++static HRESULT hash_begin( const struct algorithm *algorithm, BCRYPT_ALG_HANDLE *alg, BCRYPT_HASH_HANDLE *hash )
++{
++    NTSTATUS status;
++
++    *hash = NULL;
++    if ((status = BCryptOpenAlgorithmProvider( alg, algorithm->bcrypt, NULL, 0 ))) return bcrypt_hresult( status );
++    if ((status = BCryptCreateHash( *alg, hash, NULL, 0, NULL, 0, 0 )))
++    {
++        BCryptCloseAlgorithmProvider( *alg, 0 );
++        *alg = NULL;
++    }
++    return bcrypt_hresult( status );
++}
++
++static void hash_end( BCRYPT_ALG_HANDLE alg, BCRYPT_HASH_HANDLE hash )
++{
++    if (hash) BCryptDestroyHash( hash );
++    if (alg) BCryptCloseAlgorithmProvider( alg, 0 );
++}
++
++static HRESULT hash_append( BCRYPT_HASH_HANDLE hash, IBuffer *data )
++{
++    UINT32 length;
++    BYTE *bytes;
++    HRESULT hr;
++
++    if (FAILED(hr = cryptowinrt_buffer_copy( data, &bytes, &length ))) return hr;
++    if (length) hr = bcrypt_hresult( BCryptHashData( hash, bytes, length, 0 ) );
++    free( bytes );
++    return hr;
++}
++
++static HRESULT hash_finish( const struct algorithm *algorithm, BCRYPT_HASH_HANDLE hash, IBuffer **value )
++{
++    BYTE digest[64];
++    HRESULT hr;
++
++    if (FAILED(hr = bcrypt_hresult( BCryptFinishHash( hash, digest, algorithm->length, 0 ) ))) return hr;
++    return cryptowinrt_buffer_create( digest, algorithm->length, value );
++}
++
++/* CryptographicHash */
++struct hash
++{
++    IHashComputation IHashComputation_iface;
++    struct crypto_weak_source weak_source;
++    LONG ref;
++    const struct algorithm *algorithm;
++    CRITICAL_SECTION cs;
++    BCRYPT_ALG_HANDLE alg;
++    BCRYPT_HASH_HANDLE handle;
++};
++
++static inline struct hash *impl_from_IHashComputation( IHashComputation *iface )
++{
++    return CONTAINING_RECORD( iface, struct hash, IHashComputation_iface );
++}
++
++static HRESULT WINAPI hash_QueryInterface( IHashComputation *iface, REFIID iid, void **out )
++{
++    struct hash *impl = impl_from_IHashComputation( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IHashComputation ))
++    {
++        IInspectable_AddRef( (*out = &impl->IHashComputation_iface) );
++        return S_OK;
++    }
++    if (crypto_weak_query( &impl->weak_source, iid, out )) return S_OK;
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI hash_AddRef( IHashComputation *iface )
++{
++    struct hash *impl = impl_from_IHashComputation( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI hash_Release( IHashComputation *iface )
++{
++    struct hash *impl = impl_from_IHashComputation( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        crypto_weak_detach( &impl->weak_source );
++        hash_end( impl->alg, impl->handle );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI hash_GetIids( IHashComputation *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IHashComputation, &IID_IWeakReferenceSource };
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++    return inspectable_iids( list, ARRAY_SIZE(list), iid_count, iids );
++}
++
++static HRESULT WINAPI hash_GetRuntimeClassName( IHashComputation *iface, HSTRING *class_name )
++{
++    return hstring_create( RuntimeClass_Windows_Security_Cryptography_Core_CryptographicHash, class_name );
++}
++
++static HRESULT WINAPI hash_GetTrustLevel( IHashComputation *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI hash_Append( IHashComputation *iface, IBuffer *data )
++{
++    struct hash *impl = impl_from_IHashComputation( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, data %p.\n", iface, data );
++
++    EnterCriticalSection( &impl->cs );
++    hr = hash_append( impl->handle, data );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI hash_GetValueAndReset( IHashComputation *iface, IBuffer **value )
++{
++    struct hash *impl = impl_from_IHashComputation( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    EnterCriticalSection( &impl->cs );
++    hr = hash_finish( impl->algorithm, impl->handle, value );
++    BCryptDestroyHash( impl->handle );
++    impl->handle = NULL;
++    if (FAILED(bcrypt_hresult( BCryptCreateHash( impl->alg, &impl->handle, NULL, 0, NULL, 0, 0 ) )))
++        ERR( "failed to start a new hash\n" );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static const struct IHashComputationVtbl hash_vtbl =
++{
++    hash_QueryInterface,
++    hash_AddRef,
++    hash_Release,
++    hash_GetIids,
++    hash_GetRuntimeClassName,
++    hash_GetTrustLevel,
++    hash_Append,
++    hash_GetValueAndReset,
++};
++
++static HRESULT hash_create( const struct algorithm *algorithm, IHashComputation **out )
++{
++    struct hash *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = hash_begin( algorithm, &impl->alg, &impl->handle )))
++    {
++        free( impl );
++        return hr;
++    }
++    impl->IHashComputation_iface.lpVtbl = &hash_vtbl;
++    impl->ref = 1;
++    impl->algorithm = algorithm;
++    InitializeCriticalSection( &impl->cs );
++    crypto_weak_init( &impl->weak_source, (IInspectable *)&impl->IHashComputation_iface, &impl->ref );
++    *out = &impl->IHashComputation_iface;
++    return S_OK;
++}
++
++/* HashAlgorithmProvider */
++struct provider
++{
++    IHashAlgorithmProvider IHashAlgorithmProvider_iface;
++    struct crypto_weak_source weak_source;
++    LONG ref;
++    const struct algorithm *algorithm;
++};
++
++static inline struct provider *impl_from_IHashAlgorithmProvider( IHashAlgorithmProvider *iface )
++{
++    return CONTAINING_RECORD( iface, struct provider, IHashAlgorithmProvider_iface );
++}
++
++static HRESULT WINAPI provider_QueryInterface( IHashAlgorithmProvider *iface, REFIID iid, void **out )
++{
++    struct provider *impl = impl_from_IHashAlgorithmProvider( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IHashAlgorithmProvider ))
++    {
++        IInspectable_AddRef( (*out = &impl->IHashAlgorithmProvider_iface) );
++        return S_OK;
++    }
++    if (crypto_weak_query( &impl->weak_source, iid, out )) return S_OK;
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI provider_AddRef( IHashAlgorithmProvider *iface )
++{
++    struct provider *impl = impl_from_IHashAlgorithmProvider( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI provider_Release( IHashAlgorithmProvider *iface )
++{
++    struct provider *impl = impl_from_IHashAlgorithmProvider( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        crypto_weak_detach( &impl->weak_source );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI provider_GetIids( IHashAlgorithmProvider *iface, ULONG *iid_count, IID **iids )
++{
++    static const IID *const list[] = { &IID_IHashAlgorithmProvider, &IID_IWeakReferenceSource };
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++    return inspectable_iids( list, ARRAY_SIZE(list), iid_count, iids );
++}
++
++static HRESULT WINAPI provider_GetRuntimeClassName( IHashAlgorithmProvider *iface, HSTRING *class_name )
++{
++    return hstring_create( RuntimeClass_Windows_Security_Cryptography_Core_HashAlgorithmProvider, class_name );
++}
++
++static HRESULT WINAPI provider_GetTrustLevel( IHashAlgorithmProvider *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI provider_get_AlgorithmName( IHashAlgorithmProvider *iface, HSTRING *value )
++{
++    struct provider *impl = impl_from_IHashAlgorithmProvider( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return hstring_create( impl->algorithm->name, value );
++}
++
++static HRESULT WINAPI provider_get_HashLength( IHashAlgorithmProvider *iface, UINT32 *value )
++{
++    struct provider *impl = impl_from_IHashAlgorithmProvider( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl->algorithm->length;
++    return S_OK;
++}
++
++static HRESULT WINAPI provider_HashData( IHashAlgorithmProvider *iface, IBuffer *data, IBuffer **value )
++{
++    struct provider *impl = impl_from_IHashAlgorithmProvider( iface );
++    BCRYPT_HASH_HANDLE hash;
++    BCRYPT_ALG_HANDLE alg;
++    HRESULT hr;
++
++    TRACE( "iface %p, data %p, value %p.\n", iface, data, value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (FAILED(hr = hash_begin( impl->algorithm, &alg, &hash ))) return hr;
++    if (SUCCEEDED(hr = hash_append( hash, data ))) hr = hash_finish( impl->algorithm, hash, value );
++    hash_end( alg, hash );
++    return hr;
++}
++
++static HRESULT WINAPI provider_CreateHash( IHashAlgorithmProvider *iface, IHashComputation **value )
++{
++    struct provider *impl = impl_from_IHashAlgorithmProvider( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    return hash_create( impl->algorithm, value );
++}
++
++static const struct IHashAlgorithmProviderVtbl provider_vtbl =
++{
++    provider_QueryInterface,
++    provider_AddRef,
++    provider_Release,
++    provider_GetIids,
++    provider_GetRuntimeClassName,
++    provider_GetTrustLevel,
++    provider_get_AlgorithmName,
++    provider_get_HashLength,
++    provider_HashData,
++    provider_CreateHash,
++};
++
++/* the two static factories */
++struct hash_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IHashAlgorithmNamesStatics IHashAlgorithmNamesStatics_iface;
++    IHashAlgorithmProviderStatics IHashAlgorithmProviderStatics_iface;
++    const IID *statics_iid;
++    void *statics;
++};
++
++static inline struct hash_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct hash_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct hash_factory *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, impl->statics_iid ))
++    {
++        *out = impl->statics;
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++/* the factories are static */
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    struct hash_factory *impl = impl_from_IActivationFactory( iface );
++    const IID *list[] = { &IID_IActivationFactory, impl->statics_iid };
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
++    return inspectable_iids( list, ARRAY_SIZE(list), iid_count, iids );
++}
++
++/* as on Windows, the factories have no class name */
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    *class_name = NULL;
++    return E_ILLEGAL_METHOD_CALL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( names_statics, IHashAlgorithmNamesStatics, struct hash_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI names_statics_get_Md5( IHashAlgorithmNamesStatics *iface, HSTRING *value )
++{
++    return hstring_create( algorithms[0].name, value );
++}
++static HRESULT WINAPI names_statics_get_Sha1( IHashAlgorithmNamesStatics *iface, HSTRING *value )
++{
++    return hstring_create( algorithms[1].name, value );
++}
++static HRESULT WINAPI names_statics_get_Sha256( IHashAlgorithmNamesStatics *iface, HSTRING *value )
++{
++    return hstring_create( algorithms[2].name, value );
++}
++static HRESULT WINAPI names_statics_get_Sha384( IHashAlgorithmNamesStatics *iface, HSTRING *value )
++{
++    return hstring_create( algorithms[3].name, value );
++}
++static HRESULT WINAPI names_statics_get_Sha512( IHashAlgorithmNamesStatics *iface, HSTRING *value )
++{
++    return hstring_create( algorithms[4].name, value );
++}
++
++static const struct IHashAlgorithmNamesStaticsVtbl names_statics_vtbl =
++{
++    names_statics_QueryInterface,
++    names_statics_AddRef,
++    names_statics_Release,
++    names_statics_GetIids,
++    names_statics_GetRuntimeClassName,
++    names_statics_GetTrustLevel,
++    names_statics_get_Md5,
++    names_statics_get_Sha1,
++    names_statics_get_Sha256,
++    names_statics_get_Sha384,
++    names_statics_get_Sha512,
++};
++
++DEFINE_IINSPECTABLE( provider_statics, IHashAlgorithmProviderStatics, struct hash_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI provider_statics_OpenAlgorithm( IHashAlgorithmProviderStatics *iface, HSTRING algorithm,
++        IHashAlgorithmProvider **value )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( algorithm, NULL );
++    struct provider *impl;
++    unsigned int i;
++
++    TRACE( "iface %p, algorithm %s, value %p.\n", iface, debugstr_hstring( algorithm ), value );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++) if (!wcscmp( name, algorithms[i].name )) break;
++    if (i == ARRAY_SIZE(algorithms))
++    {
++        /* Windows knows the MAC algorithms' names (MacAlgorithmNames), but does not hash with them */
++        static const WCHAR *macs[] = { L"HMAC_MD5", L"HMAC_SHA1", L"HMAC_SHA256", L"HMAC_SHA384", L"HMAC_SHA512", L"AES_CMAC" };
++        for (i = 0; i < ARRAY_SIZE(macs); i++) if (!wcscmp( name, macs[i] )) return E_NOTIMPL;
++        return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++    }
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IHashAlgorithmProvider_iface.lpVtbl = &provider_vtbl;
++    impl->ref = 1;
++    impl->algorithm = &algorithms[i];
++    crypto_weak_init( &impl->weak_source, (IInspectable *)&impl->IHashAlgorithmProvider_iface, &impl->ref );
++    *value = &impl->IHashAlgorithmProvider_iface;
++    return S_OK;
++}
++
++static const struct IHashAlgorithmProviderStaticsVtbl provider_statics_vtbl =
++{
++    provider_statics_QueryInterface,
++    provider_statics_AddRef,
++    provider_statics_Release,
++    provider_statics_GetIids,
++    provider_statics_GetRuntimeClassName,
++    provider_statics_GetTrustLevel,
++    provider_statics_OpenAlgorithm,
++};
++
++static struct hash_factory names_factory =
++{
++    .IActivationFactory_iface.lpVtbl = &factory_vtbl,
++    .IHashAlgorithmNamesStatics_iface.lpVtbl = &names_statics_vtbl,
++    .statics_iid = &IID_IHashAlgorithmNamesStatics,
++    .statics = &names_factory.IHashAlgorithmNamesStatics_iface,
++};
++
++static struct hash_factory provider_factory =
++{
++    .IActivationFactory_iface.lpVtbl = &factory_vtbl,
++    .IHashAlgorithmProviderStatics_iface.lpVtbl = &provider_statics_vtbl,
++    .statics_iid = &IID_IHashAlgorithmProviderStatics,
++    .statics = &provider_factory.IHashAlgorithmProviderStatics_iface,
++};
++
++IActivationFactory *hash_names_activation_factory = &names_factory.IActivationFactory_iface;
++IActivationFactory *hash_provider_activation_factory = &provider_factory.IActivationFactory_iface;
+diff --git a/dlls/cryptowinrt/main.c b/dlls/cryptowinrt/main.c
+index 5aa35f6..0162861 100644
+--- a/dlls/cryptowinrt/main.c
++++ b/dlls/cryptowinrt/main.c
+@@ -29,6 +29,8 @@
+ 
+ #define WIDL_using_Windows_Security_Cryptography
+ #include "windows.security.cryptography.h"
++#define WIDL_using_Windows_Security_Cryptography_Core
++#include "windows.security.cryptography.core.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(crypto);
+ 
+@@ -211,6 +213,26 @@ static HRESULT buffer_from_bytes( const BYTE *data, UINT32 length, IBuffer **out
+     return hr;
+ }
+ 
++/* for hash.c: a copy of an IBuffer's bytes (none for no buffer), and a new buffer */
++HRESULT cryptowinrt_buffer_copy( IBuffer *buffer, BYTE **data, UINT32 *length )
++{
++    IBufferByteAccess *access;
++    BYTE *bytes;
++    HRESULT hr;
++
++    *data = NULL;
++    if (FAILED(hr = buffer_bytes( buffer, &bytes, length, &access ))) return hr;
++    if (*length && !(*data = malloc( *length ))) hr = E_OUTOFMEMORY;
++    else if (*length) memcpy( *data, bytes, *length );
++    if (access) access->lpVtbl->Release( access );
++    return hr;
++}
++
++HRESULT cryptowinrt_buffer_create( const BYTE *data, UINT32 length, IBuffer **out )
++{
++    return buffer_from_bytes( data, length, out );
++}
++
+ static int hex_value( WCHAR c )
+ {
+     if (c >= '0' && c <= '9') return c - '0';
+@@ -614,6 +636,10 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+         IActivationFactory_QueryInterface(cryptobuffer_activation_factory, &IID_IActivationFactory, (void **)factory);
+     if (!wcscmp(name, RuntimeClass_Windows_Security_Credentials_KeyCredentialManager))
+         IActivationFactory_QueryInterface(credentials_activation_factory, &IID_IActivationFactory, (void **)factory);
++    if (!wcscmp(name, RuntimeClass_Windows_Security_Cryptography_Core_HashAlgorithmNames))
++        IActivationFactory_QueryInterface(hash_names_activation_factory, &IID_IActivationFactory, (void **)factory);
++    if (!wcscmp(name, RuntimeClass_Windows_Security_Cryptography_Core_HashAlgorithmProvider))
++        IActivationFactory_QueryInterface(hash_provider_activation_factory, &IID_IActivationFactory, (void **)factory);
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/cryptowinrt/private.h b/dlls/cryptowinrt/private.h
+index 9dc02be..e0a6ab1 100644
+--- a/dlls/cryptowinrt/private.h
++++ b/dlls/cryptowinrt/private.h
+@@ -39,8 +39,29 @@
+ #include "windows.security.credentials.h"
+ 
+ #include "provider.h"
++#include "weakreference.h"
+ 
+ extern IActivationFactory *credentials_activation_factory;
++extern IActivationFactory *hash_names_activation_factory;
++extern IActivationFactory *hash_provider_activation_factory;
++
++extern HRESULT cryptowinrt_buffer_copy( IBuffer *buffer, BYTE **data, UINT32 *length );
++extern HRESULT cryptowinrt_buffer_create( const BYTE *data, UINT32 length, IBuffer **out );
++
++/* weakref.c: IWeakReferenceSource for an object; embed one, crypto_weak_init() it with the
++ * object's IInspectable and reference count, answer crypto_weak_query() in QueryInterface, and
++ * call crypto_weak_detach() when the last reference goes */
++struct crypto_weak;
++struct crypto_weak_source
++{
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IInspectable *outer;
++    LONG *ref;
++    struct crypto_weak *weak;
++};
++extern void crypto_weak_init( struct crypto_weak_source *source, IInspectable *outer, LONG *ref );
++extern BOOL crypto_weak_query( struct crypto_weak_source *source, REFIID iid, void **out );
++extern void crypto_weak_detach( struct crypto_weak_source *source );
+ 
+ /* IInspectable::GetIids: a CoTaskMemAlloc'd copy of the interfaces an object implements
+  * besides IUnknown and IInspectable */
+diff --git a/dlls/cryptowinrt/weakref.c b/dlls/cryptowinrt/weakref.c
+new file mode 100644
+index 0000000..f510a2f
+--- /dev/null
++++ b/dlls/cryptowinrt/weakref.c
+@@ -0,0 +1,183 @@
++/* Weak references for the module's runtime classes.
++ *
++ * Windows' objects of these classes answer IWeakReferenceSource (WRL objects do), and
++ * C++/WinRT code takes weak references to them without checking for failure.
++ *
++ * Copyright (C) 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the Free
++ * Software Foundation; either version 2.1 of the License, or (at your option)
++ * any later version.
++ */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(crypto);
++
++/* a weak reference resolves while its object lives; the object clears it, under weak_cs, when
++ * its last reference goes */
++struct crypto_weak
++{
++    IWeakReference IWeakReference_iface;
++    LONG ref;
++    struct crypto_weak_source *source;
++};
++
++static CRITICAL_SECTION weak_cs;
++static CRITICAL_SECTION_DEBUG weak_cs_debug =
++{
++    0, 0, &weak_cs,
++    { &weak_cs_debug.ProcessLocksList, &weak_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": weak_cs") }
++};
++static CRITICAL_SECTION weak_cs = { &weak_cs_debug, -1, 0, 0, 0, 0 };
++
++static inline struct crypto_weak *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct crypto_weak, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
++    {
++        *out = iface;
++        IWeakReference_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_AddRef( IWeakReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IWeakReference( iface )->ref );
++}
++
++static ULONG WINAPI weak_Release( IWeakReference *iface )
++{
++    struct crypto_weak *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct crypto_weak *impl = impl_from_IWeakReference( iface );
++    IInspectable *object = NULL;
++    HRESULT hr;
++    LONG ref;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    EnterCriticalSection( &weak_cs );
++    if (impl->source)
++    {
++        /* a strong reference only while one remains, never from zero */
++        LONG *count = impl->source->ref;
++        while ((ref = *count) && InterlockedCompareExchange( count, ref + 1, ref ) != ref);
++        if (ref) object = impl->source->outer;
++    }
++    LeaveCriticalSection( &weak_cs );
++    if (!object) return S_OK;
++    hr = IInspectable_QueryInterface( object, iid, (void **)out );
++    IInspectable_Release( object );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_vtbl =
++{
++    weak_QueryInterface,
++    weak_AddRef,
++    weak_Release,
++    weak_Resolve,
++};
++
++static inline struct crypto_weak_source *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct crypto_weak_source, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_IWeakReferenceSource( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI weak_source_AddRef( IWeakReferenceSource *iface )
++{
++    return IInspectable_AddRef( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static ULONG WINAPI weak_source_Release( IWeakReferenceSource *iface )
++{
++    return IInspectable_Release( impl_from_IWeakReferenceSource( iface )->outer );
++}
++
++static HRESULT WINAPI weak_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **out )
++{
++    struct crypto_weak_source *source = impl_from_IWeakReferenceSource( iface );
++    struct crypto_weak *weak;
++
++    TRACE( "iface %p, out %p.\n", iface, out );
++
++    if (!out) return E_POINTER;
++    EnterCriticalSection( &weak_cs );
++    if (!(weak = source->weak))
++    {
++        if (!(weak = calloc( 1, sizeof(*weak) )))
++        {
++            LeaveCriticalSection( &weak_cs );
++            *out = NULL;
++            return E_OUTOFMEMORY;
++        }
++        weak->IWeakReference_iface.lpVtbl = &weak_vtbl;
++        weak->ref = 1;      /* the source's */
++        weak->source = source;
++        source->weak = weak;
++    }
++    IWeakReference_AddRef( &weak->IWeakReference_iface );
++    LeaveCriticalSection( &weak_cs );
++    *out = &weak->IWeakReference_iface;
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_source_vtbl =
++{
++    weak_source_QueryInterface,
++    weak_source_AddRef,
++    weak_source_Release,
++    weak_source_GetWeakReference,
++};
++
++void crypto_weak_init( struct crypto_weak_source *source, IInspectable *outer, LONG *ref )
++{
++    source->IWeakReferenceSource_iface.lpVtbl = &weak_source_vtbl;
++    source->outer = outer;
++    source->ref = ref;
++    source->weak = NULL;
++}
++
++BOOL crypto_weak_query( struct crypto_weak_source *source, REFIID iid, void **out )
++{
++    if (!IsEqualGUID( iid, &IID_IWeakReferenceSource )) return FALSE;
++    *out = &source->IWeakReferenceSource_iface;
++    IWeakReferenceSource_AddRef( &source->IWeakReferenceSource_iface );
++    return TRUE;
++}
++
++/* when the object's last reference has gone, before it is freed */
++void crypto_weak_detach( struct crypto_weak_source *source )
++{
++    struct crypto_weak *weak;
++
++    EnterCriticalSection( &weak_cs );
++    if ((weak = source->weak)) weak->source = NULL;
++    source->weak = NULL;
++    LeaveCriticalSection( &weak_cs );
++    if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index e69a9fc..1a98698 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -916,6 +916,7 @@ SOURCES = \
+ 	windows.security.authorization.appcapabilityaccess.idl \
+ 	windows.security.credentials.idl \
+ 	windows.security.credentials.ui.idl \
++	windows.security.cryptography.core.idl \
+ 	windows.security.cryptography.idl \
+ 	windows.security.enterprisedata.idl \
+ 	windows.security.exchangeactivesyncprovisioning.idl \
+diff --git a/include/windows.security.cryptography.core.idl b/include/windows.security.cryptography.core.idl
+new file mode 100644
+index 0000000..412fb53
+--- /dev/null
++++ b/include/windows.security.cryptography.core.idl
+@@ -0,0 +1,113 @@
++/*
++ * Copyright 2026 Stained Glass OS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.storage.streams.idl";
++
++namespace Windows.Security.Cryptography.Core
++{
++    interface IHashAlgorithmNamesStatics;
++    interface IHashAlgorithmProvider;
++    interface IHashAlgorithmProviderStatics;
++    interface IHashComputation;
++    runtimeclass CryptographicHash;
++    runtimeclass HashAlgorithmNames;
++    runtimeclass HashAlgorithmProvider;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.HashAlgorithmNames),
++        uuid(6b5e0516-de96-4f0a-8d57-dcc9dae36c76)
++    ]
++    interface IHashAlgorithmNamesStatics : IInspectable
++    {
++        [propget] HRESULT Md5([out, retval] HSTRING *value);
++        [propget] HRESULT Sha1([out, retval] HSTRING *value);
++        [propget] HRESULT Sha256([out, retval] HSTRING *value);
++        [propget] HRESULT Sha384([out, retval] HSTRING *value);
++        [propget] HRESULT Sha512([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(5904d1b6-ad31-4603-a3a4-b1bda98e2562)
++    ]
++    interface IHashComputation : IInspectable
++    {
++        HRESULT Append([in] Windows.Storage.Streams.IBuffer *data);
++        HRESULT GetValueAndReset([out, retval] Windows.Storage.Streams.IBuffer **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.HashAlgorithmProvider),
++        uuid(be9b3080-b2c3-422b-bce1-ec90efb5d7b5)
++    ]
++    interface IHashAlgorithmProvider : IInspectable
++    {
++        [propget] HRESULT AlgorithmName([out, retval] HSTRING *value);
++        [propget] HRESULT HashLength([out, retval] UINT32 *value);
++        HRESULT HashData([in] Windows.Storage.Streams.IBuffer *data, [out, retval] Windows.Storage.Streams.IBuffer **value);
++        HRESULT CreateHash([out, retval] Windows.Security.Cryptography.Core.CryptographicHash **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.HashAlgorithmProvider),
++        uuid(9fac9741-5cc4-4336-ae38-6212b75a915a)
++    ]
++    interface IHashAlgorithmProviderStatics : IInspectable
++    {
++        HRESULT OpenAlgorithm([in] HSTRING algorithm, [out, retval] Windows.Security.Cryptography.Core.HashAlgorithmProvider **value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CryptographicHash
++    {
++        [default] interface Windows.Security.Cryptography.Core.IHashComputation;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Security.Cryptography.Core.IHashAlgorithmNamesStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass HashAlgorithmNames
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Security.Cryptography.Core.IHashAlgorithmProviderStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass HashAlgorithmProvider
++    {
++        [default] interface Windows.Security.Cryptography.Core.IHashAlgorithmProvider;
++    }
++}
