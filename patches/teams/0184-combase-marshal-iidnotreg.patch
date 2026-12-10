@@ -1,0 +1,79 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] combase: Return the proxy/stub lookup's error when marshaling an interface without one.
+
+When no proxy/stub factory is registered for an interface the object
+does have, Windows' CoMarshalInterface fails with the lookup's error,
+REGDB_E_IIDNOTREG; E_NOINTERFACE is only returned when the object lacks
+the interface. Callers that fall back on another way to pass the object
+check for the former. Tested against Windows 11 with an ole32 test.
+---
+diff --git a/dlls/combase/marshal.c b/dlls/combase/marshal.c
+index 4494065..93a42c4 100644
+--- a/dlls/combase/marshal.c
++++ b/dlls/combase/marshal.c
+@@ -979,8 +979,16 @@ HRESULT marshal_object(struct apartment *apt, STDOBJREF *stdobjref, REFIID riid,
+                     ERR("Failed to create an IRpcStubBuffer from IPSFactory for %s with error %#lx\n",
+                         debugstr_guid(riid), hr);
+             }else {
+-                WARN("couldn't get IPSFactory buffer for interface %s\n", debugstr_guid(riid));
+-                hr = E_NOINTERFACE;
++                IUnknown *iface;
++
++                /* as on Windows: an object without the interface fails with E_NOINTERFACE, an
++                 * interface without a registered proxy/stub with the lookup's error,
++                 * REGDB_E_IIDNOTREG */
++                WARN("couldn't get IPSFactory buffer for interface %s, hr %#lx\n", debugstr_guid(riid), hr);
++                if (SUCCEEDED(IUnknown_QueryInterface(manager->object, riid, (void **)&iface)))
++                    IUnknown_Release(iface);
++                else
++                    hr = E_NOINTERFACE;
+             }
+ 
+         }
+diff --git a/dlls/ole32/tests/marshal.c b/dlls/ole32/tests/marshal.c
+index 0f5a183..b403829 100644
+--- a/dlls/ole32/tests/marshal.c
++++ b/dlls/ole32/tests/marshal.c
+@@ -790,6 +790,29 @@ static void end_host_object(DWORD tid, HANDLE thread)
+     CloseHandle(thread);
+ }
+ 
++static HRESULT WINAPI no_marshaler_QueryInterface(IUnknown *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IWineTest))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI no_marshaler_AddRef(IUnknown *iface) { return 2; }
++static ULONG WINAPI no_marshaler_Release(IUnknown *iface) { return 1; }
++
++static const IUnknownVtbl no_marshaler_vtbl =
++{
++    no_marshaler_QueryInterface,
++    no_marshaler_AddRef,
++    no_marshaler_Release,
++};
++
++static IUnknown no_marshaler_object = { &no_marshaler_vtbl };
++
+ /* tests failure case of interface not having a marshaler specified in the
+  * registry */
+ static void test_no_marshaler(void)
+@@ -802,6 +825,12 @@ static void test_no_marshaler(void)
+     hr = CoMarshalInterface(pStream, &IID_IWineTest, (IUnknown*)&Test_ClassFactory, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
+     ok(hr == E_NOINTERFACE, "CoMarshalInterface should have returned E_NOINTERFACE instead of 0x%08lx\n", hr);
+ 
++    /* an object with the interface, which has no proxy/stub */
++    hr = CoMarshalInterface(pStream, &IID_IWineTest, &no_marshaler_object, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
++    ok(hr == REGDB_E_IIDNOTREG, "CoMarshalInterface returned %#lx\n", hr);
++    hr = CoMarshalInterface(pStream, &IID_IWineTest, &no_marshaler_object, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL);
++    ok(hr == REGDB_E_IIDNOTREG, "CoMarshalInterface returned %#lx\n", hr);
++
+     IStream_Release(pStream);
+ }
+ 
