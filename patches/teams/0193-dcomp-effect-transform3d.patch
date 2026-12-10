@@ -1,0 +1,185 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Apply a 3D transform set as a visual's effect.
+
+A visual's effect can be a 3D transform, either alone or in an effect group's
+SetTransform3D. As on Windows, it places the visual's content and its children
+(clips included), before the visual's own transform and offset. Until now only
+the effect's opacity was used, so such content was drawn at the visual's offset
+and the children's clips were intersected in the wrong space.
+---
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 3420415..c0cb757 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -75,6 +75,7 @@ struct dc_rounded_clip
+     float radius_x[4], radius_y[4];
+ };
+ float dc_effect_opacity(IDCompositionEffect *effect, LONGLONG now);
++BOOL dc_effect_transform3d(IDCompositionEffect *effect, LONGLONG now, D2D_MATRIX_4X4_F *m);
+ 
+ /* a surface to draw, in a target's coordinates */
+ struct dc_layer
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 5b83fb2..31bf87e 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -344,6 +344,16 @@ static void visual_local_matrix(const struct composition_visual *visual, LONGLON
+     }
+     local->dx += visual->offset_x_animation ? dc_animation_value(visual->offset_x_animation, now) : visual->offset_x;
+     local->dy += visual->offset_y_animation ? dc_animation_value(visual->offset_y_animation, now) : visual->offset_y;
++    /* an effect's 3D transform applies to the content and the children, before the visual's own
++     * transform and offset */
++    if (visual->effect && dc_effect_transform3d(visual->effect, now, &m4))
++    {
++        D2D_MATRIX_3X2_F effect, combined;
++
++        dc_matrix_flatten(&m4, &effect);
++        dc_matrix_multiply(&effect, local, &combined);
++        *local = combined;
++    }
+ }
+ 
+ /* the size of a visual's content, when it is a swap chain or a surface drawn through one */
+diff --git a/dlls/dcomp/objects.c b/dlls/dcomp/objects.c
+index c89e7ec..25b4b34 100644
+--- a/dlls/dcomp/objects.c
++++ b/dlls/dcomp/objects.c
+@@ -1206,6 +1206,23 @@ BOOL dc_is_effect(IDCompositionEffect *effect)
+     return !!unsafe_effect(effect) || !!unsafe_transform((IUnknown *)effect);
+ }
+ 
++/* The 3D transform an effect applies to its visual: a 3D transform set as the effect, or an
++ * effect group's; FALSE if there is none. */
++BOOL dc_effect_transform3d(IDCompositionEffect *iface, LONGLONG now, D2D_MATRIX_4X4_F *m)
++{
++    struct dc_effect *effect = unsafe_effect(iface);
++
++    if (effect)
++    {
++        if (!effect->transform3d) return FALSE;
++        dc_transform3d_matrix((IUnknown *)effect->transform3d, now, m);
++        return TRUE;
++    }
++    if (!unsafe_transform((IUnknown *)iface)) return FALSE;
++    dc_transform3d_matrix((IUnknown *)iface, now, m);
++    return TRUE;
++}
++
+ static void effect_destroy(struct dc_object *object)
+ {
+     struct dc_effect *effect = CONTAINING_RECORD(object, struct dc_effect, object);
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index be713be..dbe026f 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -892,6 +892,102 @@ done:
+     pump(100);
+ }
+ 
++/* A 3D transform set as a visual's effect, alone or in an effect group, moves its content and its
++ * children, whose clips go with them. */
++static void test_effect_transform3d(struct d3d *d3d)
++{
++    IDCompositionVisual2 *root, *a, *a_child, *b;
++    IDCompositionSurface *sa, *sb;
++    IDCompositionMatrixTransform3D *matrix;
++    IDCompositionTranslateTransform3D *translate;
++    IDCompositionEffectGroup *group;
++    IDCompositionDesktopDevice *dcomp;
++    IDCompositionTarget *target;
++    D2D_MATRIX_4X4_F m;
++    D2D_RECT_F clip;
++    HRESULT hr;
++    HWND hwnd;
++
++    hwnd = create_popup(0, "effect transform3d", RGB(0, 0, 255));
++    pump(150);
++    hr = DCompositionCreateDevice3((IUnknown *)d3d->dxgi, &IID_IDCompositionDesktopDevice, (void **)&dcomp);
++    ok(hr == S_OK, "DCompositionCreateDevice3: got %#lx.\n", hr);
++    if (FAILED(hr)) goto done;
++    hr = IDCompositionDesktopDevice_CreateTargetForHwnd(dcomp, hwnd, TRUE, &target);
++    ok(hr == S_OK, "CreateTargetForHwnd: got %#lx.\n", hr);
++    root = surface_visual(dcomp, NULL, 0, 0);
++
++    /* a: offset (10, 0), effect: scale 2, then move by (20, 10); its child's content is clipped
++     * to 0-15 x 0-10 */
++    a = surface_visual(dcomp, NULL, 10, 0);
++    hr = IDCompositionDesktopDevice_CreateMatrixTransform3D(dcomp, &matrix);
++    ok(hr == S_OK, "CreateMatrixTransform3D: got %#lx.\n", hr);
++    memset(&m, 0, sizeof(m));
++    m._11 = m._22 = 2.0f;
++    m._33 = m._44 = 1.0f;
++    m._41 = 20.0f;
++    m._42 = 10.0f;
++    hr = IDCompositionMatrixTransform3D_SetMatrix(matrix, (const D3DMATRIX *)&m);
++    ok(hr == S_OK, "SetMatrix: got %#lx.\n", hr);
++    hr = IDCompositionVisual2_SetEffect(a, (IDCompositionEffect *)matrix);
++    ok(hr == S_OK, "SetEffect: got %#lx.\n", hr);
++    sa = create_filled_surface(d3d, dcomp, 30, 30, green);
++    a_child = surface_visual(dcomp, sa, 0, 0);
++    clip.left = clip.top = 0.0f;
++    clip.right = 15.0f;
++    clip.bottom = 10.0f;
++    IDCompositionVisual2_SetClip(a_child, &clip);
++    IDCompositionVisual2_AddVisual(a, (IDCompositionVisual *)a_child, TRUE, NULL);
++
++    /* b: offset (0, 100), effect group moving by (150, 0) */
++    sb = create_filled_surface(d3d, dcomp, 20, 20, red);
++    b = surface_visual(dcomp, sb, 0, 100);
++    hr = IDCompositionDesktopDevice_CreateEffectGroup(dcomp, &group);
++    ok(hr == S_OK, "CreateEffectGroup: got %#lx.\n", hr);
++    hr = IDCompositionDesktopDevice_CreateTranslateTransform3D(dcomp, &translate);
++    ok(hr == S_OK, "CreateTranslateTransform3D: got %#lx.\n", hr);
++    IDCompositionTranslateTransform3D_SetOffsetX(translate, 150.0f);
++    hr = IDCompositionEffectGroup_SetTransform3D(group, (IDCompositionTransform3D *)translate);
++    ok(hr == S_OK, "SetTransform3D: got %#lx.\n", hr);
++    hr = IDCompositionVisual2_SetEffect(b, (IDCompositionEffect *)group);
++    ok(hr == S_OK, "SetEffect: got %#lx.\n", hr);
++
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)a, TRUE, NULL);
++    IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)b, TRUE, NULL);
++    IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)root);
++    hr = IDCompositionDesktopDevice_Commit(dcomp);
++    ok(hr == S_OK, "Commit: got %#lx.\n", hr);
++    pump(250);
++
++    /* a: x * 2 + 20 + 10 for x in 0..15: 30-60, y 10-30 */
++    check_pixel(hwnd, 33, 13, RGB(0, 255, 0));
++    check_pixel(hwnd, 57, 27, RGB(0, 255, 0));
++    check_pixel(hwnd, 27, 20, RGB(0, 0, 255));
++    check_pixel(hwnd, 63, 20, RGB(0, 0, 255));
++    check_pixel(hwnd, 45, 7, RGB(0, 0, 255));
++    check_pixel(hwnd, 45, 33, RGB(0, 0, 255));
++    /* b: 150-170, 100-120 */
++    check_pixel(hwnd, 153, 103, RGB(255, 0, 0));
++    check_pixel(hwnd, 167, 117, RGB(255, 0, 0));
++    check_pixel(hwnd, 147, 110, RGB(0, 0, 255));
++    check_pixel(hwnd, 17, 110, RGB(0, 0, 255));
++
++    IDCompositionTarget_Release(target);
++    IDCompositionEffectGroup_Release(group);
++    IDCompositionTranslateTransform3D_Release(translate);
++    IDCompositionMatrixTransform3D_Release(matrix);
++    IDCompositionVisual2_Release(b);
++    IDCompositionVisual2_Release(a_child);
++    IDCompositionVisual2_Release(a);
++    IDCompositionVisual2_Release(root);
++    IDCompositionSurface_Release(sb);
++    IDCompositionSurface_Release(sa);
++    IDCompositionDesktopDevice_Release(dcomp);
++done:
++    DestroyWindow(hwnd);
++    pump(100);
++}
++
+ static const GUID IID_desktop_device_partner;
+ typedef HRESULT (WINAPI *partner_open_shared)(IUnknown *iface, HANDLE handle, REFIID iid, void **out);
+ 
+@@ -1069,6 +1165,7 @@ static void test_composition(void)
+     test_toplevel_target(&d3d, FALSE);
+     test_surface_tree(&d3d);
+     test_transform3d(&d3d);
++    test_effect_transform3d(&d3d);
+     test_shared_target(&d3d);
+     release_d3d(&d3d);
+ done:
