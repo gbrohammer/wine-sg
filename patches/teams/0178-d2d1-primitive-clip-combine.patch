@@ -1,0 +1,380 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Clip all drawing to the compositor's primitive clip, and keep curves in combinations of figures that do not meet.
+
+The private compositor context's SetPrimitiveClip held only the primitives
+the compositor draws itself. On Windows it also holds Clear and everything
+the context draws while it is set: a partial update that clears its dirty
+rectangle and redraws it no longer wipes the rest of the target.
+
+CombineWithGeometry of geometries whose filled figures are simple and whose
+outlines neither cross nor touch each other's now gives the figures whole,
+curves kept, as Windows does: the union keeps those outside the other
+geometry, the intersection those inside it, the difference the geometry's
+figures outside the other and the other's figures inside them as holes, the
+symmetric difference all of them with the inner ones as holes. Figures run
+clockwise on the screen from their top left corner, holes the other way
+round, and they come from left to right, all in the alternate fill mode.
+Other combinations still go through the flattening path.
+
+The tests check Clear and FillRectangle under a primitive clip, and
+nested and separate figures in each combine mode, on Windows and Wine.
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 1ccf1cc..bc2475d 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -834,6 +834,8 @@ HRESULT d2d_geometry_ops_compute_point_and_segment_at_length(ID2D1Geometry *geom
+         UINT32 start_segment, const D2D1_MATRIX_3X2_F *transform, float tolerance, D2D1_POINT_DESCRIPTION *desc);
+ HRESULT d2d_geometry_ops_compute_point_at_length(ID2D1Geometry *geometry, float length,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, D2D1_POINT_2F *point, D2D1_POINT_2F *tangent);
++HRESULT d2d_geometry_ops_combine_apart(ID2D1Geometry *geometry, ID2D1Geometry *other, D2D1_COMBINE_MODE mode,
++        const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *out);
+ HRESULT d2d_geometry_ops_intersect_rectangle(ID2D1Geometry *geometry, ID2D1Geometry *other,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *out);
+ HRESULT d2d_geometry_ops_outline(ID2D1Geometry *geometry, const D2D1_MATRIX_3X2_F *transform, float tolerance,
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 83eeae7..f468477 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -288,15 +288,22 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
+     ID3D11DeviceContext1_PSSetConstantBuffers(context, 0, 1, &ps_cb);
+     ID3D11DeviceContext1_PSSetShader(context, render_target->ps, NULL, 0);
+     ID3D11DeviceContext1_RSSetViewports(context, 1, &vp);
+-    if (render_target->clip_stack.count)
+-    {
+-        const D2D1_RECT_F *clip_rect;
+-
+-        clip_rect = &render_target->clip_stack.stack[render_target->clip_stack.count - 1];
+-        scissor_rect.left = ceilf(clip_rect->left - 0.5f);
+-        scissor_rect.top = ceilf(clip_rect->top - 0.5f);
+-        scissor_rect.right = ceilf(clip_rect->right - 0.5f);
+-        scissor_rect.bottom = ceilf(clip_rect->bottom - 0.5f);
++    /* the clip pushed last and the compositor's primitive clip, which also holds Clear and
++     * everything the context draws on Windows */
++    if (render_target->clip_stack.count || render_target->has_primitive_clip)
++    {
++        D2D1_RECT_F clip_rect = {-FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX};
++
++        if (render_target->clip_stack.count)
++            clip_rect = render_target->clip_stack.stack[render_target->clip_stack.count - 1];
++        if (render_target->has_primitive_clip)
++            d2d_rect_intersect(&clip_rect, &render_target->primitive_clip);
++        scissor_rect.left = max(ceilf(clip_rect.left - 0.5f), -32768.0f);
++        scissor_rect.top = max(ceilf(clip_rect.top - 0.5f), -32768.0f);
++        scissor_rect.right = min(ceilf(clip_rect.right - 0.5f), 32767.0f);
++        scissor_rect.bottom = min(ceilf(clip_rect.bottom - 0.5f), 32767.0f);
++        scissor_rect.right = max(scissor_rect.right, scissor_rect.left);
++        scissor_rect.bottom = max(scissor_rect.bottom, scissor_rect.top);
+     }
+     else
+     {
+diff --git a/dlls/d2d1/geometry_combine.c b/dlls/d2d1/geometry_combine.c
+index 46e0939..c8b8f38 100644
+--- a/dlls/d2d1/geometry_combine.c
++++ b/dlls/d2d1/geometry_combine.c
+@@ -452,6 +452,8 @@ HRESULT d2d_geometry_combine(ID2D1Geometry *geometry, ID2D1Geometry *other, D2D1
+     if (mode == D2D1_COMBINE_MODE_INTERSECT
+             && (hr = d2d_geometry_ops_intersect_rectangle(geometry, other, transform, tolerance, sink)) != S_FALSE)
+         return hr;
++    if ((hr = d2d_geometry_ops_combine_apart(geometry, other, mode, transform, tolerance, sink)) != S_FALSE)
++        return hr;
+ 
+     a.fill_mode = b.fill_mode = D2D1_FILL_MODE_ALTERNATE;
+     a.owner = 0;
+diff --git a/dlls/d2d1/geometry_ops.c b/dlls/d2d1/geometry_ops.c
+index 516157b..87216b8 100644
+--- a/dlls/d2d1/geometry_ops.c
++++ b/dlls/d2d1/geometry_ops.c
+@@ -1430,6 +1430,158 @@ done:
+     return hr;
+ }
+ 
++/* a geometry's filled figures, closed, curves kept */
++static HRESULT curve_load(ID2D1Geometry *geometry, const D2D1_MATRIX_3X2_F *transform, float tolerance,
++        struct curve_sink *sink)
++{
++    size_t i, j;
++    HRESULT hr;
++
++    if (FAILED(hr = ID2D1Geometry_Simplify(geometry, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES,
++            transform, tolerance, &sink->ID2D1SimplifiedGeometrySink_iface)) || FAILED(hr = sink->hr))
++        return hr;
++    for (i = j = 0; i < sink->figure_count; ++i)
++    {
++        if (sink->figures[i].hollow || !sink->figures[i].count)
++        {
++            free(sink->figures[i].segments);
++            continue;
++        }
++        sink->figures[j++] = sink->figures[i];
++    }
++    sink->figure_count = j;
++    for (i = 0; i < sink->figure_count; ++i)
++        curve_close_figure(sink, &sink->figures[i]);
++    return sink->hr;
++}
++
++/* where a figure is given from: the topmost of its segments' ends, then the leftmost */
++static D2D1_POINT_2F curve_figure_start(const struct curve_figure *f)
++{
++    D2D1_POINT_2F p = f->segments[0].end;
++    size_t i;
++
++    for (i = 1; i < f->count; ++i)
++        if (f->segments[i].end.y < p.y || (f->segments[i].end.y == p.y && f->segments[i].end.x < p.x))
++            p = f->segments[i].end;
++    return p;
++}
++
++struct curve_output
++{
++    const struct curve_figure *figure;
++    BOOL reverse;
++    D2D1_POINT_2F start;
++};
++
++static int __cdecl compare_curve_output(const void *a, const void *b)
++{
++    const struct curve_output *x = a, *y = b;
++
++    if (x->start.x != y->start.x) return x->start.x < y->start.x ? -1 : 1;
++    if (x->start.y != y->start.y) return x->start.y < y->start.y ? -1 : 1;
++    return 0;
++}
++
++/* The combination of two geometries whose filled figures are simple and whose outlines neither cross
++ * nor touch each other's, curves kept, as Windows gives it: each figure of the answer whole,
++ * clockwise from its top left, a hole counter-clockwise, from left to right. S_FALSE when the
++ * figures are not like that. */
++HRESULT d2d_geometry_ops_combine_apart(ID2D1Geometry *geometry, ID2D1Geometry *other, D2D1_COMBINE_MODE mode,
++        const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *out)
++{
++    struct curve_sink sinks[2] = {{{&curve_sink_vtbl}}, {{&curve_sink_vtbl}}};
++    D2D1_POINT_2F **polygons[2] = {NULL, NULL};
++    size_t *sizes[2] = {NULL, NULL};
++    double *areas[2] = {NULL, NULL};
++    BOOL *inside[2] = {NULL, NULL};
++    struct curve_output *output = NULL;
++    size_t i, j, k, l, n, output_count = 0;
++    unsigned int g;
++    HRESULT hr;
++
++    if (FAILED(hr = curve_load(geometry, NULL, tolerance, &sinks[0]))
++            || FAILED(hr = curve_load(other, transform, tolerance, &sinks[1])))
++        goto done;
++    hr = S_FALSE;
++    for (g = 0; g < 2; ++g)
++    {
++        n = sinks[g].figure_count;
++        if (!(areas[g] = calloc(max(n, 1), sizeof(**areas))) || !(inside[g] = calloc(max(n, 1), sizeof(**inside)))
++                || !(polygons[g] = calloc(max(n, 1), sizeof(**polygons))) || !(sizes[g] = calloc(max(n, 1), sizeof(**sizes))))
++            goto done;
++        if (n && !curve_figures_simple(sinks[g].figures, n, areas[g]))
++            goto done;
++        for (i = 0; i < n; ++i)
++        {
++            if (!curve_polygon(&sinks[g].figures[i], &polygons[g][i], &sizes[g][i]))
++                goto done;
++            --sizes[g][i];   /* the closing point is the first */
++        }
++    }
++    /* no outline of the one meets one of the other */
++    for (i = 0; i < sinks[0].figure_count; ++i)
++        for (j = 0; j < sinks[1].figure_count; ++j)
++        {
++            const D2D1_POINT_2F *p = polygons[0][i], *q = polygons[1][j];
++            size_t np = sizes[0][i], nq = sizes[1][j];
++
++            for (k = 0; k < np; ++k)
++                for (l = 0; l < nq; ++l)
++                    if (edges_meet(p[k], p[(k + 1) % np], q[l], q[(l + 1) % nq]))
++                        goto done;
++            if (polygon_contains(q, nq, p[0])) inside[0][i] = TRUE;
++            if (polygon_contains(p, np, q[0])) inside[1][j] = TRUE;
++        }
++
++    if (!(output = calloc(max(sinks[0].figure_count + sinks[1].figure_count, 1), sizeof(*output))))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    for (g = 0; g < 2; ++g)
++        for (i = 0; i < sinks[g].figure_count; ++i)
++        {
++            BOOL in = inside[g][i], keep, hole = FALSE;
++
++            switch (mode)
++            {
++                case D2D1_COMBINE_MODE_UNION: keep = !in; break;
++                case D2D1_COMBINE_MODE_INTERSECT: keep = in; break;
++                case D2D1_COMBINE_MODE_XOR: keep = TRUE; hole = in; break;
++                default: /* EXCLUDE: the geometry's outside the other, the other's holes in it */
++                    keep = g ? in : !in;
++                    hole = !!g;
++                    break;
++            }
++            if (!keep)
++                continue;
++            output[output_count].figure = &sinks[g].figures[i];
++            /* clockwise on the screen has a positive area here */
++            output[output_count].reverse = hole ? areas[g][i] > 0.0 : areas[g][i] < 0.0;
++            output[output_count++].start = curve_figure_start(&sinks[g].figures[i]);
++        }
++    qsort(output, output_count, sizeof(*output), compare_curve_output);
++    ID2D1SimplifiedGeometrySink_SetFillMode(out, D2D1_FILL_MODE_ALTERNATE);
++    for (i = 0; i < output_count; ++i)
++        curve_put_figure(out, output[i].figure, output[i].reverse);
++    hr = S_OK;
++done:
++    for (g = 0; g < 2; ++g)
++    {
++        if (polygons[g])
++            for (i = 0; i < sinks[g].figure_count; ++i)
++                free(polygons[g][i]);
++        free(polygons[g]);
++        free(sizes[g]);
++        free(areas[g]);
++        free(inside[g]);
++        curve_cleanup(&sinks[g]);
++    }
++    free(output);
++    return hr;
++}
++
+ HRESULT d2d_geometry_ops_outline(ID2D1Geometry *geometry, const D2D1_MATRIX_3X2_F *transform, float tolerance,
+         ID2D1SimplifiedGeometrySink *out)
+ {
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 3b90b9e..33b6c90 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -16639,6 +16639,8 @@ static void check_renderer_state_(unsigned int line, const struct test_renderer
+ }
+ #define check_renderer_state(a) check_renderer_state_(__LINE__, a)
+ 
++static DWORD get_bitmap_pixel(ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap, unsigned int x, unsigned int y);
++
+ static void test_compositor_primitives(BOOL d3d11)
+ {
+     static const D2D1_RECT_F clip = {8.0f, 4.0f, 40.0f, 20.0f};
+@@ -16786,6 +16788,41 @@ static void test_compositor_primitives(BOOL d3d11)
+             wine_dbgstr_rect((RECT *)&renderer.scissor));
+     priv->lpVtbl->SetPrimitiveClip(priv, NULL, D2D1_ANTIALIAS_MODE_ALIASED);
+ 
++    /* the primitive clip also holds Clear and what the context draws */
++    {
++        static const D2D1_COLOR_F blue = {0.0f, 0.0f, 1.0f, 1.0f}, red = {1.0f, 0.0f, 0.0f, 1.0f};
++        static const D2D1_RECT_F all = {0.0f, 0.0f, 64.0f, 32.0f};
++        ID2D1SolidColorBrush *brush;
++        DWORD in, out;
++
++        ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)target);
++        ID2D1DeviceContext_BeginDraw(context);
++        ID2D1DeviceContext_Clear(context, &blue);
++        priv->lpVtbl->SetPrimitiveClip(priv, &clip, D2D1_ANTIALIAS_MODE_ALIASED);
++        ID2D1DeviceContext_Clear(context, &red);
++        priv->lpVtbl->SetPrimitiveClip(priv, NULL, D2D1_ANTIALIAS_MODE_ALIASED);
++        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        in = get_bitmap_pixel(context, target, 20, 10);
++        out = get_bitmap_pixel(context, target, 2, 2);
++        ok(in == 0xffff0000, "Clear: got %08lx inside the clip.\n", in);
++        ok(out == 0xff0000ff, "Clear: got %08lx outside the clip.\n", out);
++
++        ID2D1DeviceContext_CreateSolidColorBrush(context, &red, NULL, &brush);
++        ID2D1DeviceContext_BeginDraw(context);
++        ID2D1DeviceContext_Clear(context, &blue);
++        priv->lpVtbl->SetPrimitiveClip(priv, &clip, D2D1_ANTIALIAS_MODE_ALIASED);
++        ID2D1DeviceContext_FillRectangle(context, &all, (ID2D1Brush *)brush);
++        priv->lpVtbl->SetPrimitiveClip(priv, NULL, D2D1_ANTIALIAS_MODE_ALIASED);
++        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        in = get_bitmap_pixel(context, target, 20, 10);
++        out = get_bitmap_pixel(context, target, 2, 2);
++        ok(in == 0xffff0000, "Fill: got %08lx inside the clip.\n", in);
++        ok(out == 0xff0000ff, "Fill: got %08lx outside the clip.\n", out);
++        ID2D1SolidColorBrush_Release(brush);
++    }
++
+     if (renderer.target)
+         ID3D11Resource_Release(renderer.target);
+     ID3D11Resource_Release(texture);
+@@ -17432,6 +17469,78 @@ static void test_curve_outline(BOOL d3d11)
+     }
+     geometry_sink_cleanup(&simplify_sink);
+ 
++    /* Figures that do not meet are kept whole: the inner of two nested ones (the path lies in the
++     * rounded rectangle -5,-5-205,105 with corners of 20), and holes run the other way round. */
++    {
++        static const struct curve_expect outer[] =
++        {
++            {FALSE, 185.0f, -5.0f}, {TRUE, 205.0f, 15.0f}, {FALSE, 205.0f, 85.0f}, {TRUE, 185.0f, 105.0f},
++            {FALSE, 15.0f, 105.0f}, {TRUE, -5.0f, 85.0f}, {FALSE, -5.0f, 15.0f}, {TRUE, 15.0f, -5.0f},
++        };
++        static const struct curve_expect hole[] =
++        {
++            {TRUE, 0.0f, 10.0f}, {FALSE, 0.0f, 40.0f}, {TRUE, 10.0f, 50.0f}, {FALSE, 90.0f, 50.0f},
++            {TRUE, 100.0f, 40.0f}, {FALSE, 100.0f, 10.0f}, {TRUE, 90.0f, 0.0f}, {FALSE, 10.0f, 0.0f},
++        };
++        D2D1_ROUNDED_RECT big = {{-12.5f, -12.5f, 92.5f, 42.5f}, 10.0f, 10.0f};
++        D2D1_MATRIX_3X2_F scale = {2.0f, 0.0f, 0.0f, 2.0f, 20.0f, 20.0f};
++        ID2D1RoundedRectangleGeometry *outer_geometry;
++        const struct geometry_figure *figure;
++
++        hr = ID2D1Factory_CreateRoundedRectangleGeometry(factory, &big, &outer_geometry);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++        geometry_sink_init(&simplify_sink);
++        hr = ID2D1PathGeometry_CombineWithGeometry(path, (ID2D1Geometry *)outer_geometry, D2D1_COMBINE_MODE_INTERSECT,
++                &scale, 0.25f, &simplify_sink.ID2D1SimplifiedGeometrySink_iface);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        check_curve_figure(&simplify_sink, 1, 10.0f, 0.0f, outline);
++        geometry_sink_cleanup(&simplify_sink);
++
++        geometry_sink_init(&simplify_sink);
++        hr = ID2D1PathGeometry_CombineWithGeometry(path, (ID2D1Geometry *)outer_geometry, D2D1_COMBINE_MODE_UNION,
++                &scale, 0.25f, &simplify_sink.ID2D1SimplifiedGeometrySink_iface);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        check_curve_figure(&simplify_sink, 1, 15.0f, -5.0f, outer);
++        geometry_sink_cleanup(&simplify_sink);
++
++        geometry_sink_init(&simplify_sink);
++        hr = ID2D1PathGeometry_CombineWithGeometry(path, (ID2D1Geometry *)outer_geometry, D2D1_COMBINE_MODE_EXCLUDE,
++                &scale, 0.25f, &simplify_sink.ID2D1SimplifiedGeometrySink_iface);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        ok(simplify_sink.fill_mode == D2D1_FILL_MODE_ALTERNATE, "Got fill mode %#x.\n", simplify_sink.fill_mode);
++        ok(!simplify_sink.figure_count, "Got %u figures.\n", simplify_sink.figure_count);
++        geometry_sink_cleanup(&simplify_sink);
++
++        /* the hole first: from left to right */
++        geometry_sink_init(&simplify_sink);
++        hr = ID2D1PathGeometry_CombineWithGeometry(path, (ID2D1Geometry *)outer_geometry, D2D1_COMBINE_MODE_XOR,
++                &scale, 0.25f, &simplify_sink.ID2D1SimplifiedGeometrySink_iface);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        check_curve_figure(&simplify_sink, 2, 10.0f, 0.0f, hole);
++        if (simplify_sink.figure_count == 2)
++        {
++            figure = &simplify_sink.figures[1];
++            ok(compare_point(&figure->start_point, 15.0f, -5.0f, 4), "Got start {%.8e, %.8e}.\n",
++                    figure->start_point.x, figure->start_point.y);
++            ok(figure->segment_count == ARRAY_SIZE(outer), "Got %u segments.\n", figure->segment_count);
++        }
++        geometry_sink_cleanup(&simplify_sink);
++
++        /* apart: nothing in common */
++        set_matrix_identity(&scale);
++        scale._31 = 500.0f;
++        geometry_sink_init(&simplify_sink);
++        hr = ID2D1PathGeometry_CombineWithGeometry(path, (ID2D1Geometry *)outer_geometry, D2D1_COMBINE_MODE_INTERSECT,
++                &scale, 0.25f, &simplify_sink.ID2D1SimplifiedGeometrySink_iface);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        ok(simplify_sink.fill_mode == D2D1_FILL_MODE_ALTERNATE, "Got fill mode %#x.\n", simplify_sink.fill_mode);
++        ok(!simplify_sink.figure_count, "Got %u figures.\n", simplify_sink.figure_count);
++        geometry_sink_cleanup(&simplify_sink);
++
++        ID2D1RoundedRectangleGeometry_Release(outer_geometry);
++    }
++
+     ID2D1PathGeometry_Release(path);
+     ID2D1RoundedRectangleGeometry_Release(geometry);
+     ID2D1Factory_Release(factory);
