@@ -1,0 +1,392 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.ui: Give toast notification objects weak references, and agile ones the free-threaded marshaler.
+
+ToastNotification, ScheduledToastNotification and ToastNotifier did not
+answer IWeakReferenceSource. C++/WinRT's make_weak (used by auto-revoking
+event handlers) queries for it and uses the result without checking, so a
+program that subscribed to a toast's events with a weak reference read
+through a null pointer. On Windows all three give a weak reference that
+resolves to the object while it lives and to nothing after its last
+release; the agile ToastNotification and XmlDocument (all XML nodes) also
+aggregate the free-threaded marshaler (IMarshal).
+
+weakref.c is a small helper for objects of this module: the weak reference
+takes a strong reference by compare-and-swap, never from zero, and is
+cleared when the object's last strong reference goes.
+
+Not changed: on Windows ScheduledToastNotification, ToastNotifier and
+ToastNotificationHistory are not agile; here they stay agile, as Wine has no
+proxies for their interfaces.
+
+Test: make test-toastweak (16 checks against the Windows 11 output; the
+mutants without weak references or without the marshaler fail it).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index 60ed865..1c124c3 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -24,4 +24,5 @@ SOURCES = \
+ 	toast.c \
+ 	uisettings.c \
+ 	uiviewsettings.c \
++	weakref.c \
+ 	xmldom.c
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index e20c289..a66ef0e 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -120,4 +120,18 @@ __x_ABI_CWindows_CUI_CCore_CICoreWindow *thread_corewindow(void);
+ HRESULT thread_dispatcher( IInspectable **out );
+ extern IActivationFactory *colors_factory, *color_helper_factory, *accessibility_settings_factory;
+ 
++/* IWeakReferenceSource for an object (weakref.c): init when created, query in its
++ * QueryInterface, detach when its last strong reference goes */
++struct weak_source
++{
++    const void *vtbl;
++    IUnknown *object;
++    LONG *strong;
++    struct weak_ref *weak;
++};
++void weak_source_init( struct weak_source *source, IUnknown *object, LONG *strong );
++BOOL weak_source_query( struct weak_source *source, REFIID iid, void **out );
++void weak_source_detach( struct weak_source *source );
++BOOL ftm_query( IUnknown **ftm, IUnknown *object, REFIID iid, void **out );
++
+ #endif
+diff --git a/dlls/windows.ui/toast.c b/dlls/windows.ui/toast.c
+index 05265ed..facb4dc 100644
+--- a/dlls/windows.ui/toast.c
++++ b/dlls/windows.ui/toast.c
+@@ -63,6 +63,8 @@ struct toast
+     IToastNotification IToastNotification_iface;
+     IToastNotification2 IToastNotification2_iface;
+     LONG ref;
++    struct weak_source weak_source;
++    IUnknown *ftm;
+ 
+     CRITICAL_SECTION cs;
+     IXmlDocument *content;
+@@ -326,6 +328,9 @@ static HRESULT WINAPI toast_QueryInterface( IToastNotification *iface, REFIID ii
+         *out = &impl->IToastNotification_iface;
+     else if (IsEqualGUID( iid, &IID_IToastNotification2 ))
+         *out = &impl->IToastNotification2_iface;
++    else if (weak_source_query( &impl->weak_source, iid, out ) ||
++             ftm_query( &impl->ftm, (IUnknown *)&impl->IToastNotification_iface, iid, out ))
++        return S_OK;
+ 
+     if (!*out)
+     {
+@@ -355,6 +360,8 @@ static ULONG WINAPI toast_Release( IToastNotification *iface )
+ 
+     if (!ref)
+     {
++        weak_source_detach( &impl->weak_source );
++        if (impl->ftm) IUnknown_Release( impl->ftm );
+         /* the notification centre can no longer find it */
+         EnterCriticalSection( &toast_cs );
+         if (impl->id) list_remove( &impl->live_entry );
+@@ -2143,6 +2150,7 @@ struct notifier
+ {
+     IToastNotifier IToastNotifier_iface;
+     LONG ref;
++    struct weak_source weak_source;
+     WCHAR *aumid;
+ };
+ 
+@@ -2163,6 +2171,7 @@ static HRESULT WINAPI notifier_QueryInterface( IToastNotifier *iface, REFIID iid
+         IInspectable_AddRef( (*out = &impl->IToastNotifier_iface) );
+         return S_OK;
+     }
++    if (weak_source_query( &impl->weak_source, iid, out )) return S_OK;
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -2181,6 +2190,7 @@ static ULONG WINAPI notifier_Release( IToastNotifier *iface )
+ 
+     if (!ref)
+     {
++        weak_source_detach( &impl->weak_source );
+         free( impl->aumid );
+         free( impl );
+     }
+@@ -2413,6 +2423,7 @@ struct scheduled
+     IScheduledToastNotification3 IScheduledToastNotification3_iface;
+     IScheduledToastNotification4 IScheduledToastNotification4_iface;
+     LONG ref;
++    struct weak_source weak_source;
+ 
+     IXmlDocument *content;
+     INT64 delivery;                 /* FILETIME ticks of the next delivery */
+@@ -2461,6 +2472,8 @@ static HRESULT WINAPI scheduled_QueryInterface( IScheduledToastNotification *ifa
+         *out = &impl->IScheduledToastNotification3_iface;
+     else if (IsEqualGUID( iid, &IID_IScheduledToastNotification4 ))
+         *out = &impl->IScheduledToastNotification4_iface;
++    else if (weak_source_query( &impl->weak_source, iid, out ))
++        return S_OK;
+     else
+     {
+         WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -2483,6 +2496,7 @@ static ULONG WINAPI scheduled_Release( IScheduledToastNotification *iface )
+ 
+     if (!ref)
+     {
++        weak_source_detach( &impl->weak_source );
+         if (impl->content) IXmlDocument_Release( impl->content );
+         if (impl->expiration) IReference_DateTime_Release( impl->expiration );
+         WindowsDeleteString( impl->id );
+@@ -2792,6 +2806,7 @@ static HRESULT scheduled_create( IXmlDocument *content, DateTime delivery, INT64
+     impl->IScheduledToastNotification3_iface.lpVtbl = &scheduled3_vtbl;
+     impl->IScheduledToastNotification4_iface.lpVtbl = &scheduled4_vtbl;
+     impl->ref = 1;
++    weak_source_init( &impl->weak_source, (IUnknown *)&impl->IScheduledToastNotification_iface, &impl->ref );
+     IXmlDocument_AddRef( (impl->content = content) );
+     impl->delivery = delivery.UniversalTime;
+     impl->snooze = snooze;
+@@ -3632,6 +3647,7 @@ static HRESULT notifier_create( const WCHAR *aumid, IToastNotifier **out )
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->IToastNotifier_iface.lpVtbl = &notifier_vtbl;
+     impl->ref = 1;
++    weak_source_init( &impl->weak_source, (IUnknown *)&impl->IToastNotifier_iface, &impl->ref );
+     if (!(impl->aumid = wcsdup( aumid )))
+     {
+         free( impl );
+@@ -4105,6 +4121,7 @@ static HRESULT WINAPI toast_notification_factory_CreateToastNotification( IToast
+     impl->IToastNotification_iface.lpVtbl = &toast_vtbl;
+     impl->IToastNotification2_iface.lpVtbl = &toast2_vtbl;
+     impl->ref = 1;
++    weak_source_init( &impl->weak_source, (IUnknown *)&impl->IToastNotification_iface, &impl->ref );
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": toast.cs");
+     for (i = 0; i < ARRAY_SIZE(impl->handlers); i++) list_init( &impl->handlers[i] );
+diff --git a/dlls/windows.ui/weakref.c b/dlls/windows.ui/weakref.c
+new file mode 100644
+index 0000000..d317b85
+--- /dev/null
++++ b/dlls/windows.ui/weakref.c
+@@ -0,0 +1,194 @@
++/*
++ * Weak references to WinRT objects (IWeakReferenceSource)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++
++static const GUID IID_IWeakReferenceSource_ = { 0x00000038, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
++static const GUID IID_IWeakReference_ = { 0x00000037, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
++
++/* The weak reference: it resolves while the object still holds a strong reference, by
++ * taking one with compare-and-swap, never from zero.  The object clears it under weak_cs
++ * when its last strong reference goes. */
++struct weak_ref
++{
++    const void *vtbl;
++    LONG ref;
++    struct weak_source *source;
++};
++
++static CRITICAL_SECTION weak_cs;
++static CRITICAL_SECTION_DEBUG weak_cs_debug =
++{
++    0, 0, &weak_cs,
++    { &weak_cs_debug.ProcessLocksList, &weak_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": weak_cs") }
++};
++static CRITICAL_SECTION weak_cs = { &weak_cs_debug, -1, 0, 0, 0, 0 };
++
++static struct weak_ref *weak_ref_from( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, vtbl );
++}
++
++static HRESULT WINAPI weak_ref_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference_ ))
++    {
++        InterlockedIncrement( &weak_ref_from( iface )->ref );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_ref_AddRef( void *iface )
++{
++    return InterlockedIncrement( &weak_ref_from( iface )->ref );
++}
++
++static ULONG WINAPI weak_ref_Release( void *iface )
++{
++    struct weak_ref *weak = weak_ref_from( iface );
++    ULONG ref = InterlockedDecrement( &weak->ref );
++    if (!ref) free( weak );
++    return ref;
++}
++
++/* the object while it lives, else a null object with S_OK */
++static HRESULT WINAPI weak_ref_Resolve( void *iface, REFIID iid, void **out )
++{
++    struct weak_ref *weak = weak_ref_from( iface );
++    struct weak_source *source;
++    IUnknown *object = NULL;
++    HRESULT hr;
++    LONG ref;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    EnterCriticalSection( &weak_cs );
++    if ((source = weak->source))
++    {
++        do ref = *source->strong; while (ref && InterlockedCompareExchange( source->strong, ref + 1, ref ) != ref);
++        if (ref) object = source->object;
++    }
++    LeaveCriticalSection( &weak_cs );
++    if (!object) return S_OK;
++    hr = IUnknown_QueryInterface( object, iid, out );
++    IUnknown_Release( object );
++    return hr;
++}
++
++static const void *weak_ref_vtbl[] = { weak_ref_QueryInterface, weak_ref_AddRef, weak_ref_Release, weak_ref_Resolve };
++
++static struct weak_source *source_from( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_source, vtbl );
++}
++
++static HRESULT WINAPI weak_source_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( source_from( iface )->object, iid, out );
++}
++
++static ULONG WINAPI weak_source_AddRef( void *iface )
++{
++    return IUnknown_AddRef( source_from( iface )->object );
++}
++
++static ULONG WINAPI weak_source_Release( void *iface )
++{
++    return IUnknown_Release( source_from( iface )->object );
++}
++
++static HRESULT WINAPI weak_source_GetWeakReference( void *iface, void **out )
++{
++    struct weak_source *source = source_from( iface );
++    struct weak_ref *weak;
++
++    if (!out) return E_POINTER;
++    EnterCriticalSection( &weak_cs );
++    if (!(weak = source->weak) && (weak = calloc( 1, sizeof(*weak) )))
++    {
++        weak->vtbl = weak_ref_vtbl;
++        weak->ref = 1;   /* the object's */
++        weak->source = source;
++        source->weak = weak;
++    }
++    if (weak) InterlockedIncrement( &weak->ref );
++    LeaveCriticalSection( &weak_cs );
++    *out = weak ? &weak->vtbl : NULL;
++    return weak ? S_OK : E_OUTOFMEMORY;
++}
++
++static const void *weak_source_vtbl[] =
++{
++    weak_source_QueryInterface, weak_source_AddRef, weak_source_Release, weak_source_GetWeakReference,
++};
++
++/* object: the object's IUnknown; strong: its reference count */
++void weak_source_init( struct weak_source *source, IUnknown *object, LONG *strong )
++{
++    source->vtbl = weak_source_vtbl;
++    source->object = object;
++    source->strong = strong;
++    source->weak = NULL;
++}
++
++/* IWeakReferenceSource of the object, AddRef'ed; FALSE for any other iid */
++BOOL weak_source_query( struct weak_source *source, REFIID iid, void **out )
++{
++#ifdef SG_MUTANT_TOAST_NO_WEAKREF
++    return FALSE;
++#endif
++    if (!IsEqualGUID( iid, &IID_IWeakReferenceSource_ )) return FALSE;
++    IUnknown_AddRef( source->object );
++    *out = &source->vtbl;
++    return TRUE;
++}
++
++/* the object's last strong reference went: its weak references resolve to nothing */
++void weak_source_detach( struct weak_source *source )
++{
++    struct weak_ref *weak;
++
++    EnterCriticalSection( &weak_cs );
++    if ((weak = source->weak)) weak->source = NULL;
++    source->weak = NULL;
++    LeaveCriticalSection( &weak_cs );
++    if (weak) weak_ref_Release( &weak->vtbl );
++}
++
++/* IMarshal of an agile object: the free-threaded marshaler, aggregated, made when first
++ * asked for; *ftm is released with the object */
++BOOL ftm_query( IUnknown **ftm, IUnknown *object, REFIID iid, void **out )
++{
++    IUnknown *unk;
++
++#ifdef SG_MUTANT_TOAST_NO_FTM
++    return FALSE;
++#endif
++    if (!IsEqualGUID( iid, &IID_IMarshal )) return FALSE;
++    if (!*ftm)
++    {
++        if (FAILED(CoCreateFreeThreadedMarshaler( object, &unk ))) return FALSE;
++        if (InterlockedCompareExchangePointer( (void **)ftm, unk, NULL )) IUnknown_Release( unk );
++    }
++    return SUCCEEDED(IUnknown_QueryInterface( *ftm, iid, out ));
++}
+diff --git a/dlls/windows.ui/xmldom.c b/dlls/windows.ui/xmldom.c
+index deb83cb..b5dff0f 100644
+--- a/dlls/windows.ui/xmldom.c
++++ b/dlls/windows.ui/xmldom.c
+@@ -42,6 +42,7 @@ struct xml_node
+     IXmlProcessingInstruction IXmlProcessingInstruction_iface;
+     IXmlDocumentType IXmlDocumentType_iface;
+     LONG ref;
++    IUnknown *ftm;                  /* the free-threaded marshaler, once asked for */
+     IXMLDOMNode *node;
+     DOMNodeType type;
+ };
+@@ -286,6 +287,8 @@ static HRESULT WINAPI xml_node_QueryInterface( IXmlNode *iface, REFIID iid, void
+              (IsEqualGUID( iid, &IID_IXmlDocumentFragment ) && impl->type == NODE_DOCUMENT_FRAGMENT) ||
+              (IsEqualGUID( iid, &IID_IXmlEntityReference ) && impl->type == NODE_ENTITY_REFERENCE))
+         *out = &impl->IXmlNode_iface;
++    else if (ftm_query( &impl->ftm, (IUnknown *)&impl->IXmlNode_iface, iid, out ))
++        return S_OK;
+ 
+     if (!*out)
+     {
+@@ -314,6 +317,7 @@ static ULONG WINAPI xml_node_Release( IXmlNode *iface )
+     if (!ref)
+     {
+         IXMLDOMNode_Release( impl->node );
++        if (impl->ftm) IUnknown_Release( impl->ftm );
+         free( impl );
+     }
+     return ref;
