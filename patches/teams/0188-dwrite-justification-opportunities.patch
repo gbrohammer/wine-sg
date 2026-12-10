@@ -1,0 +1,1228 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dwrite: Give justification opportunities as Windows does.
+
+IDWriteTextAnalyzer1::GetJustificationOpportunities rejected a font size
+of zero and scripts above Script_LastId with E_INVALIDARG, which Windows
+accepts; text layout of an empty or zero-size run then failed, and a
+layout engine that treats the failure as fatal stopped laying out
+(e.g. a scrolling text element froze its window's rendering). It also
+gave opportunities only to blanks and ideographs, with other amounts
+than Windows'.
+
+Windows fails only for a negative size, missing text, cluster map or
+glyph properties, or glyphs without text, and gives each glyph the
+opportunity of its cluster's first character and justification class:
+letters expand by an eighth of the size and compress by a 32nd, blanks
+expand by half and compress by half the font's space (at most a
+quarter of the size; an eighth without a font face), characters of
+scripts justified within clusters (Han, Kana, Hangul, Thai, ...) expand
+by a quarter, fixed-width spaces, joiners, marks and connected scripts'
+letters have none, and kashida classes expand without limit when a font
+face is given. The character classes were read from Windows 11 for
+every code point. Tested against Windows 11 with the new tests.
+---
+diff --git a/dlls/dwrite/analyzer.c b/dlls/dwrite/analyzer.c
+index 5b88feb..287bc41 100644
+--- a/dlls/dwrite/analyzer.c
++++ b/dlls/dwrite/analyzer.c
+@@ -21,6 +21,7 @@
+ 
+ #define COBJMACROS
+ 
++#include <float.h>
+ #include <math.h>
+ 
+ #include "dwrite_private.h"
+@@ -2275,10 +2276,802 @@ static HRESULT WINAPI dwritetextanalyzer1_GetTextComplexity(IDWriteTextAnalyzer2
+     return hr;
+ }
+ 
+-static BOOL is_ideographic_justification_char(WCHAR ch)
++enum justify_class
+ {
+-    return (ch >= 0x2e80 && ch <= 0xa4cf) || (ch >= 0xac00 && ch <= 0xd7ff) || (ch >= 0xf900 && ch <= 0xfaff) ||
+-            (ch >= 0xff00 && ch <= 0xffef) || (ch >= 0xd840 && ch <= 0xd87f);
++    JUSTIFY_CLASS_LETTER,
++    JUSTIFY_CLASS_BLANK,
++    JUSTIFY_CLASS_CLUSTER,
++    JUSTIFY_CLASS_NONE,
++    JUSTIFY_CLASS_FIXED_SPACE,
++    JUSTIFY_CLASS_IDEOGRAPHIC_SPACE,
++};
++
++/* Characters that do not justify as letters; everything else does. */
++static const struct justify_class_range
++{
++    UINT32 first, last;
++    enum justify_class class;
++}
++justify_class_ranges[] =
++{
++    { 0x0009, 0x000d, JUSTIFY_CLASS_BLANK },
++    { 0x0020, 0x0020, JUSTIFY_CLASS_BLANK },
++    { 0x0085, 0x0085, JUSTIFY_CLASS_BLANK },
++    { 0x00a0, 0x00a0, JUSTIFY_CLASS_BLANK },
++    { 0x02ea, 0x02eb, JUSTIFY_CLASS_CLUSTER },
++    { 0x0300, 0x036f, JUSTIFY_CLASS_NONE },
++    { 0x0378, 0x0379, JUSTIFY_CLASS_NONE },
++    { 0x0380, 0x0383, JUSTIFY_CLASS_NONE },
++    { 0x038b, 0x038b, JUSTIFY_CLASS_NONE },
++    { 0x038d, 0x038d, JUSTIFY_CLASS_NONE },
++    { 0x03a2, 0x03a2, JUSTIFY_CLASS_NONE },
++    { 0x0485, 0x0486, JUSTIFY_CLASS_NONE },
++    { 0x0530, 0x0530, JUSTIFY_CLASS_NONE },
++    { 0x0557, 0x0558, JUSTIFY_CLASS_NONE },
++    { 0x058b, 0x058c, JUSTIFY_CLASS_NONE },
++    { 0x0590, 0x0590, JUSTIFY_CLASS_NONE },
++    { 0x05c8, 0x05cf, JUSTIFY_CLASS_NONE },
++    { 0x05eb, 0x05ee, JUSTIFY_CLASS_NONE },
++    { 0x05f5, 0x0604, JUSTIFY_CLASS_NONE },
++    { 0x0606, 0x060a, JUSTIFY_CLASS_NONE },
++    { 0x060d, 0x061a, JUSTIFY_CLASS_NONE },
++    { 0x061c, 0x061e, JUSTIFY_CLASS_NONE },
++    { 0x0620, 0x063f, JUSTIFY_CLASS_NONE },
++    { 0x0641, 0x065f, JUSTIFY_CLASS_NONE },
++    { 0x066a, 0x06dc, JUSTIFY_CLASS_NONE },
++    { 0x06de, 0x06ef, JUSTIFY_CLASS_NONE },
++    { 0x06fa, 0x077f, JUSTIFY_CLASS_NONE },
++    { 0x07b2, 0x07bf, JUSTIFY_CLASS_NONE },
++    { 0x07ca, 0x07fd, JUSTIFY_CLASS_NONE },
++    { 0x082e, 0x082f, JUSTIFY_CLASS_NONE },
++    { 0x083f, 0x08e1, JUSTIFY_CLASS_NONE },
++    { 0x08e3, 0x0963, JUSTIFY_CLASS_NONE },
++    { 0x0970, 0x09e5, JUSTIFY_CLASS_NONE },
++    { 0x09f0, 0x09f1, JUSTIFY_CLASS_NONE },
++    { 0x09f4, 0x09fa, JUSTIFY_CLASS_NONE },
++    { 0x09fc, 0x0a65, JUSTIFY_CLASS_NONE },
++    { 0x0a70, 0x0a80, JUSTIFY_CLASS_NONE },
++    { 0x0a84, 0x0a84, JUSTIFY_CLASS_NONE },
++    { 0x0a8e, 0x0a8e, JUSTIFY_CLASS_NONE },
++    { 0x0a92, 0x0a92, JUSTIFY_CLASS_NONE },
++    { 0x0aa9, 0x0aa9, JUSTIFY_CLASS_NONE },
++    { 0x0ab1, 0x0ab1, JUSTIFY_CLASS_NONE },
++    { 0x0ab4, 0x0ab4, JUSTIFY_CLASS_NONE },
++    { 0x0aba, 0x0abb, JUSTIFY_CLASS_NONE },
++    { 0x0ac6, 0x0ac6, JUSTIFY_CLASS_NONE },
++    { 0x0aca, 0x0aca, JUSTIFY_CLASS_NONE },
++    { 0x0ace, 0x0acf, JUSTIFY_CLASS_NONE },
++    { 0x0ad1, 0x0adf, JUSTIFY_CLASS_NONE },
++    { 0x0ae4, 0x0ae5, JUSTIFY_CLASS_NONE },
++    { 0x0af2, 0x0af8, JUSTIFY_CLASS_NONE },
++    { 0x0b00, 0x0b00, JUSTIFY_CLASS_NONE },
++    { 0x0b04, 0x0b04, JUSTIFY_CLASS_NONE },
++    { 0x0b0d, 0x0b0e, JUSTIFY_CLASS_NONE },
++    { 0x0b11, 0x0b12, JUSTIFY_CLASS_NONE },
++    { 0x0b29, 0x0b29, JUSTIFY_CLASS_NONE },
++    { 0x0b31, 0x0b31, JUSTIFY_CLASS_NONE },
++    { 0x0b34, 0x0b34, JUSTIFY_CLASS_NONE },
++    { 0x0b3a, 0x0b3b, JUSTIFY_CLASS_NONE },
++    { 0x0b45, 0x0b46, JUSTIFY_CLASS_NONE },
++    { 0x0b49, 0x0b4a, JUSTIFY_CLASS_NONE },
++    { 0x0b4e, 0x0b54, JUSTIFY_CLASS_NONE },
++    { 0x0b58, 0x0b5b, JUSTIFY_CLASS_NONE },
++    { 0x0b5e, 0x0b5e, JUSTIFY_CLASS_NONE },
++    { 0x0b64, 0x0b65, JUSTIFY_CLASS_NONE },
++    { 0x0b78, 0x0b81, JUSTIFY_CLASS_NONE },
++    { 0x0b84, 0x0b84, JUSTIFY_CLASS_NONE },
++    { 0x0b8b, 0x0b8d, JUSTIFY_CLASS_NONE },
++    { 0x0b91, 0x0b91, JUSTIFY_CLASS_NONE },
++    { 0x0b96, 0x0b98, JUSTIFY_CLASS_NONE },
++    { 0x0b9b, 0x0b9b, JUSTIFY_CLASS_NONE },
++    { 0x0b9d, 0x0b9d, JUSTIFY_CLASS_NONE },
++    { 0x0ba0, 0x0ba2, JUSTIFY_CLASS_NONE },
++    { 0x0ba5, 0x0ba7, JUSTIFY_CLASS_NONE },
++    { 0x0bab, 0x0bad, JUSTIFY_CLASS_NONE },
++    { 0x0bba, 0x0bbd, JUSTIFY_CLASS_NONE },
++    { 0x0bc3, 0x0bc5, JUSTIFY_CLASS_NONE },
++    { 0x0bc9, 0x0bc9, JUSTIFY_CLASS_NONE },
++    { 0x0bce, 0x0bcf, JUSTIFY_CLASS_NONE },
++    { 0x0bd1, 0x0bd6, JUSTIFY_CLASS_NONE },
++    { 0x0bd8, 0x0be5, JUSTIFY_CLASS_NONE },
++    { 0x0bfb, 0x0bff, JUSTIFY_CLASS_NONE },
++    { 0x0c0d, 0x0c0d, JUSTIFY_CLASS_NONE },
++    { 0x0c11, 0x0c11, JUSTIFY_CLASS_NONE },
++    { 0x0c29, 0x0c29, JUSTIFY_CLASS_NONE },
++    { 0x0c3a, 0x0c3b, JUSTIFY_CLASS_NONE },
++    { 0x0c45, 0x0c45, JUSTIFY_CLASS_NONE },
++    { 0x0c49, 0x0c49, JUSTIFY_CLASS_NONE },
++    { 0x0c4e, 0x0c54, JUSTIFY_CLASS_NONE },
++    { 0x0c57, 0x0c57, JUSTIFY_CLASS_NONE },
++    { 0x0c5b, 0x0c5c, JUSTIFY_CLASS_NONE },
++    { 0x0c5e, 0x0c5f, JUSTIFY_CLASS_NONE },
++    { 0x0c64, 0x0c65, JUSTIFY_CLASS_NONE },
++    { 0x0c70, 0x0c76, JUSTIFY_CLASS_NONE },
++    { 0x0c8d, 0x0c8d, JUSTIFY_CLASS_NONE },
++    { 0x0c91, 0x0c91, JUSTIFY_CLASS_NONE },
++    { 0x0ca9, 0x0ca9, JUSTIFY_CLASS_NONE },
++    { 0x0cb4, 0x0cb4, JUSTIFY_CLASS_NONE },
++    { 0x0cba, 0x0cbb, JUSTIFY_CLASS_NONE },
++    { 0x0cc5, 0x0cc5, JUSTIFY_CLASS_NONE },
++    { 0x0cc9, 0x0cc9, JUSTIFY_CLASS_NONE },
++    { 0x0cce, 0x0cd4, JUSTIFY_CLASS_NONE },
++    { 0x0cd7, 0x0cdc, JUSTIFY_CLASS_NONE },
++    { 0x0cdf, 0x0cdf, JUSTIFY_CLASS_NONE },
++    { 0x0ce4, 0x0ce5, JUSTIFY_CLASS_NONE },
++    { 0x0cf0, 0x0cf0, JUSTIFY_CLASS_NONE },
++    { 0x0cf4, 0x0cff, JUSTIFY_CLASS_NONE },
++    { 0x0d0d, 0x0d0d, JUSTIFY_CLASS_NONE },
++    { 0x0d11, 0x0d11, JUSTIFY_CLASS_NONE },
++    { 0x0d45, 0x0d45, JUSTIFY_CLASS_NONE },
++    { 0x0d49, 0x0d49, JUSTIFY_CLASS_NONE },
++    { 0x0d50, 0x0d53, JUSTIFY_CLASS_NONE },
++    { 0x0d64, 0x0d65, JUSTIFY_CLASS_NONE },
++    { 0x0d80, 0x0d80, JUSTIFY_CLASS_NONE },
++    { 0x0d84, 0x0d84, JUSTIFY_CLASS_NONE },
++    { 0x0d97, 0x0d99, JUSTIFY_CLASS_NONE },
++    { 0x0db2, 0x0db2, JUSTIFY_CLASS_NONE },
++    { 0x0dbc, 0x0dbc, JUSTIFY_CLASS_NONE },
++    { 0x0dbe, 0x0dbf, JUSTIFY_CLASS_NONE },
++    { 0x0dc7, 0x0dc9, JUSTIFY_CLASS_NONE },
++    { 0x0dcb, 0x0dce, JUSTIFY_CLASS_NONE },
++    { 0x0dd5, 0x0dd5, JUSTIFY_CLASS_NONE },
++    { 0x0dd7, 0x0dd7, JUSTIFY_CLASS_NONE },
++    { 0x0de0, 0x0de5, JUSTIFY_CLASS_NONE },
++    { 0x0df0, 0x0df1, JUSTIFY_CLASS_NONE },
++    { 0x0df5, 0x0e00, JUSTIFY_CLASS_NONE },
++    { 0x0e01, 0x0e3a, JUSTIFY_CLASS_CLUSTER },
++    { 0x0e3b, 0x0e3e, JUSTIFY_CLASS_NONE },
++    { 0x0e40, 0x0e4f, JUSTIFY_CLASS_CLUSTER },
++    { 0x0e5a, 0x0e5b, JUSTIFY_CLASS_CLUSTER },
++    { 0x0e5c, 0x0e80, JUSTIFY_CLASS_NONE },
++    { 0x0e81, 0x0e82, JUSTIFY_CLASS_CLUSTER },
++    { 0x0e83, 0x0e83, JUSTIFY_CLASS_NONE },
++    { 0x0e84, 0x0e84, JUSTIFY_CLASS_CLUSTER },
++    { 0x0e85, 0x0e85, JUSTIFY_CLASS_NONE },
++    { 0x0e86, 0x0e8a, JUSTIFY_CLASS_CLUSTER },
++    { 0x0e8b, 0x0e8b, JUSTIFY_CLASS_NONE },
++    { 0x0e8c, 0x0ea3, JUSTIFY_CLASS_CLUSTER },
++    { 0x0ea4, 0x0ea4, JUSTIFY_CLASS_NONE },
++    { 0x0ea5, 0x0ea5, JUSTIFY_CLASS_CLUSTER },
++    { 0x0ea6, 0x0ea6, JUSTIFY_CLASS_NONE },
++    { 0x0ea7, 0x0ebd, JUSTIFY_CLASS_CLUSTER },
++    { 0x0ebe, 0x0ebf, JUSTIFY_CLASS_NONE },
++    { 0x0ec0, 0x0ec4, JUSTIFY_CLASS_CLUSTER },
++    { 0x0ec5, 0x0ec5, JUSTIFY_CLASS_NONE },
++    { 0x0ec6, 0x0ec6, JUSTIFY_CLASS_CLUSTER },
++    { 0x0ec7, 0x0ec7, JUSTIFY_CLASS_NONE },
++    { 0x0ec8, 0x0ece, JUSTIFY_CLASS_CLUSTER },
++    { 0x0ecf, 0x0ecf, JUSTIFY_CLASS_NONE },
++    { 0x0eda, 0x0edb, JUSTIFY_CLASS_NONE },
++    { 0x0edc, 0x0edf, JUSTIFY_CLASS_CLUSTER },
++    { 0x0ee0, 0x0eff, JUSTIFY_CLASS_NONE },
++    { 0x0f48, 0x0f48, JUSTIFY_CLASS_NONE },
++    { 0x0f6d, 0x0f70, JUSTIFY_CLASS_NONE },
++    { 0x0f98, 0x0f98, JUSTIFY_CLASS_NONE },
++    { 0x0fbd, 0x0fbd, JUSTIFY_CLASS_NONE },
++    { 0x0fcd, 0x0fcd, JUSTIFY_CLASS_NONE },
++    { 0x0fdb, 0x0fff, JUSTIFY_CLASS_NONE },
++    { 0x10c6, 0x10c6, JUSTIFY_CLASS_NONE },
++    { 0x10c8, 0x10cc, JUSTIFY_CLASS_NONE },
++    { 0x10ce, 0x10cf, JUSTIFY_CLASS_NONE },
++    { 0x1100, 0x11ff, JUSTIFY_CLASS_CLUSTER },
++    { 0x1249, 0x1249, JUSTIFY_CLASS_NONE },
++    { 0x124e, 0x124f, JUSTIFY_CLASS_NONE },
++    { 0x1257, 0x1257, JUSTIFY_CLASS_NONE },
++    { 0x1259, 0x1259, JUSTIFY_CLASS_NONE },
++    { 0x125e, 0x125f, JUSTIFY_CLASS_NONE },
++    { 0x1289, 0x1289, JUSTIFY_CLASS_NONE },
++    { 0x128e, 0x128f, JUSTIFY_CLASS_NONE },
++    { 0x12b1, 0x12b1, JUSTIFY_CLASS_NONE },
++    { 0x12b6, 0x12b7, JUSTIFY_CLASS_NONE },
++    { 0x12bf, 0x12bf, JUSTIFY_CLASS_NONE },
++    { 0x12c1, 0x12c1, JUSTIFY_CLASS_NONE },
++    { 0x12c6, 0x12c7, JUSTIFY_CLASS_NONE },
++    { 0x12d7, 0x12d7, JUSTIFY_CLASS_NONE },
++    { 0x1311, 0x1311, JUSTIFY_CLASS_NONE },
++    { 0x1316, 0x1317, JUSTIFY_CLASS_NONE },
++    { 0x135b, 0x135c, JUSTIFY_CLASS_NONE },
++    { 0x137d, 0x137f, JUSTIFY_CLASS_NONE },
++    { 0x139a, 0x139f, JUSTIFY_CLASS_NONE },
++    { 0x13f6, 0x13f7, JUSTIFY_CLASS_NONE },
++    { 0x13fe, 0x13ff, JUSTIFY_CLASS_NONE },
++    { 0x1680, 0x1680, JUSTIFY_CLASS_BLANK },
++    { 0x1681, 0x169f, JUSTIFY_CLASS_NONE },
++    { 0x16f9, 0x16ff, JUSTIFY_CLASS_NONE },
++    { 0x1716, 0x171e, JUSTIFY_CLASS_NONE },
++    { 0x1737, 0x173f, JUSTIFY_CLASS_NONE },
++    { 0x1754, 0x175f, JUSTIFY_CLASS_NONE },
++    { 0x176d, 0x176d, JUSTIFY_CLASS_NONE },
++    { 0x1771, 0x1771, JUSTIFY_CLASS_NONE },
++    { 0x1774, 0x177f, JUSTIFY_CLASS_NONE },
++    { 0x1780, 0x17da, JUSTIFY_CLASS_CLUSTER },
++    { 0x17dc, 0x17dd, JUSTIFY_CLASS_CLUSTER },
++    { 0x17de, 0x17df, JUSTIFY_CLASS_NONE },
++    { 0x17ea, 0x17ef, JUSTIFY_CLASS_NONE },
++    { 0x17f0, 0x17f9, JUSTIFY_CLASS_CLUSTER },
++    { 0x17fa, 0x1801, JUSTIFY_CLASS_NONE },
++    { 0x1804, 0x1804, JUSTIFY_CLASS_NONE },
++    { 0x1806, 0x180f, JUSTIFY_CLASS_NONE },
++    { 0x181a, 0x18af, JUSTIFY_CLASS_NONE },
++    { 0x18f6, 0x18ff, JUSTIFY_CLASS_NONE },
++    { 0x191f, 0x191f, JUSTIFY_CLASS_NONE },
++    { 0x192c, 0x192f, JUSTIFY_CLASS_NONE },
++    { 0x193c, 0x193f, JUSTIFY_CLASS_NONE },
++    { 0x1941, 0x1943, JUSTIFY_CLASS_NONE },
++    { 0x196e, 0x196f, JUSTIFY_CLASS_NONE },
++    { 0x1975, 0x197f, JUSTIFY_CLASS_NONE },
++    { 0x19ac, 0x19af, JUSTIFY_CLASS_NONE },
++    { 0x19ca, 0x19cf, JUSTIFY_CLASS_NONE },
++    { 0x19db, 0x19dd, JUSTIFY_CLASS_NONE },
++    { 0x19e0, 0x19ff, JUSTIFY_CLASS_CLUSTER },
++    { 0x1a1c, 0x1a1d, JUSTIFY_CLASS_NONE },
++    { 0x1a5f, 0x1a5f, JUSTIFY_CLASS_NONE },
++    { 0x1a7d, 0x1a7e, JUSTIFY_CLASS_NONE },
++    { 0x1a8a, 0x1a8f, JUSTIFY_CLASS_NONE },
++    { 0x1a9a, 0x1a9f, JUSTIFY_CLASS_NONE },
++    { 0x1aae, 0x1b4f, JUSTIFY_CLASS_NONE },
++    { 0x1b5a, 0x1b7f, JUSTIFY_CLASS_NONE },
++    { 0x1bf4, 0x1bfb, JUSTIFY_CLASS_NONE },
++    { 0x1c38, 0x1c3a, JUSTIFY_CLASS_NONE },
++    { 0x1c4a, 0x1c4c, JUSTIFY_CLASS_NONE },
++    { 0x1c8b, 0x1c8f, JUSTIFY_CLASS_NONE },
++    { 0x1cbb, 0x1cbc, JUSTIFY_CLASS_NONE },
++    { 0x1cc8, 0x1cd2, JUSTIFY_CLASS_NONE },
++    { 0x1cd4, 0x1ce0, JUSTIFY_CLASS_NONE },
++    { 0x1ce2, 0x1ce8, JUSTIFY_CLASS_NONE },
++    { 0x1ced, 0x1ced, JUSTIFY_CLASS_NONE },
++    { 0x1cf4, 0x1cf4, JUSTIFY_CLASS_NONE },
++    { 0x1cf8, 0x1cf9, JUSTIFY_CLASS_NONE },
++    { 0x1cfb, 0x1cff, JUSTIFY_CLASS_NONE },
++    { 0x1dc0, 0x1dff, JUSTIFY_CLASS_NONE },
++    { 0x1f16, 0x1f17, JUSTIFY_CLASS_NONE },
++    { 0x1f1e, 0x1f1f, JUSTIFY_CLASS_NONE },
++    { 0x1f46, 0x1f47, JUSTIFY_CLASS_NONE },
++    { 0x1f4e, 0x1f4f, JUSTIFY_CLASS_NONE },
++    { 0x1f58, 0x1f58, JUSTIFY_CLASS_NONE },
++    { 0x1f5a, 0x1f5a, JUSTIFY_CLASS_NONE },
++    { 0x1f5c, 0x1f5c, JUSTIFY_CLASS_NONE },
++    { 0x1f5e, 0x1f5e, JUSTIFY_CLASS_NONE },
++    { 0x1f7e, 0x1f7f, JUSTIFY_CLASS_NONE },
++    { 0x1fb5, 0x1fb5, JUSTIFY_CLASS_NONE },
++    { 0x1fc5, 0x1fc5, JUSTIFY_CLASS_NONE },
++    { 0x1fd4, 0x1fd5, JUSTIFY_CLASS_NONE },
++    { 0x1fdc, 0x1fdc, JUSTIFY_CLASS_NONE },
++    { 0x1ff0, 0x1ff1, JUSTIFY_CLASS_NONE },
++    { 0x1ff5, 0x1ff5, JUSTIFY_CLASS_NONE },
++    { 0x1fff, 0x1fff, JUSTIFY_CLASS_NONE },
++    { 0x2000, 0x200a, JUSTIFY_CLASS_FIXED_SPACE },
++    { 0x200c, 0x200d, JUSTIFY_CLASS_NONE },
++    { 0x2028, 0x2029, JUSTIFY_CLASS_BLANK },
++    { 0x202f, 0x202f, JUSTIFY_CLASS_BLANK },
++    { 0x205f, 0x205f, JUSTIFY_CLASS_BLANK },
++    { 0x2065, 0x2065, JUSTIFY_CLASS_NONE },
++    { 0x2072, 0x2073, JUSTIFY_CLASS_NONE },
++    { 0x208f, 0x208f, JUSTIFY_CLASS_NONE },
++    { 0x209d, 0x209f, JUSTIFY_CLASS_NONE },
++    { 0x20c1, 0x20ff, JUSTIFY_CLASS_NONE },
++    { 0x218c, 0x218f, JUSTIFY_CLASS_NONE },
++    { 0x242a, 0x243f, JUSTIFY_CLASS_NONE },
++    { 0x244b, 0x245f, JUSTIFY_CLASS_NONE },
++    { 0x2b74, 0x2b75, JUSTIFY_CLASS_NONE },
++    { 0x2b96, 0x2b96, JUSTIFY_CLASS_NONE },
++    { 0x2cf4, 0x2cf8, JUSTIFY_CLASS_NONE },
++    { 0x2d26, 0x2d26, JUSTIFY_CLASS_NONE },
++    { 0x2d28, 0x2d2c, JUSTIFY_CLASS_NONE },
++    { 0x2d2e, 0x2d2f, JUSTIFY_CLASS_NONE },
++    { 0x2d68, 0x2d6e, JUSTIFY_CLASS_NONE },
++    { 0x2d71, 0x2d7e, JUSTIFY_CLASS_NONE },
++    { 0x2d97, 0x2d9f, JUSTIFY_CLASS_NONE },
++    { 0x2da7, 0x2da7, JUSTIFY_CLASS_NONE },
++    { 0x2daf, 0x2daf, JUSTIFY_CLASS_NONE },
++    { 0x2db7, 0x2db7, JUSTIFY_CLASS_NONE },
++    { 0x2dbf, 0x2dbf, JUSTIFY_CLASS_NONE },
++    { 0x2dc7, 0x2dc7, JUSTIFY_CLASS_NONE },
++    { 0x2dcf, 0x2dcf, JUSTIFY_CLASS_NONE },
++    { 0x2dd7, 0x2dd7, JUSTIFY_CLASS_NONE },
++    { 0x2ddf, 0x2ddf, JUSTIFY_CLASS_NONE },
++    { 0x2e5e, 0x2e7f, JUSTIFY_CLASS_NONE },
++    { 0x2e80, 0x2e99, JUSTIFY_CLASS_CLUSTER },
++    { 0x2e9a, 0x2e9a, JUSTIFY_CLASS_NONE },
++    { 0x2e9b, 0x2ef3, JUSTIFY_CLASS_CLUSTER },
++    { 0x2ef4, 0x2eff, JUSTIFY_CLASS_NONE },
++    { 0x2f00, 0x2fd5, JUSTIFY_CLASS_CLUSTER },
++    { 0x2fd6, 0x2fef, JUSTIFY_CLASS_NONE },
++    { 0x3000, 0x3000, JUSTIFY_CLASS_IDEOGRAPHIC_SPACE },
++    { 0x3005, 0x3005, JUSTIFY_CLASS_CLUSTER },
++    { 0x3007, 0x3007, JUSTIFY_CLASS_CLUSTER },
++    { 0x3021, 0x3029, JUSTIFY_CLASS_CLUSTER },
++    { 0x302a, 0x302d, JUSTIFY_CLASS_NONE },
++    { 0x302e, 0x302f, JUSTIFY_CLASS_CLUSTER },
++    { 0x3038, 0x303b, JUSTIFY_CLASS_CLUSTER },
++    { 0x3040, 0x3040, JUSTIFY_CLASS_NONE },
++    { 0x3041, 0x3096, JUSTIFY_CLASS_CLUSTER },
++    { 0x3097, 0x309a, JUSTIFY_CLASS_NONE },
++    { 0x309d, 0x309f, JUSTIFY_CLASS_CLUSTER },
++    { 0x30a1, 0x30fa, JUSTIFY_CLASS_CLUSTER },
++    { 0x30fd, 0x30ff, JUSTIFY_CLASS_CLUSTER },
++    { 0x3100, 0x3104, JUSTIFY_CLASS_NONE },
++    { 0x3105, 0x312f, JUSTIFY_CLASS_CLUSTER },
++    { 0x3130, 0x3130, JUSTIFY_CLASS_NONE },
++    { 0x3131, 0x318e, JUSTIFY_CLASS_CLUSTER },
++    { 0x318f, 0x318f, JUSTIFY_CLASS_NONE },
++    { 0x31a0, 0x31bf, JUSTIFY_CLASS_CLUSTER },
++    { 0x31e6, 0x31ee, JUSTIFY_CLASS_NONE },
++    { 0x31f0, 0x321e, JUSTIFY_CLASS_CLUSTER },
++    { 0x321f, 0x321f, JUSTIFY_CLASS_NONE },
++    { 0x3260, 0x327e, JUSTIFY_CLASS_CLUSTER },
++    { 0x32d0, 0x32fe, JUSTIFY_CLASS_CLUSTER },
++    { 0x3300, 0x3357, JUSTIFY_CLASS_CLUSTER },
++    { 0x3400, 0x4dbf, JUSTIFY_CLASS_CLUSTER },
++    { 0x4e00, 0xa48c, JUSTIFY_CLASS_CLUSTER },
++    { 0xa48d, 0xa48f, JUSTIFY_CLASS_NONE },
++    { 0xa490, 0xa4c6, JUSTIFY_CLASS_CLUSTER },
++    { 0xa4c7, 0xa4cf, JUSTIFY_CLASS_NONE },
++    { 0xa62c, 0xa63f, JUSTIFY_CLASS_NONE },
++    { 0xa6f8, 0xa6ff, JUSTIFY_CLASS_NONE },
++    { 0xa7ce, 0xa7cf, JUSTIFY_CLASS_NONE },
++    { 0xa7d2, 0xa7d2, JUSTIFY_CLASS_NONE },
++    { 0xa7d4, 0xa7d4, JUSTIFY_CLASS_NONE },
++    { 0xa7dd, 0xa7f1, JUSTIFY_CLASS_NONE },
++    { 0xa800, 0xa82f, JUSTIFY_CLASS_NONE },
++    { 0xa83a, 0xa87f, JUSTIFY_CLASS_NONE },
++    { 0xa8c6, 0xa8cd, JUSTIFY_CLASS_NONE },
++    { 0xa8da, 0xa8ff, JUSTIFY_CLASS_NONE },
++    { 0xa954, 0xa95e, JUSTIFY_CLASS_NONE },
++    { 0xa960, 0xa97c, JUSTIFY_CLASS_CLUSTER },
++    { 0xa97d, 0xa97f, JUSTIFY_CLASS_NONE },
++    { 0xa9ce, 0xa9ce, JUSTIFY_CLASS_NONE },
++    { 0xa9da, 0xa9dd, JUSTIFY_CLASS_NONE },
++    { 0xa9ff, 0xa9ff, JUSTIFY_CLASS_NONE },
++    { 0xaa37, 0xaa3f, JUSTIFY_CLASS_NONE },
++    { 0xaa4e, 0xaa4f, JUSTIFY_CLASS_NONE },
++    { 0xaa5a, 0xaa5b, JUSTIFY_CLASS_NONE },
++    { 0xaa80, 0xaac2, JUSTIFY_CLASS_CLUSTER },
++    { 0xaac3, 0xaada, JUSTIFY_CLASS_NONE },
++    { 0xaadb, 0xaadf, JUSTIFY_CLASS_CLUSTER },
++    { 0xaaf7, 0xab00, JUSTIFY_CLASS_NONE },
++    { 0xab07, 0xab08, JUSTIFY_CLASS_NONE },
++    { 0xab0f, 0xab10, JUSTIFY_CLASS_NONE },
++    { 0xab17, 0xab1f, JUSTIFY_CLASS_NONE },
++    { 0xab27, 0xab27, JUSTIFY_CLASS_NONE },
++    { 0xab2f, 0xab2f, JUSTIFY_CLASS_NONE },
++    { 0xab6c, 0xab6f, JUSTIFY_CLASS_NONE },
++    { 0xabee, 0xabef, JUSTIFY_CLASS_NONE },
++    { 0xabfa, 0xabff, JUSTIFY_CLASS_NONE },
++    { 0xac00, 0xd7a3, JUSTIFY_CLASS_CLUSTER },
++    { 0xd7a4, 0xd7af, JUSTIFY_CLASS_NONE },
++    { 0xd7b0, 0xd7c6, JUSTIFY_CLASS_CLUSTER },
++    { 0xd7c7, 0xd7ca, JUSTIFY_CLASS_NONE },
++    { 0xd7cb, 0xd7fb, JUSTIFY_CLASS_CLUSTER },
++    { 0xd7fc, 0xd7ff, JUSTIFY_CLASS_NONE },
++    { 0xe000, 0xf8ff, JUSTIFY_CLASS_NONE },
++    { 0xf900, 0xfa6d, JUSTIFY_CLASS_CLUSTER },
++    { 0xfa6e, 0xfa6f, JUSTIFY_CLASS_NONE },
++    { 0xfa70, 0xfad9, JUSTIFY_CLASS_CLUSTER },
++    { 0xfada, 0xfaff, JUSTIFY_CLASS_NONE },
++    { 0xfb07, 0xfb12, JUSTIFY_CLASS_NONE },
++    { 0xfb18, 0xfb1c, JUSTIFY_CLASS_NONE },
++    { 0xfb37, 0xfb37, JUSTIFY_CLASS_NONE },
++    { 0xfb3d, 0xfb3d, JUSTIFY_CLASS_NONE },
++    { 0xfb3f, 0xfb3f, JUSTIFY_CLASS_NONE },
++    { 0xfb42, 0xfb42, JUSTIFY_CLASS_NONE },
++    { 0xfb45, 0xfb45, JUSTIFY_CLASS_NONE },
++    { 0xfb50, 0xfd3d, JUSTIFY_CLASS_NONE },
++    { 0xfd40, 0xfdfb, JUSTIFY_CLASS_NONE },
++    { 0xfdfd, 0xfe0f, JUSTIFY_CLASS_NONE },
++    { 0xfe1a, 0xfe2d, JUSTIFY_CLASS_NONE },
++    { 0xfe53, 0xfe53, JUSTIFY_CLASS_NONE },
++    { 0xfe67, 0xfe67, JUSTIFY_CLASS_NONE },
++    { 0xfe6c, 0xfefe, JUSTIFY_CLASS_NONE },
++    { 0xff00, 0xff00, JUSTIFY_CLASS_NONE },
++    { 0xff66, 0xff6f, JUSTIFY_CLASS_CLUSTER },
++    { 0xff71, 0xff9d, JUSTIFY_CLASS_CLUSTER },
++    { 0xffa0, 0xffbe, JUSTIFY_CLASS_CLUSTER },
++    { 0xffbf, 0xffc1, JUSTIFY_CLASS_NONE },
++    { 0xffc2, 0xffc7, JUSTIFY_CLASS_CLUSTER },
++    { 0xffc8, 0xffc9, JUSTIFY_CLASS_NONE },
++    { 0xffca, 0xffcf, JUSTIFY_CLASS_CLUSTER },
++    { 0xffd0, 0xffd1, JUSTIFY_CLASS_NONE },
++    { 0xffd2, 0xffd7, JUSTIFY_CLASS_CLUSTER },
++    { 0xffd8, 0xffd9, JUSTIFY_CLASS_NONE },
++    { 0xffda, 0xffdc, JUSTIFY_CLASS_CLUSTER },
++    { 0xffdd, 0xffdf, JUSTIFY_CLASS_NONE },
++    { 0xffe7, 0xffe7, JUSTIFY_CLASS_NONE },
++    { 0xffef, 0xfff8, JUSTIFY_CLASS_NONE },
++    { 0x10000, 0x1000b, JUSTIFY_CLASS_CLUSTER },
++    { 0x1000c, 0x1000c, JUSTIFY_CLASS_NONE },
++    { 0x1000d, 0x10026, JUSTIFY_CLASS_CLUSTER },
++    { 0x10027, 0x10027, JUSTIFY_CLASS_NONE },
++    { 0x10028, 0x1003a, JUSTIFY_CLASS_CLUSTER },
++    { 0x1003b, 0x1003b, JUSTIFY_CLASS_NONE },
++    { 0x1003c, 0x1003d, JUSTIFY_CLASS_CLUSTER },
++    { 0x1003e, 0x1003e, JUSTIFY_CLASS_NONE },
++    { 0x1003f, 0x1004d, JUSTIFY_CLASS_CLUSTER },
++    { 0x1004e, 0x1004f, JUSTIFY_CLASS_NONE },
++    { 0x10050, 0x1005d, JUSTIFY_CLASS_CLUSTER },
++    { 0x1005e, 0x1007f, JUSTIFY_CLASS_NONE },
++    { 0x10080, 0x100fa, JUSTIFY_CLASS_CLUSTER },
++    { 0x100fb, 0x100ff, JUSTIFY_CLASS_NONE },
++    { 0x10103, 0x10106, JUSTIFY_CLASS_NONE },
++    { 0x10134, 0x10136, JUSTIFY_CLASS_NONE },
++    { 0x1018f, 0x1018f, JUSTIFY_CLASS_NONE },
++    { 0x1019d, 0x1019f, JUSTIFY_CLASS_NONE },
++    { 0x101a1, 0x101cf, JUSTIFY_CLASS_NONE },
++    { 0x101fd, 0x1027f, JUSTIFY_CLASS_NONE },
++    { 0x1029d, 0x1029f, JUSTIFY_CLASS_NONE },
++    { 0x102d1, 0x102e0, JUSTIFY_CLASS_NONE },
++    { 0x102fc, 0x102ff, JUSTIFY_CLASS_NONE },
++    { 0x10324, 0x1032c, JUSTIFY_CLASS_NONE },
++    { 0x1034b, 0x1034f, JUSTIFY_CLASS_NONE },
++    { 0x1037b, 0x1037f, JUSTIFY_CLASS_NONE },
++    { 0x10380, 0x1039d, JUSTIFY_CLASS_CLUSTER },
++    { 0x1039e, 0x1039e, JUSTIFY_CLASS_NONE },
++    { 0x1039f, 0x103c3, JUSTIFY_CLASS_CLUSTER },
++    { 0x103c4, 0x103c7, JUSTIFY_CLASS_NONE },
++    { 0x103c8, 0x103d5, JUSTIFY_CLASS_CLUSTER },
++    { 0x103d6, 0x103ff, JUSTIFY_CLASS_NONE },
++    { 0x1049e, 0x1049f, JUSTIFY_CLASS_NONE },
++    { 0x104aa, 0x104af, JUSTIFY_CLASS_NONE },
++    { 0x104d4, 0x104d7, JUSTIFY_CLASS_NONE },
++    { 0x104fc, 0x104ff, JUSTIFY_CLASS_NONE },
++    { 0x10528, 0x1052f, JUSTIFY_CLASS_NONE },
++    { 0x10564, 0x1056e, JUSTIFY_CLASS_NONE },
++    { 0x1057b, 0x1057b, JUSTIFY_CLASS_NONE },
++    { 0x1058b, 0x1058b, JUSTIFY_CLASS_NONE },
++    { 0x10593, 0x10593, JUSTIFY_CLASS_NONE },
++    { 0x10596, 0x10596, JUSTIFY_CLASS_NONE },
++    { 0x105a2, 0x105a2, JUSTIFY_CLASS_NONE },
++    { 0x105b2, 0x105b2, JUSTIFY_CLASS_NONE },
++    { 0x105ba, 0x105ba, JUSTIFY_CLASS_NONE },
++    { 0x105bd, 0x105bf, JUSTIFY_CLASS_NONE },
++    { 0x105f4, 0x105ff, JUSTIFY_CLASS_NONE },
++    { 0x10600, 0x10736, JUSTIFY_CLASS_CLUSTER },
++    { 0x10737, 0x1073f, JUSTIFY_CLASS_NONE },
++    { 0x10740, 0x10755, JUSTIFY_CLASS_CLUSTER },
++    { 0x10756, 0x1075f, JUSTIFY_CLASS_NONE },
++    { 0x10760, 0x10767, JUSTIFY_CLASS_CLUSTER },
++    { 0x10768, 0x1077f, JUSTIFY_CLASS_NONE },
++    { 0x10786, 0x10786, JUSTIFY_CLASS_NONE },
++    { 0x107b1, 0x107b1, JUSTIFY_CLASS_NONE },
++    { 0x107bb, 0x107ff, JUSTIFY_CLASS_NONE },
++    { 0x10806, 0x10807, JUSTIFY_CLASS_NONE },
++    { 0x10809, 0x10809, JUSTIFY_CLASS_NONE },
++    { 0x10836, 0x10836, JUSTIFY_CLASS_NONE },
++    { 0x10839, 0x1083b, JUSTIFY_CLASS_NONE },
++    { 0x1083d, 0x1083e, JUSTIFY_CLASS_NONE },
++    { 0x10856, 0x10856, JUSTIFY_CLASS_NONE },
++    { 0x1089f, 0x108a6, JUSTIFY_CLASS_NONE },
++    { 0x108b0, 0x108df, JUSTIFY_CLASS_NONE },
++    { 0x108f3, 0x108f3, JUSTIFY_CLASS_NONE },
++    { 0x108f6, 0x108fa, JUSTIFY_CLASS_NONE },
++    { 0x1091c, 0x1091e, JUSTIFY_CLASS_NONE },
++    { 0x1093a, 0x1093e, JUSTIFY_CLASS_NONE },
++    { 0x10940, 0x1097f, JUSTIFY_CLASS_NONE },
++    { 0x10980, 0x1099f, JUSTIFY_CLASS_CLUSTER },
++    { 0x109b8, 0x109bb, JUSTIFY_CLASS_NONE },
++    { 0x109d0, 0x109d1, JUSTIFY_CLASS_NONE },
++    { 0x10a04, 0x10a04, JUSTIFY_CLASS_NONE },
++    { 0x10a07, 0x10a0b, JUSTIFY_CLASS_NONE },
++    { 0x10a14, 0x10a14, JUSTIFY_CLASS_NONE },
++    { 0x10a18, 0x10a18, JUSTIFY_CLASS_NONE },
++    { 0x10a36, 0x10a37, JUSTIFY_CLASS_NONE },
++    { 0x10a3b, 0x10a3e, JUSTIFY_CLASS_NONE },
++    { 0x10a49, 0x10a4f, JUSTIFY_CLASS_NONE },
++    { 0x10a59, 0x10a5f, JUSTIFY_CLASS_NONE },
++    { 0x10aa0, 0x10aff, JUSTIFY_CLASS_NONE },
++    { 0x10b36, 0x10b38, JUSTIFY_CLASS_NONE },
++    { 0x10b56, 0x10b57, JUSTIFY_CLASS_NONE },
++    { 0x10b73, 0x10b77, JUSTIFY_CLASS_NONE },
++    { 0x10b80, 0x10bff, JUSTIFY_CLASS_NONE },
++    { 0x10c49, 0x10c7f, JUSTIFY_CLASS_NONE },
++    { 0x10cb3, 0x10cbf, JUSTIFY_CLASS_NONE },
++    { 0x10cf3, 0x10cf9, JUSTIFY_CLASS_NONE },
++    { 0x10d00, 0x10d2f, JUSTIFY_CLASS_NONE },
++    { 0x10d3a, 0x10d3f, JUSTIFY_CLASS_NONE },
++    { 0x10d66, 0x10d68, JUSTIFY_CLASS_NONE },
++    { 0x10d86, 0x10d8d, JUSTIFY_CLASS_NONE },
++    { 0x10d90, 0x10e7f, JUSTIFY_CLASS_NONE },
++    { 0x10eaa, 0x10eaa, JUSTIFY_CLASS_NONE },
++    { 0x10eae, 0x10eaf, JUSTIFY_CLASS_NONE },
++    { 0x10eb2, 0x10fff, JUSTIFY_CLASS_NONE },
++    { 0x1104e, 0x11051, JUSTIFY_CLASS_NONE },
++    { 0x11076, 0x1107e, JUSTIFY_CLASS_NONE },
++    { 0x11080, 0x110cf, JUSTIFY_CLASS_NONE },
++    { 0x110e9, 0x110ef, JUSTIFY_CLASS_NONE },
++    { 0x110fa, 0x110ff, JUSTIFY_CLASS_NONE },
++    { 0x11135, 0x11135, JUSTIFY_CLASS_NONE },
++    { 0x11148, 0x1114f, JUSTIFY_CLASS_NONE },
++    { 0x11177, 0x1117f, JUSTIFY_CLASS_NONE },
++    { 0x111e0, 0x111e0, JUSTIFY_CLASS_NONE },
++    { 0x111f5, 0x111ff, JUSTIFY_CLASS_NONE },
++    { 0x11212, 0x11212, JUSTIFY_CLASS_NONE },
++    { 0x11242, 0x112af, JUSTIFY_CLASS_NONE },
++    { 0x112eb, 0x112ef, JUSTIFY_CLASS_NONE },
++    { 0x112fa, 0x112ff, JUSTIFY_CLASS_NONE },
++    { 0x11304, 0x11304, JUSTIFY_CLASS_NONE },
++    { 0x1130d, 0x1130e, JUSTIFY_CLASS_NONE },
++    { 0x11311, 0x11312, JUSTIFY_CLASS_NONE },
++    { 0x11329, 0x11329, JUSTIFY_CLASS_NONE },
++    { 0x11331, 0x11331, JUSTIFY_CLASS_NONE },
++    { 0x11334, 0x11334, JUSTIFY_CLASS_NONE },
++    { 0x1133a, 0x1133b, JUSTIFY_CLASS_NONE },
++    { 0x11345, 0x11346, JUSTIFY_CLASS_NONE },
++    { 0x11349, 0x1134a, JUSTIFY_CLASS_NONE },
++    { 0x1134e, 0x1134f, JUSTIFY_CLASS_NONE },
++    { 0x11351, 0x11356, JUSTIFY_CLASS_NONE },
++    { 0x11358, 0x1135c, JUSTIFY_CLASS_NONE },
++    { 0x11364, 0x11365, JUSTIFY_CLASS_NONE },
++    { 0x1136d, 0x1136f, JUSTIFY_CLASS_NONE },
++    { 0x11375, 0x1137f, JUSTIFY_CLASS_NONE },
++    { 0x1138a, 0x1138a, JUSTIFY_CLASS_NONE },
++    { 0x1138c, 0x1138d, JUSTIFY_CLASS_NONE },
++    { 0x1138f, 0x1138f, JUSTIFY_CLASS_NONE },
++    { 0x113b6, 0x113b6, JUSTIFY_CLASS_NONE },
++    { 0x113c1, 0x113c1, JUSTIFY_CLASS_NONE },
++    { 0x113c3, 0x113c4, JUSTIFY_CLASS_NONE },
++    { 0x113c6, 0x113c6, JUSTIFY_CLASS_NONE },
++    { 0x113cb, 0x113cb, JUSTIFY_CLASS_NONE },
++    { 0x113d6, 0x113d6, JUSTIFY_CLASS_NONE },
++    { 0x113d9, 0x113e0, JUSTIFY_CLASS_NONE },
++    { 0x113e3, 0x1144f, JUSTIFY_CLASS_NONE },
++    { 0x1145a, 0x114cf, JUSTIFY_CLASS_NONE },
++    { 0x114da, 0x1164f, JUSTIFY_CLASS_NONE },
++    { 0x1165a, 0x1167f, JUSTIFY_CLASS_NONE },
++    { 0x116ba, 0x116bf, JUSTIFY_CLASS_NONE },
++    { 0x116ca, 0x116cf, JUSTIFY_CLASS_NONE },
++    { 0x116e4, 0x116ff, JUSTIFY_CLASS_NONE },
++    { 0x1171b, 0x1171c, JUSTIFY_CLASS_NONE },
++    { 0x1172c, 0x1172f, JUSTIFY_CLASS_NONE },
++    { 0x11747, 0x1189f, JUSTIFY_CLASS_NONE },
++    { 0x118f3, 0x118fe, JUSTIFY_CLASS_NONE },
++    { 0x11900, 0x1194f, JUSTIFY_CLASS_NONE },
++    { 0x1195a, 0x11aaf, JUSTIFY_CLASS_NONE },
++    { 0x11af9, 0x11bbf, JUSTIFY_CLASS_NONE },
++    { 0x11be2, 0x11bef, JUSTIFY_CLASS_NONE },
++    { 0x11bfa, 0x11c4f, JUSTIFY_CLASS_NONE },
++    { 0x11c5a, 0x11d4f, JUSTIFY_CLASS_NONE },
++    { 0x11d5a, 0x11d5f, JUSTIFY_CLASS_NONE },
++    { 0x11d66, 0x11d66, JUSTIFY_CLASS_NONE },
++    { 0x11d69, 0x11d69, JUSTIFY_CLASS_NONE },
++    { 0x11d8f, 0x11d8f, JUSTIFY_CLASS_NONE },
++    { 0x11d92, 0x11d92, JUSTIFY_CLASS_NONE },
++    { 0x11d99, 0x11d9f, JUSTIFY_CLASS_NONE },
++    { 0x11daa, 0x11edf, JUSTIFY_CLASS_NONE },
++    { 0x11ef9, 0x11eff, JUSTIFY_CLASS_NONE },
++    { 0x11f11, 0x11f11, JUSTIFY_CLASS_NONE },
++    { 0x11f3b, 0x11f3d, JUSTIFY_CLASS_NONE },
++    { 0x11f5b, 0x11faf, JUSTIFY_CLASS_NONE },
++    { 0x11fb1, 0x11fbf, JUSTIFY_CLASS_NONE },
++    { 0x11ff2, 0x11ffe, JUSTIFY_CLASS_NONE },
++    { 0x12000, 0x12399, JUSTIFY_CLASS_CLUSTER },
++    { 0x1239a, 0x123ff, JUSTIFY_CLASS_NONE },
++    { 0x12400, 0x1246e, JUSTIFY_CLASS_CLUSTER },
++    { 0x1246f, 0x1246f, JUSTIFY_CLASS_NONE },
++    { 0x12470, 0x12474, JUSTIFY_CLASS_CLUSTER },
++    { 0x12475, 0x1247f, JUSTIFY_CLASS_NONE },
++    { 0x12480, 0x12543, JUSTIFY_CLASS_CLUSTER },
++    { 0x12544, 0x12f8f, JUSTIFY_CLASS_NONE },
++    { 0x12f90, 0x12ff2, JUSTIFY_CLASS_CLUSTER },
++    { 0x12ff3, 0x12fff, JUSTIFY_CLASS_NONE },
++    { 0x13000, 0x13455, JUSTIFY_CLASS_CLUSTER },
++    { 0x13456, 0x1345f, JUSTIFY_CLASS_NONE },
++    { 0x13460, 0x143fa, JUSTIFY_CLASS_CLUSTER },
++    { 0x143fb, 0x143ff, JUSTIFY_CLASS_NONE },
++    { 0x14400, 0x14646, JUSTIFY_CLASS_CLUSTER },
++    { 0x14647, 0x160ff, JUSTIFY_CLASS_NONE },
++    { 0x1613a, 0x167ff, JUSTIFY_CLASS_NONE },
++    { 0x16a39, 0x16a3f, JUSTIFY_CLASS_NONE },
++    { 0x16a5f, 0x16a5f, JUSTIFY_CLASS_NONE },
++    { 0x16a6a, 0x16a6d, JUSTIFY_CLASS_NONE },
++    { 0x16abf, 0x16abf, JUSTIFY_CLASS_NONE },
++    { 0x16aca, 0x16acf, JUSTIFY_CLASS_NONE },
++    { 0x16aee, 0x16aef, JUSTIFY_CLASS_NONE },
++    { 0x16af6, 0x16aff, JUSTIFY_CLASS_NONE },
++    { 0x16b46, 0x16b4f, JUSTIFY_CLASS_NONE },
++    { 0x16b5a, 0x16b5a, JUSTIFY_CLASS_NONE },
++    { 0x16b62, 0x16b62, JUSTIFY_CLASS_NONE },
++    { 0x16b78, 0x16b7c, JUSTIFY_CLASS_NONE },
++    { 0x16b90, 0x16d3f, JUSTIFY_CLASS_NONE },
++    { 0x16d7a, 0x16eff, JUSTIFY_CLASS_NONE },
++    { 0x16f4b, 0x16f4e, JUSTIFY_CLASS_NONE },
++    { 0x16f88, 0x16f8e, JUSTIFY_CLASS_NONE },
++    { 0x16fa0, 0x16fdf, JUSTIFY_CLASS_NONE },
++    { 0x16fe0, 0x16fe3, JUSTIFY_CLASS_CLUSTER },
++    { 0x16fe4, 0x16fef, JUSTIFY_CLASS_NONE },
++    { 0x16ff0, 0x16ff1, JUSTIFY_CLASS_CLUSTER },
++    { 0x16ff2, 0x16fff, JUSTIFY_CLASS_NONE },
++    { 0x17000, 0x187f7, JUSTIFY_CLASS_CLUSTER },
++    { 0x187f8, 0x187ff, JUSTIFY_CLASS_NONE },
++    { 0x18800, 0x18aff, JUSTIFY_CLASS_CLUSTER },
++    { 0x18b00, 0x18cff, JUSTIFY_CLASS_NONE },
++    { 0x18d00, 0x18d08, JUSTIFY_CLASS_CLUSTER },
++    { 0x18d09, 0x1afef, JUSTIFY_CLASS_NONE },
++    { 0x1aff0, 0x1aff3, JUSTIFY_CLASS_CLUSTER },
++    { 0x1aff4, 0x1aff4, JUSTIFY_CLASS_NONE },
++    { 0x1aff5, 0x1affb, JUSTIFY_CLASS_CLUSTER },
++    { 0x1affc, 0x1affc, JUSTIFY_CLASS_NONE },
++    { 0x1affd, 0x1affe, JUSTIFY_CLASS_CLUSTER },
++    { 0x1afff, 0x1afff, JUSTIFY_CLASS_NONE },
++    { 0x1b000, 0x1b122, JUSTIFY_CLASS_CLUSTER },
++    { 0x1b123, 0x1b131, JUSTIFY_CLASS_NONE },
++    { 0x1b132, 0x1b132, JUSTIFY_CLASS_CLUSTER },
++    { 0x1b133, 0x1b14f, JUSTIFY_CLASS_NONE },
++    { 0x1b150, 0x1b152, JUSTIFY_CLASS_CLUSTER },
++    { 0x1b153, 0x1b154, JUSTIFY_CLASS_NONE },
++    { 0x1b155, 0x1b155, JUSTIFY_CLASS_CLUSTER },
++    { 0x1b156, 0x1b163, JUSTIFY_CLASS_NONE },
++    { 0x1b164, 0x1b167, JUSTIFY_CLASS_CLUSTER },
++    { 0x1b168, 0x1b16f, JUSTIFY_CLASS_NONE },
++    { 0x1b170, 0x1b2fb, JUSTIFY_CLASS_CLUSTER },
++    { 0x1b2fc, 0x1bc9f, JUSTIFY_CLASS_NONE },
++    { 0x1bca4, 0x1cbff, JUSTIFY_CLASS_NONE },
++    { 0x1ccfa, 0x1ccff, JUSTIFY_CLASS_NONE },
++    { 0x1ceb4, 0x1cf4f, JUSTIFY_CLASS_NONE },
++    { 0x1cfc4, 0x1cfff, JUSTIFY_CLASS_NONE },
++    { 0x1d0f6, 0x1d0ff, JUSTIFY_CLASS_NONE },
++    { 0x1d127, 0x1d128, JUSTIFY_CLASS_NONE },
++    { 0x1d167, 0x1d169, JUSTIFY_CLASS_NONE },
++    { 0x1d17b, 0x1d182, JUSTIFY_CLASS_NONE },
++    { 0x1d185, 0x1d18b, JUSTIFY_CLASS_NONE },
++    { 0x1d1aa, 0x1d1ad, JUSTIFY_CLASS_NONE },
++    { 0x1d1eb, 0x1d1ff, JUSTIFY_CLASS_NONE },
++    { 0x1d246, 0x1d2bf, JUSTIFY_CLASS_NONE },
++    { 0x1d2d4, 0x1d2df, JUSTIFY_CLASS_NONE },
++    { 0x1d2f4, 0x1d2ff, JUSTIFY_CLASS_NONE },
++    { 0x1d357, 0x1d35f, JUSTIFY_CLASS_NONE },
++    { 0x1d379, 0x1d3ff, JUSTIFY_CLASS_NONE },
++    { 0x1d455, 0x1d455, JUSTIFY_CLASS_NONE },
++    { 0x1d49d, 0x1d49d, JUSTIFY_CLASS_NONE },
++    { 0x1d4a0, 0x1d4a1, JUSTIFY_CLASS_NONE },
++    { 0x1d4a3, 0x1d4a4, JUSTIFY_CLASS_NONE },
++    { 0x1d4a7, 0x1d4a8, JUSTIFY_CLASS_NONE },
++    { 0x1d4ad, 0x1d4ad, JUSTIFY_CLASS_NONE },
++    { 0x1d4ba, 0x1d4ba, JUSTIFY_CLASS_NONE },
++    { 0x1d4bc, 0x1d4bc, JUSTIFY_CLASS_NONE },
++    { 0x1d4c4, 0x1d4c4, JUSTIFY_CLASS_NONE },
++    { 0x1d506, 0x1d506, JUSTIFY_CLASS_NONE },
++    { 0x1d50b, 0x1d50c, JUSTIFY_CLASS_NONE },
++    { 0x1d515, 0x1d515, JUSTIFY_CLASS_NONE },
++    { 0x1d51d, 0x1d51d, JUSTIFY_CLASS_NONE },
++    { 0x1d53a, 0x1d53a, JUSTIFY_CLASS_NONE },
++    { 0x1d53f, 0x1d53f, JUSTIFY_CLASS_NONE },
++    { 0x1d545, 0x1d545, JUSTIFY_CLASS_NONE },
++    { 0x1d547, 0x1d549, JUSTIFY_CLASS_NONE },
++    { 0x1d551, 0x1d551, JUSTIFY_CLASS_NONE },
++    { 0x1d6a6, 0x1d6a7, JUSTIFY_CLASS_NONE },
++    { 0x1d7cc, 0x1d7cd, JUSTIFY_CLASS_NONE },
++    { 0x1da8c, 0x1da9a, JUSTIFY_CLASS_NONE },
++    { 0x1daa0, 0x1daa0, JUSTIFY_CLASS_NONE },
++    { 0x1dab0, 0x1deff, JUSTIFY_CLASS_NONE },
++    { 0x1df1f, 0x1df24, JUSTIFY_CLASS_NONE },
++    { 0x1df2b, 0x1dfff, JUSTIFY_CLASS_NONE },
++    { 0x1e007, 0x1e007, JUSTIFY_CLASS_NONE },
++    { 0x1e019, 0x1e01a, JUSTIFY_CLASS_NONE },
++    { 0x1e022, 0x1e022, JUSTIFY_CLASS_NONE },
++    { 0x1e025, 0x1e025, JUSTIFY_CLASS_NONE },
++    { 0x1e02b, 0x1e02f, JUSTIFY_CLASS_NONE },
++    { 0x1e06e, 0x1e08e, JUSTIFY_CLASS_NONE },
++    { 0x1e090, 0x1e13f, JUSTIFY_CLASS_NONE },
++    { 0x1e14a, 0x1e28f, JUSTIFY_CLASS_NONE },
++    { 0x1e2af, 0x1e2bf, JUSTIFY_CLASS_NONE },
++    { 0x1e2c0, 0x1e2ef, JUSTIFY_CLASS_CLUSTER },
++    { 0x1e2fa, 0x1e2fe, JUSTIFY_CLASS_NONE },
++    { 0x1e300, 0x1e4cf, JUSTIFY_CLASS_NONE },
++    { 0x1e4fa, 0x1e5cf, JUSTIFY_CLASS_NONE },
++    { 0x1e5fb, 0x1e5fe, JUSTIFY_CLASS_NONE },
++    { 0x1e600, 0x1e7df, JUSTIFY_CLASS_NONE },
++    { 0x1e7e7, 0x1e7e7, JUSTIFY_CLASS_NONE },
++    { 0x1e7ec, 0x1e7ec, JUSTIFY_CLASS_NONE },
++    { 0x1e7ef, 0x1e7ef, JUSTIFY_CLASS_NONE },
++    { 0x1e7ff, 0x1e7ff, JUSTIFY_CLASS_NONE },
++    { 0x1e8c5, 0x1e8c6, JUSTIFY_CLASS_NONE },
++    { 0x1e8d7, 0x1e94f, JUSTIFY_CLASS_NONE },
++    { 0x1e95a, 0x1ec70, JUSTIFY_CLASS_NONE },
++    { 0x1ecb5, 0x1ed00, JUSTIFY_CLASS_NONE },
++    { 0x1ed3e, 0x1efff, JUSTIFY_CLASS_NONE },
++    { 0x1f02c, 0x1f02f, JUSTIFY_CLASS_NONE },
++    { 0x1f094, 0x1f09f, JUSTIFY_CLASS_NONE },
++    { 0x1f0af, 0x1f0b0, JUSTIFY_CLASS_NONE },
++    { 0x1f0c0, 0x1f0c0, JUSTIFY_CLASS_NONE },
++    { 0x1f0d0, 0x1f0d0, JUSTIFY_CLASS_NONE },
++    { 0x1f0f6, 0x1f0ff, JUSTIFY_CLASS_NONE },
++    { 0x1f1ae, 0x1f1e5, JUSTIFY_CLASS_NONE },
++    { 0x1f200, 0x1f200, JUSTIFY_CLASS_CLUSTER },
++    { 0x1f203, 0x1f20f, JUSTIFY_CLASS_NONE },
++    { 0x1f23c, 0x1f23f, JUSTIFY_CLASS_NONE },
++    { 0x1f249, 0x1f24f, JUSTIFY_CLASS_NONE },
++    { 0x1f252, 0x1f25f, JUSTIFY_CLASS_NONE },
++    { 0x1f266, 0x1f2ff, JUSTIFY_CLASS_NONE },
++    { 0x1f6d8, 0x1f6db, JUSTIFY_CLASS_NONE },
++    { 0x1f6ed, 0x1f6ef, JUSTIFY_CLASS_NONE },
++    { 0x1f6fd, 0x1f6ff, JUSTIFY_CLASS_NONE },
++    { 0x1f777, 0x1f77a, JUSTIFY_CLASS_NONE },
++    { 0x1f7da, 0x1f7df, JUSTIFY_CLASS_NONE },
++    { 0x1f7ec, 0x1f7ef, JUSTIFY_CLASS_NONE },
++    { 0x1f7f1, 0x1f7ff, JUSTIFY_CLASS_NONE },
++    { 0x1f80c, 0x1f80f, JUSTIFY_CLASS_NONE },
++    { 0x1f848, 0x1f84f, JUSTIFY_CLASS_NONE },
++    { 0x1f85a, 0x1f85f, JUSTIFY_CLASS_NONE },
++    { 0x1f888, 0x1f88f, JUSTIFY_CLASS_NONE },
++    { 0x1f8ae, 0x1f8af, JUSTIFY_CLASS_NONE },
++    { 0x1f8bc, 0x1f8bf, JUSTIFY_CLASS_NONE },
++    { 0x1f8c2, 0x1f8ff, JUSTIFY_CLASS_NONE },
++    { 0x1fa54, 0x1fa5f, JUSTIFY_CLASS_NONE },
++    { 0x1fa6e, 0x1fa6f, JUSTIFY_CLASS_NONE },
++    { 0x1fa7d, 0x1fa7f, JUSTIFY_CLASS_NONE },
++    { 0x1fa8a, 0x1fa8e, JUSTIFY_CLASS_NONE },
++    { 0x1fac7, 0x1facd, JUSTIFY_CLASS_NONE },
++    { 0x1fadd, 0x1fade, JUSTIFY_CLASS_NONE },
++    { 0x1faea, 0x1faef, JUSTIFY_CLASS_NONE },
++    { 0x1faf9, 0x1faff, JUSTIFY_CLASS_NONE },
++    { 0x1fb93, 0x1fb93, JUSTIFY_CLASS_NONE },
++    { 0x1fbfa, 0x1ffff, JUSTIFY_CLASS_NONE },
++    { 0x20000, 0x2a6df, JUSTIFY_CLASS_CLUSTER },
++    { 0x2a6e0, 0x2a6ff, JUSTIFY_CLASS_NONE },
++    { 0x2a700, 0x2b739, JUSTIFY_CLASS_CLUSTER },
++    { 0x2b73a, 0x2b73f, JUSTIFY_CLASS_NONE },
++    { 0x2b740, 0x2b81d, JUSTIFY_CLASS_CLUSTER },
++    { 0x2b81e, 0x2b81f, JUSTIFY_CLASS_NONE },
++    { 0x2b820, 0x2cea1, JUSTIFY_CLASS_CLUSTER },
++    { 0x2cea2, 0x2ceaf, JUSTIFY_CLASS_NONE },
++    { 0x2ceb0, 0x2ebe0, JUSTIFY_CLASS_CLUSTER },
++    { 0x2ebe1, 0x2ebef, JUSTIFY_CLASS_NONE },
++    { 0x2ebf0, 0x2ee5d, JUSTIFY_CLASS_CLUSTER },
++    { 0x2ee5e, 0x2f7ff, JUSTIFY_CLASS_NONE },
++    { 0x2f800, 0x2fa1d, JUSTIFY_CLASS_CLUSTER },
++    { 0x2fa1e, 0x2ffff, JUSTIFY_CLASS_NONE },
++    { 0x30000, 0x3134a, JUSTIFY_CLASS_CLUSTER },
++    { 0x3134b, 0x3134f, JUSTIFY_CLASS_NONE },
++    { 0x31350, 0x323af, JUSTIFY_CLASS_CLUSTER },
++    { 0x323b0, 0xe0000, JUSTIFY_CLASS_NONE },
++    { 0xe0002, 0xe001f, JUSTIFY_CLASS_NONE },
++    { 0xe0080, 0x10ffff, JUSTIFY_CLASS_NONE },
++};
++
++static enum justify_class get_justify_class(UINT32 ch)
++{
++    size_t min = 0, max = ARRAY_SIZE(justify_class_ranges);
++
++    while (min < max)
++    {
++        size_t i = (min + max) / 2;
++
++        if (ch < justify_class_ranges[i].first) max = i;
++        else if (ch > justify_class_ranges[i].last) min = i + 1;
++        else return justify_class_ranges[i].class;
++    }
++    return JUSTIFY_CLASS_LETTER;
++}
++
++static UINT32 get_cluster_char(const WCHAR *text, UINT32 length, const UINT16 *clustermap, UINT32 glyph)
++{
++    UINT32 i, pos = 0, best = 0;
++    BOOL found = FALSE;
++
++    /* The character of the last cluster that starts at or before this glyph. */
++    for (i = 0; i < length; ++i)
++    {
++        if (clustermap[i] > glyph) continue;
++        if (!found || clustermap[i] > best)
++        {
++            best = clustermap[i];
++            pos = i;
++            found = TRUE;
++        }
++    }
++
++    if (IS_HIGH_SURROGATE(text[pos]) && pos + 1 < length && IS_LOW_SURROGATE(text[pos + 1]))
++        return 0x10000 + ((text[pos] - 0xd800) << 10) + (text[pos + 1] - 0xdc00);
++    return text[pos];
++}
++
++static BOOL is_cluster_first_glyph(const UINT16 *clustermap, UINT32 length, UINT32 glyph)
++{
++    UINT32 i;
++
++    for (i = 0; i < length; ++i)
++        if (clustermap[i] == glyph) return TRUE;
++    return FALSE;
+ }
+ 
+ static HRESULT WINAPI dwritetextanalyzer1_GetJustificationOpportunities(IDWriteTextAnalyzer2 *iface,
+@@ -2286,63 +3079,110 @@ static HRESULT WINAPI dwritetextanalyzer1_GetJustificationOpportunities(IDWriteT
+     const WCHAR *text, const UINT16 *clustermap, const DWRITE_SHAPING_GLYPH_PROPERTIES *prop,
+     DWRITE_JUSTIFICATION_OPPORTUNITY *jo)
+ {
+-    UINT32 i, c;
++    float space_compression = font_em_size / 8.0f, space_advance = font_em_size / 4.0f;
++    UINT32 i;
+ 
+     TRACE("%p, %.2f, %u, %u, %u, %s, %p, %p, %p.\n", face, font_em_size, sa.script, length, glyph_count,
+             debugstr_wn(text, length), clustermap, prop, jo);
+ 
+-    if (!text || !clustermap || !prop || !jo || font_em_size <= 0.0f)
+-        return E_INVALIDARG;
+-    if (sa.script > Script_LastId)
++    if (!glyph_count)
++        return S_OK;
++
++    if (!text || !clustermap || !prop || !jo || !length || font_em_size < 0.0f)
+         return E_INVALIDARG;
+ 
++    if (face && font_em_size > 0.0f)
++    {
++        DWRITE_GLYPH_METRICS metrics;
++        DWRITE_FONT_METRICS fm;
++        UINT32 space = ' ';
++        UINT16 glyph;
++
++        IDWriteFontFace_GetMetrics(face, &fm);
++        if (SUCCEEDED(IDWriteFontFace_GetGlyphIndices(face, &space, 1, &glyph)) && glyph && fm.designUnitsPerEm &&
++                SUCCEEDED(IDWriteFontFace_GetDesignGlyphMetrics(face, &glyph, 1, &metrics, FALSE)))
++        {
++            space_advance = metrics.advanceWidth * font_em_size / fm.designUnitsPerEm;
++            space_compression = min(space_advance / 2.0f, font_em_size / 4.0f);
++        }
++    }
++
+     memset(jo, 0, glyph_count * sizeof(*jo));
+ 
+-    /* Map every glyph to the first character of its cluster. */
+-    for (c = 0; c < length; ++c)
++    for (i = 0; i < glyph_count; ++i)
+     {
+-        UINT32 first = clustermap[c], next = glyph_count;
+-        UINT32 k;
++        UINT32 ch = get_cluster_char(text, length, clustermap, i);
++        BOOL leading = prop[i].isClusterStart || is_cluster_first_glyph(clustermap, length, i);
++        enum justify_class class;
+ 
+-        if (c && clustermap[c - 1] == first) continue; /* not the first character of the cluster */
+-        for (k = c + 1; k < length; ++k)
+-            if (clustermap[k] != first) { next = clustermap[k]; break; }
+-        if (first >= glyph_count) continue;
+-        next = min(next, glyph_count);
+-
+-        /* Only the last glyph of a cluster gets an opportunity. */
+-        if (next == first) continue;
+-        i = next - 1;
++        if (prop[i].isZeroWidthSpace)
++            continue;
+ 
+         switch (prop[i].justification)
+         {
+-            case SCRIPT_JUSTIFY_BLANK:
++            case SCRIPT_JUSTIFY_NONE:
++            case SCRIPT_JUSTIFY_CHARACTER:
++                class = get_justify_class(ch);
++                break;
+             case SCRIPT_JUSTIFY_ARABIC_BLANK:
+-                jo[i].expansionMinimum = 0.0f;
+-                jo[i].expansionMaximum = INFINITY;
+-                jo[i].compressionMaximum = 0.0f;
++                class = JUSTIFY_CLASS_BLANK;
++                break;
++            case SCRIPT_JUSTIFY_BLANK:
++                if (ch >= 0x2000 && ch <= 0x200b) class = JUSTIFY_CLASS_FIXED_SPACE;
++                else if (ch == 0x3000) class = JUSTIFY_CLASS_IDEOGRAPHIC_SPACE;
++                else class = JUSTIFY_CLASS_BLANK;
++                break;
++            case SCRIPT_JUSTIFY_ARABIC_KASHIDA:
++            case SCRIPT_JUSTIFY_ARABIC_SEEN:
++            case SCRIPT_JUSTIFY_ARABIC_SEEN_M:
++                /* Kashida insertion needs the font. */
++                if (!face || font_em_size <= 0.0f)
++                    continue;
++                if (prop[i].justification != SCRIPT_JUSTIFY_ARABIC_KASHIDA)
++                    jo[i].expansionMinimum = space_advance;
++                jo[i].expansionMaximum = FLT_MAX;
+                 jo[i].expansionPriority = 1;
+-                jo[i].compressionPriority = 1;
+-                jo[i].allowResidualExpansion = 1;
+-                jo[i].allowResidualCompression = 0;
+-                jo[i].applyToLeadingEdge = 0;
+                 jo[i].applyToTrailingEdge = 1;
++                continue;
++            default:
++                continue;
++        }
++
++        switch (class)
++        {
++            case JUSTIFY_CLASS_LETTER:
++                jo[i].expansionMaximum = font_em_size / 8.0f;
++                jo[i].compressionMaximum = font_em_size / 32.0f;
++                jo[i].expansionPriority = 3;
++                jo[i].compressionPriority = 2;
++                jo[i].applyToLeadingEdge = leading;
+                 break;
+-            case SCRIPT_JUSTIFY_CHARACTER:
+-                if (!is_ideographic_justification_char(text[c])) break;
+-                jo[i].expansionMinimum = 0.0f;
+-                jo[i].expansionMaximum = font_em_size;
+-                jo[i].compressionMaximum = 0.0f;
++            case JUSTIFY_CLASS_BLANK:
++                jo[i].expansionMaximum = font_em_size / 2.0f;
++                jo[i].compressionMaximum = space_compression;
+                 jo[i].expansionPriority = 2;
+                 jo[i].compressionPriority = 2;
+                 jo[i].allowResidualExpansion = 1;
+-                jo[i].allowResidualCompression = 0;
+-                jo[i].applyToLeadingEdge = 0;
+-                jo[i].applyToTrailingEdge = 1;
+                 break;
+-            default:
++            case JUSTIFY_CLASS_CLUSTER:
++                jo[i].expansionMaximum = font_em_size / 4.0f;
++                jo[i].compressionMaximum = font_em_size / 32.0f;
++                jo[i].expansionPriority = 2;
++                jo[i].compressionPriority = 2;
++                jo[i].allowResidualExpansion = 1;
++                jo[i].applyToLeadingEdge = leading;
++                break;
++            case JUSTIFY_CLASS_NONE:
++                jo[i].applyToLeadingEdge = leading;
++                break;
++            case JUSTIFY_CLASS_FIXED_SPACE:
++                break;
++            case JUSTIFY_CLASS_IDEOGRAPHIC_SPACE:
++                jo[i].compressionMaximum = space_compression;
++                jo[i].compressionPriority = 2;
+                 break;
+         }
++        jo[i].applyToTrailingEdge = 1;
+     }
+ 
+     return S_OK;
+diff --git a/dlls/dwrite/tests/analyzer.c b/dlls/dwrite/tests/analyzer.c
+index a42486e..51db48e 100644
+--- a/dlls/dwrite/tests/analyzer.c
++++ b/dlls/dwrite/tests/analyzer.c
+@@ -21,6 +21,7 @@
+ #define COBJMACROS
+ 
+ #include <assert.h>
++#include <float.h>
+ #include <stdio.h>
+ #include <limits.h>
+ #include <math.h>
+@@ -3159,6 +3160,221 @@ static void test_GetContentReadingDirection(void)
+     IDWriteTextAnalyzer_Release(analyzer);
+ }
+ 
++struct justification_test
++{
++    WCHAR ch;
++    UINT8 justification;
++    UINT8 cluster_start;
++    float expansion_max;        /* in ems */
++    float compression_max;      /* in ems, or -1 for half the space width */
++    UINT8 expansion_priority, compression_priority, residual_expansion, leading, trailing;
++};
++
++static void test_GetJustificationOpportunities(void)
++{
++    static const struct justification_test tests[] =
++    {
++        /* letters */
++        { 'a', SCRIPT_JUSTIFY_NONE, 1, 1.0f / 8, 1.0f / 32, 3, 2, 0, 1, 1 },
++        { 'a', SCRIPT_JUSTIFY_CHARACTER, 1, 1.0f / 8, 1.0f / 32, 3, 2, 0, 1, 1 },
++        { ',', SCRIPT_JUSTIFY_NONE, 1, 1.0f / 8, 1.0f / 32, 3, 2, 0, 1, 1 },
++        { 0x200b, SCRIPT_JUSTIFY_NONE, 1, 1.0f / 8, 1.0f / 32, 3, 2, 0, 1, 1 },
++        { 0x0640, SCRIPT_JUSTIFY_NONE, 1, 1.0f / 8, 1.0f / 32, 3, 2, 0, 1, 1 },
++        /* blanks */
++        { ' ', SCRIPT_JUSTIFY_NONE, 1, 1.0f / 2, -1.0f, 2, 2, 1, 0, 1 },
++        { ' ', SCRIPT_JUSTIFY_BLANK, 1, 1.0f / 2, -1.0f, 2, 2, 1, 0, 1 },
++        { 0x00a0, SCRIPT_JUSTIFY_NONE, 1, 1.0f / 2, -1.0f, 2, 2, 1, 0, 1 },
++        { '\t', SCRIPT_JUSTIFY_NONE, 1, 1.0f / 2, -1.0f, 2, 2, 1, 0, 1 },
++        { 'a', SCRIPT_JUSTIFY_BLANK, 1, 1.0f / 2, -1.0f, 2, 2, 1, 0, 1 },
++        { 'a', SCRIPT_JUSTIFY_ARABIC_BLANK, 1, 1.0f / 2, -1.0f, 2, 2, 1, 0, 1 },
++        { 0x200b, SCRIPT_JUSTIFY_ARABIC_BLANK, 1, 1.0f / 2, -1.0f, 2, 2, 1, 0, 1 },
++        /* fixed width spaces */
++        { 0x2002, SCRIPT_JUSTIFY_NONE, 1, 0.0f, 0.0f, 0, 0, 0, 0, 1 },
++        { 0x200b, SCRIPT_JUSTIFY_BLANK, 1, 0.0f, 0.0f, 0, 0, 0, 0, 1 },
++        /* ideographic space */
++        { 0x3000, SCRIPT_JUSTIFY_NONE, 1, 0.0f, -1.0f, 0, 2, 0, 0, 1 },
++        { 0x3000, SCRIPT_JUSTIFY_BLANK, 1, 0.0f, -1.0f, 0, 2, 0, 0, 1 },
++        /* characters justified within clusters */
++        { 0x4e00, SCRIPT_JUSTIFY_NONE, 1, 1.0f / 4, 1.0f / 32, 2, 2, 1, 1, 1 },
++        { 0x4e00, SCRIPT_JUSTIFY_NONE, 0, 1.0f / 4, 1.0f / 32, 2, 2, 1, 1, 1 },
++        { 0x0e01, SCRIPT_JUSTIFY_CHARACTER, 1, 1.0f / 4, 1.0f / 32, 2, 2, 1, 1, 1 },
++        { 0xac00, SCRIPT_JUSTIFY_NONE, 1, 1.0f / 4, 1.0f / 32, 2, 2, 1, 1, 1 },
++        /* no opportunity */
++        { 0x0301, SCRIPT_JUSTIFY_NONE, 1, 0.0f, 0.0f, 0, 0, 0, 1, 1 },
++        { 0x0628, SCRIPT_JUSTIFY_NONE, 1, 0.0f, 0.0f, 0, 0, 0, 1, 1 },
++        { 0x0915, SCRIPT_JUSTIFY_NONE, 1, 0.0f, 0.0f, 0, 0, 0, 1, 1 },
++        { 0xe000, SCRIPT_JUSTIFY_NONE, 1, 0.0f, 0.0f, 0, 0, 0, 1, 1 },
++        { 'a', SCRIPT_JUSTIFY_ARABIC_NORMAL, 1, 0.0f, 0.0f, 0, 0, 0, 0, 0 },
++        { 'a', SCRIPT_JUSTIFY_ARABIC_ALEF, 1, 0.0f, 0.0f, 0, 0, 0, 0, 0 },
++        { 'a', SCRIPT_JUSTIFY_RESERVED1, 1, 0.0f, 0.0f, 0, 0, 0, 0, 0 },
++    };
++    static const UINT16 clustermap2[] = { 0, 1 }, clustermap12[] = { 0 };
++    DWRITE_SHAPING_GLYPH_PROPERTIES props[3];
++    DWRITE_JUSTIFICATION_OPPORTUNITY jo[3];
++    DWRITE_SCRIPT_ANALYSIS sa = { 0 };
++    IDWriteTextAnalyzer1 *analyzer;
++    float space_compression, space_advance, em = 12.0f;
++    DWRITE_GLYPH_METRICS metrics;
++    IDWriteFontFace *fontface;
++    DWRITE_FONT_METRICS fm;
++    UINT32 i, codepoint = ' ';
++    UINT16 clustermap[2] = { 0 }, glyph;
++    WCHAR text[3];
++    HRESULT hr;
++
++    hr = IDWriteFactory_CreateTextAnalyzer(factory, (IDWriteTextAnalyzer **)&analyzer);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IDWriteTextAnalyzer_QueryInterface((IDWriteTextAnalyzer *)analyzer, &IID_IDWriteTextAnalyzer1, (void **)&analyzer);
++    IDWriteTextAnalyzer_Release((IDWriteTextAnalyzer *)analyzer);
++    if (hr != S_OK)
++    {
++        win_skip("IDWriteTextAnalyzer1 is not supported.\n");
++        return;
++    }
++
++    fontface = create_fontface();
++    IDWriteFontFace_GetMetrics(fontface, &fm);
++    hr = IDWriteFontFace_GetGlyphIndices(fontface, &codepoint, 1, &glyph);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IDWriteFontFace_GetDesignGlyphMetrics(fontface, &glyph, 1, &metrics, FALSE);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    space_advance = metrics.advanceWidth * em / fm.designUnitsPerEm;
++    space_compression = min(space_advance / 2.0f, em / 4.0f);
++    sa.script = 49; /* Latin */
++
++    for (i = 0; i < ARRAY_SIZE(tests); ++i)
++    {
++        const struct justification_test *t = &tests[i];
++        float compression = t->compression_max < 0.0f ? space_compression : t->compression_max * em;
++
++        winetest_push_context("Test %u", i);
++        memset(props, 0, sizeof(props));
++        props[0].justification = t->justification;
++        props[0].isClusterStart = t->cluster_start;
++        text[0] = t->ch;
++        memset(jo, 0xcc, sizeof(jo));
++        hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, text, clustermap, props, jo);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        ok(jo[0].expansionMinimum == 0.0f, "Unexpected minimum expansion %f.\n", jo[0].expansionMinimum);
++        ok(jo[0].expansionMaximum == t->expansion_max * em, "Unexpected maximum expansion %f.\n", jo[0].expansionMaximum);
++        ok(fabsf(jo[0].compressionMaximum - compression) < 0.01f, "Unexpected maximum compression %f, expected %f.\n",
++                jo[0].compressionMaximum, compression);
++        ok(jo[0].expansionPriority == t->expansion_priority, "Unexpected expansion priority %u.\n", jo[0].expansionPriority);
++        ok(jo[0].compressionPriority == t->compression_priority, "Unexpected compression priority %u.\n", jo[0].compressionPriority);
++        ok(jo[0].allowResidualExpansion == t->residual_expansion, "Unexpected residual expansion %u.\n", jo[0].allowResidualExpansion);
++        ok(!jo[0].allowResidualCompression, "Unexpected residual compression %u.\n", jo[0].allowResidualCompression);
++        ok(jo[0].applyToLeadingEdge == t->leading, "Unexpected leading edge %u.\n", jo[0].applyToLeadingEdge);
++        ok(jo[0].applyToTrailingEdge == t->trailing, "Unexpected trailing edge %u.\n", jo[0].applyToTrailingEdge);
++        winetest_pop_context();
++    }
++
++    /* Supplementary characters are read from surrogate pairs. */
++    memset(props, 0, sizeof(props));
++    props[0].isClusterStart = props[1].isClusterStart = 1;
++    text[0] = 0xd840; text[1] = 0xdc00; /* U+20000 */
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 2, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionMaximum == em / 4.0f, "Unexpected maximum expansion %f.\n", jo[0].expansionMaximum);
++    text[0] = 0xd83a; text[1] = 0xdd00; /* U+1E900 */
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 2, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionMaximum == 0.0f, "Unexpected maximum expansion %f.\n", jo[0].expansionMaximum);
++    ok(jo[0].applyToLeadingEdge, "Unexpected leading edge %u.\n", jo[0].applyToLeadingEdge);
++
++    /* A cluster's glyphs take its first character; glyphs after the first one that do not start
++       a cluster have no leading edge opportunity. */
++    text[0] = 'a'; text[1] = 0x0301;
++    memset(props, 0, sizeof(props));
++    props[0].isClusterStart = 1;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 2, text, clustermap12, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionMaximum == em / 8.0f && jo[1].expansionMaximum == em / 8.0f, "Unexpected maximum expansion %f, %f.\n",
++            jo[0].expansionMaximum, jo[1].expansionMaximum);
++    ok(jo[0].applyToLeadingEdge && !jo[1].applyToLeadingEdge, "Unexpected leading edges %u, %u.\n",
++            jo[0].applyToLeadingEdge, jo[1].applyToLeadingEdge);
++    text[0] = ' '; text[1] = 'a';
++    props[0].isClusterStart = props[1].isClusterStart = 1;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 2, 2, text, clustermap2, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionMaximum == em / 2.0f && jo[1].expansionMaximum == em / 8.0f, "Unexpected maximum expansion %f, %f.\n",
++            jo[0].expansionMaximum, jo[1].expansionMaximum);
++    text[0] = 0x0301; text[1] = 'a';
++    props[2].isClusterStart = 1;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 2, 3, text, clustermap2, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionMaximum == 0.0f && jo[1].expansionMaximum == em / 8.0f && jo[2].expansionMaximum == em / 8.0f,
++            "Unexpected maximum expansion %f, %f, %f.\n", jo[0].expansionMaximum, jo[1].expansionMaximum, jo[2].expansionMaximum);
++
++    /* Zero width spaces have none. */
++    text[0] = ' ';
++    memset(props, 0, sizeof(props));
++    props[0].isClusterStart = 1;
++    props[0].isZeroWidthSpace = 1;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(!jo[0].expansionMaximum && !jo[0].compressionPriority && !jo[0].applyToTrailingEdge, "Unexpected opportunity.\n");
++
++    /* Kashidas need a font face. */
++    props[0].isZeroWidthSpace = 0;
++    props[0].justification = SCRIPT_JUSTIFY_ARABIC_KASHIDA;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionMinimum == 0.0f && jo[0].expansionMaximum == FLT_MAX && jo[0].expansionPriority == 1
++            && !jo[0].compressionPriority && !jo[0].applyToLeadingEdge && jo[0].applyToTrailingEdge, "Unexpected opportunity.\n");
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, NULL, em, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(!jo[0].expansionMaximum && !jo[0].expansionPriority && !jo[0].applyToTrailingEdge, "Unexpected opportunity.\n");
++    props[0].justification = SCRIPT_JUSTIFY_ARABIC_SEEN;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(fabsf(jo[0].expansionMinimum - space_advance) < 0.01f && jo[0].expansionMaximum == FLT_MAX,
++            "Unexpected expansion %f, %f.\n", jo[0].expansionMinimum, jo[0].expansionMaximum);
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, 0.0f, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(!jo[0].expansionMinimum && !jo[0].expansionMaximum && !jo[0].expansionPriority, "Unexpected opportunity.\n");
++
++    /* Without a font face, blanks compress by an eighth of the size. */
++    props[0].justification = SCRIPT_JUSTIFY_BLANK;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, NULL, em, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionMaximum == em / 2.0f && jo[0].compressionMaximum == em / 8.0f, "Unexpected opportunity %f, %f.\n",
++            jo[0].expansionMaximum, jo[0].compressionMaximum);
++
++    /* A zero size gives no amounts, but keeps the priorities. */
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, NULL, 0.0f, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(!jo[0].expansionMaximum && !jo[0].compressionMaximum && jo[0].expansionPriority == 2 && jo[0].compressionPriority == 2
++            && jo[0].allowResidualExpansion && jo[0].applyToTrailingEdge, "Unexpected opportunity.\n");
++
++    /* The script is not checked. */
++    sa.script = 999;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    sa.script = 49;
++
++    /* Invalid arguments */
++    jo[0].expansionPriority = 7;
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, -1.0f, sa, 1, 1, text, clustermap, props, jo);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, NULL, clustermap, props, jo);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, text, NULL, props, jo);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 1, text, clustermap, NULL, jo);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 0, 1, text, clustermap, props, jo);
++    ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionPriority == 7, "Unexpected expansion priority %u.\n", jo[0].expansionPriority);
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 0, 0, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IDWriteTextAnalyzer1_GetJustificationOpportunities(analyzer, fontface, em, sa, 1, 0, text, clustermap, props, jo);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(jo[0].expansionPriority == 7, "Unexpected expansion priority %u.\n", jo[0].expansionPriority);
++
++    IDWriteFontFace_Release(fontface);
++    IDWriteTextAnalyzer1_Release(analyzer);
++}
++
+ START_TEST(analyzer)
+ {
+     HRESULT hr;
+@@ -3188,6 +3404,7 @@ START_TEST(analyzer)
+     test_GetBaseline();
+     test_GetGdiCompatibleGlyphPlacements();
+     test_glyph_justification_property();
++    test_GetJustificationOpportunities();
+     test_GetContentReadingDirection();
+ 
+     IDWriteFactory_Release(factory);
