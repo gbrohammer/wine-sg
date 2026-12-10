@@ -1,0 +1,893 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.web: Send requests and read responses as Windows' HttpClient does.
+
+A program that gave a POST a placeholder buffer and set the content
+headers' Content-Length to 0 had the buffer sent anyway, with a made-up
+User-Agent, and could not read the reply's reason phrase; a server's
+"Content-Length: 0" request then failed its own response parsing. The
+loopback test of the reference Windows 11 guest shows what Windows does,
+and the filter now does the same:
+
+- the Content-Length in the content's headers is sent as given; 0 sends
+  no body;
+- PUT, POST and DELETE without content say Content-Length: 0, GET and
+  HEAD say nothing;
+- POST, PUT and DELETE send "Cache-Control: no-cache" unless the app set
+  one; a GET only when the filter reads with HttpCacheReadBehavior_NoCache;
+- no User-Agent unless the app sets one;
+- content headers are sent for an empty body too.
+
+Responses:
+
+- ReasonPhrase is the status line's text after the code, verbatim, or
+  null without one; Version is the status line's (HTTP/1.0 1, 1.1 2);
+- a header received more than once is one entry, its values joined with
+  ", " under the first name's case; trailing blanks are trimmed;
+- the response header collection is IStringable ("{\r\n  Name: value...}");
+- HttpResponseMessage is activatable (IActivationFactory and
+  IHttpResponseMessageFactory): status 200, no reason, version None.
+
+winhttp: accept a status line without a reason phrase ("HTTP/1.1 404"),
+as Windows does; it was ERROR_WINHTTP_INVALID_SERVER_RESPONSE.
+
+windows.web:web's new test_wire checks each of these over a loopback
+server; it passes on Windows 11 (831 tests) and on Wine (832); without
+this patch 16 of its checks fail.
+---
+diff --git a/dlls/windows.web/http_content.c b/dlls/windows.web/http_content.c
+index b3dce7e..a17fcb2 100644
+--- a/dlls/windows.web/http_content.c
++++ b/dlls/windows.web/http_content.c
+@@ -181,6 +181,15 @@ void http_content_set_raw_headers( IHttpContent *iface, const WCHAR *raw )
+ }
+ 
+ /* Content headers other than Content-Type and Content-Length, as header lines (malloc'd), for the transport */
++/* The Content-Length in the content's headers, which is what is sent. */
++BOOL http_content_declared_length( IHttpContent *iface, UINT64 *length )
++{
++    struct http_content *impl;
++    if (!iface || iface->lpVtbl != &content_vtbl) return FALSE;
++    impl = impl_from_IHttpContent( iface );
++    return impl->headers && http_content_headers_length( impl->headers, length );
++}
++
+ WCHAR *http_content_extra_header_lines( IHttpContent *iface )
+ {
+     struct http_content *impl;
+diff --git a/dlls/windows.web/http_content_headers.c b/dlls/windows.web/http_content_headers.c
+index 450d00e..20b2ca8 100644
+--- a/dlls/windows.web/http_content_headers.c
++++ b/dlls/windows.web/http_content_headers.c
+@@ -2899,6 +2899,22 @@ WCHAR *http_content_headers_lines( IInspectable *headers )
+     return b.s;
+ }
+ 
++/* The Content-Length the collection holds, as the transport sends it: set by the
++ * app or read once from the content's own length. FALSE when there is none or
++ * it is not a number. */
++BOOL http_content_headers_length( IInspectable *headers, UINT64 *length )
++{
++    struct content_headers *impl = impl_from_typed( (IHttpContentHeaderCollection *)headers );
++    struct entry *e = headers_find( impl, L"Content-Length" );
++    const WCHAR *t;
++    size_t len;
++
++    if (!e || !e->text) return FALSE;
++    t = e->text; len = wcslen( t );
++    trim( &t, &len );
++    return parse_u64( t, len, length );
++}
++
+ /* Content-Type as the transport sends it, malloc'd; NULL when not set. */
+ WCHAR *http_content_headers_type( IInspectable *headers )
+ {
+diff --git a/dlls/windows.web/http_filter.c b/dlls/windows.web/http_filter.c
+index 5ae68a3..162cd55 100644
+--- a/dlls/windows.web/http_filter.c
++++ b/dlls/windows.web/http_filter.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <stdlib.h>
++#include <wchar.h>
+ 
+ #include "private.h"
+ #include "winhttp.h"
+@@ -696,7 +697,7 @@ static void drop_decoded_headers( WCHAR *raw )
+ }
+ 
+ static HRESULT filter_do_winhttp( struct http_filter *filter, const WCHAR *method, const WCHAR *url,
+-        IHttpRequestHeaderCollection *headers, const BYTE *body, DWORD body_len,
++        IHttpRequestHeaderCollection *headers, BOOL has_content, const BYTE *body, DWORD body_len, INT64 declared_length,
+         const WCHAR *content_type, const WCHAR *content_headers, DWORD *status_out, BYTE **data_out, DWORD *len_out,
+         WCHAR **raw_headers_out )
+ {
+@@ -714,7 +715,8 @@ static HRESULT filter_do_winhttp( struct http_filter *filter, const WCHAR *metho
+     if (!WinHttpCrackUrl( url, 0, 0, &uc )) return HRESULT_FROM_WIN32( GetLastError() );
+     if (uc.nScheme == INTERNET_SCHEME_HTTPS) flags |= WINHTTP_FLAG_SECURE;
+ 
+-    if (!(session = WinHttpOpen( L"Stained Glass OS", filter->use_proxy ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY,
++    /* as Windows, no User-Agent unless the app sets one */
++    if (!(session = WinHttpOpen( NULL, filter->use_proxy ? WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY : WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 )))
+         return HRESULT_FROM_WIN32( GetLastError() );
+     if (!(connect = WinHttpConnect( session, host, uc.nPort, 0 ))) goto done;
+@@ -788,14 +790,26 @@ static HRESULT filter_do_winhttp( struct http_filter *filter, const WCHAR *metho
+         _snwprintf( line, ARRAY_SIZE(line), L"%ls: %ls", name, value );
+         WinHttpAddRequestHeaders( request, line, -1, WINHTTP_ADDREQ_FLAG_ADD );
+     }
+-    if (body && body_len && content_type)
++    /* as Windows: the content's headers go out with it, even for an empty body,
++     * and its Content-Length header is what is sent; a length of 0 sends no body */
++    if (has_content && content_type)
+     {
+         WCHAR line[512];
+         _snwprintf( line, ARRAY_SIZE(line), L"Content-Type: %ls", content_type );
+         WinHttpAddRequestHeaders( request, line, -1, WINHTTP_ADDREQ_FLAG_ADD );
+     }
+-    if (body && body_len && content_headers && *content_headers)
++    if (has_content && content_headers && *content_headers)
+         WinHttpAddRequestHeaders( request, content_headers, -1, WINHTTP_ADDREQ_FLAG_ADD );
++    if (declared_length >= 0 || (!has_content && wcscmp( method, L"GET" ) && wcscmp( method, L"HEAD" )))
++    {
++        WCHAR line[48];
++        swprintf( line, ARRAY_SIZE(line), L"Content-Length: %I64d", declared_length > 0 ? declared_length : 0 );
++        WinHttpAddRequestHeaders( request, line, -1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE );
++    }
++    /* as Windows: requests other than GET and HEAD, and any request the filter reads
++     * without the cache, ask caches not to answer, unless the app said otherwise */
++    if ((wcscmp( method, L"GET" ) && wcscmp( method, L"HEAD" )) || (filter->cache_control && impl_from_IHttpCacheControl( filter->cache_control )->read_behavior == HttpCacheReadBehavior_NoCache))
++        WinHttpAddRequestHeaders( request, L"Cache-Control: no-cache", -1, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW );
+ 
+     for (attempt = 0; ; attempt++)
+     {
+@@ -880,6 +894,34 @@ done:
+ }
+ 
+ /* send the request and read the whole response */
++/* As Windows: the version and reason phrase come from the status line, the
++ * reason as sent after the code (none when the server sent none). */
++static void set_status_line( IHttpResponseMessage *response, const WCHAR *raw )
++{
++    const WCHAR *eol, *p, *reason;
++    HttpVersion version = HttpVersion_None;
++    HSTRING str;
++    size_t len;
++
++    if (!raw) return;
++    len = (eol = wcschr( raw, '\n' )) ? eol - raw : wcslen( raw );
++    while (len && raw[len - 1] == '\r') len--;
++    if (len >= 8 && !wcsncmp( raw, L"HTTP/1.0", 8 )) version = HttpVersion_Http10;
++    else if (len >= 8 && !wcsncmp( raw, L"HTTP/1.1", 8 )) version = HttpVersion_Http11;
++    else if (len >= 6 && !wcsncmp( raw, L"HTTP/2", 6 )) version = HttpVersion_Http20;
++    IHttpResponseMessage_put_Version( response, version );
++    if (!(p = wmemchr( raw, ' ', len ))) return;             /* after the version */
++    p++;
++    if (!(reason = wmemchr( p, ' ', raw + len - p ))) return;  /* after the code */
++    reason++;
++    if (reason == raw + len) return;
++    if (SUCCEEDED( WindowsCreateString( reason, raw + len - reason, &str ) ))
++    {
++        IHttpResponseMessage_put_ReasonPhrase( response, str );
++        WindowsDeleteString( str );
++    }
++}
++
+ static HRESULT filter_send( IHttpFilter *iface, IInspectable *request_insp, IHttpResponseMessage **out )
+ {
+     IHttpRequestMessage *request = NULL;
+@@ -893,6 +935,7 @@ static HRESULT filter_send( IHttpFilter *iface, IInspectable *request_insp, IHtt
+     HSTRING method_hs = NULL, url_hs = NULL;
+     const WCHAR *method_str, *url_str;
+     const BYTE *body = NULL; UINT32 body_len = 0; const WCHAR *ctype = NULL;
++    INT64 declared = -1; UINT64 length;
+     WCHAR *extra_lines = NULL;
+     BYTE *resp_data = NULL; DWORD resp_len = 0, status = 0;
+     WCHAR *raw_headers = NULL;
+@@ -916,13 +959,18 @@ static HRESULT filter_send( IHttpFilter *iface, IInspectable *request_insp, IHtt
+     {
+         http_content_get_bytes( content, &body, &body_len, &ctype );
+         extra_lines = http_content_extra_header_lines( content );
++        if (http_content_declared_length( content, &length ))
++        {
++            declared = min( length, (UINT64)0x7fffffffffffffff );
++            if (!length) body_len = 0;
++        }
+     }
+ 
+     method_str = WindowsGetStringRawBuffer( method_hs, NULL );
+     url_str = WindowsGetStringRawBuffer( url_hs, NULL );
+     TRACE( "%ls %ls, %u body bytes.\n", method_str, url_str, body_len );
+ 
+-    hr = filter_do_winhttp( impl_from_IHttpFilter( iface ), method_str, url_str, headers, body, body_len, ctype, extra_lines, &status, &resp_data, &resp_len, &raw_headers );
++    hr = filter_do_winhttp( impl_from_IHttpFilter( iface ), method_str, url_str, headers, content != NULL, body, body_len, declared, ctype, extra_lines, &status, &resp_data, &resp_len, &raw_headers );
+     if (FAILED( hr )) goto done;
+ 
+     if (impl_from_IHttpFilter( iface )->cookie_usage == HttpCookieUsageBehavior_Default)
+@@ -942,6 +990,7 @@ static HRESULT filter_send( IHttpFilter *iface, IInspectable *request_insp, IHtt
+     http_content_set_raw_headers( resp_content, raw_headers );
+     http_response_headers_create( raw_headers ? raw_headers : L"", &resp_headers );
+     if (FAILED( hr = http_response_create( status, resp_content, resp_headers, request, &response ) )) goto done;
++    set_status_line( response, raw_headers );
+ 
+     IHttpResponseMessage_AddRef( (*out = response) );
+ 
+diff --git a/dlls/windows.web/http_response.c b/dlls/windows.web/http_response.c
+index 7954de4..ba8b419 100644
+--- a/dlls/windows.web/http_response.c
++++ b/dlls/windows.web/http_response.c
+@@ -24,6 +24,8 @@ struct http_response
+     LONG ref;
+     struct web_weak_source weak_source;
+     HttpStatusCode status;
++    HSTRING reason;
++    HttpVersion version;
+     IHttpContent *content;
+     IHttpResponseHeaderCollection *headers;
+     IHttpRequestMessage *request;   /* the request this answers (Windows sets it; React Native reads its Uri) */
+@@ -65,6 +67,7 @@ static ULONG WINAPI response_Release( IHttpResponseMessage *iface )
+         if (impl->content) IHttpContent_Release( impl->content );
+         if (impl->headers) IHttpResponseHeaderCollection_Release( impl->headers );
+         if (impl->request) IHttpRequestMessage_Release( impl->request );
++        WindowsDeleteString( impl->reason );
+         free( impl );
+     }
+     return ref;
+@@ -109,8 +112,24 @@ static HRESULT WINAPI response_get_IsSuccessStatusCode( IHttpResponseMessage *if
+     *value = (impl->status >= 200 && impl->status <= 299);
+     return S_OK;
+ }
+-static HRESULT WINAPI response_get_ReasonPhrase( IHttpResponseMessage *iface, HSTRING *value ) { *value = NULL; return S_OK; }
+-static HRESULT WINAPI response_put_ReasonPhrase( IHttpResponseMessage *iface, HSTRING value ) { return S_OK; }
++static HRESULT WINAPI response_get_ReasonPhrase( IHttpResponseMessage *iface, HSTRING *value )
++{
++    struct http_response *impl = impl_from_IHttpResponseMessage( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString( impl->reason, value );
++}
++static HRESULT WINAPI response_put_ReasonPhrase( IHttpResponseMessage *iface, HSTRING value )
++{
++    struct http_response *impl = impl_from_IHttpResponseMessage( iface );
++    HSTRING copy;
++    HRESULT hr;
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring( value ) );
++    if (FAILED( hr = WindowsDuplicateString( value, &copy ) )) return hr;
++    WindowsDeleteString( impl->reason );
++    impl->reason = copy;
++    return S_OK;
++}
+ static HRESULT WINAPI response_get_RequestMessage( IHttpResponseMessage *iface, IHttpRequestMessage **value )
+ {
+     struct http_response *impl = impl_from_IHttpResponseMessage( iface );
+@@ -147,8 +166,18 @@ static HRESULT WINAPI response_put_StatusCode( IHttpResponseMessage *iface, Http
+     impl_from_IHttpResponseMessage( iface )->status = value;
+     return S_OK;
+ }
+-static HRESULT WINAPI response_get_Version( IHttpResponseMessage *iface, HttpVersion *value ) { *value = HttpVersion_Http11; return S_OK; }
+-static HRESULT WINAPI response_put_Version( IHttpResponseMessage *iface, HttpVersion value ) { return S_OK; }
++static HRESULT WINAPI response_get_Version( IHttpResponseMessage *iface, HttpVersion *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = impl_from_IHttpResponseMessage( iface )->version;
++    return S_OK;
++}
++static HRESULT WINAPI response_put_Version( IHttpResponseMessage *iface, HttpVersion value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IHttpResponseMessage( iface )->version = value;
++    return S_OK;
++}
+ static HRESULT WINAPI response_EnsureSuccessStatusCode( IHttpResponseMessage *iface, IHttpResponseMessage **value )
+ {
+     struct http_response *impl = impl_from_IHttpResponseMessage( iface );
+@@ -189,3 +218,74 @@ HRESULT http_response_create( HttpStatusCode status, IHttpContent *content,
+     *out = &impl->IHttpResponseMessage_iface;
+     return S_OK;
+ }
++
++/* ---- activation factory: as Windows, a new message is 200 with no reason and no version */
++struct response_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IHttpResponseMessageFactory IHttpResponseMessageFactory_iface;
++};
++
++static inline struct response_factory *response_factory_from_af( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct response_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI response_af_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct response_factory *impl = response_factory_from_af( iface );
++    TRACE( "iface %p, iid %s.\n", iface, debugstr_guid( iid ) );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IHttpResponseMessageFactory ))
++        *out = &impl->IHttpResponseMessageFactory_iface;
++    else
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++static ULONG WINAPI response_af_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI response_af_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI response_af_GetIids( IActivationFactory *iface, ULONG *c, IID **i )
++{
++    static const IID *const ids[] = { &IID_IActivationFactory, &IID_IHttpResponseMessageFactory };
++    return web_get_iids( ids, ARRAY_SIZE(ids), c, i );
++}
++static HRESULT WINAPI response_af_GetRuntimeClassName( IActivationFactory *iface, HSTRING *n )
++{
++    return web_class_name( RuntimeClass_Windows_Web_Http_HttpResponseMessage, n );
++}
++static HRESULT WINAPI response_af_GetTrustLevel( IActivationFactory *iface, TrustLevel *t ) { *t = BaseTrust; return S_OK; }
++static HRESULT WINAPI response_af_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return http_response_create( HttpStatusCode_Ok, NULL, NULL, NULL, (IHttpResponseMessage **)instance );
++}
++static const struct IActivationFactoryVtbl response_af_vtbl =
++{
++    response_af_QueryInterface, response_af_AddRef, response_af_Release,
++    response_af_GetIids, response_af_GetRuntimeClassName, response_af_GetTrustLevel,
++    response_af_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( response_rf, IHttpResponseMessageFactory, struct response_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI response_rf_Create( IHttpResponseMessageFactory *iface, HttpStatusCode code, IHttpResponseMessage **value )
++{
++    TRACE( "iface %p, code %d, value %p.\n", iface, code, value );
++    if (!value) return E_POINTER;
++    return http_response_create( code, NULL, NULL, NULL, value );
++}
++static const struct IHttpResponseMessageFactoryVtbl response_rf_vtbl =
++{
++    response_rf_QueryInterface, response_rf_AddRef, response_rf_Release,
++    response_rf_GetIids, response_rf_GetRuntimeClassName, response_rf_GetTrustLevel,
++    response_rf_Create,
++};
++
++static struct response_factory response_factory_singleton = { {&response_af_vtbl}, {&response_rf_vtbl} };
++IActivationFactory *http_response_factory = &response_factory_singleton.IActivationFactory_iface;
+diff --git a/dlls/windows.web/http_response_headers.c b/dlls/windows.web/http_response_headers.c
+index 41a6541..a2c650c 100644
+--- a/dlls/windows.web/http_response_headers.c
++++ b/dlls/windows.web/http_response_headers.c
+@@ -27,6 +27,7 @@ struct response_headers
+     IHttpResponseHeaderCollection IHttpResponseHeaderCollection_iface;
+     IMap_HSTRING_HSTRING IMap_HSTRING_HSTRING_iface;
+     IIterable_IKeyValuePair_HSTRING_HSTRING IIterable_IKeyValuePair_HSTRING_HSTRING_iface;
++    IStringable IStringable_iface;
+     LONG ref;
+     struct rheader *headers;
+     unsigned int count;
+@@ -62,6 +63,12 @@ static HRESULT rh_QI( struct response_headers *impl, REFIID iid, void **out )
+         InterlockedIncrement( &impl->ref );
+         return S_OK;
+     }
++    if (IsEqualGUID( iid, &IID_IStringable ))
++    {
++        *out = &impl->IStringable_iface;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
+     WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+@@ -319,6 +326,74 @@ static const struct IIterable_IKeyValuePair_HSTRING_HSTRINGVtbl itbl_vtbl =
+     itbl_First,
+ };
+ 
++/* ---- IStringable: as Windows, "{\r\n  Name: value\r\n...}" ---------------- */
++static inline struct response_headers *impl_from_stringable( IStringable *iface )
++{ return CONTAINING_RECORD( iface, struct response_headers, IStringable_iface ); }
++static HRESULT WINAPI rhs_QueryInterface( IStringable *iface, REFIID iid, void **out )
++{ return rh_QI( impl_from_stringable( iface ), iid, out ); }
++static ULONG WINAPI rhs_AddRef( IStringable *iface ) { return InterlockedIncrement( &impl_from_stringable( iface )->ref ); }
++static ULONG WINAPI rhs_Release( IStringable *iface ) { return rh_release( impl_from_stringable( iface ) ); }
++static HRESULT WINAPI rhs_GetIids( IStringable *iface, ULONG *c, IID **i ) { return E_NOTIMPL; }
++static HRESULT WINAPI rhs_GetRuntimeClassName( IStringable *iface, HSTRING *n ) { return E_NOTIMPL; }
++static HRESULT WINAPI rhs_GetTrustLevel( IStringable *iface, TrustLevel *t ) { *t = BaseTrust; return S_OK; }
++static HRESULT WINAPI rhs_ToString( IStringable *iface, HSTRING *value )
++{
++    struct response_headers *impl = impl_from_stringable( iface );
++    size_t len = 3, pos = 0;
++    unsigned int i;
++    WCHAR *buf;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    for (i = 0; i < impl->count; i++) len += wcslen( impl->headers[i].name ) + wcslen( impl->headers[i].value ) + 6;
++    if (!(buf = malloc( (len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    pos += swprintf( buf + pos, len + 1 - pos, L"{\r\n" );
++    for (i = 0; i < impl->count; i++)
++        pos += swprintf( buf + pos, len + 1 - pos, L"  %ls: %ls\r\n", impl->headers[i].name, impl->headers[i].value );
++    pos += swprintf( buf + pos, len + 1 - pos, L"}" );
++    hr = WindowsCreateString( buf, pos, value );
++    free( buf );
++    return hr;
++}
++static const struct IStringableVtbl rhs_vtbl =
++{
++    rhs_QueryInterface, rhs_AddRef, rhs_Release, rhs_GetIids, rhs_GetRuntimeClassName, rhs_GetTrustLevel,
++    rhs_ToString,
++};
++
++/* As Windows: a header that comes more than once is one entry, named as it came
++ * first, its values joined by ", " in the order they came. */
++static void rh_add( struct response_headers *impl, const WCHAR *name, size_t nlen, const WCHAR *value, size_t vlen )
++{
++    struct rheader *grown;
++    unsigned int i;
++    WCHAR *n, *v;
++
++    for (i = 0; i < impl->count; i++)
++    {
++        if (wcslen( impl->headers[i].name ) != nlen || wcsnicmp( impl->headers[i].name, name, nlen )) continue;
++        {
++            size_t old = wcslen( impl->headers[i].value );
++            if (!(v = realloc( impl->headers[i].value, (old + 2 + vlen + 1) * sizeof(WCHAR) ))) return;
++            wmemcpy( v + old, L", ", 2 );
++            wmemcpy( v + old + 2, value, vlen );
++            v[old + 2 + vlen] = 0;
++            impl->headers[i].value = v;
++        }
++        return;
++    }
++    if (!(grown = realloc( impl->headers, (impl->count + 1) * sizeof(*grown) ))) return;
++    impl->headers = grown;
++    n = malloc( (nlen + 1) * sizeof(WCHAR) );
++    v = malloc( (vlen + 1) * sizeof(WCHAR) );
++    if (!n || !v) { free( n ); free( v ); return; }
++    wmemcpy( n, name, nlen ); n[nlen] = 0;
++    wmemcpy( v, value, vlen ); v[vlen] = 0;
++    impl->headers[impl->count].name = n;
++    impl->headers[impl->count].value = v;
++    impl->count++;
++}
++
+ /* Build the collection from winhttp's raw "Name: Value\r\n..." header block. */
+ HRESULT http_response_headers_create( const WCHAR *raw, IHttpResponseHeaderCollection **out )
+ {
+@@ -329,6 +404,7 @@ HRESULT http_response_headers_create( const WCHAR *raw, IHttpResponseHeaderColle
+     impl->IHttpResponseHeaderCollection_iface.lpVtbl = &trh_vtbl;
+     impl->IMap_HSTRING_HSTRING_iface.lpVtbl = &map_vtbl;
+     impl->IIterable_IKeyValuePair_HSTRING_HSTRING_iface.lpVtbl = &itbl_vtbl;
++    impl->IStringable_iface.lpVtbl = &rhs_vtbl;
+     impl->ref = 1;
+ 
+     while (p && *p)
+@@ -340,23 +416,12 @@ HRESULT http_response_headers_create( const WCHAR *raw, IHttpResponseHeaderColle
+         /* as Windows: the content headers are the content's, not the response's */
+         if (colon && colon > p && !http_is_content_header( p, colon - p ))
+         {
+-            struct rheader *grown = realloc( impl->headers, (impl->count + 1) * sizeof(*grown) );
+             const WCHAR *vs = colon + 1;
+-            size_t nlen = colon - p, vlen;
++            size_t vlen;
+             while (vs < p + linelen && (*vs == ' ' || *vs == '\t')) vs++;
+             vlen = (p + linelen) - vs;
+-            if (grown)
+-            {
+-                impl->headers = grown;
+-                impl->headers[impl->count].name = malloc( (nlen + 1) * sizeof(WCHAR) );
+-                impl->headers[impl->count].value = malloc( (vlen + 1) * sizeof(WCHAR) );
+-                if (impl->headers[impl->count].name && impl->headers[impl->count].value)
+-                {
+-                    wmemcpy( impl->headers[impl->count].name, p, nlen ); impl->headers[impl->count].name[nlen] = 0;
+-                    wmemcpy( impl->headers[impl->count].value, vs, vlen ); impl->headers[impl->count].value[vlen] = 0;
+-                    impl->count++;
+-                }
+-            }
++            while (vlen && (vs[vlen - 1] == ' ' || vs[vlen - 1] == '\t')) vlen--;
++            rh_add( impl, p, colon - p, vs, vlen );
+         }
+         if (!eol) break;
+         p = eol + 1;
+diff --git a/dlls/windows.web/main.c b/dlls/windows.web/main.c
+index f3e5219..019da00 100644
+--- a/dlls/windows.web/main.c
++++ b/dlls/windows.web/main.c
+@@ -190,6 +190,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( http_method_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpRequestMessage ))
+         IActivationFactory_QueryInterface( http_request_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpResponseMessage ))
++        IActivationFactory_QueryInterface( http_response_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_HttpCookie ))
+         IActivationFactory_QueryInterface( http_cookie_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Web_Http_Headers_HttpMediaTypeHeaderValue ))
+diff --git a/dlls/windows.web/private.h b/dlls/windows.web/private.h
+index 3d4ddb2..5074fee 100644
+--- a/dlls/windows.web/private.h
++++ b/dlls/windows.web/private.h
+@@ -69,6 +69,7 @@ extern IActivationFactory *http_base_protocol_filter_factory;
+ extern IActivationFactory *http_client_factory;
+ extern IActivationFactory *http_method_factory;
+ extern IActivationFactory *http_request_factory;
++extern IActivationFactory *http_response_factory;
+ extern IActivationFactory *http_string_content_factory;
+ extern IActivationFactory *http_buffer_content_factory;
+ extern IActivationFactory *http_stream_content_factory;
+@@ -115,6 +116,8 @@ extern void http_content_headers_merge_raw( IInspectable *headers, const WCHAR *
+ extern BOOL http_is_content_header( const WCHAR *name, size_t len );
+ extern WCHAR *http_content_headers_lines( IInspectable *headers );
+ extern WCHAR *http_content_headers_type( IInspectable *headers );
++extern BOOL http_content_headers_length( IInspectable *headers, UINT64 *length );
++extern BOOL http_content_declared_length( IHttpContent *iface, UINT64 *length );
+ extern void http_content_set_raw_headers( IHttpContent *iface, const WCHAR *raw );
+ extern WCHAR *http_content_extra_header_lines( IHttpContent *iface );
+ extern HRESULT http_content_get_bytes( IHttpContent *iface, const BYTE **data, UINT32 *len, const WCHAR **media_type );
+diff --git a/dlls/windows.web/tests/web.c b/dlls/windows.web/tests/web.c
+index 47d97a8..8e91940 100644
+--- a/dlls/windows.web/tests/web.c
++++ b/dlls/windows.web/tests/web.c
+@@ -36,6 +36,7 @@
+ #include "windows.data.json.h"
+ #define WIDL_using_Windows_Web_Http
+ #define WIDL_using_Windows_Web_Http_Headers
++#define WIDL_using_Windows_Web_Http_Filters
+ #include "windows.web.http.h"
+ 
+ #include "wine/test.h"
+@@ -497,6 +498,7 @@ static void test_request_headers(void)
+ /* a loopback HTTP server: answers each request with 404 (or server_reply) once the gate is open */
+ static HANDLE server_gate;
+ static char server_request[4096];
++static int server_request_len;
+ static SOCKET server_socket;
+ static const char *server_reply;
+ static int server_reply_len;
+@@ -523,7 +525,8 @@ static DWORD WINAPI server_thread( void *arg )
+         WaitForSingleObject( server_gate, 5000 );
+         send( s, reply, reply_len, 0 );
+         shutdown( s, SD_SEND );
+-        while (recv( s, server_request + len, 1, 0 ) > 0 && len < sizeof(server_request) - 1);
++        while (len < sizeof(server_request) - 1 && recv( s, server_request + len, 1, 0 ) > 0) len++;
++        server_request_len = len;
+         closesocket( s );
+     }
+     return 0;
+@@ -1315,6 +1318,275 @@ done:
+     CloseHandle( server_gate );
+ }
+ 
++/* what goes on the wire for a request, and what the response says of its status line */
++static IHttpResponseMessage *send_request( IHttpClient *client, const WCHAR *verb, IHttpContent *content,
++                                           const char *reply, int reply_len )
++{
++    IHttpMethodFactory *method_factory = get_factory( L"Windows.Web.Http.HttpMethod", &IID_IHttpMethodFactory );
++    struct completed_handler handler;
++    IHttpResponseMessage *response = NULL;
++    IHttpRequestMessage *request;
++    IHttpMethod *method;
++    HANDLE thread;
++    async_op *op;
++    HSTRING str;
++    HRESULT hr;
++    int port;
++
++    server_reply = reply;
++    server_reply_len = reply_len;
++    port = start_server( 1, &thread );
++    request = create_request( port, L"/wire" );
++    str = hs( verb );
++    hr = IHttpMethodFactory_Create( method_factory, str, &method );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    IHttpRequestMessage_put_Method( request, method );
++    IHttpMethod_Release( method );
++    IHttpMethodFactory_Release( method_factory );
++    if (content) IHttpRequestMessage_put_Content( request, content );
++    hr = IHttpClient_SendRequestAsync( client, (IInspectable *)request, (IInspectable **)&op );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    init_handler( &handler );
++    hr = op->lpVtbl->put_Completed( op, &handler.IUnknown_iface );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( !WaitForSingleObject( handler.event, 5000 ), "not completed.\n" );
++    ok( handler.status == Completed, "got status %d.\n", handler.status );
++    hr = op->lpVtbl->GetResults( op, &response );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    op->lpVtbl->Release( op );
++    IHttpRequestMessage_Release( request );
++    WaitForSingleObject( thread, 5000 );
++    CloseHandle( thread );
++    CloseHandle( handler.event );
++    closesocket( server_socket );
++    server_reply = NULL;
++    return response;
++}
++
++/* the bytes after the request's header block */
++static int request_body_len(void)
++{
++    char *end = strstr( server_request, "\r\n\r\n" );
++    return end ? server_request_len - (end + 4 - server_request) : -1;
++}
++
++static IHttpClient *create_client( HttpCacheReadBehavior read )
++{
++    IHttpClientFactory *client_factory = get_factory( L"Windows.Web.Http.HttpClient", &IID_IHttpClientFactory );
++    IHttpBaseProtocolFilter *filter;
++    IHttpCacheControl *cache;
++    IHttpClient *client = NULL;
++    IInspectable *inspectable;
++    IHttpFilter *http_filter;
++    HSTRING str;
++    HRESULT hr;
++
++    str = hs( L"Windows.Web.Http.Filters.HttpBaseProtocolFilter" );
++    hr = RoActivateInstance( str, &inspectable );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    IInspectable_QueryInterface( inspectable, &IID_IHttpBaseProtocolFilter, (void **)&filter );
++    IInspectable_QueryInterface( inspectable, &IID_IHttpFilter, (void **)&http_filter );
++    IInspectable_Release( inspectable );
++    hr = IHttpBaseProtocolFilter_get_CacheControl( filter, &cache );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpCacheControl_put_ReadBehavior( cache, read );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IHttpCacheControl_Release( cache );
++    hr = IHttpClientFactory_Create( client_factory, http_filter, &client );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IHttpFilter_Release( http_filter );
++    IHttpBaseProtocolFilter_Release( filter );
++    IHttpClientFactory_Release( client_factory );
++    return client;
++}
++
++#define check_status_line( response, code, reason, version ) check_status_line_( __LINE__, response, code, reason, version )
++static void check_status_line_( int line, IHttpResponseMessage *response, HttpStatusCode code, const WCHAR *reason,
++                                HttpVersion version )
++{
++    HttpStatusCode got_code = 0;
++    HttpVersion got_version = -1;
++    HSTRING str = (HSTRING)0xdeadbeef;
++    HRESULT hr;
++
++    hr = IHttpResponseMessage_get_StatusCode( response, &got_code );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    ok_( __FILE__, line )( got_code == code, "got status %d.\n", got_code );
++    hr = IHttpResponseMessage_get_ReasonPhrase( response, &str );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    if (!reason) ok_( __FILE__, line )( !str, "got reason %s.\n", debugstr_hstring( str ) );
++    else ok_( __FILE__, line )( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), reason ), "got reason %s.\n", debugstr_hstring( str ) );
++    WindowsDeleteString( str );
++    hr = IHttpResponseMessage_get_Version( response, &got_version );
++    ok_( __FILE__, line )( hr == S_OK, "got hr %#lx.\n", hr );
++    ok_( __FILE__, line )( got_version == version, "got version %d.\n", got_version );
++}
++
++static void test_wire(void)
++{
++    static const char ok_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
++    static const char odd_reply[] = "HTTP/1.0 203 Fine  Thanks \r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
++    static const char bare_reply[] = "HTTP/1.1 404\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
++    static const char repeated_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nVia: \"a\"\r\nX-One: 1\r\n"
++                                         "Via: \"b:80\"\r\nx-one: 2  \r\nX-Empty:\r\nConnection: close\r\n\r\n";
++    IHttpBufferContentFactory *buffer_factory = get_factory( L"Windows.Web.Http.HttpBufferContent", &IID_IHttpBufferContentFactory );
++    IHttpResponseMessageFactory *response_factory;
++    IHttpContentHeaderCollection *content_headers;
++    IHttpResponseHeaderCollection *headers;
++    IHttpResponseMessage *response;
++    IActivationFactory *factory;
++    IMap_HSTRING_HSTRING *map;
++    IInspectable *inspectable;
++    IHttpContent *content;
++    IStringable *stringable;
++    IHttpClient *client;
++    boolean replaced;
++    IBuffer *buffer;
++    HSTRING str, value;
++    HRESULT hr;
++
++    server_gate = CreateEventW( NULL, TRUE, TRUE, NULL );
++    client = create_client( HttpCacheReadBehavior_Default );
++
++    /* the Content-Length in the content's headers is what is sent; 0 sends no body */
++    buffer = make_buffer( "zz" );
++    hr = IHttpBufferContentFactory_CreateFromBuffer( buffer_factory, buffer, &content );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IBuffer_Release( buffer );
++    hr = IHttpContent_get_Headers( content, (IInspectable **)&content_headers );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IHttpContentHeaderCollection_QueryInterface( content_headers, &IID_IMap_HSTRING_HSTRING, (void **)&map );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    str = hs( L"Content-Type" ); value = hs( L"application/x-test" );
++    hr = IMap_HSTRING_HSTRING_Insert( map, str, value, &replaced );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str ); WindowsDeleteString( value );
++    str = hs( L"Content-Length" ); value = hs( L"0" );
++    hr = IMap_HSTRING_HSTRING_Insert( map, str, value, &replaced );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str ); WindowsDeleteString( value );
++    IMap_HSTRING_HSTRING_Release( map );
++    IHttpContentHeaderCollection_Release( content_headers );
++    response = send_request( client, L"POST", content, ok_reply, sizeof(ok_reply) - 1 );
++    ok( !!strstr( server_request, "\r\nContent-Length: 0\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    ok( !!strstr( server_request, "\r\nContent-Type: application/x-test\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    ok( request_body_len() == 0, "got %d body bytes.\n", request_body_len() );
++    /* a POST asks caches not to answer; no User-Agent is made up */
++    ok( !!strstr( server_request, "\r\nCache-Control: no-cache\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    ok( !strstr( server_request, "User-Agent" ), "got request %s.\n", debugstr_a( server_request ) );
++    if (response) IHttpResponseMessage_Release( response );
++    IHttpContent_Release( content );
++
++    /* otherwise the content's own length and bytes */
++    buffer = make_buffer( "zz" );
++    hr = IHttpBufferContentFactory_CreateFromBuffer( buffer_factory, buffer, &content );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IBuffer_Release( buffer );
++    response = send_request( client, L"PUT", content, ok_reply, sizeof(ok_reply) - 1 );
++    ok( !!strstr( server_request, "\r\nContent-Length: 2\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    ok( request_body_len() == 2, "got %d body bytes.\n", request_body_len() );
++    if (response) IHttpResponseMessage_Release( response );
++    IHttpContent_Release( content );
++
++    /* a DELETE without content says it has none */
++    response = send_request( client, L"DELETE", NULL, ok_reply, sizeof(ok_reply) - 1 );
++    ok( !!strstr( server_request, "\r\nContent-Length: 0\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    ok( !!strstr( server_request, "\r\nCache-Control: no-cache\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    if (response) IHttpResponseMessage_Release( response );
++
++    /* a GET has neither, unless the filter reads without the cache */
++    response = send_request( client, L"GET", NULL, ok_reply, sizeof(ok_reply) - 1 );
++    ok( !strstr( server_request, "Cache-Control" ), "got request %s.\n", debugstr_a( server_request ) );
++    ok( !strstr( server_request, "Content-Length" ), "got request %s.\n", debugstr_a( server_request ) );
++    if (response)
++    {
++        check_status_line( response, 200, L"OK", HttpVersion_Http11 );
++        IHttpResponseMessage_Release( response );
++    }
++    IHttpClient_Release( client );
++    client = create_client( HttpCacheReadBehavior_NoCache );
++    response = send_request( client, L"GET", NULL, ok_reply, sizeof(ok_reply) - 1 );
++    ok( !!strstr( server_request, "\r\nCache-Control: no-cache\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    if (response) IHttpResponseMessage_Release( response );
++
++    /* the reason phrase as sent, the version, and none for a status line without one */
++    response = send_request( client, L"GET", NULL, odd_reply, sizeof(odd_reply) - 1 );
++    if (response)
++    {
++        check_status_line( response, 203, L"Fine  Thanks ", HttpVersion_Http10 );
++        IHttpResponseMessage_Release( response );
++    }
++    response = send_request( client, L"GET", NULL, bare_reply, sizeof(bare_reply) - 1 );
++    if (response)
++    {
++        check_status_line( response, 404, NULL, HttpVersion_Http11 );
++        IHttpResponseMessage_Release( response );
++    }
++
++    /* a header sent more than once is one entry, its values joined */
++    response = send_request( client, L"GET", NULL, repeated_reply, sizeof(repeated_reply) - 1 );
++    if (response)
++    {
++        hr = IHttpResponseMessage_get_Headers( response, &headers );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = IHttpResponseHeaderCollection_QueryInterface( headers, &IID_IMap_HSTRING_HSTRING, (void **)&map );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        check_map_entry( map, L"Via", L"\"a\", \"b:80\"" );
++        check_map_entry( map, L"X-One", L"1, 2" );
++        check_map_entry( map, L"X-Empty", L"" );
++        IMap_HSTRING_HSTRING_Release( map );
++        hr = IHttpResponseHeaderCollection_QueryInterface( headers, &IID_IStringable, (void **)&stringable );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        if (SUCCEEDED( hr ))
++        {
++            hr = IStringable_ToString( stringable, &str );
++            ok( hr == S_OK, "got hr %#lx.\n", hr );
++            ok( !!wcsstr( WindowsGetStringRawBuffer( str, NULL ), L"\r\n  X-One: 1, 2\r\n" ), "got %s.\n", debugstr_hstring( str ) );
++            WindowsDeleteString( str );
++            IStringable_Release( stringable );
++        }
++        IHttpResponseHeaderCollection_Release( headers );
++        IHttpResponseMessage_Release( response );
++    }
++    IHttpClient_Release( client );
++
++    /* a new message is 200 with no reason and no version */
++    str = hs( L"Windows.Web.Http.HttpResponseMessage" );
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    if (SUCCEEDED( hr ))
++    {
++        hr = IActivationFactory_ActivateInstance( factory, &inspectable );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = IInspectable_QueryInterface( inspectable, &IID_IHttpResponseMessage, (void **)&response );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        IInspectable_Release( inspectable );
++        check_status_line( response, 200, NULL, HttpVersion_None );
++        str = hs( L"Set" );
++        hr = IHttpResponseMessage_put_ReasonPhrase( response, str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        WindowsDeleteString( str );
++        hr = IHttpResponseMessage_put_Version( response, HttpVersion_Http20 );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        check_status_line( response, 200, L"Set", HttpVersion_Http20 );
++        IHttpResponseMessage_Release( response );
++        hr = IActivationFactory_QueryInterface( factory, &IID_IHttpResponseMessageFactory, (void **)&response_factory );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = IHttpResponseMessageFactory_Create( response_factory, HttpStatusCode_NotFound, &response );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        check_status_line( response, 404, NULL, HttpVersion_None );
++        IHttpResponseMessage_Release( response );
++        IHttpResponseMessageFactory_Release( response_factory );
++        IActivationFactory_Release( factory );
++    }
++
++    IHttpBufferContentFactory_Release( buffer_factory );
++    CloseHandle( server_gate );
++}
++
+ /* a body's own length is a header of its collection: Lookup finds it */
+ static void test_content_length_entry(void)
+ {
+@@ -1384,6 +1656,7 @@ START_TEST(web)
+     test_response_content();
+     test_content_length_entry();
+     test_content();
++    test_wire();
+ 
+     RoUninitialize();
+ }
+diff --git a/dlls/winhttp/request.c b/dlls/winhttp/request.c
+index b27d57d..e334964 100644
+--- a/dlls/winhttp/request.c
++++ b/dlls/winhttp/request.c
+@@ -3105,12 +3105,13 @@ static DWORD read_reply( struct request *request )
+         if ((ret = read_line( request, buffer, &buflen ))) return ret;
+         header_size = buflen;
+ 
+-        /* first line should look like 'HTTP/1.x nnn OK' where nnn is the status code */
++        /* first line should look like 'HTTP/1.x nnn OK' where nnn is the status code;
++         * as on Windows, the reason phrase may be missing ('HTTP/1.1 404') */
+         if (!(status_code = strchr( buffer, ' ' ))) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+         status_code++;
+-        if (!(status_text = strchr( status_code, ' ' ))) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
++        if (!(status_text = strchr( status_code, ' ' ))) status_text = status_code + strlen( status_code );
+         if ((len = status_text - status_code) != sizeof("nnn") - 1) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
+-        status_text++;
++        if (*status_text) status_text++;
+ 
+         TRACE("version [%s] status code [%s] status text [%s]\n",
+               debugstr_an(buffer, status_code - buffer - 1),
+diff --git a/include/windows.web.http.idl b/include/windows.web.http.idl
+index dfbfb44..ab63e04 100644
+--- a/include/windows.web.http.idl
++++ b/include/windows.web.http.idl
+@@ -83,6 +83,7 @@ namespace Windows.Web.Http {
+     interface IHttpContent;
+     interface IHttpRequestMessage;
+     interface IHttpResponseMessage;
++    interface IHttpResponseMessageFactory;
+     runtimeclass HttpRequestMessage;
+     runtimeclass HttpResponseMessage;
+ 
+@@ -200,6 +201,18 @@ namespace Windows.Web.Http {
+     }
+ 
+     [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Web.Http.HttpResponseMessage),
++        uuid(52a8af99-f095-43da-b60f-7cfc2bc7ea2f)
++    ]
++    interface IHttpResponseMessageFactory : IInspectable
++    {
++        HRESULT Create([in] Windows.Web.Http.HttpStatusCode code, [out, retval] Windows.Web.Http.HttpResponseMessage **value);
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        activatable(Windows.Web.Http.IHttpResponseMessageFactory, Windows.Foundation.UniversalApiContract, 1.0),
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         marshaling_behavior(agile),
+         threading(both)
