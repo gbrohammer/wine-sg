@@ -1,0 +1,419 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ninput: Press and release on contact, take positions from the HIMETRIC location, and add the timed inertia functions.
+
+An interaction context took a pointer's press and release from
+POINTER_FLAG_DOWN and POINTER_FLAG_UP. Windows goes by
+POINTER_FLAG_INCONTACT instead: a frame that comes into contact presses
+and one that leaves it releases, while DOWN or UP without contact do
+nothing. A gesture recognizer that builds its frames with the range and
+contact flags alone got no tap from a click.
+
+Windows reads where the pointer is from the frame's raw HIMETRIC
+location, not its pixel location. In the default units, screen pixels
+(MEASUREMENT_UNITS was 0 here), that location is mapped through the
+pointer device's rectangles, and for the mouse, which has none, at 96
+pixels to the inch. A pointer that has moved away by the frame that
+releases it is no tap.
+
+The ordinal-only exports 2501, 2502 and 2504
+(ProcessInertiaWithTimeInteractionContext, StopWithTimeInteractionContext,
+SetInertiaInitialTimeInteractionContext) take the time in 100-nanosecond
+units as Windows does; a program that delay-loads them failed to start
+without them.
+
+The new test passes on Windows 11 and Wine.
+---
+diff --git a/dlls/ninput/Makefile.in b/dlls/ninput/Makefile.in
+index c9a479a..ee1fc70 100644
+--- a/dlls/ninput/Makefile.in
++++ b/dlls/ninput/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = ninput.dll
+ IMPORTLIB = ninput
++IMPORTS   = user32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/ninput/main.c b/dlls/ninput/main.c
+index 48c7246..c0b6fb3 100644
+--- a/dlls/ninput/main.c
++++ b/dlls/ninput/main.c
+@@ -69,6 +69,8 @@ struct interaction_context
+     MANIPULATION_TRANSFORM cumulative;
+     MANIPULATION_VELOCITY velocity;
+     BOOL inertia_active;
++    BOOL inertia_time_set;
++    UINT64 inertia_time; /* milliseconds, the caller's clock (the *WithTime functions) */
+ };
+ 
+ static struct interaction_context *context_from_handle(HINTERACTIONCONTEXT handle)
+@@ -106,6 +108,7 @@ HRESULT WINAPI CreateInteractionContext(HINTERACTIONCONTEXT *handle)
+         return E_OUTOFMEMORY;
+ 
+     context->filter_pointers = TRUE;
++    context->units = INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN;
+     context->wheel[MOUSE_WHEEL_PARAMETER_DELTA_SCALE] = 1.0f;
+ 
+     TRACE("Created context %p.\n", context);
+@@ -608,6 +611,7 @@ static void recognize(struct interaction_context *c, DWORD time, BOOL went_down,
+         {
+             /* the manipulation goes on as inertia; ProcessInertia() steps it */
+             c->inertia_active = TRUE;
++            c->inertia_time_set = FALSE;
+             c->hold_active = c->drag_active = FALSE;
+             return;
+         }
+@@ -615,23 +619,49 @@ static void recognize(struct interaction_context *c, DWORD time, BOOL went_down,
+     }
+ }
+ 
++/* Where a frame puts its pointer, in the context's units. Windows reads the raw HIMETRIC location:
++ * in screen units it is mapped through the pointer device's rectangles, and for a pointer without
++ * one (the mouse) taken at 96 pixels to the inch. */
++static void pointer_location(struct interaction_context *c, const POINTER_INFO *info, float *x, float *y)
++{
++    RECT device, display;
++
++    *x = info->ptHimetricLocationRaw.x;
++    *y = info->ptHimetricLocationRaw.y;
++    if (c->units != INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN)
++        return;
++    if (info->sourceDevice && info->sourceDevice != INVALID_HANDLE_VALUE
++            && GetPointerDeviceRects(info->sourceDevice, &device, &display)
++            && device.right > device.left && device.bottom > device.top)
++    {
++        *x = display.left + (*x - device.left) * (display.right - display.left) / (device.right - device.left);
++        *y = display.top + (*y - device.top) * (display.bottom - display.top) / (device.bottom - device.top);
++        return;
++    }
++    *x = *x * 96.0f / 2540.0f;
++    *y = *y * 96.0f / 2540.0f;
++}
++
++/* A pointer goes down when it comes into contact and up when it leaves it: Windows goes by
++ * POINTER_FLAG_INCONTACT, not POINTER_FLAG_DOWN and POINTER_FLAG_UP, so frames that a program
++ * builds with the contact flags alone press and release as the system's own do. */
+ static void process_info(struct interaction_context *c, const POINTER_INFO *info, BOOL *went_down, BOOL *went_up,
+         DWORD *time)
+ {
+     struct pointer *pointer = find_pointer(c, info->pointerId);
++    BOOL contact = !!(info->pointerFlags & POINTER_FLAG_INCONTACT);
+ 
+     if (!pointer)
+     {
+-        if (c->filter_pointers || !(info->pointerFlags & POINTER_FLAG_DOWN)) return;
++        if (c->filter_pointers || !contact) return;
+         AddPointerInteractionContext((HINTERACTIONCONTEXT)c, info->pointerId);
+         if (!(pointer = find_pointer(c, info->pointerId))) return;
+     }
+ 
+     c->input_type = info->pointerType;
+     *time = info->dwTime;
+-    pointer->x = info->ptPixelLocation.x;
+-    pointer->y = info->ptPixelLocation.y;
+-    if (info->pointerFlags & POINTER_FLAG_DOWN)
++    pointer_location(c, info, &pointer->x, &pointer->y);
++    if (contact && !pointer->down)
+     {
+         pointer->down = TRUE;
+         pointer->start_x = pointer->x;
+@@ -639,9 +669,12 @@ static void process_info(struct interaction_context *c, const POINTER_INFO *info
+         pointer->down_time = info->dwTime;
+         *went_down = TRUE;
+     }
+-    else if (info->pointerFlags & POINTER_FLAG_UP)
++    else if (!contact && pointer->down)
+     {
+         pointer->down = FALSE;
++        /* a pointer that moved away by the time it left is no tap */
++        if (hypotf(pointer->x - pointer->start_x, pointer->y - pointer->start_y) > MOVE_THRESHOLD)
++            c->tap_candidate = FALSE;
+         *went_up = TRUE;
+     }
+ }
+@@ -765,6 +798,7 @@ HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT handle)
+     for (i = 0; i < MAX_POINTERS; i++) context->pointers[i].down = FALSE;
+     context->tap_candidate = context->hold_active = context->drag_active = context->manip_active = FALSE;
+     context->hold_cancelled = context->tap_pending = context->inertia_active = FALSE;
++    context->inertia_time_set = FALSE;
+     free(context->buffered);
+     context->buffered = NULL;
+     context->buffered_count = 0;
+@@ -782,23 +816,15 @@ HRESULT WINAPI StopInteractionContext(HINTERACTIONCONTEXT handle)
+         return E_HANDLE;
+ 
+     end_interactions(context, INTERACTION_FLAG_END, context->last_cx, context->last_cy);
+-    context->inertia_active = FALSE;
++    context->inertia_active = context->inertia_time_set = FALSE;
+     for (i = 0; i < MAX_POINTERS; i++) context->pointers[i].down = FALSE;
+     return S_OK;
+ }
+ 
+-HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT handle)
++static void process_inertia(struct interaction_context *c, float dt)
+ {
+-    struct interaction_context *c = context_from_handle(handle);
+     INTERACTION_ARGUMENTS_MANIPULATION args = {0};
+-    float decel, dt = 16, speed;
+-
+-    TRACE("context %p.\n", c);
+-
+-    if (!c)
+-        return E_HANDLE;
+-    if (!c->inertia_active)
+-        return S_OK;
++    float decel, speed;
+ 
+     decel = c->inertia[INERTIA_PARAMETER_TRANSLATION_DECELERATION];
+     if (decel <= 0) decel = 0.0005f; /* pixels per millisecond squared */
+@@ -807,8 +833,9 @@ HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT handle)
+     if (speed <= decel * dt)
+     {
+         c->inertia_active = FALSE;
++        c->inertia_time_set = FALSE;
+         end_interactions(c, INTERACTION_FLAG_END | INTERACTION_FLAG_INERTIA, c->last_cx, c->last_cy);
+-        return S_OK;
++        return;
+     }
+ 
+     c->velocity.velocityX -= c->velocity.velocityX / speed * decel * dt;
+@@ -824,5 +851,78 @@ HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT handle)
+     args.veolcity = c->velocity;
+     args.railsState = MANIPULATION_RAILS_STATE_FREE;
+     emit(c, INTERACTION_ID_MANIPULATION, INTERACTION_FLAG_INERTIA, c->last_cx, c->last_cy, &args);
++}
++
++HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT handle)
++{
++    struct interaction_context *c = context_from_handle(handle);
++
++    TRACE("context %p.\n", c);
++
++    if (!c)
++        return E_HANDLE;
++    if (c->inertia_active)
++        process_inertia(c, 16);
++    return S_OK;
++}
++
++/* The undocumented ordinal-only exports below take the time as Windows does: in 100-nanosecond
++ * units, which Windows divides down to milliseconds before using it. */
++
++/***********************************************************************
++ *              ProcessInertiaWithTimeInteractionContext (NINPUT.2501)
++ *
++ * Moves inertia on to the given time: by the time since the inertia's initial time
++ * (SetInertiaInitialTimeInteractionContext) or since the previous call. The first call without an
++ * initial time only takes its time as the start.
++ */
++HRESULT WINAPI ProcessInertiaWithTimeInteractionContext(HINTERACTIONCONTEXT handle, UINT64 time)
++{
++    struct interaction_context *c = context_from_handle(handle);
++    UINT64 ms = time / 10000;
++
++    TRACE("context %p, time %I64u.\n", c, time);
++
++    if (!c)
++        return E_HANDLE;
++    if (!c->inertia_active)
++        return S_OK;
++    if (c->inertia_time_set && ms > c->inertia_time)
++        process_inertia(c, min(ms - c->inertia_time, 1000));
++    if (c->inertia_active)
++    {
++        if (!c->inertia_time_set || ms > c->inertia_time) c->inertia_time = ms;
++        c->inertia_time_set = TRUE;
++    }
++    return S_OK;
++}
++
++/***********************************************************************
++ *              StopWithTimeInteractionContext (NINPUT.2502)
++ */
++HRESULT WINAPI StopWithTimeInteractionContext(HINTERACTIONCONTEXT handle, UINT64 time)
++{
++    TRACE("context %p, time %I64u.\n", handle, time);
++
++    return StopInteractionContext(handle);
++}
++
++/***********************************************************************
++ *              SetInertiaInitialTimeInteractionContext (NINPUT.2504)
++ *
++ * Only while inertia runs; otherwise E_ILLEGAL_METHOD_CALL, as on Windows.
++ */
++HRESULT WINAPI SetInertiaInitialTimeInteractionContext(HINTERACTIONCONTEXT handle, UINT64 time)
++{
++    struct interaction_context *c = context_from_handle(handle);
++
++    TRACE("context %p, time %I64u.\n", c, time);
++
++    if (!c)
++        return E_HANDLE;
++    if (!c->inertia_active)
++        return E_ILLEGAL_METHOD_CALL;
++    c->inertia_time = time / 10000;
++    c->inertia_time_set = TRUE;
+     return S_OK;
+ }
+diff --git a/dlls/ninput/ninput.spec b/dlls/ninput/ninput.spec
+index 7ea0bf7..a564126 100644
+--- a/dlls/ninput/ninput.spec
++++ b/dlls/ninput/ninput.spec
+@@ -22,3 +22,6 @@
+ @ stdcall SetPivotInteractionContext(ptr float float float)
+ @ stdcall SetPropertyInteractionContext(ptr long long)
+ @ stdcall StopInteractionContext(ptr)
++2501 stdcall -noname ProcessInertiaWithTimeInteractionContext(ptr int64)
++2502 stdcall -noname StopWithTimeInteractionContext(ptr int64)
++2504 stdcall -noname SetInertiaInitialTimeInteractionContext(ptr int64)
+diff --git a/dlls/ninput/tests/ninput.c b/dlls/ninput/tests/ninput.c
+index e30025a..19684d8 100644
+--- a/dlls/ninput/tests/ninput.c
++++ b/dlls/ninput/tests/ninput.c
+@@ -131,19 +131,111 @@ static void CALLBACK output_cb(void *data, const INTERACTION_CONTEXT_OUTPUT *out
+     log->count++;
+ }
+ 
++static BOOL close_to(float a, float b)
++{
++    return a - b < 0.05f && b - a < 0.05f;
++}
++
++/* a mouse pointer, as the system gives it: no device of its own, its HIMETRIC location at 96
++ * pixels to the inch, which is where the context takes it from */
+ static POINTER_INFO make_info(UINT32 id, UINT32 flags, int x, int y, DWORD time)
+ {
+     POINTER_INFO info = {0};
+ 
+-    info.pointerType = PT_TOUCH;
++    info.pointerType = PT_MOUSE;
+     info.pointerId = id;
+     info.pointerFlags = flags;
++    info.sourceDevice = INVALID_HANDLE_VALUE;
+     info.ptPixelLocation.x = x;
+     info.ptPixelLocation.y = y;
++    info.ptHimetricLocation.x = MulDiv(x, 2540, 96);
++    info.ptHimetricLocation.y = MulDiv(y, 2540, 96);
++    info.ptHimetricLocationRaw = info.ptHimetricLocation;
+     info.dwTime = time;
+     return info;
+ }
+ 
++static void test_contact(void)
++{
++    static const INTERACTION_CONTEXT_CONFIGURATION config[] =
++    {
++        { INTERACTION_ID_TAP, INTERACTION_CONFIGURATION_FLAG_TAP },
++    };
++    struct output_log log = {0};
++    HINTERACTIONCONTEXT context;
++    INTERACTION_STATE state;
++    POINTER_INFO info;
++    UINT32 value;
++    HRESULT hr;
++
++    hr = CreateInteractionContext(&context);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    value = 0xdead;
++    hr = GetPropertyInteractionContext(context, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS, &value);
++    ok(hr == S_OK && value == INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN, "Got hr %#lx, %u.\n", hr, value);
++    RegisterOutputCallbackInteractionContext(context, output_cb, &log);
++    SetPropertyInteractionContext(context, INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS, FALSE);
++    hr = SetInteractionConfigurationInteractionContext(context, ARRAY_SIZE(config), config);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    /* the contact flags alone press and release */
++    info = make_info(1, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, 200, 100, 1000);
++    hr = ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    hr = GetStateInteractionContext(context, NULL, &state);
++    ok(hr == S_OK && state == INTERACTION_STATE_IN_INTERACTION, "Got hr %#lx, state %d.\n", hr, state);
++    info = make_info(1, POINTER_FLAG_INRANGE, 200, 100, 1050);
++    hr = ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(log.count == 1 && log.out[0].interactionId == INTERACTION_ID_TAP, "Got %d outputs.\n", log.count);
++    /* where: the HIMETRIC location, in pixels at 96 to the inch */
++    ok(log.count == 1 && close_to(log.out[0].x, 200.0f) && close_to(log.out[0].y, 100.0f), "Got %f,%f.\n", log.out[0].x, log.out[0].y);
++    hr = GetStateInteractionContext(context, NULL, &state);
++    ok(hr == S_OK && state == INTERACTION_STATE_IDLE, "Got hr %#lx, state %d.\n", hr, state);
++
++    /* POINTER_FLAG_DOWN and POINTER_FLAG_UP without contact are nothing */
++    log.count = 0;
++    info = make_info(1, POINTER_FLAG_DOWN, 200, 100, 2000);
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    hr = GetStateInteractionContext(context, NULL, &state);
++    ok(hr == S_OK && state == INTERACTION_STATE_IDLE, "Got hr %#lx, state %d.\n", hr, state);
++    info = make_info(1, POINTER_FLAG_UP, 200, 100, 2050);
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    ok(!log.count, "Got %d outputs.\n", log.count);
++
++    /* the pixel location is not used */
++    info = make_info(1, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, 200, 100, 3000);
++    info.ptPixelLocation.x = info.ptPixelLocationRaw.x = 7;
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    info.pointerFlags = POINTER_FLAG_INRANGE;
++    info.dwTime = 3050;
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    ok(log.count == 1 && close_to(log.out[0].x, 200.0f), "Got %d outputs, x %f.\n", log.count, log.out[0].x);
++
++    /* moved away by the release: no tap */
++    log.count = 0;
++    info = make_info(1, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, 200, 100, 4000);
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    info = make_info(1, POINTER_FLAG_INRANGE, 220, 100, 4050);
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    ok(!log.count, "Got %d outputs.\n", log.count);
++
++    /* in HIMETRIC units */
++    log.count = 0;
++    hr = SetPropertyInteractionContext(context, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS,
++            INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    info = make_info(1, POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, 96, 48, 5000);
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    info.pointerFlags = POINTER_FLAG_INRANGE;
++    info.dwTime = 5050;
++    ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++    ok(log.count == 1 && close_to(log.out[0].x, 2540.0f) && close_to(log.out[0].y, 1270.0f), "Got %d outputs, %f,%f.\n",
++            log.count, log.out[0].x, log.out[0].y);
++
++    DestroyInteractionContext(context);
++}
++
+ static void test_recognizer(void)
+ {
+     static const INTERACTION_CONTEXT_CONFIGURATION tap_config[] =
+@@ -243,8 +335,8 @@ static void test_recognizer(void)
+     ProcessPointerFramesInteractionContext(context, 1, 1, &info);
+     ok(log.count == 3 && log.out[0].interactionId == INTERACTION_ID_MANIPULATION
+             && log.out[0].interactionFlags == INTERACTION_FLAG_BEGIN
+-            && log.out[0].arguments.manipulation.delta.translationX == 20
+-            && log.out[1].arguments.manipulation.cumulative.translationX == 30
++            && close_to(log.out[0].arguments.manipulation.delta.translationX, 20.0f)
++            && close_to(log.out[1].arguments.manipulation.cumulative.translationX, 30.0f)
+             && log.out[2].interactionFlags == INTERACTION_FLAG_END, "Got %d outputs.\n", log.count);
+ 
+     hr = RemovePointerInteractionContext(context, 1);
+@@ -283,6 +375,7 @@ static void test_recognizer(void)
+ 
+ START_TEST(ninput)
+ {
++    test_contact();
+     test_context();
+     test_properties();
+     test_configuration();
+diff --git a/include/interactioncontext.h b/include/interactioncontext.h
+index dda7e4f..17d4fb5 100644
+--- a/include/interactioncontext.h
++++ b/include/interactioncontext.h
+@@ -35,6 +35,9 @@ typedef enum INTERACTION_CONTEXT_PROPERTY
+     INTERACTION_CONTEXT_PROPERTY_MAX = 0xffffffff,
+ } INTERACTION_CONTEXT_PROPERTY;
+ 
++#define INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC 0x00000000
++#define INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN   0x00000001
++
+ typedef enum INTERACTION_ID
+ {
+     INTERACTION_ID_NONE = 0,
