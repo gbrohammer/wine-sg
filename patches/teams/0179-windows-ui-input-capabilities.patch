@@ -1,0 +1,672 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.ui: Add Windows.Devices.Input's KeyboardCapabilities, MouseCapabilities and TouchCapabilities.
+
+The three classes were not registered, so activating them failed with
+REGDB_E_CLASSNOTREG, and a program that fails fast on that error ended.
+
+On Windows they live in Windows.UI.dll and are activated with their
+default constructor. Each is agile (the free-threaded marshaler) and a
+weak reference source, and GetIids lists the default interface and
+IWeakReferenceSource. The properties are read when asked:
+KeyboardPresent is whether a keyboard is among the input devices; the
+mouse's are SM_MOUSEPRESENT, SM_MOUSEWHEELPRESENT,
+SM_MOUSEHORIZONTALWHEELPRESENT, SM_SWAPBUTTON and SM_CMOUSEBUTTONS;
+Contacts is SM_MAXIMUMTOUCHES, and TouchPresent is whether there are any.
+
+The test passes on Windows 11 and Wine.
+---
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index 1c124c3..d3b6585 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -7,6 +7,7 @@ SOURCES = \
+ 	application_view.c \
+ 	badge.c \
+ 	classes.idl \
++	capabilities.c \
+ 	colors.c \
+ 	colors_classes.idl \
+ 	coreinputview.c \
+diff --git a/dlls/windows.ui/capabilities.c b/dlls/windows.ui/capabilities.c
+new file mode 100644
+index 0000000..8b97197
+--- /dev/null
++++ b/dlls/windows.ui/capabilities.c
+@@ -0,0 +1,312 @@
++/*
++ * Windows.Devices.Input.KeyboardCapabilities, MouseCapabilities and TouchCapabilities
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* On Windows each class is activated with its default constructor, is agile (the free-threaded
++ * marshaler) and a weak reference source, and reads the input devices when a property is asked:
++ * the values are those of the system metrics (a keyboard among the raw input devices; SM_MOUSEPRESENT,
++ * SM_MOUSEWHEELPRESENT, SM_MOUSEHORIZONTALWHEELPRESENT, SM_SWAPBUTTON, SM_CMOUSEBUTTONS;
++ * SM_MAXIMUMTOUCHES). */
++
++#define WIDL_using_Windows_Devices_Input
++#include "private.h"
++#include "winuser.h"
++#include "wine/debug.h"
++#include "windows.devices.input.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ui);
++
++struct caps_class
++{
++    const WCHAR *name;
++    const IID *iid;
++    const void *vtbl;
++};
++
++struct caps
++{
++    IInspectable IInspectable_iface;   /* the class's default interface */
++    LONG ref;
++    const struct caps_class *class;
++    struct weak_source weak_source;
++    IUnknown *ftm;
++};
++
++static inline struct caps *impl_from_IInspectable( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct caps, IInspectable_iface );
++}
++
++static HRESULT WINAPI caps_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct caps *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->class->iid ))
++        *out = &impl->IInspectable_iface;
++    else if (weak_source_query( &impl->weak_source, iid, out ) ||
++             ftm_query( &impl->ftm, (IUnknown *)&impl->IInspectable_iface, iid, out ))
++        return S_OK;
++
++    if (!*out)
++    {
++        WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI caps_AddRef( IInspectable *iface )
++{
++    struct caps *impl = impl_from_IInspectable( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI caps_Release( IInspectable *iface )
++{
++    struct caps *impl = impl_from_IInspectable( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++
++    if (!ref)
++    {
++        weak_source_detach( &impl->weak_source );
++        if (impl->ftm) IUnknown_Release( impl->ftm );
++        free( impl );
++    }
++    return ref;
++}
++
++static const GUID IID_IWeakReferenceSource_ = {0x00000038, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++
++static HRESULT WINAPI caps_GetIids( IInspectable *iface, ULONG *count, IID **iids )
++{
++    struct caps *impl = impl_from_IInspectable( iface );
++
++    TRACE( "iface %p, count %p, iids %p.\n", iface, count, iids );
++
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(**iids) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = *impl->class->iid;
++    (*iids)[1] = IID_IWeakReferenceSource_;
++    *count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI caps_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
++{
++    struct caps *impl = impl_from_IInspectable( iface );
++    return inspectable_name( impl->class->name, name );
++}
++
++static HRESULT WINAPI caps_GetTrustLevel( IInspectable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT metric( int index, INT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = GetSystemMetrics( index );
++    return S_OK;
++}
++
++static HRESULT WINAPI keyboard_get_KeyboardPresent( IKeyboardCapabilities *iface, INT32 *value )
++{
++    RAWINPUTDEVICELIST *list = NULL;
++    UINT count = 0, i;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    *value = 0;
++    if (GetRawInputDeviceList( NULL, &count, sizeof(*list) ) || !count) return S_OK;
++    if (!(list = calloc( count, sizeof(*list) ))) return E_OUTOFMEMORY;
++    if ((count = GetRawInputDeviceList( list, &count, sizeof(*list) )) == ~0u) count = 0;
++    for (i = 0; i < count; i++)
++        if (list[i].dwType == RIM_TYPEKEYBOARD) *value = 1;
++    free( list );
++    return S_OK;
++}
++
++static HRESULT WINAPI mouse_get_MousePresent( IMouseCapabilities *iface, INT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return metric( SM_MOUSEPRESENT, value );
++}
++
++static HRESULT WINAPI mouse_get_VerticalWheelPresent( IMouseCapabilities *iface, INT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return metric( SM_MOUSEWHEELPRESENT, value );
++}
++
++static HRESULT WINAPI mouse_get_HorizontalWheelPresent( IMouseCapabilities *iface, INT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return metric( SM_MOUSEHORIZONTALWHEELPRESENT, value );
++}
++
++static HRESULT WINAPI mouse_get_SwapButtons( IMouseCapabilities *iface, INT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return metric( SM_SWAPBUTTON, value );
++}
++
++static HRESULT WINAPI mouse_get_NumberOfButtons( IMouseCapabilities *iface, UINT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return metric( SM_CMOUSEBUTTONS, (INT32 *)value );
++}
++
++static HRESULT WINAPI touch_get_TouchPresent( ITouchCapabilities *iface, INT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = GetSystemMetrics( SM_MAXIMUMTOUCHES ) > 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI touch_get_Contacts( ITouchCapabilities *iface, UINT32 *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return metric( SM_MAXIMUMTOUCHES, (INT32 *)value );
++}
++
++#define CAPS_IINSPECTABLE( type ) \
++    (void *)caps_QueryInterface, (void *)caps_AddRef, (void *)caps_Release, \
++    (void *)caps_GetIids, (void *)caps_GetRuntimeClassName, (void *)caps_GetTrustLevel
++
++static const struct IKeyboardCapabilitiesVtbl keyboard_vtbl =
++{
++    CAPS_IINSPECTABLE( IKeyboardCapabilities ),
++    keyboard_get_KeyboardPresent,
++};
++
++static const struct IMouseCapabilitiesVtbl mouse_vtbl =
++{
++    CAPS_IINSPECTABLE( IMouseCapabilities ),
++    mouse_get_MousePresent,
++    mouse_get_VerticalWheelPresent,
++    mouse_get_HorizontalWheelPresent,
++    mouse_get_SwapButtons,
++    mouse_get_NumberOfButtons,
++};
++
++static const struct ITouchCapabilitiesVtbl touch_vtbl =
++{
++    CAPS_IINSPECTABLE( ITouchCapabilities ),
++    touch_get_TouchPresent,
++    touch_get_Contacts,
++};
++
++static const struct caps_class keyboard_class =
++    { L"Windows.Devices.Input.KeyboardCapabilities", &IID_IKeyboardCapabilities, &keyboard_vtbl };
++static const struct caps_class mouse_class =
++    { L"Windows.Devices.Input.MouseCapabilities", &IID_IMouseCapabilities, &mouse_vtbl };
++static const struct caps_class touch_class =
++    { L"Windows.Devices.Input.TouchCapabilities", &IID_ITouchCapabilities, &touch_vtbl };
++
++struct caps_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    const struct caps_class *class;
++};
++
++static inline struct caps_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct caps_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    INSPECTABLE_IIDS( count, iids, &IID_IActivationFactory );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return inspectable_name( impl_from_IActivationFactory( iface )->class->name, name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    const struct caps_class *class = impl_from_IActivationFactory( iface )->class;
++    struct caps *impl;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    if (!instance) return E_POINTER;
++    *instance = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInspectable_iface.lpVtbl = (const IInspectableVtbl *)class->vtbl;
++    impl->ref = 1;
++    impl->class = class;
++    weak_source_init( &impl->weak_source, (IUnknown *)&impl->IInspectable_iface, &impl->ref );
++    *instance = &impl->IInspectable_iface;
++    return S_OK;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++static struct caps_factory keyboard_factory = {{&factory_vtbl}, &keyboard_class};
++static struct caps_factory mouse_factory = {{&factory_vtbl}, &mouse_class};
++static struct caps_factory touch_factory = {{&factory_vtbl}, &touch_class};
++
++IActivationFactory *keyboard_capabilities_factory = &keyboard_factory.IActivationFactory_iface;
++IActivationFactory *mouse_capabilities_factory = &mouse_factory.IActivationFactory_iface;
++IActivationFactory *touch_capabilities_factory = &touch_factory.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index 743bff0..adaf3d0 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -73,6 +73,15 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, L"Windows.UI.ViewManagement.Core.CoreInputView" ))
+         IActivationFactory_QueryInterface( core_input_view_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, L"Windows.Devices.Input.KeyboardCapabilities" ))
++        IActivationFactory_QueryInterface( keyboard_capabilities_factory, &IID_IActivationFactory, (void **)factory );
++
++    if (!wcscmp( buffer, L"Windows.Devices.Input.MouseCapabilities" ))
++        IActivationFactory_QueryInterface( mouse_capabilities_factory, &IID_IActivationFactory, (void **)factory );
++
++    if (!wcscmp( buffer, L"Windows.Devices.Input.TouchCapabilities" ))
++        IActivationFactory_QueryInterface( touch_capabilities_factory, &IID_IActivationFactory, (void **)factory );
++
+ #ifndef SG_MUTANT_NO_PEN_FACTORY
+     if (!wcscmp( buffer, L"Windows.Devices.Input.PenDevice" ))
+         IActivationFactory_QueryInterface( pen_device_factory, &IID_IActivationFactory, (void **)factory );
+diff --git a/dlls/windows.ui/pen_classes.idl b/dlls/windows.ui/pen_classes.idl
+index be2831c..242767d 100644
+--- a/dlls/windows.ui/pen_classes.idl
++++ b/dlls/windows.ui/pen_classes.idl
+@@ -19,7 +19,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-/* Stained Glass OS: the registration of Windows.Devices.Input.PenDevice (pendevice.c, wine-sg 9801) */
++/* Stained Glass OS: the registration of Windows.Devices.Input.PenDevice (pendevice.c, wine-sg 9801) and of the
++ * input capabilities classes (capabilities.c) */
+ 
+ #pragma makedep register
+ 
+@@ -39,4 +40,20 @@ namespace Windows.Devices.Input {
+      static(Windows.Devices.Input.IPenDeviceStatics, Windows.Foundation.UniversalApiContract, 10.0),
+      threading(both)]
+     runtimeclass PenDevice { [default] interface Windows.Devices.Input.IPenDevice; }
++
++    [contract(Windows.Foundation.UniversalApiContract, 1.0), uuid(3a3f9b56-6798-4bbc-833e-0f34b17c65ff)]
++    interface IKeyboardCapabilities : IInspectable {}
++    [contract(Windows.Foundation.UniversalApiContract, 1.0), uuid(bca5e023-7dd9-4b6b-9a92-55d43cb38f73)]
++    interface IMouseCapabilities : IInspectable {}
++    [contract(Windows.Foundation.UniversalApiContract, 1.0), uuid(20dd55f9-13f1-46c8-9285-2c05fa3eda6f)]
++    interface ITouchCapabilities : IInspectable {}
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0),
++     marshaling_behavior(agile), threading(both)]
++    runtimeclass KeyboardCapabilities { [default] interface Windows.Devices.Input.IKeyboardCapabilities; }
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0),
++     marshaling_behavior(agile), threading(both)]
++    runtimeclass MouseCapabilities { [default] interface Windows.Devices.Input.IMouseCapabilities; }
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0),
++     marshaling_behavior(agile), threading(both)]
++    runtimeclass TouchCapabilities { [default] interface Windows.Devices.Input.ITouchCapabilities; }
+ }
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index a66ef0e..fd5a788 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -57,6 +57,7 @@ extern IActivationFactory *application_view_factory;
+ extern IActivationFactory *inputpane_factory;
+ extern IActivationFactory *display_information_factory;
+ extern IActivationFactory *pen_device_factory;
++extern IActivationFactory *keyboard_capabilities_factory, *mouse_capabilities_factory, *touch_capabilities_factory;
+ extern IActivationFactory *core_input_view_factory;
+ extern IActivationFactory *xml_document_factory;
+ extern IActivationFactory *xml_load_settings_factory;
+diff --git a/dlls/windows.ui/tests/Makefile.in b/dlls/windows.ui/tests/Makefile.in
+index e3096e6..db28b0f 100644
+--- a/dlls/windows.ui/tests/Makefile.in
++++ b/dlls/windows.ui/tests/Makefile.in
+@@ -1,7 +1,8 @@
+ TESTDLL = windows.ui.dll
+-IMPORTS = combase advapi32
++IMPORTS = combase advapi32 user32 ole32
+ 
+ SOURCES = \
+ 	applicationview.c \
++	capabilities.c \
+ 	uisettings.c \
+ 	xmldom.c
+diff --git a/dlls/windows.ui/tests/capabilities.c b/dlls/windows.ui/tests/capabilities.c
+new file mode 100644
+index 0000000..cde716f
+--- /dev/null
++++ b/dlls/windows.ui/tests/capabilities.c
+@@ -0,0 +1,139 @@
++/*
++ * Copyright 2026 wine-sg contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "winstring.h"
++
++#include "roapi.h"
++
++#include "initguid.h"
++
++#define WIDL_using_Windows_Foundation
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Devices_Input
++#include "windows.devices.input.h"
++
++#include "wine/test.h"
++
++static const GUID IID_IWeakReferenceSource_ = {0x00000038, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
++
++static IInspectable *activate( const WCHAR *name, const IID *iid )
++{
++    IInspectable *inspectable;
++    IUnknown *unk;
++    ULONG count = 0;
++    IID *iids = NULL;
++    HSTRING str;
++    HRESULT hr;
++
++    hr = WindowsCreateString( name, wcslen( name ), &str );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = RoActivateInstance( str, &inspectable );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "%s: got hr %#lx.\n", debugstr_w( name ), hr );
++    if (FAILED(hr)) return NULL;
++
++    hr = IInspectable_GetIids( inspectable, &count, &iids );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( count == 2, "got %lu iids.\n", count );
++    if (count == 2)
++    {
++        ok( IsEqualGUID( &iids[0], iid ), "got %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IWeakReferenceSource_ ), "got %s.\n", debugstr_guid( &iids[1] ) );
++    }
++    CoTaskMemFree( iids );
++
++    hr = IInspectable_QueryInterface( inspectable, &IID_IAgileObject, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IUnknown_Release( unk );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IMarshal, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IUnknown_Release( unk );
++    hr = IInspectable_QueryInterface( inspectable, &IID_IWeakReferenceSource_, (void **)&unk );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IUnknown_Release( unk );
++    return inspectable;
++}
++
++static void test_capabilities(void)
++{
++    IKeyboardCapabilities *keyboard;
++    IMouseCapabilities *mouse;
++    ITouchCapabilities *touch;
++    IInspectable *inspectable;
++    UINT32 value32;
++    INT32 value;
++    HRESULT hr;
++
++    if ((inspectable = activate( L"Windows.Devices.Input.KeyboardCapabilities", &IID_IKeyboardCapabilities )))
++    {
++        hr = IInspectable_QueryInterface( inspectable, &IID_IKeyboardCapabilities, (void **)&keyboard );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        value = -1;
++        hr = IKeyboardCapabilities_get_KeyboardPresent( keyboard, &value );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( value == 0 || value == 1, "got %d.\n", value );
++        IKeyboardCapabilities_Release( keyboard );
++        IInspectable_Release( inspectable );
++    }
++
++    if ((inspectable = activate( L"Windows.Devices.Input.MouseCapabilities", &IID_IMouseCapabilities )))
++    {
++        hr = IInspectable_QueryInterface( inspectable, &IID_IMouseCapabilities, (void **)&mouse );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = IMouseCapabilities_get_MousePresent( mouse, &value );
++        ok( hr == S_OK && value == GetSystemMetrics( SM_MOUSEPRESENT ), "got hr %#lx, %d.\n", hr, value );
++        hr = IMouseCapabilities_get_VerticalWheelPresent( mouse, &value );
++        ok( hr == S_OK && value == GetSystemMetrics( SM_MOUSEWHEELPRESENT ), "got hr %#lx, %d.\n", hr, value );
++        hr = IMouseCapabilities_get_HorizontalWheelPresent( mouse, &value );
++        ok( hr == S_OK && value == GetSystemMetrics( SM_MOUSEHORIZONTALWHEELPRESENT ), "got hr %#lx, %d.\n", hr, value );
++        hr = IMouseCapabilities_get_SwapButtons( mouse, &value );
++        ok( hr == S_OK && value == GetSystemMetrics( SM_SWAPBUTTON ), "got hr %#lx, %d.\n", hr, value );
++        hr = IMouseCapabilities_get_NumberOfButtons( mouse, &value32 );
++        ok( hr == S_OK && value32 == GetSystemMetrics( SM_CMOUSEBUTTONS ), "got hr %#lx, %u.\n", hr, value32 );
++        IMouseCapabilities_Release( mouse );
++        IInspectable_Release( inspectable );
++    }
++
++    if ((inspectable = activate( L"Windows.Devices.Input.TouchCapabilities", &IID_ITouchCapabilities )))
++    {
++        hr = IInspectable_QueryInterface( inspectable, &IID_ITouchCapabilities, (void **)&touch );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = ITouchCapabilities_get_Contacts( touch, &value32 );
++        ok( hr == S_OK && value32 == GetSystemMetrics( SM_MAXIMUMTOUCHES ), "got hr %#lx, %u.\n", hr, value32 );
++        hr = ITouchCapabilities_get_TouchPresent( touch, &value );
++        ok( hr == S_OK && value == (value32 > 0), "got hr %#lx, %d.\n", hr, value );
++        ITouchCapabilities_Release( touch );
++        IInspectable_Release( inspectable );
++    }
++}
++
++START_TEST(capabilities)
++{
++    HRESULT hr;
++
++    hr = RoInitialize( RO_INIT_MULTITHREADED );
++    ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
++    test_capabilities();
++    RoUninitialize();
++}
+diff --git a/include/windows.devices.input.idl b/include/windows.devices.input.idl
+index 08b710a..234fbfc 100644
+--- a/include/windows.devices.input.idl
++++ b/include/windows.devices.input.idl
+@@ -33,6 +33,9 @@ namespace Windows.Devices.Input {
+     typedef enum PointerDeviceType PointerDeviceType;
+     typedef struct PointerDeviceUsage PointerDeviceUsage;
+ 
++    interface IKeyboardCapabilities;
++    interface IMouseCapabilities;
++    interface ITouchCapabilities;
+     interface IPointerDevice;
+     interface IPointerDevice2;
+     interface IPointerDeviceStatics;
+@@ -40,6 +43,9 @@ namespace Windows.Devices.Input {
+     interface IPenDevice2;
+     interface IPenDeviceStatics;
+ 
++    runtimeclass KeyboardCapabilities;
++    runtimeclass MouseCapabilities;
++    runtimeclass TouchCapabilities;
+     runtimeclass PointerDevice;
+     runtimeclass PenDevice;
+ 
+@@ -122,6 +128,74 @@ namespace Windows.Devices.Input {
+ 
+     /* Stained Glass OS: PenDevice (Windows 10 2004). The IIDs and the vtable order are the Windows
+      * metadata's, as windows-rs 0.58 (MIT/Apache-2.0, generated from it) publishes them. */
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Input.KeyboardCapabilities),
++        uuid(3a3f9b56-6798-4bbc-833e-0f34b17c65ff)
++    ]
++    interface IKeyboardCapabilities : IInspectable
++    {
++        [propget] HRESULT KeyboardPresent([out, retval] INT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Input.MouseCapabilities),
++        uuid(bca5e023-7dd9-4b6b-9a92-55d43cb38f73)
++    ]
++    interface IMouseCapabilities : IInspectable
++    {
++        [propget] HRESULT MousePresent([out, retval] INT32 *value);
++        [propget] HRESULT VerticalWheelPresent([out, retval] INT32 *value);
++        [propget] HRESULT HorizontalWheelPresent([out, retval] INT32 *value);
++        [propget] HRESULT SwapButtons([out, retval] INT32 *value);
++        [propget] HRESULT NumberOfButtons([out, retval] UINT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Input.TouchCapabilities),
++        uuid(20dd55f9-13f1-46c8-9285-2c05fa3eda6f)
++    ]
++    interface ITouchCapabilities : IInspectable
++    {
++        [propget] HRESULT TouchPresent([out, retval] INT32 *value);
++        [propget] HRESULT Contacts([out, retval] UINT32 *value);
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass KeyboardCapabilities
++    {
++        [default] interface Windows.Devices.Input.IKeyboardCapabilities;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass MouseCapabilities
++    {
++        [default] interface Windows.Devices.Input.IMouseCapabilities;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass TouchCapabilities
++    {
++        [default] interface Windows.Devices.Input.ITouchCapabilities;
++    }
++
+     [
+         contract(Windows.Foundation.UniversalApiContract, 10.0),
+         exclusiveto(Windows.Devices.Input.PenDevice),
