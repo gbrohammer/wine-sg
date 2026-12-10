@@ -1,0 +1,220 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] crypt32: Skip archived certificates in searches as Windows does.
+
+Windows' CertFindCertificateInStore skips certificates with
+CERT_ARCHIVED_PROP_ID, as an enumeration does, except in the searches
+for one certificate by its hash or identity (CERT_FIND_SHA1_HASH,
+CERT_FIND_MD5_HASH, CERT_FIND_SIGNATURE_HASH, CERT_FIND_CERT_ID and
+CERT_FIND_SUBJECT_CERT). Wine found archived certificates with every
+search. Adding a certificate whose only copy in the store is archived
+adds a new copy for every disposition instead of taking the archived
+one. The store test's expectations, written for Wine's behaviour, are
+corrected; they now pass on Windows 11.
+---
+diff --git a/dlls/crypt32/cert.c b/dlls/crypt32/cert.c
+index 2d589a5..70a93e8 100644
+--- a/dlls/crypt32/cert.c
++++ b/dlls/crypt32/cert.c
+@@ -167,6 +167,8 @@ static const context_vtbl_t cert_vtbl = {
+     Cert_clone
+ };
+ 
++static PCCERT_CONTEXT find_unarchived_by_sha1(HCERTSTORE store, const CRYPT_HASH_BLOB *hash);
++
+ static BOOL add_cert_to_store(WINECRYPT_CERTSTORE *store, const CERT_CONTEXT *cert,
+  DWORD add_disposition, BOOL use_link, PCCERT_CONTEXT *ret_context)
+ {
+@@ -194,8 +196,8 @@ static BOOL add_cert_to_store(WINECRYPT_CERTSTORE *store, const CERT_CONTEXT *ce
+         {
+             CRYPT_HASH_BLOB blob = { sizeof(hashToAdd), hashToAdd };
+ 
+-            existing = CertFindCertificateInStore(store, cert->dwCertEncodingType, 0,
+-             CERT_FIND_SHA1_HASH, &blob, NULL);
++            /* as on Windows, an archived copy is not taken for an existing one */
++            existing = find_unarchived_by_sha1(store, &blob);
+         }
+         break;
+     }
+@@ -1871,22 +1873,37 @@ static BOOL compare_cert_by_signature_hash(PCCERT_CONTEXT pCertContext, DWORD dw
+     return ret;
+ }
+ 
+-static inline PCCERT_CONTEXT cert_compare_certs_in_store(HCERTSTORE store,
++/* As on Windows, searches skip archived certificates, as an enumeration does,
++ * except those for one certificate by its hash or identity. */
++static inline PCCERT_CONTEXT cert_compare_certs_in_store_ex(HCERTSTORE store,
+  PCCERT_CONTEXT prev, CertCompareFunc compare, DWORD dwType, DWORD dwFlags,
+- const void *pvPara)
++ const void *pvPara, BOOL archived)
+ {
+     BOOL matches = FALSE;
+     PCCERT_CONTEXT ret;
+ 
++#ifdef SG_MUTANT_FIND_SEES_ARCHIVED
++    archived = TRUE;
++#endif
+     ret = prev;
+     do {
+-        ret = CRYPT_EnumCertificatesInStore(store, ret);
++        if (archived)
++            ret = CRYPT_EnumCertificatesInStore(store, ret);
++        else
++            ret = CertEnumCertificatesInStore(store, ret);
+         if (ret)
+             matches = compare(ret, dwType, dwFlags, pvPara);
+     } while (ret != NULL && !matches);
+     return ret;
+ }
+ 
++static inline PCCERT_CONTEXT cert_compare_certs_in_store(HCERTSTORE store,
++ PCCERT_CONTEXT prev, CertCompareFunc compare, DWORD dwType, DWORD dwFlags,
++ const void *pvPara)
++{
++    return cert_compare_certs_in_store_ex(store, prev, compare, dwType, dwFlags, pvPara, FALSE);
++}
++
+ /* Stained Glass OS 1693: the remaining find types, as documented */
+ #ifndef szOID_SUBJECT_INFO_ACCESS
+ #define szOID_SUBJECT_INFO_ACCESS "1.3.6.1.5.5.7.1.11"
+@@ -2052,10 +2069,11 @@ typedef PCCERT_CONTEXT (*CertFindFunc)(HCERTSTORE store, DWORD dwType,
+ static PCCERT_CONTEXT find_cert_any(HCERTSTORE store, DWORD dwType,
+  DWORD dwFlags, const void *pvPara, PCCERT_CONTEXT prev)
+ {
+-#ifdef SG_MUTANT_FIND_SKIPS
+-    return CertEnumCertificatesInStore(store, prev);
+-#endif
++#ifdef SG_MUTANT_FIND_SEES_ARCHIVED
+     return CRYPT_EnumCertificatesInStore(store, prev);
++#endif
++    /* as on Windows, a search skips archived certificates as an enumeration does */
++    return CertEnumCertificatesInStore(store, prev);
+ }
+ 
+ static PCCERT_CONTEXT find_cert_by_issuer(HCERTSTORE store, DWORD dwType,
+@@ -2242,6 +2260,11 @@ static PCCERT_CONTEXT find_cert_by_name_str_w(HCERTSTORE store, DWORD dwType,
+     return found;
+ }
+ 
++static PCCERT_CONTEXT find_unarchived_by_sha1(HCERTSTORE store, const CRYPT_HASH_BLOB *hash)
++{
++    return cert_compare_certs_in_store(store, NULL, compare_cert_by_sha1_hash, CERT_FIND_SHA1_HASH, 0, hash);
++}
++
+ PCCERT_CONTEXT WINAPI CertFindCertificateInStore(HCERTSTORE hCertStore,
+  DWORD dwCertEncodingType, DWORD dwFlags, DWORD dwType, const void *pvPara,
+  PCCERT_CONTEXT pPrevCertContext)
+@@ -2334,8 +2357,14 @@ PCCERT_CONTEXT WINAPI CertFindCertificateInStore(HCERTSTORE hCertStore,
+     if (find)
+         ret = find(hCertStore, dwType, dwFlags, pvPara, pPrevCertContext);
+     else if (compare)
+-        ret = cert_compare_certs_in_store(hCertStore, pPrevCertContext,
+-         compare, dwType, dwFlags, pvPara);
++    {
++        DWORD cmp = dwType >> CERT_COMPARE_SHIFT;
++        BOOL archived = cmp == CERT_COMPARE_MD5_HASH || cmp == CERT_COMPARE_SHA1_HASH ||
++         cmp == CERT_COMPARE_SIGNATURE_HASH || cmp == CERT_COMPARE_CERT_ID || cmp == CERT_COMPARE_SUBJECT_CERT;
++
++        ret = cert_compare_certs_in_store_ex(hCertStore, pPrevCertContext,
++         compare, dwType, dwFlags, pvPara, archived);
++    }
+     else
+         ret = NULL;
+     if (!ret)
+diff --git a/dlls/crypt32/tests/store.c b/dlls/crypt32/tests/store.c
+index 2aaf86b..dfdf67b 100644
+--- a/dlls/crypt32/tests/store.c
++++ b/dlls/crypt32/tests/store.c
+@@ -3349,14 +3349,15 @@ static void test_archived_certs(void)
+     ok(context && context->cbCertEncoded == sizeof(bigCert2), "got %p.\n", context);
+     CertFreeCertificateContext(context);
+ 
+-    /* ... but an explicit search finds it. */
++    /* ... and so does a search. */
++    SetLastError(0xdeadbeef);
+     found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, ctx1, NULL);
+-    ok(!!found, "got error %#lx.\n", GetLastError());
+-    CertFreeCertificateContext(found);
++    ok(!found, "got %p.\n", found);
++    ok(GetLastError() == CRYPT_E_NOT_FOUND, "got error %#lx.\n", GetLastError());
+     found = NULL;
+     count = 0;
+     while ((found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, found))) ++count;
+-    ok(count == 2, "got %u certificates.\n", count);
++    ok(count == 1, "got %u certificates.\n", count);
+ 
+     /* the archive flag can be taken away again */
+     ret = CertSetCertificateContextProperty(ctx1, CERT_ARCHIVED_PROP_ID, 0, NULL);
+@@ -3379,6 +3380,73 @@ static void test_archived_certs(void)
+     ret = CertSetCertificateContextProperty(ctx1, CERT_ARCHIVED_PROP_ID, 0, &blob);
+     ok(ret, "got error %#lx.\n", GetLastError());
+     ok(count_certs(store) == 2, "got %u certificates.\n", count_certs(store));
++    found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, ctx1, NULL);
++    ok(!!found, "got error %#lx.\n", GetLastError());
++    CertFreeCertificateContext(found);
++    CertFreeCertificateContext(ctx1);
++    CertCloseStore(store, 0);
++    /* Searches for one certificate by its hash or identity find an archived
++     * certificate, the others do not; an added copy is not merged with it. */
++    store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
++    ok(!!store, "got error %#lx.\n", GetLastError());
++    ret = CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, bigCert, sizeof(bigCert),
++            CERT_STORE_ADD_ALWAYS, &ctx1);
++    ok(ret, "got error %#lx.\n", GetLastError());
++    {
++        BYTE sha1[20], md5[16];
++        DWORD size1 = sizeof(sha1), size2 = sizeof(md5);
++        CRYPT_HASH_BLOB hash1 = { sizeof(sha1), sha1 }, hash2 = { sizeof(md5), md5 };
++        static const struct { DWORD type; BOOL found; } finds[] =
++        {
++            { CERT_FIND_ANY, FALSE }, { CERT_FIND_SHA1_HASH, TRUE }, { CERT_FIND_MD5_HASH, TRUE },
++            { CERT_FIND_EXISTING, FALSE }, { CERT_FIND_SUBJECT_NAME, FALSE }, { CERT_FIND_ISSUER_NAME, FALSE },
++            { CERT_FIND_PUBLIC_KEY, FALSE }, { CERT_FIND_SUBJECT_CERT, TRUE }, { CERT_FIND_CERT_ID, TRUE },
++        };
++        CERT_ID id;
++        unsigned int i;
++
++        ret = CertGetCertificateContextProperty(ctx1, CERT_SHA1_HASH_PROP_ID, sha1, &size1);
++        ok(ret, "got error %#lx.\n", GetLastError());
++        ret = CertGetCertificateContextProperty(ctx1, CERT_MD5_HASH_PROP_ID, md5, &size2);
++        ok(ret, "got error %#lx.\n", GetLastError());
++        ret = CertSetCertificateContextProperty(ctx1, CERT_ARCHIVED_PROP_ID, 0, &blob);
++        ok(ret, "got error %#lx.\n", GetLastError());
++        id.dwIdChoice = CERT_ID_ISSUER_SERIAL_NUMBER;
++        id.IssuerSerialNumber.Issuer = ctx1->pCertInfo->Issuer;
++        id.IssuerSerialNumber.SerialNumber = ctx1->pCertInfo->SerialNumber;
++        for (i = 0; i < ARRAY_SIZE(finds); i++)
++        {
++            const void *para = NULL;
++
++            switch (finds[i].type)
++            {
++            case CERT_FIND_SHA1_HASH: para = &hash1; break;
++            case CERT_FIND_MD5_HASH: para = &hash2; break;
++            case CERT_FIND_EXISTING: para = ctx1; break;
++            case CERT_FIND_SUBJECT_NAME: para = &ctx1->pCertInfo->Subject; break;
++            case CERT_FIND_ISSUER_NAME: para = &ctx1->pCertInfo->Issuer; break;
++            case CERT_FIND_PUBLIC_KEY: para = &ctx1->pCertInfo->SubjectPublicKeyInfo; break;
++            case CERT_FIND_SUBJECT_CERT: para = ctx1->pCertInfo; break;
++            case CERT_FIND_CERT_ID: para = &id; break;
++            }
++            found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, finds[i].type, para, NULL);
++            ok(!!found == finds[i].found, "find type %#lx: got %p.\n", finds[i].type, found);
++            CertFreeCertificateContext(found);
++        }
++
++        ret = CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, bigCert, sizeof(bigCert),
++                CERT_STORE_ADD_NEW, &ctx2);
++        ok(ret, "got error %#lx.\n", GetLastError());
++        ok(ctx2 != ctx1, "got the archived certificate.\n");
++        size1 = 0;
++        ok(!CertGetCertificateContextProperty(ctx2, CERT_ARCHIVED_PROP_ID, NULL, &size1), "the copy is archived.\n");
++        CertFreeCertificateContext(ctx2);
++        ok(count_certs(store) == 1, "got %u certificates.\n", count_certs(store));
++        count = 0;
++        found = NULL;
++        while ((found = CertFindCertificateInStore(store, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &hash1, found))) ++count;
++        ok(count == 2, "got %u certificates.\n", count);
++    }
+     CertFreeCertificateContext(ctx1);
+     CertCloseStore(store, 0);
+ }
