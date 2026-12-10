@@ -1,0 +1,109 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: TrackMouseEvent works from the hit of the last mouse message.
+
+TrackMouseEvent hit-tested the cursor position again with window_from_point,
+which sends WM_NCHITTEST synchronously to a window of the calling thread. A
+window procedure that calls TrackMouseEvent while it handles a mouse message
+was therefore entered again from inside the call; WRL-based input code treats
+such a re-entry as fatal (ContextSession::BeginApiEntry fail-fast).
+
+Windows sends no message from TrackMouseEvent. It uses the window and hit-test
+code the system recorded when it processed the last mouse message: a window
+that would answer WM_NCHITTEST differently now is still tracked from the
+recorded area, and when the recorded window, or the client versus non-client
+area, is not the one asked for, TME_LEAVE posts WM_MOUSELEAVE or
+WM_NCMOUSELEAVE at once and nothing is tracked (as ReactOS' IntTrackMouseEvent
+also does).
+
+process_mouse_message now records the window and hit-test code it found, and
+TrackMouseEvent uses them, falling back to hit-testing only when the process
+has processed no mouse message yet. Checked by make test-trackmouse against the
+same probe's output on Windows 11 24H2 (14 checks; the previous build failed 6).
+---
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index 79576db..68000d2 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -1931,6 +1931,24 @@ struct tracking_list
+ /* FIXME: move tracking stuff into per-thread data */
+ static struct tracking_list tracking_info;
+ 
++#ifndef SG_MUTANT_TME_HITTEST
++/* The window and hit-test code found for the last mouse message this process
++ * processed. As on Windows, TrackMouseEvent works from these: it sends no
++ * WM_NCHITTEST of its own, so a window procedure calling it is not entered
++ * again from inside the call, and a window that would answer differently now
++ * is still tracked from the area the mouse message went to. */
++static HWND last_hit_hwnd;
++static int last_hit_test;
++
++void set_mouse_tracking_hit( HWND hwnd, int hittest )
++{
++    last_hit_hwnd = hwnd;
++    last_hit_test = hittest;
++}
++#else
++void set_mouse_tracking_hit( HWND hwnd, int hittest ) { }
++#endif
++
+ static void check_mouse_leave( HWND hwnd, int hittest )
+ {
+     if (tracking_info.info.hwndTrack != hwnd)
+@@ -2067,6 +2085,14 @@ BOOL WINAPI NtUserTrackMouseEvent( TRACKMOUSEEVENT *info )
+         NtUserSystemParametersInfo( SPI_GETMOUSEHOVERTIME, 0, &hover_time, 0 );
+ 
+     get_cursor_pos( &pos );
++#ifndef SG_MUTANT_TME_HITTEST
++    if (last_hit_hwnd && is_window( last_hit_hwnd ))
++    {
++        hwnd = last_hit_hwnd;
++        hittest = last_hit_test;
++    }
++    else
++#endif
+     hwnd = window_from_point( info->hwndTrack, pos, &hittest );
+     TRACE( "point %s hwnd %p hittest %d\n", wine_dbgstr_point(&pos), hwnd, hittest );
+ 
+@@ -2102,6 +2128,17 @@ BOOL WINAPI NtUserTrackMouseEvent( TRACKMOUSEEVENT *info )
+         tracking_info.info.dwFlags = 0;
+         tracking_info.info.dwHoverTime = 0;
+ 
++#ifndef SG_MUTANT_TME_LEAVE_NOW
++        /* the mouse is not where the caller wants to track it (another window, or
++         * the other of client and non-client area): Windows posts the leave at once
++         * and tracks nothing */
++        if (info->hwndTrack != hwnd || (hittest != HTCLIENT) != !!(info->dwFlags & TME_NONCLIENT))
++        {
++            if (info->dwFlags & TME_LEAVE)
++                NtUserPostMessage( info->hwndTrack, (info->dwFlags & TME_NONCLIENT) ? WM_NCMOUSELEAVE : WM_MOUSELEAVE, 0, 0 );
++        }
++        else
++#endif
+         if (info->hwndTrack == hwnd)
+         {
+             /* Adding new mouse event to the tracking list */
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 382e953..53d07bc 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2939,6 +2939,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+         return FALSE;
+     }
+ 
++    set_mouse_tracking_hit( msg->hwnd, hittest );
++
+     /* Stained Glass OS (wine-sg 1150): no mouse of a touch the window took
+      * itself (its WM_POINTERDOWN never reached DefWindowProc) */
+     if (!sg_touch_mouse_wanted( extra_info ))
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index ef9799c..35acd64 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -124,6 +124,7 @@ extern BOOL set_ime_composition_rect( HWND hwnd, RECT rect );
+ extern void toggle_caret( HWND hwnd );
+ extern void flash_window_timer( HWND hwnd );
+ extern void update_mouse_tracking_info( HWND hwnd );
++extern void set_mouse_tracking_hit( HWND hwnd, int hittest );
+ extern BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type );
+ extern UINT sg_pointer_devices( UINT count, struct sg_pointer_device *devices );
+ extern BOOL sg_register_pointer_notify( HWND hwnd, BOOL range );
