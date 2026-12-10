@@ -1,0 +1,100 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dwrite: Hand out the cached system collection under the factory lock.
+
+The factory keeps its system font collections without a reference and
+forgets one only when its last reference goes. A thread that read the
+cached pointer could call QueryInterface on it while another thread
+released the last reference: the collection was freed while being
+handed out, and the next lookup in it (FindFamilyName from font
+fallback) read freed memory.
+
+The last release now takes the collection out of the factory under the
+factory's lock, and the factory hands the cached collection out under
+the same lock.
+
+Checked with eight threads getting the system collection, finding a
+family and releasing it for 8 s: the old code crashed in every run, the
+new one ran about 140000 rounds three times. dwrite's tests have the
+same results as before (the failures in analyzer and layout predate it).
+---
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+index 94031bb..d639512 100644
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -3487,20 +3487,29 @@ static ULONG WINAPI dwritefontcollection_AddRef(IDWriteFontCollection3 *iface)
+     return refcount;
+ }
+ 
++static const IDWriteFontCollection3Vtbl systemfontcollectionvtbl;
++
+ static ULONG WINAPI dwritefontcollection_Release(IDWriteFontCollection3 *iface)
+ {
+     struct dwrite_fontcollection *collection = impl_from_IDWriteFontCollection3(iface);
+-    ULONG refcount = InterlockedDecrement(&collection->refcount);
++    IDWriteFactory7 *factory = collection->factory;
++    /* The factory keeps its system collections without a reference: the last release and taking
++     * it out of the factory happen under the factory's lock, under which the factory hands it out. */
++    BOOL system = iface->lpVtbl == &systemfontcollectionvtbl;
++    ULONG refcount;
+     size_t i;
+ 
++    if (system) factory_lock(factory);
++    refcount = InterlockedDecrement(&collection->refcount);
++    if (!refcount) factory_detach_fontcollection(factory, iface);
++    if (system) factory_unlock(factory);
++
+     TRACE("%p, refcount %ld.\n", iface, refcount);
+ 
+     if (!refcount)
+     {
+-        IDWriteFactory7 *factory = collection->factory;
+         BOOL weak = collection->weak_factory;
+ 
+-        factory_detach_fontcollection(factory, iface);
+         for (i = 0; i < collection->count; ++i)
+             release_fontfamily_data(collection->family_data[i]);
+         free(collection->family_data);
+diff --git a/dlls/dwrite/main.c b/dlls/dwrite/main.c
+index 4fe155c..a0f1c8b 100644
+--- a/dlls/dwrite/main.c
++++ b/dlls/dwrite/main.c
+@@ -899,8 +899,15 @@ static HRESULT factory_get_system_collection(struct dwritefactory *factory,
+         return E_INVALIDARG;
+     }
+ 
++    /* the factory holds no reference to it: it is handed out under the lock its last release takes */
++    EnterCriticalSection(&factory->cs);
+     if (factory->system_collections[family_model])
+-        return IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
++    {
++        hr = IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
++        LeaveCriticalSection(&factory->cs);
++        return hr;
++    }
++    LeaveCriticalSection(&factory->cs);
+ 
+     if (FAILED(hr = get_system_fontcollection(&factory->IDWriteFactory7_iface, family_model, &collection)))
+     {
+@@ -908,11 +915,18 @@ static HRESULT factory_get_system_collection(struct dwritefactory *factory,
+         return hr;
+     }
+ 
+-    if (InterlockedCompareExchangePointer((void **)&factory->system_collections[family_model], collection, NULL))
++    EnterCriticalSection(&factory->cs);
++    if (factory->system_collections[family_model])
++    {
++        hr = IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
++        LeaveCriticalSection(&factory->cs);
+         IDWriteFontCollection_Release(collection);
+-
+-    hr = IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
+-    IDWriteFontCollection_Release(factory->system_collections[family_model]);
++        return hr;
++    }
++    factory->system_collections[family_model] = collection;
++    hr = IDWriteFontCollection_QueryInterface(collection, riid, out);
++    LeaveCriticalSection(&factory->cs);
++    IDWriteFontCollection_Release(collection);
+     return hr;
+ }
+ 
