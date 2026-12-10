@@ -1,0 +1,261 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Draw effects from a bitmap that was just the target, and keep layers on their bitmap.
+
+Direct2D's own Direct3D state kept the last target's render target view
+bound after drawing. An effect drawn next whose input was that bitmap bound
+the input as a shader resource while it was still bound for output, so
+Direct3D bound a null resource and the effect read transparent pixels. The
+target is now unbound before an effect's inputs are bound.
+
+On Windows a layer stays on the bitmap it was pushed on: while another
+bitmap is the target, drawing goes to that bitmap directly; making the
+layer's bitmap the target again draws into the layer once more; and
+PopLayer puts the layer back on its bitmap whatever the target is then,
+in the primitive blend set at that time.
+
+The tests check both on Windows and Wine.
+---
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index f640e38..83eeae7 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -2552,6 +2552,20 @@ static void STDMETHODCALLTYPE d2d_device_context_GetTags(ID2D1DeviceContext6 *if
+     *tag2 = render_target->drawing_state.tag2;
+ }
+ 
++/* What drawing to BITMAP draws into: the bitmap of the last layer pushed on it that is still open,
++ * through the layers pushed on that one, as on Windows when a bitmap with open layers is made the
++ * target again; other bitmaps are drawn to as they are. */
++static struct d2d_bitmap *d2d_device_context_layer_target(struct d2d_device_context *context,
++        struct d2d_bitmap *bitmap)
++{
++    size_t i;
++
++    for (i = 0; i < context->layer_count; ++i)
++        if (context->layers[i].target == bitmap)
++            bitmap = context->layers[i].bitmap;
++    return bitmap;
++}
++
+ /* Layers: what is drawn between PushLayer and PopLayer goes to a bitmap of
+  * the target's size, which is then put on the target through the content
+  * bounds, the geometric mask, the opacity and the opacity brush. */
+@@ -2624,6 +2638,8 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
+     struct d2d_layer_entry *entry;
+     D2D1_RECT_F bounds, target;
+     D2D1_POINT_2F point;
++    struct d2d_bitmap *other_target;
++    D2D1_SIZE_U other_size;
+     BOOL clipped = FALSE;
+     int composite_mode;
+     float sx, sy;
+@@ -2635,7 +2651,11 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
+         return;
+     }
+     entry = &context->layers[--context->layer_count];
++    /* the layer is put back on the bitmap it was pushed on, whatever the target is now */
++    other_target = context->target.bitmap != entry->bitmap ? context->target.bitmap : NULL;
++    other_size = context->pixel_size;
+     context->target.bitmap = entry->target;
++    context->pixel_size = entry->target->pixel_size;
+     while (context->clip_stack.count > entry->clip_count)
+         d2d_clip_stack_pop(&context->clip_stack);
+ 
+@@ -2669,7 +2689,7 @@ static void d2d_device_context_pop_layer(struct d2d_device_context *context)
+ 
+     composite_mode = context->composite_mode;
+     context->composite_mode = -1;
+-    context->drawing_state.primitiveBlend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
++    /* in the primitive blend of the time it is popped, as on Windows */
+     context->drawing_state.unitMode = D2D1_UNIT_MODE_DIPS;
+     if (!entry->params.geometricMask && !entry->params.opacityBrush)
+     {
+@@ -2741,6 +2761,11 @@ done:
+     context->drawing_state = state;
+     if (clipped)
+         d2d_clip_stack_pop(&context->clip_stack);
++    if (other_target)
++    {
++        context->target.bitmap = other_target;
++        context->pixel_size = other_size;
++    }
+     ID2D1Bitmap1_Release(&entry->target->ID2D1Bitmap1_iface);
+     ID2D1Bitmap1_Release(&entry->bitmap->ID2D1Bitmap1_iface);
+     if (entry->params.geometricMask)
+@@ -3681,7 +3706,7 @@ static void STDMETHODCALLTYPE d2d_device_context_SetTarget(ID2D1DeviceContext6 *
+         /* Set sizes and pixel format. */
+         context->pixel_size = bitmap_impl->pixel_size;
+         context->desc.pixelFormat = bitmap_impl->format;
+-        context->target.bitmap = bitmap_impl;
++        context->target.bitmap = d2d_device_context_layer_target(context, bitmap_impl);
+         context->target.object = target;
+         context->target.type = D2D_TARGET_BITMAP;
+ 
+diff --git a/dlls/d2d1/effect_render.c b/dlls/d2d1/effect_render.c
+index 0d43fe6..8261a16 100644
+--- a/dlls/d2d1/effect_render.c
++++ b/dlls/d2d1/effect_render.c
+@@ -2748,6 +2748,9 @@ static HRESULT d2d_device_context_draw_effect_locked(struct d2d_device_context *
+     ID3D11Device1_GetImmediateContext1(r.device, &r.dc);
+     multithread = d2d_lock_d3d_context(r.dc);
+     ID3D11DeviceContext1_SwapDeviceContextState(r.dc, context->d3d_state, &prev_state);
++    /* The last target drawn to is still bound in Direct2D's state; an input that is that bitmap
++     * would otherwise be bound as a null resource. */
++    ID3D11DeviceContext1_OMSetRenderTargets(r.dc, 0, NULL, NULL);
+ 
+     hr = fx_render_image(&r, image, &rect, &result);
+     if (SUCCEEDED(hr) && result.srv)
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 1315637..fdc5de1 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -17138,6 +17138,141 @@ done:
+     ID2D1Factory1_Release(factory);
+ }
+ 
++static DWORD get_bitmap_pixel(ID2D1DeviceContext *context, ID2D1Bitmap1 *bitmap, unsigned int x, unsigned int y)
++{
++    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
++            D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, NULL};
++    D2D1_SIZE_U size = ID2D1Bitmap1_GetPixelSize(bitmap);
++    D2D1_POINT_2U origin = {0, 0};
++    D2D1_MAPPED_RECT map;
++    ID2D1Bitmap1 *rb;
++    DWORD colour = 0xdeadbeef;
++    HRESULT hr;
++
++    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &rb);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1Bitmap1_CopyFromBitmap(rb, &origin, (ID2D1Bitmap *)bitmap, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    if (SUCCEEDED(hr = ID2D1Bitmap1_Map(rb, D2D1_MAP_OPTIONS_READ, &map)))
++    {
++        colour = *(DWORD *)(map.bits + y * map.pitch + x * 4);
++        ID2D1Bitmap1_Unmap(rb);
++    }
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID2D1Bitmap1_Release(rb);
++    return colour;
++}
++
++static void test_target_switch(BOOL d3d11)
++{
++    static const D2D1_COLOR_F transparent = {0.0f, 0.0f, 0.0f, 0.0f}, white = {1.0f, 1.0f, 1.0f, 1.0f};
++    static const D2D1_COLOR_F red = {1.0f, 0.0f, 0.0f, 1.0f}, green = {0.0f, 1.0f, 0.0f, 1.0f};
++    static const D2D1_COLOR_F blue = {0.0f, 0.0f, 1.0f, 1.0f};
++    D2D1_BITMAP_PROPERTIES1 desc = {{DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED}, 96.0f, 96.0f,
++            D2D1_BITMAP_OPTIONS_TARGET, NULL};
++    D2D1_RECT_F all = {0.0f, 0.0f, 64.0f, 64.0f}, left = {0.0f, 0.0f, 32.0f, 64.0f};
++    D2D1_RECT_F top = {0.0f, 0.0f, 64.0f, 32.0f}, square = {16.0f, 16.0f, 48.0f, 48.0f};
++    D2D1_SIZE_U size = {64, 64};
++    struct d2d1_test_context ctx;
++    D2D1_LAYER_PARAMETERS1 params;
++    ID2D1RectangleGeometry *mask;
++    ID2D1SolidColorBrush *brush;
++    ID2D1DeviceContext *context;
++    ID2D1Bitmap1 *t, *u;
++    ID2D1Effect *effect;
++    ID2D1Image *output;
++    unsigned int i;
++    DWORD colour;
++    HRESULT hr;
++
++    if (!init_test_context(&ctx, d3d11))
++        return;
++    context = ctx.context;
++
++    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &t);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1DeviceContext_CreateBitmap(context, size, NULL, 0, &desc, &u);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1DeviceContext_CreateSolidColorBrush(context, &white, NULL, &brush);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    /* An effect drawn first thing after its input bitmap was the target. */
++    hr = ID2D1DeviceContext_CreateEffect(context, &CLSID_D2D1Shadow, &effect);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID2D1Effect_SetInput(effect, 0, (ID2D1Image *)t, FALSE);
++    ID2D1Effect_GetOutput(effect, &output);
++    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)t);
++    ID2D1DeviceContext_BeginDraw(context);
++    ID2D1DeviceContext_Clear(context, &transparent);
++    ID2D1DeviceContext_FillRectangle(context, &square, (ID2D1Brush *)brush);
++    ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)u);
++    ID2D1DeviceContext_DrawImage(context, output, NULL, NULL,
++            D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
++    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    colour = get_bitmap_pixel(context, u, 32, 32);
++    ok(colour == 0xff000000, "Got unexpected colour %08lx.\n", colour);
++    colour = get_bitmap_pixel(context, u, 2, 2);
++    ok(!colour, "Got unexpected colour %08lx.\n", colour);
++    ID2D1Image_Release(output);
++    ID2D1Effect_Release(effect);
++
++    /* A layer stays on the bitmap it was pushed on while another one is the target. */
++    for (i = 0; i < 2; ++i)
++    {
++        winetest_push_context("mask %u", i);
++        mask = NULL;
++        if (i)
++        {
++            hr = ID2D1Factory_CreateRectangleGeometry(ctx.factory, &left, &mask);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        }
++        ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)u);
++        ID2D1DeviceContext_BeginDraw(context);
++        ID2D1DeviceContext_Clear(context, &transparent);
++        ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)t);
++        ID2D1DeviceContext_Clear(context, &blue);
++
++        memset(&params, 0, sizeof(params));
++        params.contentBounds = all;
++        params.geometricMask = (ID2D1Geometry *)mask;
++        params.maskAntialiasMode = D2D1_ANTIALIAS_MODE_ALIASED;
++        params.maskTransform._11 = params.maskTransform._22 = 1.0f;
++        params.opacity = mask ? 1.0f : 0.5f;
++        ID2D1DeviceContext_PushLayer(context, &params, NULL);
++
++        ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)u);
++        ID2D1SolidColorBrush_SetColor(brush, &red);
++        ID2D1DeviceContext_FillRectangle(context, &left, (ID2D1Brush *)brush);
++        ID2D1DeviceContext_SetTarget(context, (ID2D1Image *)t);
++        ID2D1SolidColorBrush_SetColor(brush, &green);
++        ID2D1DeviceContext_FillRectangle(context, &top, (ID2D1Brush *)brush);
++        ID2D1DeviceContext_PopLayer(context);
++        hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++        colour = get_bitmap_pixel(context, t, 5, 5);
++        ok(compare_colour(colour, mask ? 0xff00ff00 : 0xff00807f, 1), "Got unexpected colour %08lx.\n", colour);
++        colour = get_bitmap_pixel(context, t, 45, 5);
++        ok(compare_colour(colour, mask ? 0xff0000ff : 0xff00807f, 1), "Got unexpected colour %08lx.\n", colour);
++        colour = get_bitmap_pixel(context, t, 5, 45);
++        ok(colour == 0xff0000ff, "Got unexpected colour %08lx.\n", colour);
++        colour = get_bitmap_pixel(context, u, 5, 5);
++        ok(colour == 0xffff0000, "Got unexpected colour %08lx.\n", colour);
++        colour = get_bitmap_pixel(context, u, 45, 5);
++        ok(!colour, "Got unexpected colour %08lx.\n", colour);
++        if (mask)
++            ID2D1RectangleGeometry_Release(mask);
++        winetest_pop_context();
++    }
++
++    ID2D1DeviceContext_SetTarget(context, NULL);
++    ID2D1SolidColorBrush_Release(brush);
++    ID2D1Bitmap1_Release(u);
++    ID2D1Bitmap1_Release(t);
++    release_test_context(&ctx);
++}
++
+ START_TEST(d2d1)
+ {
+     HMODULE d2d1_dll = GetModuleHandleA("d2d1.dll");
+@@ -17242,6 +17377,7 @@ START_TEST(d2d1)
+     queue_test(test_guard_rect);
+     queue_test(test_compositor_primitives);
+     queue_test(test_private_device);
++    queue_test(test_target_switch);
+ 
+     run_queued_tests();
+ }
