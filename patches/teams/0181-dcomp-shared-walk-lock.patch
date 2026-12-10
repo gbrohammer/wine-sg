@@ -1,0 +1,133 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Walk a shared visual's tree under the device's lock.
+
+The thread that shows a shared visual's tree in its host window walked
+the tree without the device's lock, while the program changed it on its
+own threads: SetContent released a visual's old surface and AddVisual,
+RemoveVisual and RemoveAllVisuals changed its children. A surface freed
+in between was used and released again, which ended the thread with an
+access violation, and the tree was not shown again (a popup closed while
+its content moved back into the window).
+
+The tree is now walked under the device's lock, as at Commit, and
+SetContent and the child functions change it under that lock. A window
+embedded for a visual whose content is a window is moved after the lock
+is let go, as that moves windows of other threads.
+---
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 233ed97..5b83fb2 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -170,6 +170,7 @@ struct shared_watch
+     HANDLE wake, kick;
+     LONG quit;
+     HWND container;
++    HWND embed_window, embed_source;  /* a window to embed, found while the tree was walked */
+ };
+ 
+ /* The targets of this process whose trees show a Windows.UI.Composition target in a shared visual,
+@@ -720,9 +721,12 @@ static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisual2 *iface,
+             IWineDXGICompositionSwapChain_Release(swapchain);
+         IUnknown_AddRef(content);
+     }
++    /* under the device's lock: a watch thread may be walking the tree */
++    if (visual->device) EnterCriticalSection(&visual->device->cs);
+     if (visual->content)
+         IUnknown_Release(visual->content);
+     visual->content = content;
++    if (visual->device) LeaveCriticalSection(&visual->device->cs);
+     return S_OK;
+ }
+ 
+@@ -740,6 +744,7 @@ static HRESULT STDMETHODCALLTYPE visual_AddVisual(IDCompositionVisual2 *iface, I
+     if (!child_impl || (reference && !reference_impl))
+         return E_INVALIDARG;
+ 
++    if (visual->device) EnterCriticalSection(&visual->device->cs);
+     /* Children are kept lowest first. Without a reference visual, insert_above puts the child
+      * under all its siblings and !insert_above over them (as Windows does); with one, the child
+      * goes above or under it. */
+@@ -750,14 +755,20 @@ static HRESULT STDMETHODCALLTYPE visual_AddVisual(IDCompositionVisual2 *iface, I
+         for (index = 0; index < visual->child_count; ++index)
+             if (visual->children[index] == reference_impl) break;
+         if (index == visual->child_count)
++        {
++            if (visual->device) LeaveCriticalSection(&visual->device->cs);
+             return E_INVALIDARG;
++        }
+         if (insert_above) ++index;
+     }
+     if (visual->child_count == visual->child_capacity)
+     {
+         capacity = max(4, visual->child_capacity * 2);
+         if (!(children = realloc(visual->children, capacity * sizeof(*children))))
++        {
++            if (visual->device) LeaveCriticalSection(&visual->device->cs);
+             return E_OUTOFMEMORY;
++        }
+         visual->children = children;
+         visual->child_capacity = capacity;
+     }
+@@ -766,6 +777,7 @@ static HRESULT STDMETHODCALLTYPE visual_AddVisual(IDCompositionVisual2 *iface, I
+             (visual->child_count - index) * sizeof(*visual->children));
+     visual->children[index] = child_impl;
+     ++visual->child_count;
++    if (visual->device) LeaveCriticalSection(&visual->device->cs);
+     return S_OK;
+ }
+ 
+@@ -777,6 +789,7 @@ static HRESULT STDMETHODCALLTYPE visual_RemoveVisual(IDCompositionVisual2 *iface
+ 
+     TRACE("iface %p, child %p.\n", iface, child);
+ 
++    if (visual->device) EnterCriticalSection(&visual->device->cs);
+     for (i = 0; i < visual->child_count; ++i)
+     {
+         if (visual->children[i] != child_impl)
+@@ -785,8 +798,10 @@ static HRESULT STDMETHODCALLTYPE visual_RemoveVisual(IDCompositionVisual2 *iface
+                 (visual->child_count - i - 1) * sizeof(*visual->children));
+         --visual->child_count;
+         IDCompositionVisual2_Release(&child_impl->IDCompositionVisual2_iface);
++        if (visual->device) LeaveCriticalSection(&visual->device->cs);
+         return S_OK;
+     }
++    if (visual->device) LeaveCriticalSection(&visual->device->cs);
+     return E_INVALIDARG;
+ }
+ 
+@@ -796,8 +811,10 @@ static HRESULT STDMETHODCALLTYPE visual_RemoveAllVisuals(IDCompositionVisual2 *i
+ 
+     TRACE("iface %p.\n", iface);
+ 
++    if (visual->device) EnterCriticalSection(&visual->device->cs);
+     while (visual->child_count)
+         IDCompositionVisual2_Release(&visual->children[--visual->child_count]->IDCompositionVisual2_iface);
++    if (visual->device) LeaveCriticalSection(&visual->device->cs);
+     return S_OK;
+ }
+ 
+@@ -1357,8 +1374,13 @@ static DWORD WINAPI shared_watch_thread(void *arg)
+                 dc_composer_destroy(watch->target->composer);
+                 watch->target->composer = NULL;
+             }
+-            LeaveCriticalSection(&device->cs);
++            /* The tree is walked under the lock, as at Commit: the program changes it (a visual's
++             * content, its children) on its own threads meanwhile. Embedding a window moves
++             * windows of other threads, so it waits until the lock is let go. */
++            watch->embed_window = watch->embed_source = NULL;
+             if (!composed) commit_visual(window, root, &matrix, now.QuadPart, watch);
++            LeaveCriticalSection(&device->cs);
++            if (watch->embed_source) embed_window(watch, watch->embed_window, watch->embed_source);
+         }
+         IDCompositionVisual2_Release(&root->IDCompositionVisual2_iface);
+     }
+@@ -1447,7 +1469,8 @@ static void commit_visual(HWND window, struct composition_visual *visual, const
+     place_visual(window, visual, parent_matrix, now, watch, &matrix);
+     if (watch && visual->content && (source = dc_surface_get_window(visual->content)))
+     {
+-        embed_window(watch, window, source);
++        watch->embed_window = window;
++        watch->embed_source = source;
+         for (i = 0; i < visual->child_count; ++i)
+             commit_visual(window, visual->children[i], &matrix, now, watch);
+         return;
