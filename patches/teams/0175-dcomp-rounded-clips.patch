@@ -1,0 +1,314 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Round the corners of rectangle clips.
+
+A rectangle clip's corner radii (SetTopLeftRadiusX and the others) were
+ignored, so a visual clipped to a rounded rectangle showed square corners.
+Layers now carry the innermost rounded clip of their visual and its
+parents, in the target's coordinates, and the composer's pixel shader
+covers each corner with an antialiased ellipse of that corner's radii, as
+Windows does. Radii that do not fit the rectangle are scaled down to half
+its size; rotated or skewed visuals keep the rectangle only.
+
+The surface tree test checks a clip with three rounded corners and one
+square one on Windows and Wine.
+---
+diff --git a/dlls/dcomp/compose.c b/dlls/dcomp/compose.c
+index c4fd814..bc0b405 100644
+--- a/dlls/dcomp/compose.c
++++ b/dlls/dcomp/compose.c
+@@ -92,13 +92,18 @@ struct dc_composer
+ };
+ 
+ /* m: the matrix's _11 _12 _21 _22; t: _31 _32 and the surface's size; p: 2 / the target's size,
+- * the opacity, and whether the surface's alpha is ignored. A point is a row vector. */
++ * the opacity, and whether the surface's alpha is ignored; r, rx, ry: a rounded clip's rectangle in
++ * the target and its corners' radii (top left, top right, bottom right, bottom left), none if r is
++ * empty. A point is a row vector. */
+ static const char shader_source[] =
+     "cbuffer layer : register(b0)\n"
+     "{\n"
+     "    float4 m;\n"
+     "    float4 t;\n"
+     "    float4 p;\n"
++    "    float4 r;\n"
++    "    float4 rx;\n"
++    "    float4 ry;\n"
+     "};\n"
+     "void vs_main(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0)\n"
+     "{\n"
+@@ -110,11 +115,24 @@ static const char shader_source[] =
+     "}\n"
+     "Texture2D tex : register(t0);\n"
+     "SamplerState smp : register(s0);\n"
++    "float coverage(float2 q)\n"
++    "{\n"
++    "    float2 radius, centre, d;\n"
++    "    if (r.z <= r.x) return 1.0;\n"
++    "    if (q.x < r.x + rx.x && q.y < r.y + ry.x) { radius = float2(rx.x, ry.x); centre = r.xy + radius; }\n"
++    "    else if (q.x > r.z - rx.y && q.y < r.y + ry.y) { radius = float2(rx.y, ry.y); centre = float2(r.z - radius.x, r.y + radius.y); }\n"
++    "    else if (q.x > r.z - rx.z && q.y > r.w - ry.z) { radius = float2(rx.z, ry.z); centre = r.zw - radius; }\n"
++    "    else if (q.x < r.x + rx.w && q.y > r.w - ry.w) { radius = float2(rx.w, ry.w); centre = float2(r.x + radius.x, r.w - radius.y); }\n"
++    "    else return 1.0;\n"
++    "    if (radius.x <= 0.0 || radius.y <= 0.0) return 1.0;\n"
++    "    d = (q - centre) / radius;\n"
++    "    return saturate(0.5 - (length(d) - 1.0) * min(radius.x, radius.y));\n"
++    "}\n"
+     "float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
+     "{\n"
+     "    float4 c = tex.Sample(smp, uv);\n"
+     "    if (p.w > 0.5) c.a = 1.0;\n"
+-    "    return c * p.z;\n"
++    "    return c * (p.z * coverage(pos.xy));\n"
+     "}\n";
+ 
+ struct layer_constants
+@@ -122,6 +140,9 @@ struct layer_constants
+     float m[4];
+     float t[4];
+     float p[4];
++    float r[4];
++    float rx[4];
++    float ry[4];
+ };
+ 
+ static void composer_release_device(struct dc_composer *composer)
+@@ -323,6 +344,16 @@ static void draw_layer(struct dc_composer *composer, const struct dc_layer *laye
+     c.p[1] = 2.0f / composer->height;
+     c.p[2] = min(layer->opacity, 1.0f);
+     c.p[3] = layer->opaque ? 1.0f : 0.0f;
++    memset(c.r, 0, sizeof(c.r));
++    if (layer->rounded.set)
++    {
++        c.r[0] = layer->rounded.rect.left;
++        c.r[1] = layer->rounded.rect.top;
++        c.r[2] = layer->rounded.rect.right;
++        c.r[3] = layer->rounded.rect.bottom;
++        memcpy(c.rx, layer->rounded.radius_x, sizeof(c.rx));
++        memcpy(c.ry, layer->rounded.radius_y, sizeof(c.ry));
++    }
+     ID3D11DeviceContext1_UpdateSubresource(composer->context, (ID3D11Resource *)composer->constants, 0, NULL, &c, 0, 0);
+     ID3D11DeviceContext1_RSSetScissorRects(composer->context, 1, &scissor);
+     ID3D11DeviceContext1_PSSetShaderResources(composer->context, 0, 1, &view);
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 472b53c..3420415 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -64,6 +64,16 @@ ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device
+         BOOL *opaque);
+ 
+ BOOL dc_clip_rect(IDCompositionClip *clip, LONGLONG now, D2D_RECT_F *rect);
++BOOL dc_clip_radii(IDCompositionClip *clip, LONGLONG now, float radius_x[4], float radius_y[4]);
++
++/* a clip's rounded rectangle, in the target's coordinates; the radii from the top left corner on,
++ * clockwise */
++struct dc_rounded_clip
++{
++    BOOL set;
++    D2D_RECT_F rect;
++    float radius_x[4], radius_y[4];
++};
+ float dc_effect_opacity(IDCompositionEffect *effect, LONGLONG now);
+ 
+ /* a surface to draw, in a target's coordinates */
+@@ -74,6 +84,7 @@ struct dc_layer
+     UINT width, height;
+     D2D_MATRIX_3X2_F matrix;
+     D2D_RECT_F clip;
++    struct dc_rounded_clip rounded;
+     float opacity;
+     BOOL opaque, linear;
+     const WCHAR *shared_name;   /* while collected: the tree of the Windows.UI.Composition target shown
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 625c75d..233ed97 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1521,8 +1521,10 @@ static struct dc_layer *layer_list_add(struct layer_list *list)
+ }
+ 
+ static void collect_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
+-        LONGLONG now, struct layer_list *list, D2D_RECT_F clip, float opacity, BOOL linear, struct shared_watch *watch)
++        LONGLONG now, struct layer_list *list, D2D_RECT_F clip, struct dc_rounded_clip rounded, float opacity,
++        BOOL linear, struct shared_watch *watch)
+ {
++    float radius_x[4], radius_y[4];
+     D2D_MATRIX_3X2_F matrix;
+     D2D_RECT_F rect, bounds;
+     struct dc_layer *layer;
+@@ -1548,6 +1550,23 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+         clip.top = max(clip.top, bounds.top);
+         clip.right = min(clip.right, bounds.right);
+         clip.bottom = min(clip.bottom, bounds.bottom);
++        /* Rounded corners, for a visual that is not rotated or skewed. Only the innermost rounded clip
++         * is kept: the rectangles still clip, but the corners of an outer one are not rounded. */
++        if (visual->clip_object && !matrix._12 && !matrix._21
++                && dc_clip_radii(visual->clip_object, now, radius_x, radius_y))
++        {
++            float sx = fabsf(matrix._11), sy = fabsf(matrix._22);
++            unsigned int i;
++
++            rounded.set = TRUE;
++            rounded.rect = bounds;
++            for (i = 0; i < 4; ++i)
++            {
++                /* as Direct2D does, radii that do not fit are scaled down to fit */
++                rounded.radius_x[i] = min(radius_x[i] * sx, (bounds.right - bounds.left) / 2.0f);
++                rounded.radius_y[i] = min(radius_y[i] * sy, (bounds.bottom - bounds.top) / 2.0f);
++            }
++        }
+     }
+ 
+     if (visual->content)
+@@ -1559,6 +1578,7 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+         {
+             layer->matrix = matrix;
+             layer->clip = clip;
++            layer->rounded = rounded;
+             layer->opacity = opacity;
+             layer->linear = linear;
+             ++list->count;
+@@ -1573,13 +1593,14 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+     {
+         layer->matrix = matrix;
+         layer->clip = clip;
++        layer->rounded = rounded;
+         layer->opacity = opacity;
+         layer->linear = linear;
+         layer->shared_name = visual->shared->wake_name;
+         ++list->count;
+     }
+     for (i = 0; i < visual->child_count; ++i)
+-        collect_visual(window, visual->children[i], &matrix, now, list, clip, opacity, linear, watch);
++        collect_visual(window, visual->children[i], &matrix, now, list, clip, rounded, opacity, linear, watch);
+ }
+ 
+ /* Does the tree show a Windows.UI.Composition target of this process in a shared visual? */
+@@ -1638,6 +1659,7 @@ static BOOL compose_target(struct composition_target *target, HWND window, const
+         LONGLONG now, struct shared_watch *watch)
+ {
+     const D2D_RECT_F everywhere = { -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX };
++    const struct dc_rounded_clip no_rounding = {0};
+     struct layer_list list = {0};
+     BOOL has_content = FALSE;
+     IUnknown *chain;
+@@ -1658,7 +1680,7 @@ static BOOL compose_target(struct composition_target *target, HWND window, const
+     if (!target->composer && !(target->composer = dc_composer_create()))
+         return FALSE;
+ 
+-    collect_visual(window, target->root, matrix, now, &list, everywhere, 1.0f, FALSE, watch);
++    collect_visual(window, target->root, matrix, now, &list, everywhere, no_rounding, 1.0f, FALSE, watch);
+     if (!watch)
+         for (i = 0; i < list.count; ++i)
+             if (list.layers[i].shared_name) shared_host_set(list.layers[i].shared_name, target);
+diff --git a/dlls/dcomp/objects.c b/dlls/dcomp/objects.c
+index eff2ff3..c89e7ec 100644
+--- a/dlls/dcomp/objects.c
++++ b/dlls/dcomp/objects.c
+@@ -1068,7 +1068,7 @@ BOOL dc_is_clip(IDCompositionClip *clip)
+     return !!unsafe_clip(clip);
+ }
+ 
+-/* a rectangle clip's rectangle now; the corners' radii are not applied */
++/* a rectangle clip's rectangle now */
+ BOOL dc_clip_rect(IDCompositionClip *iface, LONGLONG now, D2D_RECT_F *rect)
+ {
+     struct dc_clip *clip = unsafe_clip(iface);
+@@ -1091,6 +1091,24 @@ static void clip_destroy(struct dc_object *object)
+     free(clip);
+ }
+ 
++/* a rectangle clip's corners' radii now, from the top left corner on, clockwise; FALSE if all are 0 */
++BOOL dc_clip_radii(IDCompositionClip *iface, LONGLONG now, float radius_x[4], float radius_y[4])
++{
++    static const unsigned int corners[4] = { 4, 6, 10, 8 };  /* top left, top right, bottom right, bottom left */
++    struct dc_clip *clip = unsafe_clip(iface);
++    BOOL rounded = FALSE;
++    unsigned int i;
++
++    if (!clip) return FALSE;
++    for (i = 0; i < 4; ++i)
++    {
++        radius_x[i] = max(value_get(&clip->v[corners[i]], now), 0.0f);
++        radius_y[i] = max(value_get(&clip->v[corners[i] + 1], now), 0.0f);
++        if (radius_x[i] > 0.0f && radius_y[i] > 0.0f) rounded = TRUE;
++    }
++    return rounded;
++}
++
+ IUNKNOWN_METHODS(clip, IDCompositionRectangleClip)
+ 
+ #define CLIP_PROP(name, index) \
+diff --git a/dlls/dcomp/tests/dcomp.c b/dlls/dcomp/tests/dcomp.c
+index 8e565b5..be713be 100644
+--- a/dlls/dcomp/tests/dcomp.c
++++ b/dlls/dcomp/tests/dcomp.c
+@@ -512,8 +512,9 @@ static void test_surface_tree(struct d3d *d3d)
+         { FALSE, FALSE, TRUE,  RGB(0, 255, 0) },
+         { FALSE, TRUE,  TRUE,  RGB(255, 0, 0) },
+     };
+-    IDCompositionSurface *sa, *sb, *sc, *sd, *se, *sg, *sh, *sr;
+-    IDCompositionVisual2 *root, *a, *b, *c, *d, *e, *f, *g, *h;
++    IDCompositionSurface *sa, *sb, *sc, *sd, *se, *sg, *sh, *si, *sr;
++    IDCompositionVisual2 *root, *a, *b, *c, *d, *e, *f, *g, *h, *i_visual;
++    IDCompositionRectangleClip *round_clip;
+     IDCompositionScaleTransform *scale;
+     IDCompositionRectangleClip *rect_clip;
+     IDCompositionEffectGroup *effect;
+@@ -589,6 +590,23 @@ static void test_surface_tree(struct d3d *d3d)
+     ok(hr == S_OK, "CreateRectangleClip: got %#lx.\n", hr);
+     IDCompositionVisual2_SetClipObject(h, (IDCompositionClip *)rect_clip);
+ 
++    /* a rectangle clip with rounded corners: no radius on the top right */
++    si = create_filled_surface(d3d, dcomp, 60, 40, green);
++    i_visual = surface_visual(dcomp, si, 200, 155);
++    hr = IDCompositionDesktopDevice_CreateRectangleClip(dcomp, &round_clip);
++    ok(hr == S_OK, "CreateRectangleClip: got %#lx.\n", hr);
++    IDCompositionRectangleClip_SetLeft(round_clip, 0.0f);
++    IDCompositionRectangleClip_SetTop(round_clip, 0.0f);
++    IDCompositionRectangleClip_SetRight(round_clip, 60.0f);
++    IDCompositionRectangleClip_SetBottom(round_clip, 40.0f);
++    IDCompositionRectangleClip_SetTopLeftRadiusX(round_clip, 15.0f);
++    IDCompositionRectangleClip_SetTopLeftRadiusY(round_clip, 15.0f);
++    IDCompositionRectangleClip_SetBottomLeftRadiusX(round_clip, 15.0f);
++    IDCompositionRectangleClip_SetBottomLeftRadiusY(round_clip, 15.0f);
++    IDCompositionRectangleClip_SetBottomRightRadiusX(round_clip, 15.0f);
++    IDCompositionRectangleClip_SetBottomRightRadiusY(round_clip, 15.0f);
++    IDCompositionVisual2_SetClipObject(i_visual, (IDCompositionClip *)round_clip);
++
+     IDCompositionVisual2_SetContent(root, (IUnknown *)sr);
+     IDCompositionTarget_SetRoot(target, (IDCompositionVisual *)root);
+ 
+@@ -604,6 +622,7 @@ static void test_surface_tree(struct d3d *d3d)
+         IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)e, TRUE, NULL);
+         IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)f, TRUE, NULL);
+         IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)h, TRUE, NULL);
++        IDCompositionVisual2_AddVisual(root, (IDCompositionVisual *)i_visual, TRUE, NULL);
+         hr = IDCompositionDesktopDevice_Commit(dcomp);
+         ok(hr == S_OK, "Commit: got %#lx.\n", hr);
+         pump(250);
+@@ -635,6 +654,16 @@ static void test_surface_tree(struct d3d *d3d)
+         check_pixel(hwnd, 377, 177, RGB(0, 255, 0));
+         check_pixel(hwnd, 337, 165, RGB(0, 0, 255));
+         check_pixel(hwnd, 383, 165, RGB(0, 0, 255));
++        /* rounded: outside and inside each rounded corner, the square corner, the middle */
++        check_pixel(hwnd, 203, 158, RGB(0, 0, 255));
++        check_pixel(hwnd, 207, 162, RGB(0, 255, 0));
++        check_pixel(hwnd, 257, 192, RGB(0, 0, 255));
++        check_pixel(hwnd, 252, 187, RGB(0, 255, 0));
++        check_pixel(hwnd, 203, 192, RGB(0, 0, 255));
++        check_pixel(hwnd, 207, 187, RGB(0, 255, 0));
++        check_pixel(hwnd, 258, 157, RGB(0, 255, 0));
++        check_pixel(hwnd, 201, 175, RGB(0, 255, 0));
++        check_pixel(hwnd, 262, 175, RGB(0, 0, 255));
+         winetest_pop_context();
+     }
+ 
+@@ -662,6 +691,9 @@ static void test_surface_tree(struct d3d *d3d)
+     IDCompositionTarget_Release(target);
+     IDCompositionScaleTransform_Release(scale);
+     IDCompositionRectangleClip_Release(rect_clip);
++    IDCompositionRectangleClip_Release(round_clip);
++    IDCompositionVisual2_Release(i_visual);
++    IDCompositionSurface_Release(si);
+     IDCompositionEffectGroup_Release(effect);
+     IDCompositionVisual2_Release(h);
+     IDCompositionVisual2_Release(g);
