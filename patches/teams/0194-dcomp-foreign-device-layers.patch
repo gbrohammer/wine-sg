@@ -1,0 +1,255 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Draw the surfaces of other Direct3D devices in a composed tree.
+
+A tree is composed on the device of its first surface; surfaces of other
+devices were left out. A program can draw a window's content into a surface
+of its own device beside surfaces of the device the composition device was
+made with (the Windows App SDK's compositor does, when the window shows a
+video), and the window then showed nothing but its background.
+
+Such a surface is copied to the composing device through system memory, again
+only when what it holds changed: surfaces now count their changes.
+---
+diff --git a/dlls/dcomp/compose.c b/dlls/dcomp/compose.c
+index bc0b405..2176651 100644
+--- a/dlls/dcomp/compose.c
++++ b/dlls/dcomp/compose.c
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ #include <math.h>
+ 
+ #define COBJMACROS
+@@ -89,6 +90,14 @@ struct dc_composer
+     ID3D11BlendState *blend;
+     ID3D11RasterizerState *raster;
+     BOOL failed;
++    struct foreign_copy
++    {
++        ID3D11Texture2D *source;    /* a layer's texture of another device */
++        LONG generation;
++        ID3D11Texture2D *staging;   /* on the source's device */
++        ID3D11Texture2D *local;     /* on the composer's device */
++        BOOL used;
++    } copies[8];
+ };
+ 
+ /* m: the matrix's _11 _12 _21 _22; t: _31 _32 and the surface's size; p: 2 / the target's size,
+@@ -145,10 +154,82 @@ struct layer_constants
+     float ry[4];
+ };
+ 
++static void foreign_copy_release(struct foreign_copy *copy)
++{
++    if (copy->source) ID3D11Texture2D_Release(copy->source);
++    if (copy->staging) ID3D11Texture2D_Release(copy->staging);
++    if (copy->local) ID3D11Texture2D_Release(copy->local);
++    memset(copy, 0, sizeof(*copy));
++}
++
++/* A copy on the composer's device of a layer's texture of another device, brought up to date
++ * through system memory when the layer's surface changed (always, when that is not known). */
++static ID3D11Texture2D *foreign_copy_get(struct dc_composer *composer, const struct dc_layer *layer)
++{
++    struct foreign_copy *copy = NULL;
++    ID3D11Multithread *multithread;
++    D3D11_MAPPED_SUBRESOURCE map;
++    ID3D11DeviceContext *context;
++    D3D11_TEXTURE2D_DESC desc;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(composer->copies); ++i)
++        if (composer->copies[i].source == layer->texture) copy = &composer->copies[i];
++    if (!copy)
++    {
++        for (i = 0; i < ARRAY_SIZE(composer->copies) && !copy; ++i)
++            if (!composer->copies[i].source) copy = &composer->copies[i];
++        if (!copy) return NULL;
++        ID3D11Texture2D_AddRef(copy->source = layer->texture);
++    }
++    copy->used = TRUE;
++    if (copy->local && layer->generation && layer->generation == copy->generation) return copy->local;
++
++    ID3D11Texture2D_GetDesc(layer->texture, &desc);
++    desc.MipLevels = desc.ArraySize = 1;
++    desc.SampleDesc.Count = 1;
++    desc.SampleDesc.Quality = 0;
++    desc.MiscFlags = 0;
++    if (!copy->staging)
++    {
++        desc.Usage = D3D11_USAGE_STAGING;
++        desc.BindFlags = 0;
++        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++        if (FAILED(ID3D11Device_CreateTexture2D(layer->device, &desc, NULL, &copy->staging))) return NULL;
++    }
++    if (!copy->local)
++    {
++        desc.Usage = D3D11_USAGE_DEFAULT;
++        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        desc.CPUAccessFlags = 0;
++        if (FAILED(ID3D11Device_CreateTexture2D(composer->device, &desc, NULL, &copy->local))) return NULL;
++    }
++
++    ID3D11Device_GetImmediateContext(layer->device, &context);
++    multithread = dc_lock_device_context(context);
++    ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)copy->staging, 0, 0, 0, 0,
++            (ID3D11Resource *)layer->texture, 0, NULL);
++    if (SUCCEEDED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)copy->staging, 0, D3D11_MAP_READ, 0, &map)))
++    {
++        ID3D11Multithread *local_lock = dc_lock_device_context((ID3D11DeviceContext *)composer->context);
++
++        ID3D11DeviceContext_UpdateSubresource((ID3D11DeviceContext *)composer->context, (ID3D11Resource *)copy->local,
++                0, NULL, map.pData, map.RowPitch, 0);
++        if (local_lock) dc_unlock_device_context(local_lock);
++        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)copy->staging, 0);
++        copy->generation = layer->generation;
++    }
++    if (multithread) dc_unlock_device_context(multithread);
++    ID3D11DeviceContext_Release(context);
++    return copy->local;
++}
++
+ static void composer_release_device(struct dc_composer *composer)
+ {
+     unsigned int i;
+ 
++    for (i = 0; i < ARRAY_SIZE(composer->copies); ++i) foreign_copy_release(&composer->copies[i]);
++
+     if (composer->chain) IDXGISwapChain1_Release(composer->chain);
+     if (composer->raster) ID3D11RasterizerState_Release(composer->raster);
+     if (composer->blend) ID3D11BlendState_Release(composer->blend);
+@@ -374,6 +455,7 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     ID3D11Device *device = NULL;
+     ID3D11Texture2D *buffer;
+     D3D11_VIEWPORT viewport;
++    ID3D11Texture2D **foreign = NULL;
+     IUnknown *ret = NULL;
+     unsigned int i;
+     RECT rect;
+@@ -402,6 +484,18 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     if (!target_view)
+         return NULL;
+ 
++    for (i = 0; i < ARRAY_SIZE(composer->copies); ++i) composer->copies[i].used = FALSE;
++    if (count && (foreign = calloc(count, sizeof(*foreign))))
++    {
++        for (i = 0; i < count; ++i)
++            if (layers[i].device && layers[i].device != composer->device)
++            {
++                foreign[i] = foreign_copy_get(composer, &layers[i]);
++            }
++    }
++    for (i = 0; i < ARRAY_SIZE(composer->copies); ++i)
++        if (composer->copies[i].source && !composer->copies[i].used) foreign_copy_release(&composer->copies[i]);
++
+     multithread = dc_lock_device_context((ID3D11DeviceContext *)composer->context);
+ 
+     ID3D11DeviceContext1_SwapDeviceContextState(composer->context, composer->state, &previous);
+@@ -424,7 +518,16 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     {
+         if (layers[i].device != composer->device)
+         {
+-            WARN("A surface of another device is not drawn.\n");
++            struct dc_layer copy = layers[i];
++
++            if (!foreign || !foreign[i])
++            {
++                WARN("A surface of another device is not drawn.\n");
++                continue;
++            }
++            copy.texture = foreign[i];
++            copy.device = composer->device;
++            draw_layer(composer, &copy);
+             continue;
+         }
+         draw_layer(composer, &layers[i]);
+@@ -437,5 +540,6 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     IDXGISwapChain1_Present(composer->chain, 0, 0);
+     dc_unlock_device_context(multithread);
+     IDXGISwapChain1_QueryInterface(composer->chain, &IID_IUnknown, (void **)&ret);
++    free(foreign);
+     return ret;
+ }
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index c0cb757..f440397 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -62,6 +62,7 @@ BOOL dc_is_surface(IUnknown *content);
+ void dc_surface_hide_presenter(IUnknown *content);
+ ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device, UINT *width, UINT *height,
+         BOOL *opaque);
++LONG dc_surface_generation(IUnknown *content);
+ 
+ BOOL dc_clip_rect(IDCompositionClip *clip, LONGLONG now, D2D_RECT_F *rect);
+ BOOL dc_clip_radii(IDCompositionClip *clip, LONGLONG now, float radius_x[4], float radius_y[4]);
+@@ -88,6 +89,8 @@ struct dc_layer
+     struct dc_rounded_clip rounded;
+     float opacity;
+     BOOL opaque, linear;
++    IUnknown *content;          /* while collected: the surface shown */
++    LONG generation;            /* changes with what the surface holds; 0 if not known */
+     const WCHAR *shared_name;   /* while collected: the tree of the Windows.UI.Composition target shown
+                                  * in a shared visual (by that visual's name) goes here */
+ };
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 31bf87e..385835c 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1609,6 +1609,8 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+         if ((layer->texture = dc_surface_get_texture(visual->content, &layer->device, &layer->width, &layer->height,
+                 &layer->opaque)))
+         {
++            layer->content = visual->content;
++            layer->generation = dc_surface_generation(visual->content);
+             layer->matrix = matrix;
+             layer->clip = clip;
+             layer->rounded = rounded;
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 68bfad0..496e7fe 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -97,6 +97,7 @@ struct composition_surface
+     BOOL dirty;
+     BOOL valid;     /* drawn since it was made, or since a resize dropped what a plain surface held */
+     HWND window;    /* the window a surface made with CreateSurfaceFromHwnd shows */
++    LONG generation;        /* changes when what it holds changes */
+ };
+ 
+ static const IDCompositionVirtualSurfaceVtbl virtual_surface_vtbl;
+@@ -251,6 +252,7 @@ static HRESULT WINAPI surface_EndDraw(IDCompositionVirtualSurface *iface)
+         surface->state = SURFACE_IDLE;
+         surface->dirty = TRUE;
+         surface->valid = TRUE;
++        surface->generation++;
+     }
+     LeaveCriticalSection(&surface->cs);
+     return hr;
+@@ -372,6 +374,7 @@ static HRESULT surface_resize(struct composition_surface *surface, UINT width, U
+                     (ID3D11Resource *)surface->texture, 0, &box);
+         }
+         else surface->valid = FALSE;
++        surface->generation++;
+         ID3D11Texture2D_Release(surface->texture);
+         surface->texture = texture;
+         surface->width = width;
+@@ -544,6 +547,7 @@ static HRESULT WINAPI partner_CopySurface(struct surface_partner *iface, IUnknow
+             (ID3D11Resource *)src->texture, 0, &box);
+     surface->dirty = TRUE;
+     surface->valid = TRUE;
++    surface->generation++;
+     LeaveCriticalSection(&surface->cs);
+     LeaveCriticalSection(&src->cs);
+     return S_OK;
+@@ -984,3 +988,10 @@ HRESULT WINAPI DCompositionCreateTargetForHandle(HANDLE handle, IUnknown **out)
+     *out = (IUnknown *)&resource->IDCompositionTarget_iface;
+     return S_OK;
+ }
++
++LONG dc_surface_generation(IUnknown *content)
++{
++    struct composition_surface *surface = unsafe_impl_from_surface(content);
++
++    return surface ? (surface->generation << 1) | 1 : 0;   /* never 0 for a surface */
++}
