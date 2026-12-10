@@ -1,0 +1,1874 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winrttracing: Write LoggingChannel events to ETW sessions as Windows does.
+
+LoggingChannel never registered an ETW provider: Enabled was always false,
+the LoggingEnabled handler was never called, and a session enabling a
+channel's id recorded nothing. A channel is now a TraceLogging provider, as
+on Windows:
+
+- winrttracing: the provider is the channel's id (CreateWithOptionsAndId),
+  else the EventSource hash of its name; a Windows 8.1 channel (Create) uses
+  the shared Microsoft-Windows-Diagnostics-LoggingChannel provider
+  {4bd2826e-54a1-4ba9-bf63-92b73ea1ac4a} and writes manifest events (id =
+  level, 5 + level for a value pair; its ILoggingTarget events carry
+  LoggingChannelName). The traits name the channel and its group. Enabled,
+  Level and IsEnabled follow the enabling sessions' level and keywords, and
+  the LoggingEnabled handler is called on enable and on disable.
+  LogMessage is "LogMsg<Level>" (StringMessage, keyword 1), LogValuePair
+  "LogStringIntPair<Level>" (StringValue, IntegerValue, keyword 2).
+  LoggingFields builds the TraceLogging schema and data: every field type,
+  arrays, structures with tags, and formats (Hex gives HEXINT32/HEXINT64,
+  FileTime FILETIME, Hidden NOPRINT on booleans). Options give keywords,
+  tags, task, opcode, activity and related ids. An activity's start has
+  opcode Start, a new id and its parent as related id; its events carry the
+  id; its stop has opcode Stop, its level and the start's keywords; Close
+  stops it as "ActivityClosed"; releasing an activity that was not stopped
+  writes nothing; a second stop is E_UNEXPECTED.
+- ntdll: EventWriteTransfer takes the event and provider metadata
+  descriptors (EVENT_DATA_DESCRIPTOR_TYPE_EVENT_METADATA/PROVIDER_METADATA)
+  and EventSetInformation(EventProviderSetTraits); both reach the session as
+  extended data items (EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL, PROV_TRAITS),
+  after the related activity id. A private in-process session takes only its
+  own process's events. A NEWFILE session writes to file 1 of its "%d" name
+  and goes on to the next number when a file holds at least its limit
+  (never less than one buffer). A process keeps its session files open, so
+  a session goes on writing to a file that was renamed or moved, as on
+  Windows.
+- sechost: the session's first file is created as "%d" = 1; events are
+  delivered with PROCESSOR_INDEX and their extended data.
+- include: EventDataDescCreate, the descriptor types, the extended data
+  types up to 0x12.
+
+Test: make test-loggingchannel (13 checks, the probe's output is the same as
+on Windows 11 line for line; each of the mutants fails it).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/etw.c b/dlls/ntdll/etw.c
+index e239322..5fd8a4b 100644
+--- a/dlls/ntdll/etw.c
++++ b/dlls/ntdll/etw.c
+@@ -72,6 +72,9 @@ struct etw_reg
+     UCHAR            level;
+     ULONGLONG        any, all;
+     ULONG            capture;
++    /* EventSetInformation's provider traits: every event carries them */
++    void            *traits;
++    USHORT           traits_size;
+ };
+ 
+ static const GUID GUID_NULL_ETW;
+@@ -147,6 +150,15 @@ static BOOL level_matches( UCHAR level, UCHAR enabled_level )
+     return !enabled_level || !level || level <= enabled_level;
+ }
+ 
++/* a private session takes the events of the process that started it only */
++static BOOL session_takes_process( const struct sg_etw_session *session )
++{
++#ifdef SG_MUTANT_ETW_SHARED_PRIVATE
++    return TRUE;
++#endif
++    return !session->owner_pid || session->owner_pid == HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
++}
++
+ /* what the sessions ask of a provider; with the section locked */
+ static void compute_enable( const GUID *guid, BOOL *enabled, UCHAR *level, ULONGLONG *any, ULONGLONG *all,
+                             ULONG *capture, TRACEHANDLE *logger, ULONG *flags )
+@@ -163,7 +175,7 @@ static void compute_enable( const GUID *guid, BOOL *enabled, UCHAR *level, ULONG
+     for (s = 0; s < SG_ETW_MAX_SESSIONS; s++)
+     {
+         const struct sg_etw_session *session = &shared->sessions[s];
+-        if (!session->in_use) continue;
++        if (!session->in_use || !session_takes_process( session )) continue;
+         for (p = 0; p < session->provider_count && p < SG_ETW_MAX_PROVIDERS; p++)
+         {
+             const struct sg_etw_provider *prov = &session->providers[p];
+@@ -181,6 +193,8 @@ static void compute_enable( const GUID *guid, BOOL *enabled, UCHAR *level, ULONG
+     if (!*enabled) *all = 0;
+ }
+ 
++static void close_stale_files(void);
++
+ /* tell the providers of this process what changed */
+ static void refresh_registrations( BOOL force )
+ {
+@@ -199,6 +213,7 @@ static void refresh_registrations( BOOL force )
+         return;
+     }
+     seen_generation = shared->generation;
++    close_stale_files();
+     LIST_FOR_EACH_ENTRY( reg, &registrations, struct etw_reg, entry )
+     {
+         BOOL enabled;
+@@ -320,26 +335,108 @@ static ULONG add_registration( const GUID *guid, PENABLECALLBACK callback, WMIDP
+ 
+ /* ---- writing ---- */
+ 
+-static void write_to_file( const WCHAR *path, const void *data, ULONG size )
++/* The log files this process writes to, kept open while their session runs: as on
++ * Windows, a session goes on writing to its file when the file is renamed or moved.
++ * With the section locked. */
++static struct
++{
++    ULONG    logger_id;
++    LONGLONG start_time;
++    ULONG    file_number;
++    HANDLE   file;
++} open_files[16];
++
++static void close_open_file( unsigned int i )
++{
++    NtClose( open_files[i].file );
++    open_files[i].logger_id = 0;
++}
++
++/* files of sessions that stopped, or that went on to their next file */
++static void close_stale_files(void)
++{
++    unsigned int i, s;
++
++    for (i = 0; i < ARRAY_SIZE(open_files); i++)
++    {
++        if (!open_files[i].logger_id) continue;
++        for (s = 0; s < SG_ETW_MAX_SESSIONS; s++)
++            if (shared->sessions[s].in_use && shared->sessions[s].logger_id == open_files[i].logger_id &&
++                shared->sessions[s].start_time == open_files[i].start_time &&
++                shared->sessions[s].file_number == open_files[i].file_number) break;
++        if (s == SG_ETW_MAX_SESSIONS) close_open_file( i );
++    }
++}
++
++static HANDLE session_file( const struct sg_etw_session *session )
+ {
+     UNICODE_STRING nt_name;
+     OBJECT_ATTRIBUTES attr;
+     IO_STATUS_BLOCK io;
++    WCHAR path[MAX_PATH];
++    unsigned int i, slot = ARRAY_SIZE(open_files);
+     HANDLE file;
+ 
+-    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL )) return;
+-    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+-    if (!NtCreateFile( &file, FILE_APPEND_DATA | SYNCHRONIZE, &attr, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+-                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+-                       FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 ))
++    close_stale_files();
++#ifdef SG_MUTANT_ETW_REOPEN
++    for (i = 0; i < ARRAY_SIZE(open_files); i++) if (open_files[i].logger_id) close_open_file( i );
++#endif
++    for (i = 0; i < ARRAY_SIZE(open_files); i++)
+     {
+-        LARGE_INTEGER end;
+-        end.u.LowPart = 0xffffffff;  /* FILE_WRITE_TO_END_OF_FILE */
+-        end.u.HighPart = -1;
+-        NtWriteFile( file, 0, NULL, NULL, &io, data, size, &end, NULL );
+-        NtClose( file );
++        if (open_files[i].logger_id == session->logger_id) return open_files[i].file;
++        if (!open_files[i].logger_id && slot == ARRAY_SIZE(open_files)) slot = i;
+     }
++    sg_etw_current_file( session, path, ARRAY_SIZE(path) );
++    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL )) return 0;
++    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if (NtCreateFile( &file, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io, NULL,
++                      FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
++                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 ))
++        file = 0;
+     RtlFreeUnicodeString( &nt_name );
++    if (!file) return 0;
++    if (slot == ARRAY_SIZE(open_files))
++    {
++        /* no room: this one is not kept */
++        slot = 0;
++        close_open_file( slot );
++    }
++    open_files[slot].logger_id = session->logger_id;
++    open_files[slot].start_time = session->start_time;
++    open_files[slot].file_number = session->file_number;
++    open_files[slot].file = file;
++    return file;
++}
++
++/* an event to a session's log file; a numbered file that is full is followed by the next */
++static void write_to_session_file( struct sg_etw_session *session, const void *data, ULONG size )
++{
++    ULONGLONG max = sg_etw_max_file_bytes( session );
++    FILE_STANDARD_INFORMATION info;
++    IO_STATUS_BLOCK io;
++    LARGE_INTEGER end;
++    WCHAR path[MAX_PATH];
++    HANDLE file;
++
++    if (!(file = session_file( session ))) return;
++    end.u.LowPart = 0xffffffff;  /* FILE_WRITE_TO_END_OF_FILE */
++    end.u.HighPart = -1;
++    NtWriteFile( file, 0, NULL, NULL, &io, data, size, &end, NULL );
++    /* Windows writes whole buffers: a file takes one, however small its limit */
++#ifndef SG_MUTANT_ETW_SMALL_FILES
++    if (max && max < session->buffer_size * 1024ull) max = session->buffer_size * 1024ull;
++#endif
++#ifndef SG_MUTANT_ETW_NO_NEWFILE
++    if ((session->mode & EVENT_TRACE_FILE_MODE_NEWFILE) && max &&
++        !NtQueryInformationFile( file, &io, &info, sizeof(info), FileStandardInformation ) &&
++        (ULONGLONG)info.EndOfFile.QuadPart >= max)
++    {
++        session->file_number++;
++        close_stale_files();
++        sg_etw_current_file( session, path, ARRAY_SIZE(path) );
++        sg_etw_create_file( session, path, FALSE );
++    }
++#endif
+ }
+ 
+ static BOOL write_to_ring( struct sg_etw_session *session, const void *data, ULONG size )
+@@ -382,19 +479,28 @@ static BOOL write_to_ring( struct sg_etw_session *session, const void *data, ULO
+ }
+ 
+ /* an event to every session that wants it (logger 0), or to one session */
++struct ext_item
++{
++    USHORT      type;
++    USHORT      size;
++    const void *data;
++};
++
+ static ULONG write_event( const GUID *provider, const EVENT_DESCRIPTOR *descriptor, USHORT flags, const GUID *activity,
+-                          const GUID *related, ULONG count, const EVENT_DATA_DESCRIPTOR *data, ULONG logger )
++                          const GUID *related, ULONG count, const EVENT_DATA_DESCRIPTOR *data, ULONG logger,
++                          const struct ext_item *ext, ULONG ext_count )
+ {
+     struct sg_etw_record *record;
+-    ULONG size = 0, i, s, p;
++    ULONG size = 0, ext_length = 0, i, s, p;
+     LARGE_INTEGER now;
+     BYTE *ptr;
+ 
+ #ifdef SG_MUTANT_NO_EVENT_WRITE
+     return ERROR_SUCCESS;
+ #endif
++    for (i = 0; i < ext_count; i++) ext_length += (sizeof(struct sg_etw_ext) + ext[i].size + 7) & ~7;
+     for (i = 0; i < count; i++) size += data[i].Size;
+-    size = (sizeof(*record) + size + 7) & ~7;
++    size = (sizeof(*record) + ext_length + size + 7) & ~7;
+     if (!(record = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, size ))) return ERROR_NOT_ENOUGH_MEMORY;
+     record->size = size;
+     record->kind = SG_ETW_RECORD_EVENT;
+@@ -414,12 +520,21 @@ static ULONG write_event( const GUID *provider, const EVENT_DESCRIPTOR *descript
+         record->has_related = 1;
+     }
+     ptr = (BYTE *)(record + 1);
++    for (i = 0; i < ext_count; i++)
++    {
++        struct sg_etw_ext *item = (struct sg_etw_ext *)ptr;
++        item->type = ext[i].type;
++        item->size = ext[i].size;
++        memcpy( item + 1, ext[i].data, ext[i].size );
++        ptr += (sizeof(*item) + ext[i].size + 7) & ~7;
++    }
++    record->ext_length = ext_length;
+     for (i = 0; i < count; i++)
+     {
+         if (data[i].Size && data[i].Ptr) memcpy( ptr, (const void *)(ULONG_PTR)data[i].Ptr, data[i].Size );
+         ptr += data[i].Size;
+     }
+-    record->user_data_length = ptr - (BYTE *)(record + 1);
++    record->user_data_length = ptr - (BYTE *)(record + 1) - ext_length;
+ 
+     lock_shared();
+     for (s = 0; s < SG_ETW_MAX_SESSIONS; s++)
+@@ -427,7 +542,7 @@ static ULONG write_event( const GUID *provider, const EVENT_DESCRIPTOR *descript
+         struct sg_etw_session *session = &shared->sessions[s];
+         BOOL wanted = FALSE;
+ 
+-        if (!session->in_use) continue;
++        if (!session->in_use || !session_takes_process( session )) continue;
+         if (logger) wanted = session->logger_id == logger;
+         else
+             for (p = 0; p < session->provider_count && p < SG_ETW_MAX_PROVIDERS && !wanted; p++)
+@@ -436,10 +551,12 @@ static ULONG write_event( const GUID *provider, const EVENT_DESCRIPTOR *descript
+                          keywords_match( descriptor->Keyword, session->providers[p].any, session->providers[p].all );
+         if (!wanted) continue;
+         record->header.EventDescriptor = *descriptor;
++        record->header.Flags &= ~EVENT_HEADER_FLAG_PRIVATE_SESSION;
++        if (session->owner_pid) record->header.Flags |= EVENT_HEADER_FLAG_PRIVATE_SESSION;
+         if ((session->mode & EVENT_TRACE_REAL_TIME_MODE) && !write_to_ring( session, record, size ))
+             session->events_lost++;
+         if (session->logfile[0] && !(session->mode & EVENT_TRACE_BUFFERING_MODE))
+-            write_to_file( session->logfile, record, size );
++            write_to_session_file( session, record, size );
+         session->events_written++;
+     }
+     unlock_shared();
+@@ -479,6 +596,7 @@ ULONG WINAPI EtwEventUnregister( REGHANDLE handle )
+     if ((reg = get_reg( handle ))) list_remove( &reg->entry );
+     RtlLeaveCriticalSection( &etw_cs );
+     if (!reg) return ERROR_INVALID_HANDLE;
++    RtlFreeHeap( GetProcessHeap(), 0, reg->traits );
+     RtlFreeHeap( GetProcessHeap(), 0, reg );
+     return ERROR_SUCCESS;
+ }
+@@ -525,6 +643,12 @@ BOOLEAN WINAPI EtwEventProviderEnabled( REGHANDLE handle, UCHAR level, ULONGLONG
+ ULONG WINAPI EtwEventWriteTransfer( REGHANDLE handle, PCEVENT_DESCRIPTOR descriptor, LPCGUID activity,
+                                     LPCGUID related, ULONG count, PEVENT_DATA_DESCRIPTOR data )
+ {
++    EVENT_DATA_DESCRIPTOR user[128];
++    struct ext_item ext[2];
++    ULONG ext_count = 0, user_count = 0, i, ret;
++    const void *schema = NULL, *traits = NULL;
++    USHORT schema_size = 0, traits_size = 0;
++    void *traits_copy = NULL;
+     struct etw_reg *reg;
+     GUID guid;
+ 
+@@ -539,7 +663,55 @@ ULONG WINAPI EtwEventWriteTransfer( REGHANDLE handle, PCEVENT_DESCRIPTOR descrip
+     if (count > 128) return ERROR_INVALID_PARAMETER;
+     /* nobody listening: nothing to write, and that succeeds */
+     if (!reg_wants( handle, descriptor->Level, descriptor->Keyword, &guid )) return ERROR_SUCCESS;
+-    return write_event( &guid, descriptor, 0, activity, related, count, data, 0 );
++
++    /* TraceLogging's metadata (an event's schema, the provider's traits) is not user data:
++     * consumers get it as extended data items */
++    for (i = 0; i < count; i++)
++    {
++#ifndef SG_MUTANT_ETW_METADATA_AS_DATA
++        if (data[i].Type == EVENT_DATA_DESCRIPTOR_TYPE_EVENT_METADATA)
++        {
++            schema = (const void *)(ULONG_PTR)data[i].Ptr;
++            schema_size = min( data[i].Size, 0xffff );
++            continue;
++        }
++        if (data[i].Type == EVENT_DATA_DESCRIPTOR_TYPE_PROVIDER_METADATA)
++        {
++            traits = (const void *)(ULONG_PTR)data[i].Ptr;
++            traits_size = min( data[i].Size, 0xffff );
++            continue;
++        }
++        if (data[i].Type == EVENT_DATA_DESCRIPTOR_TYPE_TIMESTAMP_OVERRIDE) continue;
++#endif
++        user[user_count++] = data[i];
++    }
++    if (!traits)
++    {
++        RtlEnterCriticalSection( &etw_cs );
++        if ((reg = get_reg( handle )) && reg->traits &&
++            (traits_copy = RtlAllocateHeap( GetProcessHeap(), 0, reg->traits_size )))
++        {
++            memcpy( traits_copy, reg->traits, reg->traits_size );
++            traits = traits_copy;
++            traits_size = reg->traits_size;
++        }
++        RtlLeaveCriticalSection( &etw_cs );
++    }
++    if (traits)
++    {
++        ext[ext_count].type = EVENT_HEADER_EXT_TYPE_PROV_TRAITS;
++        ext[ext_count].size = traits_size;
++        ext[ext_count++].data = traits;
++    }
++    if (schema)
++    {
++        ext[ext_count].type = EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL;
++        ext[ext_count].size = schema_size;
++        ext[ext_count++].data = schema;
++    }
++    ret = write_event( &guid, descriptor, 0, activity, related, user_count, user, 0, ext, ext_count );
++    RtlFreeHeap( GetProcessHeap(), 0, traits_copy );
++    return ret;
+ }
+ 
+ /******************************************************************************
+@@ -576,7 +748,7 @@ ULONG WINAPI EtwEventWriteString( REGHANDLE handle, UCHAR level, ULONGLONG keywo
+     data.Ptr = (ULONG_PTR)string;
+     data.Size = (wcslen( string ) + 1) * sizeof(WCHAR);
+     data.Reserved = 0;
+-    return write_event( &guid, &descriptor, EVENT_HEADER_FLAG_STRING_ONLY, NULL, NULL, 1, &data, 0 );
++    return write_event( &guid, &descriptor, EVENT_HEADER_FLAG_STRING_ONLY, NULL, NULL, 1, &data, 0, NULL, 0 );
+ }
+ 
+ /******************************************************************************
+@@ -636,9 +808,26 @@ ULONG WINAPI EtwEventSetInformation( REGHANDLE handle, EVENT_INFO_CLASS class, v
+     case EventProviderSetReserved1:
+         return ERROR_SUCCESS;
+     case EventProviderSetTraits:
++    {
++        struct etw_reg *reg;
++        void *copy;
++
+         /* the traits blob starts with its own total size */
+         if (!info || length < sizeof(USHORT) || *(USHORT *)info != length) return ERROR_INVALID_PARAMETER;
++        if (!(copy = RtlAllocateHeap( GetProcessHeap(), 0, length ))) return ERROR_NOT_ENOUGH_MEMORY;
++        memcpy( copy, info, length );
++        RtlEnterCriticalSection( &etw_cs );
++        if ((reg = get_reg( handle )))
++        {
++            RtlFreeHeap( GetProcessHeap(), 0, reg->traits );
++            reg->traits = copy;
++            reg->traits_size = length;
++            copy = NULL;
++        }
++        RtlLeaveCriticalSection( &etw_cs );
++        RtlFreeHeap( GetProcessHeap(), 0, copy );
+         return ERROR_SUCCESS;
++    }
+     case EventProviderUseDescriptorType:
+         if (!info || length != sizeof(BOOLEAN)) return ERROR_INVALID_PARAMETER;
+         return ERROR_SUCCESS;
+@@ -828,7 +1017,7 @@ ULONG WINAPI EtwLogTraceEvent( TRACEHANDLE SessionHandle, PEVENT_TRACE_HEADER Ev
+     return write_event( (EventTrace->Flags & WNODE_FLAG_USE_GUID_PTR) ? (const GUID *)(ULONG_PTR)EventTrace->GuidPtr
+                                                                      : &EventTrace->Guid,
+                         &descriptor, EVENT_HEADER_FLAG_CLASSIC_HEADER, NULL, NULL, count, data,
+-                        (ULONG)SessionHandle );
++                        (ULONG)SessionHandle, NULL, 0 );
+ }
+ 
+ /******************************************************************************
+@@ -856,7 +1045,7 @@ ULONG WINAPI EtwTraceMessageVa( TRACEHANDLE handle, ULONG flags, LPGUID guid, US
+     memset( &descriptor, 0, sizeof(descriptor) );
+     descriptor.Id = number;
+     return write_event( guid ? guid : &GUID_NULL_ETW, &descriptor, EVENT_HEADER_FLAG_TRACE_MESSAGE, NULL, NULL, count, data,
+-                        (ULONG)handle );
++                        (ULONG)handle, NULL, 0 );
+ }
+ 
+ /******************************************************************************
+diff --git a/dlls/sechost/trace.c b/dlls/sechost/trace.c
+index 67dae32..6459f99 100644
+--- a/dlls/sechost/trace.c
++++ b/dlls/sechost/trace.c
+@@ -224,13 +224,11 @@ static void drop_ring( ULONG logger_id )
+ static ULONG start_trace( TRACEHANDLE *handle, const WCHAR *name, const WCHAR *logfile,
+                           EVENT_TRACE_PROPERTIES *props )
+ {
+-    struct sg_etw_file_header header;
+     struct sg_etw_session *session = NULL;
+-    HANDLE ring_section = 0, ring_event = 0, file;
+-    WCHAR full[MAX_PATH];
++    HANDLE ring_section = 0, ring_event = 0;
++    WCHAR full[MAX_PATH], path[MAX_PATH];
+     unsigned int i;
+     ULONG ret;
+-    DWORD written;
+ 
+     if (!map_shared()) return ERROR_NO_SYSTEM_RESOURCES;
+     if (logfile && logfile[0])
+@@ -272,32 +270,26 @@ static ULONG start_trace( TRACEHANDLE *handle, const WCHAR *name, const WCHAR *l
+     lstrcpynW( session->name, name, SG_ETW_NAME_LEN );
+     if (logfile) lstrcpynW( session->logfile, logfile, MAX_PATH );
+ 
++#ifndef SG_MUTANT_ETW_SHARED_PRIVATE
++    /* a private session logs its own process's events only */
++    if (session->mode & (EVENT_TRACE_PRIVATE_LOGGER_MODE | EVENT_TRACE_PRIVATE_IN_PROC))
++        session->owner_pid = GetCurrentProcessId();
++#endif
+     if (session->logfile[0])
+     {
+-        /* the log file starts with its header */
+-        file = CreateFileW( session->logfile, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+-                            NULL, (session->mode & EVENT_TRACE_FILE_MODE_APPEND) ? OPEN_ALWAYS : CREATE_ALWAYS,
+-                            FILE_ATTRIBUTE_NORMAL, NULL );
+-        if (file == INVALID_HANDLE_VALUE)
++        NTSTATUS status;
++
++        /* the log file starts with its header; numbered files start at 1 */
++        session->file_number = 1;
++        sg_etw_current_file( session, path, MAX_PATH );
++        if ((status = sg_etw_create_file( session, path, !!(session->mode & EVENT_TRACE_FILE_MODE_APPEND) )))
+         {
+-            ret = GetLastError() == ERROR_PATH_NOT_FOUND ? ERROR_BAD_PATHNAME : GetLastError();
++            ret = RtlNtStatusToDosError( status );
++            if (ret == ERROR_PATH_NOT_FOUND) ret = ERROR_BAD_PATHNAME;
+             session->in_use = 0;
+             unlock_shared();
+             return ret;
+         }
+-        if (!GetFileSize( file, NULL ))
+-        {
+-            memset( &header, 0, sizeof(header) );
+-            memcpy( header.magic, SG_ETW_FILE_MAGIC, sizeof(header.magic) );
+-            header.version = 1;
+-            header.mode = session->mode;
+-            header.start_time = session->start_time;
+-            header.pointer_size = sizeof(void *);
+-            header.buffer_size = session->buffer_size;
+-            lstrcpynW( header.logger_name, session->name, SG_ETW_NAME_LEN );
+-            WriteFile( file, &header, sizeof(header), &written, NULL );
+-        }
+-        CloseHandle( file );
+     }
+     if ((session->mode & EVENT_TRACE_REAL_TIME_MODE) &&
+         (ret = create_ring( session->logger_id, &ring_section, &ring_event )))
+@@ -1083,8 +1075,10 @@ ULONG WINAPI RemoveTraceCallback( const GUID *guid )
+ static void deliver( struct consumer *consumer, struct sg_etw_record *record )
+ {
+     EVENT_TRACE_LOGFILEW *logfile = &consumer->logfile;
+-    EVENT_HEADER_EXTENDED_DATA_ITEM ext;
++    EVENT_HEADER_EXTENDED_DATA_ITEM ext[8];
++    BYTE *user_data = (BYTE *)(record + 1) + record->ext_length;
+     EVENT_RECORD event;
++    ULONG count = 0, pos;
+ 
+ #ifdef SG_MUTANT_NO_DELIVERY
+     return;
+@@ -1094,19 +1088,36 @@ static void deliver( struct consumer *consumer, struct sg_etw_record *record )
+         if (!logfile->EventRecordCallback) return;
+         memset( &event, 0, sizeof(event) );
+         event.EventHeader = record->header;
++        /* Windows numbers the processor of every event it hands out */
++        if (record->kind == SG_ETW_RECORD_EVENT) event.EventHeader.Flags |= EVENT_HEADER_FLAG_PROCESSOR_INDEX;
+         event.BufferContext.LoggerId = (USHORT)consumer->logger_id;
+         event.UserDataLength = (USHORT)min( record->user_data_length, 0xffff );
+-        event.UserData = event.UserDataLength ? (void *)(record + 1) : NULL;
++        event.UserData = event.UserDataLength ? user_data : NULL;
+         event.UserContext = logfile->Context;
++        memset( ext, 0, sizeof(ext) );
+         if (record->has_related)
+         {
+-            ext.Reserved1 = 0;
+-            ext.ExtType = EVENT_HEADER_EXT_TYPE_RELATED_ACTIVITYID;
+-            ext.Linkage = 0;
+-            ext.DataSize = sizeof(GUID);
+-            ext.DataPtr = (ULONG_PTR)&record->related_activity;
+-            event.ExtendedData = &ext;
+-            event.ExtendedDataCount = 1;
++            ext[count].ExtType = EVENT_HEADER_EXT_TYPE_RELATED_ACTIVITYID;
++            ext[count].DataSize = sizeof(GUID);
++            ext[count].DataPtr = (ULONG_PTR)&record->related_activity;
++            count++;
++        }
++        /* the items the provider wrote: its traits, the event's TraceLogging schema */
++        for (pos = 0; pos + sizeof(struct sg_etw_ext) <= record->ext_length && count < ARRAY_SIZE(ext);)
++        {
++            struct sg_etw_ext *item = (struct sg_etw_ext *)((BYTE *)(record + 1) + pos);
++
++            if (pos + sizeof(*item) + item->size > record->ext_length) break;
++            ext[count].ExtType = item->type;
++            ext[count].DataSize = item->size;
++            ext[count].DataPtr = (ULONG_PTR)(item + 1);
++            count++;
++            pos += (sizeof(*item) + item->size + 7) & ~7;
++        }
++        if (count)
++        {
++            event.ExtendedData = ext;
++            event.ExtendedDataCount = count;
+             event.EventHeader.Flags |= EVENT_HEADER_FLAG_EXTENDED_INFO;
+         }
+         logfile->EventRecordCallback( &event );
+@@ -1126,7 +1137,7 @@ static void deliver( struct consumer *consumer, struct sg_etw_record *record )
+         trace->Header.ProcessId = record->header.ProcessId;
+         trace->Header.TimeStamp = record->header.TimeStamp;
+         trace->Header.Guid = record->header.ProviderId;
+-        trace->MofData = record->user_data_length ? (void *)(record + 1) : NULL;
++        trace->MofData = record->user_data_length ? user_data : NULL;
+         trace->MofLength = record->user_data_length;
+         if (consumer->logfile_a) consumer->logfile_a->CurrentEvent = *trace;
+         if (logfile->EventCallback) logfile->EventCallback( trace );
+diff --git a/dlls/winrttracing/Makefile.in b/dlls/winrttracing/Makefile.in
+index b6744f0..e20dd57 100644
+--- a/dlls/winrttracing/Makefile.in
++++ b/dlls/winrttracing/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = winrttracing.dll
+-IMPORTS = combase bcrypt
++IMPORTS = combase bcrypt advapi32
+ 
+ SOURCES = \
+ 	channel.c \
+diff --git a/dlls/winrttracing/channel.c b/dlls/winrttracing/channel.c
+index b314514..5b6d1d3 100644
+--- a/dlls/winrttracing/channel.c
++++ b/dlls/winrttracing/channel.c
+@@ -19,6 +19,9 @@
+  */
+ 
+ #include "private.h"
++#include "wmistr.h"
++#include "evntrace.h"
++#include "evntprov.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -233,31 +236,15 @@ static HRESULT logging_options_create( INT64 keywords, ILoggingOptions **out )
+     return S_OK;
+ }
+ 
+-/* ---- LoggingChannel and LoggingActivity: what they write ---- */
+-
+-static void write_event( HSTRING channel, const char *kind, HSTRING name, ILoggingFields *fields,
+-                         LoggingLevel level, ILoggingOptions *options )
+-{
+-    INT64 keywords = 0;
+-    LoggingOpcode opcode = LoggingOpcode_Info;
+-
+-    if (!TRACE_ON(winrttracing)) return;
+-    if (options)
+-    {
+-        ILoggingOptions_get_Keywords( options, &keywords );
+-        ILoggingOptions_get_Opcode( options, &opcode );
+-    }
+-    TRACE( "%s: %s %s level %s keywords %s opcode %d {%s}\n", debugstr_hstring( channel ), kind,
+-           debugstr_hstring( name ), level_name( level ), wine_dbgstr_longlong( keywords ), opcode,
+-           fields ? fields_text( fields ) : "" );
+-}
+-
+-static HRESULT activity_create( struct weak_ref *channel_ref, ILoggingChannel *channel, HSTRING channel_name,
+-                                HSTRING name, ILoggingFields *fields, LoggingLevel level, ILoggingOptions *options,
+-                                ILoggingActivity **out );
++struct channel;
++static HRESULT activity_create( struct channel *channel, const GUID *parent, HSTRING name, ILoggingFields *fields,
++                                LoggingLevel level, ILoggingOptions *options, ILoggingActivity **out );
+ 
+ /* ---- LoggingChannel ---- */
+ 
++/* A channel is an ETW provider: its id is the provider's, its name and group are the
++ * provider's traits, and it writes TraceLogging events, as on Windows.  A Windows 8.1
++ * channel (LoggingChannel(name)) writes the shared provider's manifest events instead. */
+ struct channel
+ {
+     ILoggingChannel ILoggingChannel_iface;
+@@ -267,10 +254,161 @@ struct channel
+     struct weak_ref weak;
+     HSTRING name;
+     GUID id;
++    BOOL windows81;
++    REGHANDLE provider;
++    UCHAR session_level;     /* the most detailed level a session asked for; 0: all */
+     struct event_list enabled_handlers;
+     IUnknown *ftm;
+ };
+ 
++/* what an event carries besides its fields */
++struct event_info
++{
++    INT64 keywords;
++    INT32 tags;
++    INT16 task;
++    LoggingOpcode opcode;
++    GUID activity;
++    GUID related;
++};
++
++static UCHAR etw_level( LoggingLevel level )
++{
++    return (UINT)level >= LoggingLevel_Critical ? 1 : 5 - level;
++}
++
++static void options_info( ILoggingOptions *options, struct event_info *info )
++{
++    memset( info, 0, sizeof(*info) );
++    if (!options) return;
++    ILoggingOptions_get_Keywords( options, &info->keywords );
++    ILoggingOptions_get_Tags( options, &info->tags );
++    ILoggingOptions_get_Task( options, &info->task );
++    ILoggingOptions_get_Opcode( options, &info->opcode );
++    ILoggingOptions_get_ActivityId( options, &info->activity );
++    ILoggingOptions_get_RelatedActivityId( options, &info->related );
++}
++
++static BOOL provider_enabled( struct channel *channel, UCHAR level, INT64 keywords )
++{
++    return channel->provider && EventProviderEnabled( channel->provider, level, keywords );
++}
++
++/* a TraceLogging event: the schema (size, tags, name, the fields') as event metadata, then the values */
++static void write_event( struct channel *channel, HSTRING name, ILoggingFields *fields, LoggingLevel level,
++                         const struct event_info *info )
++{
++    /* a Windows 8.1 channel's events: the shared provider's, its name their first field */
++    static const char windows81_traits[] = "\x2f\0Microsoft-Windows-Diagnostics-LoggingChannel";
++    static const char windows81_field[] = "LoggingChannelName\0\x01";
++    static const GUID zero;
++    EVENT_DESCRIPTOR descriptor = { 0 };
++    EVENT_DATA_DESCRIPTOR data[4];
++    BYTE *fields_meta = NULL, *values = NULL, *meta;
++    size_t fields_meta_len = 0, values_len = 0, len, extra = 0;
++    UINT32 name_len, channel_len, count = 0;
++    const WCHAR *name_str = WindowsGetStringRawBuffer( name, &name_len );
++    const WCHAR *channel_name = WindowsGetStringRawBuffer( channel->name, &channel_len );
++    int utf8_len;
++
++    TRACE( "%s: %s level %s keywords %s opcode %d {%s}\n", debugstr_hstring( channel->name ), debugstr_hstring( name ),
++           level_name( level ), wine_dbgstr_longlong( info->keywords ), info->opcode,
++           fields ? fields_text( fields ) : "" );
++    descriptor.Channel = 11;  /* TraceLogging */
++    descriptor.Level = etw_level( level );
++    descriptor.Opcode = info->opcode;
++    descriptor.Task = info->task;
++    descriptor.Keyword = info->keywords;
++    if (!channel->provider || !EventEnabled( channel->provider, &descriptor )) return;
++    if (fields && !fields_payload( fields, &fields_meta, &fields_meta_len, &values, &values_len )) return;
++
++    utf8_len = WideCharToMultiByte( CP_UTF8, 0, name_str, name_len, NULL, 0, NULL, NULL );
++    if (channel->windows81) extra = sizeof(windows81_field) - 1;
++    len = sizeof(UINT16) + (info->tags ? 4 : 1) + utf8_len + 1 + extra + fields_meta_len;
++    if (len <= 0xffff && (meta = malloc( len )))
++    {
++        BYTE *ptr = meta + sizeof(UINT16);
++
++        *(UINT16 *)meta = len;
++        if (info->tags) put_tags( ptr, info->tags );
++        else *ptr = 0;
++        ptr += info->tags ? 4 : 1;
++        WideCharToMultiByte( CP_UTF8, 0, name_str, name_len, (char *)ptr, utf8_len, NULL, NULL );
++        ptr += utf8_len;
++        *ptr++ = 0;
++        memcpy( ptr, windows81_field, extra );
++        ptr += extra;
++        if (fields_meta_len) memcpy( ptr, fields_meta, fields_meta_len );
++        if (channel->windows81)
++        {
++            EventDataDescCreate( &data[count], windows81_traits, sizeof(windows81_traits) );
++            data[count++].Type = EVENT_DATA_DESCRIPTOR_TYPE_PROVIDER_METADATA;
++        }
++        EventDataDescCreate( &data[count], meta, len );
++        data[count++].Type = EVENT_DATA_DESCRIPTOR_TYPE_EVENT_METADATA;
++        if (channel->windows81) EventDataDescCreate( &data[count++], channel_name, (channel_len + 1) * sizeof(WCHAR) );
++        if (values_len) EventDataDescCreate( &data[count++], values, values_len );
++        EventWriteTransfer( channel->provider, &descriptor, &info->activity,
++                            IsEqualGUID( &info->related, &zero ) ? NULL : &info->related, count, data );
++        free( meta );
++    }
++    free( fields_meta );
++    free( values );
++}
++
++/* LogMessage and LogValuePair: TraceLogging events, or a Windows 8.1 channel's manifest events */
++static void write_message( struct channel *channel, HSTRING message, BOOL pair, INT32 value, LoggingLevel level )
++{
++    static const WCHAR *const levels[] = { L"Verbose", L"Information", L"Warning", L"Error", L"Critical" };
++    struct event_info info = { .keywords = pair ? 2 : 1 };
++    WCHAR event_name[64];
++    HSTRING_HEADER header[3];
++    HSTRING name, field, field2;
++    ILoggingFields *fields;
++    UINT32 len, message_len;
++    const WCHAR *channel_name, *message_str;
++
++    if (!provider_enabled( channel, etw_level( level ), info.keywords )) return;
++    if (channel->windows81)
++    {
++        EVENT_DESCRIPTOR descriptor = { 0 };
++        EVENT_DATA_DESCRIPTOR data[3];
++
++        channel_name = WindowsGetStringRawBuffer( channel->name, &len );
++        message_str = WindowsGetStringRawBuffer( message, &message_len );
++        descriptor.Id = (pair ? 5 : 0) + etw_level( level );
++        descriptor.Level = etw_level( level );
++        descriptor.Keyword = info.keywords;
++        EventDataDescCreate( &data[0], channel_name, (len + 1) * sizeof(WCHAR) );
++        EventDataDescCreate( &data[1], message_str, (message_len + 1) * sizeof(WCHAR) );
++        EventDataDescCreate( &data[2], &value, sizeof(value) );
++        EventWriteTransfer( channel->provider, &descriptor, &info.activity, NULL, pair ? 3 : 2, data );
++        return;
++    }
++    swprintf( event_name, ARRAY_SIZE(event_name), L"%s%s", pair ? L"LogStringIntPair" : L"LogMsg",
++              (UINT)level < ARRAY_SIZE(levels) ? levels[level] : L"" );
++    if (FAILED(fields_create( &fields ))) return;
++    WindowsCreateStringReference( event_name, wcslen( event_name ), &header[0], &name );
++    if (pair)
++    {
++        WindowsCreateStringReference( L"StringValue", 11, &header[1], &field );
++        WindowsCreateStringReference( L"IntegerValue", 12, &header[2], &field2 );
++        ILoggingFields_AddString( fields, field, message );
++        ILoggingFields_AddInt32( fields, field2, value );
++    }
++    else
++    {
++        WindowsCreateStringReference( L"StringMessage", 13, &header[1], &field );
++        ILoggingFields_AddString( fields, field, message );
++    }
++    write_event( channel, name, fields, level, &info );
++    ILoggingFields_Release( fields );
++}
++
++static void WINAPI provider_callback( const GUID *source, ULONG control, UCHAR level, ULONGLONG any, ULONGLONG all,
++                                      EVENT_FILTER_DESCRIPTOR *filter, void *context );
++
++
+ static inline struct channel *impl_from_ILoggingChannel( ILoggingChannel *iface )
+ {
+     return CONTAINING_RECORD( iface, struct channel, ILoggingChannel_iface );
+@@ -313,6 +451,7 @@ static ULONG WINAPI channel_Release( ILoggingChannel *iface )
+ 
+     if (!ref)
+     {
++        if (impl->provider) EventUnregister( impl->provider );
+         event_list_clear( &impl->enabled_handlers );
+         WindowsDeleteString( impl->name );
+         if (impl->ftm) IUnknown_Release( impl->ftm );
+@@ -343,19 +482,24 @@ static HRESULT WINAPI channel_get_Name( ILoggingChannel *iface, HSTRING *value )
+     return WindowsDuplicateString( impl_from_ILoggingChannel( iface )->name, value );
+ }
+ 
+-/* no trace session listens */
++/* whether a trace session listens */
+ static HRESULT WINAPI channel_get_Enabled( ILoggingChannel *iface, boolean *value )
+ {
+     if (!value) return E_POINTER;
+-    *value = FALSE;
++    *value = provider_enabled( impl_from_ILoggingChannel( iface ), 0, 0 );
+     return S_OK;
+ }
+ 
+-/* Windows answers Critical while nothing listens */
++/* the most detailed level a session takes; Critical while nothing listens, as on Windows */
+ static HRESULT WINAPI channel_get_Level( ILoggingChannel *iface, LoggingLevel *value )
+ {
++    struct channel *impl = impl_from_ILoggingChannel( iface );
++    UCHAR level = impl->session_level;
++
+     if (!value) return E_POINTER;
+-    *value = LoggingLevel_Critical;
++    if (!provider_enabled( impl, 0, 0 )) *value = LoggingLevel_Critical;
++    else if (!level || level >= 5) *value = LoggingLevel_Verbose;
++    else *value = 5 - level;
+     return S_OK;
+ }
+ 
+@@ -363,6 +507,7 @@ static HRESULT WINAPI channel_LogMessageWithLevel( ILoggingChannel *iface, HSTRI
+ {
+     TRACE( "%s: message %s level %s\n", debugstr_hstring( impl_from_ILoggingChannel( iface )->name ),
+            debugstr_hstring( message ), level_name( level ) );
++    write_message( impl_from_ILoggingChannel( iface ), message, FALSE, 0, level );
+     return S_OK;
+ }
+ 
+@@ -375,6 +520,7 @@ static HRESULT WINAPI channel_LogValuePairWithLevel( ILoggingChannel *iface, HST
+ {
+     TRACE( "%s: value %s = %d level %s\n", debugstr_hstring( impl_from_ILoggingChannel( iface )->name ),
+            debugstr_hstring( name ), value, level_name( level ) );
++    write_message( impl_from_ILoggingChannel( iface ), name, TRUE, value, level );
+     return S_OK;
+ }
+ 
+@@ -436,12 +582,11 @@ static const struct IClosableVtbl channel_closable_vtbl =
+     channel_closable_Close,
+ };
+ 
+-/* ILoggingTarget, shared by the channel and its activities: nothing is enabled */
+-
+-static HRESULT target_is_enabled( boolean *value )
++/* ILoggingTarget: IsEnabled with no level is any level */
++static HRESULT target_is_enabled( struct channel *channel, UCHAR level, INT64 keywords, boolean *value )
+ {
+     if (!value) return E_POINTER;
+-    *value = FALSE;
++    *value = provider_enabled( channel, level, keywords );
+     return S_OK;
+ }
+ 
+@@ -450,24 +595,28 @@ DEFINE_IINSPECTABLE_( channel_target, ILoggingTarget, struct channel, channel_im
+ 
+ static HRESULT WINAPI channel_target_IsEnabled( ILoggingTarget *iface, boolean *value )
+ {
+-    return target_is_enabled( value );
++    return target_is_enabled( channel_impl_from_ILoggingTarget( iface ), 0, 0, value );
+ }
+ 
+ static HRESULT WINAPI channel_target_IsEnabledWithLevel( ILoggingTarget *iface, LoggingLevel level, boolean *value )
+ {
+-    return target_is_enabled( value );
++    return target_is_enabled( channel_impl_from_ILoggingTarget( iface ), etw_level( level ), 0, value );
+ }
+ 
+ static HRESULT WINAPI channel_target_IsEnabledWithLevelAndKeywords( ILoggingTarget *iface, LoggingLevel level,
+                                                                    INT64 keywords, boolean *value )
+ {
+-    return target_is_enabled( value );
++    return target_is_enabled( channel_impl_from_ILoggingTarget( iface ), etw_level( level ), keywords, value );
+ }
+ 
++/* the options give the activity ids, task, opcode, keywords and tags */
+ static HRESULT WINAPI channel_target_LogEventWithFieldsAndOptions( ILoggingTarget *iface, HSTRING name, ILoggingFields *fields,
+                                                                    LoggingLevel level, ILoggingOptions *options )
+ {
+-    write_event( channel_impl_from_ILoggingTarget( iface )->name, "event", name, fields, level, options );
++    struct event_info info;
++
++    options_info( options, &info );
++    write_event( channel_impl_from_ILoggingTarget( iface ), name, fields, level, &info );
+     return S_OK;
+ }
+ 
+@@ -491,8 +640,7 @@ static HRESULT WINAPI channel_target_StartActivityWithFieldsAndOptions( ILogging
+                                                                         LoggingLevel level, ILoggingOptions *options,
+                                                                         ILoggingActivity **activity )
+ {
+-    struct channel *impl = channel_impl_from_ILoggingTarget( iface );
+-    return activity_create( &impl->weak, &impl->ILoggingChannel_iface, impl->name, name, fields, level, options, activity );
++    return activity_create( channel_impl_from_ILoggingTarget( iface ), NULL, name, fields, level, options, activity );
+ }
+ 
+ static HRESULT WINAPI channel_target_StartActivity( ILoggingTarget *iface, HSTRING name, ILoggingActivity **activity )
+@@ -531,11 +679,79 @@ static void channel_free( struct weak_ref *weak )
+ /* Windows 8.1 channels (Create) all write as one provider; the others as their name's */
+ static const GUID windows81_provider = { 0x4bd2826e, 0x54a1, 0x4ba9, { 0xbf, 0x63, 0x92, 0xb7, 0x3e, 0xa1, 0xac, 0x4a } };
+ 
+-static HRESULT channel_create( HSTRING name, const GUID *id, ILoggingChannel **out )
++/* a session enabled or disabled the provider: LoggingEnabled tells the channel's handlers */
++static void WINAPI provider_callback( const GUID *source, ULONG control, UCHAR level, ULONGLONG any, ULONGLONG all,
++                                      EVENT_FILTER_DESCRIPTOR *filter, void *context )
++{
++    struct channel *impl = context;
++    ITypedEventHandler_ILoggingChannel_IInspectable **handlers = NULL;
++    UINT32 count = 0, i;
++    LONG ref;
++
++    TRACE( "%s: control %lu level %u keywords %s\n", debugstr_hstring( impl->name ), control, level,
++           wine_dbgstr_longlong( any ) );
++    if (control == EVENT_CONTROL_CODE_ENABLE_PROVIDER) impl->session_level = level;
++    else if (control != EVENT_CONTROL_CODE_DISABLE_PROVIDER) return;
++
++    /* a channel that is going has no handlers to call */
++    do if (!(ref = impl->weak.strong)) return;
++    while (InterlockedCompareExchange( &impl->weak.strong, ref + 1, ref ) != ref);
++
++    AcquireSRWLockShared( &impl->enabled_handlers.lock );
++    if (impl->enabled_handlers.count && (handlers = malloc( impl->enabled_handlers.count * sizeof(*handlers) )))
++    {
++        for (i = 0; i < impl->enabled_handlers.count; i++)
++        {
++            handlers[i] = (ITypedEventHandler_ILoggingChannel_IInspectable *)impl->enabled_handlers.entries[i].handler;
++            ITypedEventHandler_ILoggingChannel_IInspectable_AddRef( handlers[i] );
++        }
++        count = impl->enabled_handlers.count;
++    }
++    ReleaseSRWLockShared( &impl->enabled_handlers.lock );
++    for (i = 0; i < count; i++)
++    {
++        ITypedEventHandler_ILoggingChannel_IInspectable_Invoke( handlers[i], &impl->ILoggingChannel_iface, NULL );
++        ITypedEventHandler_ILoggingChannel_IInspectable_Release( handlers[i] );
++    }
++    free( handlers );
++    ILoggingChannel_Release( &impl->ILoggingChannel_iface );
++}
++
++/* the provider's traits: their size, the name in UTF-8, and the group if there is one */
++static void set_traits( struct channel *impl, const GUID *group )
++{
++    static const GUID zero;
++    UINT32 len;
++    const WCHAR *name = WindowsGetStringRawBuffer( impl->name, &len );
++    int utf8_len = WideCharToMultiByte( CP_UTF8, 0, name, len, NULL, 0, NULL, NULL );
++    size_t size = sizeof(UINT16) + utf8_len + 1;
++    BOOL has_group = group && !IsEqualGUID( group, &zero );
++    BYTE *traits, *ptr;
++
++    if (has_group) size += sizeof(UINT16) + 1 + sizeof(GUID);
++    if (size > 0xffff || !(traits = malloc( size ))) return;
++    *(UINT16 *)traits = size;
++    ptr = traits + sizeof(UINT16);
++    WideCharToMultiByte( CP_UTF8, 0, name, len, (char *)ptr, utf8_len, NULL, NULL );
++    ptr += utf8_len;
++    *ptr++ = 0;
++    if (has_group)
++    {
++        *(UINT16 *)ptr = sizeof(UINT16) + 1 + sizeof(GUID);
++        ptr[2] = 1;  /* EtwProviderTraitTypeGroup */
++        memcpy( ptr + 3, group, sizeof(GUID) );
++    }
++    EventSetInformation( impl->provider, EventProviderSetTraits, traits, size );
++    free( traits );
++}
++
++static HRESULT channel_create( HSTRING name, const GUID *id, ILoggingChannelOptions *options, BOOL windows81,
++                               ILoggingChannel **out )
+ {
+     struct channel *impl;
+     UINT32 len;
+     const WCHAR *buffer = WindowsGetStringRawBuffer( name, &len );
++    GUID group = { 0 };
+     HRESULT hr;
+ 
+     if (!out) return E_POINTER;
+@@ -551,9 +767,16 @@ static HRESULT channel_create( HSTRING name, const GUID *id, ILoggingChannel **o
+         free( impl );
+         return hr;
+     }
+-    if (id) impl->id = *id;
++    impl->windows81 = windows81;
++    if (windows81) impl->id = windows81_provider;
++    else if (id) impl->id = *id;
+     else provider_id_from_name( buffer, len, &impl->id );
+-    TRACE( "channel %s id %s.\n", debugstr_hstring( name ), debugstr_guid( &impl->id ) );
++    if (options) ILoggingChannelOptions_get_Group( options, &group );
++    TRACE( "channel %s id %s group %s.\n", debugstr_hstring( name ), debugstr_guid( &impl->id ), debugstr_guid( &group ) );
++#ifndef SG_MUTANT_CHANNEL_NO_PROVIDER
++    if (EventRegister( &impl->id, provider_callback, impl, &impl->provider )) impl->provider = 0;
++    else if (!windows81) set_traits( impl, &group );
++#endif
+     *out = &impl->ILoggingChannel_iface;
+     return S_OK;
+ }
+@@ -567,11 +790,11 @@ struct activity
+     ILoggingTarget ILoggingTarget_iface;
+     IClosable IClosable_iface;
+     LONG ref;
+-    HSTRING name, channel_name;
++    HSTRING name;
+     GUID id;
+-    ILoggingChannel *channel;
+-    struct weak_ref *channel_ref;
++    struct channel *channel;     /* a reference is held */
+     LoggingLevel level;
++    INT64 keywords;              /* the start's: its stop has them too */
+     LONG stopped;
+     IUnknown *ftm;
+ };
+@@ -610,12 +833,19 @@ static ULONG WINAPI activity_AddRef( ILoggingActivity *iface )
+     return InterlockedIncrement( &impl_from_ILoggingActivity( iface )->ref );
+ }
+ 
++/* the stop: opcode Stop, the start's level and keywords */
+ static void activity_stop( struct activity *impl, HSTRING name, ILoggingFields *fields, ILoggingOptions *options )
+ {
+-    write_event( impl->channel_name, "stop", name, fields, impl->level, options );
++    struct event_info info;
++
++    options_info( options, &info );
++    if (!options) info.keywords = impl->keywords;
++    info.opcode = LoggingOpcode_Stop;
++    info.activity = impl->id;
++    write_event( impl->channel, name, fields, impl->level, &info );
+ }
+ 
+-/* an activity not stopped is stopped with its own name when it goes */
++/* an activity that was not stopped writes no stop when it goes, as on Windows */
+ static ULONG WINAPI activity_Release( ILoggingActivity *iface )
+ {
+     struct activity *impl = impl_from_ILoggingActivity( iface );
+@@ -623,10 +853,11 @@ static ULONG WINAPI activity_Release( ILoggingActivity *iface )
+ 
+     if (!ref)
+     {
++#ifdef SG_MUTANT_ACTIVITY_STOP_ON_RELEASE
+         if (!InterlockedExchange( &impl->stopped, TRUE )) activity_stop( impl, impl->name, NULL, NULL );
+-        ILoggingChannel_Release( impl->channel );
++#endif
++        ILoggingChannel_Release( &impl->channel->ILoggingChannel_iface );
+         WindowsDeleteString( impl->name );
+-        WindowsDeleteString( impl->channel_name );
+         if (impl->ftm) IUnknown_Release( impl->ftm );
+         free( impl );
+     }
+@@ -675,7 +906,7 @@ static HRESULT WINAPI activity2_get_Channel( ILoggingActivity2 *iface, ILoggingC
+     struct activity *impl = impl_from_ILoggingActivity2( iface );
+ 
+     if (!value) return E_POINTER;
+-    ILoggingChannel_AddRef( (*value = impl->channel) );
++    ILoggingChannel_AddRef( (*value = &impl->channel->ILoggingChannel_iface) );
+     return S_OK;
+ }
+ 
+@@ -711,12 +942,15 @@ static const struct ILoggingActivity2Vtbl activity2_vtbl =
+ DEFINE_IINSPECTABLE_( activity_closable, IClosable, struct activity, activity_impl_from_IClosable,
+                       IClosable_iface, &impl->ILoggingActivity_iface )
+ 
+-/* stops the activity if it runs; always S_OK */
++/* stops the activity if it runs, as "ActivityClosed"; always S_OK */
+ static HRESULT WINAPI activity_closable_Close( IClosable *iface )
+ {
+     struct activity *impl = activity_impl_from_IClosable( iface );
++    HSTRING_HEADER header;
++    HSTRING name;
+ 
+-    if (!InterlockedExchange( &impl->stopped, TRUE )) activity_stop( impl, impl->name, NULL, NULL );
++    WindowsCreateStringReference( L"ActivityClosed", 14, &header, &name );
++    if (!InterlockedExchange( &impl->stopped, TRUE )) activity_stop( impl, name, NULL, NULL );
+     return S_OK;
+ }
+ 
+@@ -731,31 +965,44 @@ DEFINE_IINSPECTABLE_( activity_target, ILoggingTarget, struct activity, activity
+                       ILoggingTarget_iface, &impl->ILoggingActivity_iface )
+ 
+ /* a stopped activity takes nothing more */
+-static HRESULT WINAPI activity_target_IsEnabledWithLevelAndKeywords( ILoggingTarget *iface, LoggingLevel level,
+-                                                                    INT64 keywords, boolean *value )
++static HRESULT activity_is_enabled( ILoggingTarget *iface, UCHAR level, INT64 keywords, boolean *value )
+ {
++    struct activity *impl = activity_impl_from_ILoggingTarget( iface );
++
+     if (!value) return E_POINTER;
+     *value = FALSE;
+-    return activity_impl_from_ILoggingTarget( iface )->stopped ? E_UNEXPECTED : S_OK;
++    if (impl->stopped) return E_UNEXPECTED;
++    *value = provider_enabled( impl->channel, level, keywords );
++    return S_OK;
++}
++
++static HRESULT WINAPI activity_target_IsEnabledWithLevelAndKeywords( ILoggingTarget *iface, LoggingLevel level,
++                                                                    INT64 keywords, boolean *value )
++{
++    return activity_is_enabled( iface, etw_level( level ), keywords, value );
+ }
+ 
+ static HRESULT WINAPI activity_target_IsEnabled( ILoggingTarget *iface, boolean *value )
+ {
+-    return activity_target_IsEnabledWithLevelAndKeywords( iface, LoggingLevel_Verbose, 0, value );
++    return activity_is_enabled( iface, 0, 0, value );
+ }
+ 
+ static HRESULT WINAPI activity_target_IsEnabledWithLevel( ILoggingTarget *iface, LoggingLevel level, boolean *value )
+ {
+-    return activity_target_IsEnabledWithLevelAndKeywords( iface, level, 0, value );
++    return activity_is_enabled( iface, etw_level( level ), 0, value );
+ }
+ 
++/* an event in the activity has its id */
+ static HRESULT WINAPI activity_target_LogEventWithFieldsAndOptions( ILoggingTarget *iface, HSTRING name, ILoggingFields *fields,
+                                                                     LoggingLevel level, ILoggingOptions *options )
+ {
+     struct activity *impl = activity_impl_from_ILoggingTarget( iface );
++    struct event_info info;
+ 
+     if (impl->stopped) return E_UNEXPECTED;
+-    write_event( impl->channel_name, "activity event", name, fields, level, options );
++    options_info( options, &info );
++    info.activity = impl->id;
++    write_event( impl->channel, name, fields, level, &info );
+     return S_OK;
+ }
+ 
+@@ -782,7 +1029,7 @@ static HRESULT WINAPI activity_target_StartActivityWithFieldsAndOptions( ILoggin
+     struct activity *impl = activity_impl_from_ILoggingTarget( iface );
+ 
+     if (impl->stopped) return E_UNEXPECTED;
+-    return activity_create( impl->channel_ref, impl->channel, impl->channel_name, name, fields, level, options, activity );
++    return activity_create( impl->channel, &impl->id, name, fields, level, options, activity );
+ }
+ 
+ static HRESULT WINAPI activity_target_StartActivity( ILoggingTarget *iface, HSTRING name, ILoggingActivity **activity )
+@@ -813,11 +1060,14 @@ static const struct ILoggingTargetVtbl activity_target_vtbl =
+     activity_target_StartActivityWithFieldsAndOptions,
+ };
+ 
+-/* levels above Critical are refused for activities (events take any) */
+-static HRESULT activity_create( struct weak_ref *channel_ref, ILoggingChannel *channel, HSTRING channel_name,
+-                                HSTRING name, ILoggingFields *fields, LoggingLevel level, ILoggingOptions *options,
+-                                ILoggingActivity **out )
++/* levels above Critical are refused for activities (events take any).  The start takes
++ * the options' keywords, tags, task and related id (else the parent activity's), with
++ * opcode Start and a new activity id. */
++static HRESULT activity_create( struct channel *channel, const GUID *parent, HSTRING name, ILoggingFields *fields,
++                                LoggingLevel level, ILoggingOptions *options, ILoggingActivity **out )
+ {
++    static const GUID zero;
++    struct event_info info;
+     struct activity *impl;
+     HRESULT hr;
+ 
+@@ -830,17 +1080,19 @@ static HRESULT activity_create( struct weak_ref *channel_ref, ILoggingChannel *c
+     impl->IClosable_iface.lpVtbl = &activity_closable_vtbl;
+     impl->ref = 1;
+     impl->level = level;
+-    impl->channel_ref = channel_ref;
+-    if (FAILED(hr = WindowsDuplicateString( name, &impl->name )) ||
+-        FAILED(hr = WindowsDuplicateString( channel_name, &impl->channel_name )) ||
+-        FAILED(hr = CoCreateGuid( &impl->id )))
++    if (FAILED(hr = WindowsDuplicateString( name, &impl->name )) || FAILED(hr = CoCreateGuid( &impl->id )))
+     {
+         WindowsDeleteString( impl->name );
+         free( impl );
+         return hr;
+     }
+-    ILoggingChannel_AddRef( (impl->channel = channel) );
+-    write_event( channel_name, "start", name, fields, level, options );
++    ILoggingChannel_AddRef( &(impl->channel = channel)->ILoggingChannel_iface );
++    options_info( options, &info );
++    impl->keywords = info.keywords;
++    info.opcode = LoggingOpcode_Start;
++    info.activity = impl->id;
++    if (parent && IsEqualGUID( &info.related, &zero )) info.related = *parent;
++    write_event( channel, name, fields, level, &info );
+     *out = &impl->ILoggingActivity_iface;
+     return S_OK;
+ }
+@@ -969,7 +1221,7 @@ static HRESULT WINAPI channel_factory_GetTrustLevel( ILoggingChannelFactory *ifa
+ static HRESULT WINAPI channel_factory_Create( ILoggingChannelFactory *iface, HSTRING name, ILoggingChannel **result )
+ {
+     TRACE( "name %s, result %p.\n", debugstr_hstring( name ), result );
+-    return channel_create( name, &windows81_provider, (ILoggingChannel **)result );
++    return channel_create( name, NULL, NULL, TRUE, (ILoggingChannel **)result );
+ }
+ 
+ static const struct ILoggingChannelFactoryVtbl channel_factory_vtbl =
+@@ -1003,12 +1255,12 @@ static HRESULT WINAPI channel_factory2_GetTrustLevel( ILoggingChannelFactory2 *i
+     return get_trust_level( level );
+ }
+ 
+-/* the channel's id comes from its name; the options' group does not change it */
++/* the channel's id comes from its name; the options' group is a trait of the provider */
+ static HRESULT WINAPI channel_factory2_CreateWithOptions( ILoggingChannelFactory2 *iface, HSTRING name,
+                                                          ILoggingChannelOptions *options, ILoggingChannel **result )
+ {
+     TRACE( "name %s, options %p, result %p.\n", debugstr_hstring( name ), options, result );
+-    return channel_create( name, NULL, (ILoggingChannel **)result );
++    return channel_create( name, NULL, options, FALSE, (ILoggingChannel **)result );
+ }
+ 
+ static HRESULT WINAPI channel_factory2_CreateWithOptionsAndId( ILoggingChannelFactory2 *iface, HSTRING name,
+@@ -1016,7 +1268,7 @@ static HRESULT WINAPI channel_factory2_CreateWithOptionsAndId( ILoggingChannelFa
+                                                               ILoggingChannel **result )
+ {
+     TRACE( "name %s, options %p, id %s, result %p.\n", debugstr_hstring( name ), options, debugstr_guid( &id ), result );
+-    return channel_create( name, &id, (ILoggingChannel **)result );
++    return channel_create( name, &id, options, FALSE, (ILoggingChannel **)result );
+ }
+ 
+ static const struct ILoggingChannelFactory2Vtbl channel_factory2_vtbl =
+@@ -1062,19 +1314,11 @@ static HRESULT WINAPI activity_factory_CreateLoggingActivityWithLevel( ILoggingA
+                                                                       ILoggingChannel *channel, LoggingLevel level,
+                                                                       ILoggingActivity **result )
+ {
+-    struct channel *impl;
+-    HSTRING channel_name = NULL;
+-    HRESULT hr;
+-
+     TRACE( "name %s, channel %p, level %d, result %p.\n", debugstr_hstring( name ), channel, level, result );
+-    if (!channel) return E_INVALIDARG;
+-    /* a channel of ours gives its weak reference; any other its name only */
+-    impl = channel->lpVtbl == &channel_vtbl ? impl_from_ILoggingChannel( channel ) : NULL;
+-    if (FAILED(hr = ILoggingChannel_get_Name( channel, &channel_name ))) return hr;
+-    hr = activity_create( impl ? &impl->weak : NULL, channel, channel_name, name, NULL, level, NULL,
+-                          (ILoggingActivity **)result );
+-    WindowsDeleteString( channel_name );
+-    return hr;
++    /* LoggingChannel is sealed: a channel is one of ours */
++    if (!channel || channel->lpVtbl != &channel_vtbl) return E_INVALIDARG;
++    return activity_create( impl_from_ILoggingChannel( channel ), NULL, name, NULL, level, NULL,
++                            (ILoggingActivity **)result );
+ }
+ 
+ static HRESULT WINAPI activity_factory_CreateLoggingActivity( ILoggingActivityFactory *iface, HSTRING name,
+diff --git a/dlls/winrttracing/fields.c b/dlls/winrttracing/fields.c
+index ffac595..4244631 100644
+--- a/dlls/winrttracing/fields.c
++++ b/dlls/winrttracing/fields.c
+@@ -26,20 +26,30 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winrttracing);
+ 
+-/* The fields an event carries.  Windows packs them for TraceLogging; with no trace
+- * session to read them, they are kept as short text for the debug channel.  Structures
+- * nest at most 8 deep (ERROR_STACK_OVERFLOW after that), and EndStruct outside one is
+- * E_UNEXPECTED, as on Windows. */
++/* The fields an event carries, packed as Windows packs them for TraceLogging: the
++ * schema (names, in and out types, tags) and the values, in the order they were
++ * added.  Structures nest at most 8 deep (ERROR_STACK_OVERFLOW after that), and
++ * EndStruct outside one is E_UNEXPECTED, as on Windows.  A short text of them is
++ * kept for the debug channel. */
+ 
+ #define MAX_STRUCT_DEPTH 8
+ #define MAX_TEXT 2048
+ 
++struct buffer
++{
++    BYTE *data;
++    size_t len, size;
++};
++
+ struct fields
+ {
+     ILoggingFields ILoggingFields_iface;
+     LONG ref;
+     SRWLOCK lock;
+     UINT depth;
++    size_t count_pos[MAX_STRUCT_DEPTH];  /* where each open structure's field count is */
++    struct buffer meta, data;
++    BOOL failed;                         /* out of memory: the event is not written */
+     size_t len;
+     char text[MAX_TEXT];
+     IUnknown *ftm;
+@@ -50,6 +60,155 @@ static inline struct fields *impl_from_ILoggingFields( ILoggingFields *iface )
+     return CONTAINING_RECORD( iface, struct fields, ILoggingFields_iface );
+ }
+ 
++static const struct ILoggingFieldsVtbl fields_vtbl;
++
++static void put( struct fields *impl, struct buffer *buf, const void *data, size_t size )
++{
++    if (buf->len + size > buf->size)
++    {
++        size_t new_size = max( max( buf->size * 2, buf->len + size ), 64 );
++        BYTE *ptr = realloc( buf->data, new_size );
++        if (!ptr)
++        {
++            impl->failed = TRUE;
++            return;
++        }
++        buf->data = ptr;
++        buf->size = new_size;
++    }
++    memcpy( buf->data + buf->len, data, size );
++    buf->len += size;
++}
++
++static void put_byte( struct fields *impl, BYTE value )
++{
++    put( impl, &impl->meta, &value, 1 );
++}
++
++/* a name in the schema: UTF-8, ending in a null */
++static void put_name( struct fields *impl, HSTRING name )
++{
++    UINT32 len;
++    const WCHAR *str = WindowsGetStringRawBuffer( name, &len );
++    int size = WideCharToMultiByte( CP_UTF8, 0, str, len, NULL, 0, NULL, NULL );
++    char *utf8;
++
++    if (size && (utf8 = malloc( size )))
++    {
++        WideCharToMultiByte( CP_UTF8, 0, str, len, utf8, size, NULL, NULL );
++        put( impl, &impl->meta, utf8, size );
++        free( utf8 );
++    }
++    put_byte( impl, 0 );
++}
++
++/* tags: 28 bits, as four bytes of seven, the last without the 0x80 that chains them */
++void put_tags( BYTE *out, INT32 tags )
++{
++    out[0] = 0x80 | ((tags >> 21) & 0x7f);
++    out[1] = 0x80 | ((tags >> 14) & 0x7f);
++    out[2] = 0x80 | ((tags >> 7) & 0x7f);
++    out[3] = tags & 0x7f;
++}
++
++/* a field in the open structure, if any */
++static void count_field( struct fields *impl )
++{
++    if (impl->depth && impl->count_pos[impl->depth - 1] < impl->meta.len) impl->meta.data[impl->count_pos[impl->depth - 1]]++;
++}
++
++/* TraceLogging's in and out types */
++#define IN_NULL          0
++#define IN_UINT8         4
++#define IN_INT16         5
++#define IN_UINT16        6
++#define IN_INT32         7
++#define IN_UINT32        8
++#define IN_INT64         9
++#define IN_UINT64        10
++#define IN_FLOAT         11
++#define IN_DOUBLE        12
++#define IN_BINARY        14
++#define IN_GUID          15
++#define IN_FILETIME      17
++#define IN_HEXINT32      20
++#define IN_HEXINT64      21
++#define IN_COUNTEDSTRING 22
++#define IN_STRUCT        24
++#define IN_VCOUNT        0x40
++/* not TraceLogging's: the structures LoggingFields writes for its own types */
++#define IN_POINT         0x100
++#define IN_SIZE          0x101
++#define IN_RECT          0x102
++#define CHAIN            0x80
++#define OUT_NONE         -1
++#define OUT_STRING       2
++#define OUT_BOOLEAN      3
++
++/* the in and out types of a value of a type in a format, as Windows gives them */
++static void field_types( BYTE in, int out, LoggingFieldFormat format, BYTE *in_ret, int *out_ret )
++{
++    *in_ret = in;
++    *out_ret = out;
++    if (format == LoggingFieldFormat_Default) return;
++#ifndef SG_MUTANT_TL_HEX_INTYPE
++    if (format == LoggingFieldFormat_Hexadecimal && (in == IN_INT32 || in == IN_UINT32))
++    {
++        *in_ret = IN_HEXINT32;
++        *out_ret = OUT_NONE;
++        return;
++    }
++    if (format == LoggingFieldFormat_Hexadecimal && (in == IN_INT64 || in == IN_UINT64))
++    {
++        *in_ret = IN_HEXINT64;
++        *out_ret = OUT_NONE;
++        return;
++    }
++#endif
++    if (format == LoggingFieldFormat_FileTime && (in == IN_INT64 || in == IN_UINT64))
++    {
++        *in_ret = IN_FILETIME;
++        *out_ret = OUT_NONE;
++        return;
++    }
++    /* the formats are TraceLogging's out types */
++    *out_ret = format;
++}
++
++/* a field's in type, out type and tags */
++static void put_types( struct fields *impl, BYTE in, int out, INT32 tags )
++{
++    BYTE tag_bytes[4];
++
++    if (out == OUT_NONE && !tags)
++    {
++        put_byte( impl, in );
++        return;
++    }
++    put_byte( impl, in | CHAIN );
++    put_byte( impl, (out == OUT_NONE ? 0 : out) | (tags ? CHAIN : 0) );
++    if (tags)
++    {
++        put_tags( tag_bytes, tags );
++        put( impl, &impl->meta, tag_bytes, sizeof(tag_bytes) );
++    }
++}
++
++/* a structure's start: its field count follows, then its tags */
++static void put_struct( struct fields *impl, BYTE in, BYTE count, INT32 tags, size_t *count_pos )
++{
++    BYTE tag_bytes[4];
++
++    put_byte( impl, in | CHAIN );
++    if (count_pos) *count_pos = impl->meta.len;
++    put_byte( impl, count );
++    if (tags)
++    {
++        put_tags( tag_bytes, tags );
++        put( impl, &impl->meta, tag_bytes, sizeof(tag_bytes) );
++    }
++}
++
+ const char *fields_text( ILoggingFields *iface )
+ {
+     struct fields *impl = impl_from_ILoggingFields( iface );
+@@ -72,18 +231,103 @@ static void append( struct fields *impl, const char *text )
+     impl->text[impl->len] = 0;
+ }
+ 
+-static HRESULT add_field( struct fields *impl, HSTRING name, const char *value, LoggingFieldFormat format, INT32 tags )
++static void append_field( struct fields *impl, HSTRING name, const char *value )
+ {
+     char buffer[512];
+ 
+     snprintf( buffer, sizeof(buffer), "%s%s=%s", impl->len && impl->text[impl->len - 1] != '{' ? " " : "",
+               debugstr_hstring( name ), value );
+-    AcquireSRWLockExclusive( &impl->lock );
+     append( impl, buffer );
++}
++
++static void put_counted_string( struct fields *impl, HSTRING value )
++{
++    UINT32 len;
++    const WCHAR *str = WindowsGetStringRawBuffer( value, &len );
++    UINT16 size = min( len, 0x7fff ) * sizeof(WCHAR);
++
++    put( impl, &impl->data, &size, sizeof(size) );
++    put( impl, &impl->data, str, size );
++}
++
++/* the schema of a value or an array of them, and the values; a Point, Size or Rect is a
++ * structure of floats named as Windows names them */
++static HRESULT add_values( struct fields *impl, HSTRING name, int in, int out, LoggingFieldFormat format, INT32 tags,
++                           const void *values, UINT32 count, size_t value_size, BOOL array, const char *text )
++{
++    static const char *const point_names[] = { "X", "Y" }, *const size_names[] = { "Width", "Height" };
++    static const char *const rect_names[] = { "X", "Y", "Width", "Height" };
++    const char *const *members = NULL;
++    BYTE member_count = 0, in_type;
++    int out_type;
++    UINT16 n = min( count, 0xffff );
++    UINT32 i;
++
++    if (in == IN_POINT) members = point_names;
++    else if (in == IN_SIZE) members = size_names;
++    else if (in == IN_RECT) members = rect_names;
++    if (members) member_count = value_size / sizeof(FLOAT);
++    AcquireSRWLockExclusive( &impl->lock );
++    count_field( impl );
++    put_name( impl, name );
++    if (members)
++    {
++        put_struct( impl, IN_STRUCT | (array ? IN_VCOUNT : 0), member_count, tags, NULL );
++        field_types( IN_FLOAT, OUT_NONE, format, &in_type, &out_type );
++        for (i = 0; i < member_count; i++)
++        {
++            put( impl, &impl->meta, members[i], strlen( members[i] ) + 1 );
++            put_types( impl, in_type, out_type, 0 );
++        }
++    }
++    else
++    {
++        field_types( in, out, format, &in_type, &out_type );
++        /* bytes are binary data */
++        if (array && in == IN_UINT8 && out == OUT_NONE) in_type = IN_BINARY;
++        else if (array) in_type |= IN_VCOUNT;
++        put_types( impl, in_type, out_type, tags );
++    }
++    if (array) put( impl, &impl->data, &n, sizeof(n) );
++    else n = 1;
++    if (in == IN_COUNTEDSTRING)
++        for (i = 0; i < n; i++) put_counted_string( impl, ((HSTRING *)values)[i] );
++    else if (in != IN_NULL)
++        put( impl, &impl->data, values, n * value_size );
++    append_field( impl, name, text );
+     ReleaseSRWLockExclusive( &impl->lock );
+     return S_OK;
+ }
+ 
++/* the schema and the values, for an event; FALSE if they are not ours or not complete */
++BOOL fields_payload( ILoggingFields *iface, BYTE **meta, size_t *meta_len, BYTE **data, size_t *data_len )
++{
++    struct fields *impl;
++    BOOL ret = FALSE;
++
++    *meta = *data = NULL;
++    *meta_len = *data_len = 0;
++    if (!iface || iface->lpVtbl != &fields_vtbl) return FALSE;
++    impl = impl_from_ILoggingFields( iface );
++    AcquireSRWLockShared( &impl->lock );
++    if (!impl->failed && (*meta = malloc( impl->meta.len + 1 )) && (*data = malloc( impl->data.len + 1 )))
++    {
++        memcpy( *meta, impl->meta.data, impl->meta.len );
++        *meta_len = impl->meta.len;
++        memcpy( *data, impl->data.data, impl->data.len );
++        *data_len = impl->data.len;
++        ret = TRUE;
++    }
++    ReleaseSRWLockShared( &impl->lock );
++    if (!ret)
++    {
++        free( *meta );
++        free( *data );
++        *meta = *data = NULL;
++    }
++    return ret;
++}
++
+ static HRESULT WINAPI fields_QueryInterface( ILoggingFields *iface, REFIID iid, void **out )
+ {
+     struct fields *impl = impl_from_ILoggingFields( iface );
+@@ -115,6 +359,8 @@ static ULONG WINAPI fields_Release( ILoggingFields *iface )
+     if (!ref)
+     {
+         if (impl->ftm) IUnknown_Release( impl->ftm );
++        free( impl->meta.data );
++        free( impl->data.data );
+         free( impl );
+     }
+     return ref;
+@@ -143,6 +389,8 @@ static HRESULT WINAPI fields_Clear( ILoggingFields *iface )
+     impl->depth = 0;
+     impl->len = 0;
+     impl->text[0] = 0;
++    impl->meta.len = impl->data.len = 0;
++    impl->failed = FALSE;
+     ReleaseSRWLockExclusive( &impl->lock );
+     return S_OK;
+ }
+@@ -159,6 +407,9 @@ static HRESULT WINAPI fields_BeginStructWithTags( ILoggingFields *iface, HSTRING
+     if (impl->depth >= MAX_STRUCT_DEPTH) hr = HRESULT_FROM_WIN32( ERROR_STACK_OVERFLOW );
+     else
+     {
++        count_field( impl );
++        put_name( impl, name );
++        put_struct( impl, IN_STRUCT, 0, tags, &impl->count_pos[impl->depth] );
+         impl->depth++;
+         append( impl, buffer );
+     }
+@@ -189,7 +440,8 @@ static HRESULT WINAPI fields_EndStruct( ILoggingFields *iface )
+ 
+ static HRESULT WINAPI fields_AddEmptyWithFormatAndTags( ILoggingFields *iface, HSTRING name, LoggingFieldFormat format, INT32 tags )
+ {
+-    return add_field( impl_from_ILoggingFields( iface ), name, "(empty)", format, tags );
++    return add_values( impl_from_ILoggingFields( iface ), name, IN_NULL, OUT_NONE, format, tags, NULL, 0, 0, FALSE,
++                       "(empty)" );
+ }
+ 
+ static HRESULT WINAPI fields_AddEmptyWithFormat( ILoggingFields *iface, HSTRING name, LoggingFieldFormat format )
+@@ -222,10 +474,11 @@ static const char *text_Point( Point v ) { return wine_dbg_sprintf( "(%g,%g)", v
+ static const char *text_Size( Size v ) { return wine_dbg_sprintf( "(%gx%g)", v.Width, v.Height ); }
+ static const char *text_Rect( Rect v ) { return wine_dbg_sprintf( "(%g,%g %gx%g)", v.X, v.Y, v.Width, v.Height ); }
+ 
+-#define FIELD(N, T) \
++#define FIELD(N, T, IN, OUT) \
+ static HRESULT WINAPI fields_Add##N##WithFormatAndTags( ILoggingFields *iface, HSTRING name, T value, \
+                                                         LoggingFieldFormat format, INT32 tags ) \
+-{ return add_field( impl_from_ILoggingFields( iface ), name, text_##N( value ), format, tags ); } \
++{ return add_values( impl_from_ILoggingFields( iface ), name, IN, OUT, format, tags, &value, 1, sizeof(value), \
++                     FALSE, text_##N( value ) ); } \
+ static HRESULT WINAPI fields_Add##N##WithFormat( ILoggingFields *iface, HSTRING name, T value, LoggingFieldFormat format ) \
+ { return fields_Add##N##WithFormatAndTags( iface, name, value, format, 0 ); } \
+ static HRESULT WINAPI fields_Add##N( ILoggingFields *iface, HSTRING name, T value ) \
+@@ -234,8 +487,8 @@ static HRESULT WINAPI fields_Add##N##ArrayWithFormatAndTags( ILoggingFields *ifa
+                                                              LoggingFieldFormat format, INT32 tags ) \
+ { \
+     if (count && !value) return E_POINTER; \
+-    return add_field( impl_from_ILoggingFields( iface ), name, \
+-                      count ? wine_dbg_sprintf( "[%u: %s ...]", count, text_##N( value[0] ) ) : "[0]", format, tags ); \
++    return add_values( impl_from_ILoggingFields( iface ), name, IN, OUT, format, tags, value, count, sizeof(T), TRUE, \
++                       count ? wine_dbg_sprintf( "[%u: %s ...]", count, text_##N( value[0] ) ) : "[0]" ); \
+ } \
+ static HRESULT WINAPI fields_Add##N##ArrayWithFormat( ILoggingFields *iface, HSTRING name, UINT32 count, T *value, \
+                                                       LoggingFieldFormat format ) \
+@@ -243,24 +496,24 @@ static HRESULT WINAPI fields_Add##N##ArrayWithFormat( ILoggingFields *iface, HST
+ static HRESULT WINAPI fields_Add##N##Array( ILoggingFields *iface, HSTRING name, UINT32 count, T *value ) \
+ { return fields_Add##N##ArrayWithFormatAndTags( iface, name, count, value, LoggingFieldFormat_Default, 0 ); }
+ 
+-FIELD(UInt8, BYTE)
+-FIELD(Int16, INT16)
+-FIELD(UInt16, UINT16)
+-FIELD(Int32, INT32)
+-FIELD(UInt32, UINT32)
+-FIELD(Int64, INT64)
+-FIELD(UInt64, UINT64)
+-FIELD(Single, FLOAT)
+-FIELD(Double, DOUBLE)
+-FIELD(Char16, WCHAR)
+-FIELD(Boolean, boolean)
+-FIELD(String, HSTRING)
+-FIELD(Guid, GUID)
+-FIELD(DateTime, DateTime)
+-FIELD(TimeSpan, TimeSpan)
+-FIELD(Point, Point)
+-FIELD(Size, Size)
+-FIELD(Rect, Rect)
++FIELD(UInt8, BYTE, IN_UINT8, OUT_NONE)
++FIELD(Int16, INT16, IN_INT16, OUT_NONE)
++FIELD(UInt16, UINT16, IN_UINT16, OUT_NONE)
++FIELD(Int32, INT32, IN_INT32, OUT_NONE)
++FIELD(UInt32, UINT32, IN_UINT32, OUT_NONE)
++FIELD(Int64, INT64, IN_INT64, OUT_NONE)
++FIELD(UInt64, UINT64, IN_UINT64, OUT_NONE)
++FIELD(Single, FLOAT, IN_FLOAT, OUT_NONE)
++FIELD(Double, DOUBLE, IN_DOUBLE, OUT_NONE)
++FIELD(Char16, WCHAR, IN_UINT16, OUT_STRING)
++FIELD(Boolean, boolean, IN_UINT8, OUT_BOOLEAN)
++FIELD(String, HSTRING, IN_COUNTEDSTRING, OUT_NONE)
++FIELD(Guid, GUID, IN_GUID, OUT_NONE)
++FIELD(DateTime, DateTime, IN_FILETIME, OUT_NONE)
++FIELD(TimeSpan, TimeSpan, IN_INT64, OUT_NONE)
++FIELD(Point, Point, IN_POINT, OUT_NONE)
++FIELD(Size, Size, IN_SIZE, OUT_NONE)
++FIELD(Rect, Rect, IN_RECT, OUT_NONE)
+ 
+ #define FIELD_VTBL(N) \
+     fields_Add##N, fields_Add##N##WithFormat, fields_Add##N##WithFormatAndTags, \
+@@ -311,19 +564,24 @@ static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLev
+     return get_trust_level( level );
+ }
+ 
+-static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++HRESULT fields_create( ILoggingFields **out )
+ {
+     struct fields *impl;
+ 
+-    if (!instance) return E_POINTER;
++    if (!out) return E_POINTER;
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->ILoggingFields_iface.lpVtbl = &fields_vtbl;
+     impl->ref = 1;
+     InitializeSRWLock( &impl->lock );
+-    *instance = (IInspectable *)&impl->ILoggingFields_iface;
++    *out = &impl->ILoggingFields_iface;
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return fields_create( (ILoggingFields **)instance );
++}
++
+ static const struct IActivationFactoryVtbl factory_vtbl =
+ {
+     factory_QueryInterface, factory_AddRef, factory_Release,
+diff --git a/dlls/winrttracing/private.h b/dlls/winrttracing/private.h
+index 3fefd4a..8688866 100644
+--- a/dlls/winrttracing/private.h
++++ b/dlls/winrttracing/private.h
+@@ -148,5 +148,8 @@ extern IActivationFactory *activity_factory;
+ extern IActivationFactory *fields_factory;
+ /* the fields as text, for the debug channel */
+ const char *fields_text( ILoggingFields *fields );
++HRESULT fields_create( ILoggingFields **out );
++BOOL fields_payload( ILoggingFields *fields, BYTE **meta, size_t *meta_len, BYTE **data, size_t *data_len );
++void put_tags( BYTE *out, INT32 tags );
+ 
+ #endif
+diff --git a/include/evntcons.h b/include/evntcons.h
+index aa850eb..87d847a 100644
+--- a/include/evntcons.h
++++ b/include/evntcons.h
+@@ -28,7 +28,18 @@
+ #define EVENT_HEADER_EXT_TYPE_INSTANCE_INFO      0x0004
+ #define EVENT_HEADER_EXT_TYPE_STACK_TRACE32      0x0005
+ #define EVENT_HEADER_EXT_TYPE_STACK_TRACE64      0x0006
++#define EVENT_HEADER_EXT_TYPE_PEBS_INDEX         0x0007
++#define EVENT_HEADER_EXT_TYPE_PMC_COUNTERS       0x0008
++#define EVENT_HEADER_EXT_TYPE_PSM_KEY            0x0009
++#define EVENT_HEADER_EXT_TYPE_EVENT_KEY          0x000a
++#define EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL    0x000b
++#define EVENT_HEADER_EXT_TYPE_PROV_TRAITS        0x000c
+ #define EVENT_HEADER_EXT_TYPE_PROCESS_START_KEY  0x000d
++#define EVENT_HEADER_EXT_TYPE_CONTROL_GUID       0x000e
++#define EVENT_HEADER_EXT_TYPE_QPC_DELTA          0x000f
++#define EVENT_HEADER_EXT_TYPE_CONTAINER_ID       0x0010
++#define EVENT_HEADER_EXT_TYPE_STACK_KEY32        0x0011
++#define EVENT_HEADER_EXT_TYPE_STACK_KEY64        0x0012
+ 
+ #define EVENT_HEADER_PROPERTY_XML             0x0001
+ #define EVENT_HEADER_PROPERTY_FORWARDED_XML   0x0002
+diff --git a/include/evntprov.h b/include/evntprov.h
+index 7fa1c46..6fcf739 100644
+--- a/include/evntprov.h
++++ b/include/evntprov.h
+@@ -32,11 +32,25 @@ extern "C" {
+ 
+ typedef ULONGLONG REGHANDLE, *PREGHANDLE;
+ 
++#define EVENT_DATA_DESCRIPTOR_TYPE_NONE               0
++#define EVENT_DATA_DESCRIPTOR_TYPE_EVENT_METADATA     1
++#define EVENT_DATA_DESCRIPTOR_TYPE_PROVIDER_METADATA  2
++#define EVENT_DATA_DESCRIPTOR_TYPE_TIMESTAMP_OVERRIDE 3
++
+ typedef struct _EVENT_DATA_DESCRIPTOR
+ {
+     ULONGLONG   Ptr;
+     ULONG       Size;
+-    ULONG       Reserved;
++    union
++    {
++        ULONG   Reserved;
++        struct
++        {
++            UCHAR  Type;
++            UCHAR  Reserved1;
++            USHORT Reserved2;
++        } DUMMYSTRUCTNAME;
++    } DUMMYUNIONNAME;
+ } EVENT_DATA_DESCRIPTOR, *PEVENT_DATA_DESCRIPTOR;
+ 
+ typedef struct _EVENT_DESCRIPTOR
+@@ -81,6 +95,13 @@ ULONG EVNTAPI EventWrite(REGHANDLE,PCEVENT_DESCRIPTOR,ULONG,PEVENT_DATA_DESCRIPT
+ ULONG EVNTAPI EventWriteString(REGHANDLE,UCHAR,ULONGLONG,const WCHAR *);
+ ULONG EVNTAPI EventWriteTransfer(REGHANDLE,PCEVENT_DESCRIPTOR,LPCGUID,LPCGUID,ULONG,PEVENT_DATA_DESCRIPTOR);
+ 
++static inline void EventDataDescCreate(PEVENT_DATA_DESCRIPTOR desc, const void *ptr, ULONG size)
++{
++    desc->Ptr = (ULONGLONG)(ULONG_PTR)ptr;
++    desc->Size = size;
++    desc->Reserved = 0;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/include/wine/sg_etw.h b/include/wine/sg_etw.h
+index 49d9ff0..9d51d89 100644
+--- a/include/wine/sg_etw.h
++++ b/include/wine/sg_etw.h
+@@ -30,7 +30,7 @@
+ #include <evntprov.h>
+ #include <evntcons.h>
+ 
+-#define SG_ETW_MAGIC           0x31575445  /* "ETW1" */
++#define SG_ETW_MAGIC           0x32575445  /* "ETW2" */
+ #define SG_ETW_MAX_SESSIONS    64
+ #define SG_ETW_MAX_PROVIDERS   64
+ #define SG_ETW_MAX_PROCESSES   512
+@@ -75,10 +75,12 @@ struct sg_etw_session
+     LONGLONG  start_time;
+     GUID      guid;
+     ULONG     provider_count;
+-    ULONG     reserved;
++    DWORD     owner_pid;           /* a private session's process: it logs only that process's events */
+     WCHAR     name[SG_ETW_NAME_LEN];
+-    WCHAR     logfile[MAX_PATH];
++    WCHAR     logfile[MAX_PATH];   /* with EVENT_TRACE_FILE_MODE_NEWFILE, a pattern with %d */
+     struct sg_etw_provider providers[SG_ETW_MAX_PROVIDERS];
++    ULONG     file_number;         /* EVENT_TRACE_FILE_MODE_NEWFILE: the file being written, from 1 */
++    ULONG     reserved;
+ };
+ 
+ struct sg_etw_shared
+@@ -116,8 +118,17 @@ struct sg_etw_record
+     ULONG        has_related;
+     ULONG        user_data_length;
+     ULONG        pointer_size;
++    ULONG        ext_length;       /* the extended data items, before the user data */
++    /* the extended data items (struct sg_etw_ext, each rounded to 8), then the user data */
++};
++
++/* an extended data item of an event: provider traits, a TraceLogging schema */
++struct sg_etw_ext
++{
++    USHORT       type;             /* EVENT_HEADER_EXT_TYPE_* */
++    USHORT       size;
+     ULONG        reserved;
+-    /* the user data follows */
++    /* the data follows */
+ };
+ 
+ #define SG_ETW_FILE_MAGIC "SGETW\0\0\1"
+@@ -200,6 +211,69 @@ static inline void *sg_etw_map( const WCHAR *object_name, const WCHAR *leaf, ULO
+     return ptr;
+ }
+ 
++static inline void sg_etw_copy( WCHAR *dst, const WCHAR *src, ULONG len )
++{
++    ULONG i;
++    for (i = 0; i + 1 < len && src[i]; i++) dst[i] = src[i];
++    if (len) dst[i] = 0;
++}
++
++/* the file a session writes now: its pattern's %d is the file number */
++static inline void sg_etw_current_file( const struct sg_etw_session *session, WCHAR *path, ULONG len )
++{
++    const WCHAR *p;
++
++    if ((session->mode & EVENT_TRACE_FILE_MODE_NEWFILE) && (p = wcsstr( session->logfile, L"%d" )))
++    {
++        swprintf( path, len, L"%.*s%u%s", (int)(p - session->logfile), session->logfile,
++                  session->file_number ? session->file_number : 1, p + 2 );
++        return;
++    }
++    sg_etw_copy( path, session->logfile, len );
++}
++
++/* the size a session's file may reach before the next one, in bytes; 0: no limit */
++static inline ULONGLONG sg_etw_max_file_bytes( const struct sg_etw_session *session )
++{
++    return (ULONGLONG)session->max_file_size * ((session->mode & EVENT_TRACE_USE_KBYTES_FOR_SIZE) ? 1024 : 1024 * 1024);
++}
++
++/* a log file, started with its header when it is new */
++static inline NTSTATUS sg_etw_create_file( const struct sg_etw_session *session, const WCHAR *path, BOOL append )
++{
++    struct sg_etw_file_header header;
++    FILE_STANDARD_INFORMATION info;
++    UNICODE_STRING nt_name;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE file;
++    NTSTATUS status;
++
++    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL )) return STATUS_OBJECT_PATH_SYNTAX_BAD;
++    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    status = NtCreateFile( &file, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io, NULL,
++                           FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                           append ? FILE_OPEN_IF : FILE_OVERWRITE_IF,
++                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0 );
++    RtlFreeUnicodeString( &nt_name );
++    if (status) return status;
++    if (!NtQueryInformationFile( file, &io, &info, sizeof(info), FileStandardInformation ) &&
++        !info.EndOfFile.QuadPart)
++    {
++        memset( &header, 0, sizeof(header) );
++        memcpy( header.magic, SG_ETW_FILE_MAGIC, sizeof(header.magic) );
++        header.version = 1;
++        header.mode = session->mode;
++        header.start_time = session->start_time;
++        header.pointer_size = sizeof(void *);
++        header.buffer_size = session->buffer_size;
++        sg_etw_copy( header.logger_name, session->name, SG_ETW_NAME_LEN );
++        NtWriteFile( file, 0, NULL, NULL, &io, &header, sizeof(header), NULL, NULL );
++    }
++    NtClose( file );
++    return STATUS_SUCCESS;
++}
++
+ /* sessions of a previous start of the system are gone; with the mutex held */
+ static inline void sg_etw_check_boot( struct sg_etw_shared *shared )
+ {
