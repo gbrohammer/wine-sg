@@ -1,0 +1,1367 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media.playback.mediaplayer: Decode on the GPU, keep the picture there, and stop while out of sight.
+
+HTTP Live Streaming playlists whose fragmented MP4 segments are byte
+ranges of one file stopped after the first segment in FFmpeg's HLS
+demuxer when the connection was seekable; streams open with
+http_seekable=0. The packets of a stream are kept (up to 64 MB) while it
+is read, so a looping video starts again without opening the stream
+again, and a seek inside it needs no network.
+
+Videos decode with VA-API where the device has it, with one decoder
+thread up to 720p (four above). VA-API's video processor scales them and
+converts them to BGRA. Shown in a surface handle, the picture stays on
+the GPU: the player makes three shared Direct3D 11 textures, the Unix
+side imports their Vulkan memory (from win32u's file descriptors), maps
+the converted frame into Vulkan and copies it there, and dcomp's surfaces
+copy it from the texture (__wine_dcomp_present_surface_handle_texture).
+Without that it reads the frame back; without VA-API it converts with
+swscale, scaling in YUV to an even size and converting unscaled, which
+swscale does with SIMD.
+
+A video shown only in a surface handle that has not been drawn in sight
+for half a second is not decoded (Windows goes on decoding it). Without
+sound it waits where it stopped; with sound its clock goes on, and the
+picture catches up from the next key frame when it is seen again. While
+hidden it keeps reading the stream into the cache, so it resumes from
+whole packets.
+
+Tested with the media player tests (224, no failures; 230 on Windows,
+which has more of the API) and with a WinUI media player element showing
+HLS videos: 30 frames a second, loops without a gap, the player threads'
+CPU use down from about 150% to 8% for a page of videos.
+---
+diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
+index bc33e4b..257912b 100644
+--- a/dlls/windows.media.playback.mediaplayer/Makefile.in
++++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
+@@ -2,7 +2,7 @@ MODULE  = windows.media.playback.mediaplayer.dll
+ UNIXLIB = windows.media.playback.mediaplayer.so
+ IMPORTS = combase user32 shlwapi d3d11 dcomp
+ UNIX_CFLAGS = $(FFMPEG_CFLAGS)
+-UNIX_LIBS = $(FFMPEG_LIBS) -lswscale
++UNIX_LIBS = $(FFMPEG_LIBS) -lswscale -lavfilter -lwin32u
+ 
+ SOURCES = \
+ 	classes.idl \
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+index da94e45..2e072d6 100644
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -21,6 +21,9 @@
+ #include "private.h"
+ #include "unixlib.h"
+ 
++#include "d3d11_1.h"
++#include "dxgi1_2.h"
++#include "wine/vulkan.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
+@@ -198,7 +201,7 @@ struct media_player
+     UINT64 handle;
+     UINT32 width, height;
+     INT64 duration, position, seek_to;
+-    BOOL has_video;
++    BOOL has_video, has_audio;
+ 
+     boolean commands_enabled;
+ 
+@@ -214,6 +217,19 @@ struct media_player
+     BYTE *frame;            /* the current frame, BGRA */
+     UINT32 frame_width, frame_height;
+     BOOL has_frame;
++
++    /* shared textures the GPU puts the frames in, for the surface handle, without reading them back;
++     * only the worker thread uses them */
++    struct
++    {
++        ID3D11Texture2D *texture;
++        HANDLE handle;
++    } targets[PLAYER_MAX_TARGETS];
++    UINT targets_width, targets_height;
++    UINT64 targets_player;  /* the Unix player that has them */
++    UINT next_target;
++    UINT frame_target;      /* 1 + the target the current frame is in, 0 when it is in frame */
++    BOOL targets_off;
+ };
+ 
+ static inline struct media_player *impl_from_IMediaPlayer( IMediaPlayer *iface )
+@@ -239,6 +255,11 @@ static void media_player_destroy( struct media_player *impl )
+     if (impl->window) DestroyWindow( impl->window );
+     if (impl->wake) CloseHandle( impl->wake );
+     if (impl->video_handle) CloseHandle( impl->video_handle );
++    for (i = 0; i < PLAYER_MAX_TARGETS; i++)
++    {
++        if (impl->targets[i].texture) ID3D11Texture2D_Release( impl->targets[i].texture );
++        if (impl->targets[i].handle) CloseHandle( impl->targets[i].handle );
++    }
+     impl->cs.DebugInfo->Spare[0] = 0;
+     DeleteCriticalSection( &impl->cs );
+     free( impl->url );
+@@ -525,6 +546,7 @@ static void open_source( struct media_player *impl, char *url )
+     impl->height = params.height;
+     impl->duration = params.duration;
+     impl->has_video = params.has_video;
++    impl->has_audio = params.has_audio;
+     impl->position = 0;
+     impl->seek_to = -1;
+     play = impl->autoplay || impl->want_play;
+@@ -602,11 +624,17 @@ static void update_texture( ID3D11Texture2D *texture, const D3D11_BOX *box, cons
+ /* the current frame into the composition surface, at the surface's size */
+ static HRESULT (CDECL *present_surface_handle)( HANDLE handle, const void *bits, UINT pitch,
+                                                  UINT width, UINT height, BOOL opaque );
++static ULONGLONG (CDECL *surface_handle_shown)( HANDLE handle );
++static HRESULT (CDECL *present_surface_handle_texture)( HANDLE handle, UINT index, HANDLE texture,
++                                                         UINT width, UINT height, BOOL opaque );
++static INIT_ONCE present_once = INIT_ONCE_STATIC_INIT;
+ 
+ static BOOL WINAPI load_present_surface_handle( INIT_ONCE *once, void *param, void **context )
+ {
+     HMODULE module = GetModuleHandleW( L"dcomp.dll" );
+     if (module) present_surface_handle = (void *)GetProcAddress( module, "__wine_dcomp_present_surface_handle" );
++    if (module) surface_handle_shown = (void *)GetProcAddress( module, "__wine_dcomp_surface_handle_shown" );
++    if (module) present_surface_handle_texture = (void *)GetProcAddress( module, "__wine_dcomp_present_surface_handle_texture" );
+     if (!present_surface_handle) WARN( "no way to show the video in a surface handle\n" );
+     return TRUE;
+ }
+@@ -616,18 +644,25 @@ static BOOL WINAPI load_present_surface_handle( INIT_ONCE *once, void *param, vo
+  * frame's own size until then), at most 2048 pixels wide and high */
+ static void present_handle( struct media_player *impl, SIZE size )
+ {
+-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+     UINT32 width = size.cx, height = size.cy;
+     BYTE *pixels;
+ 
+     if (!impl->video_handle || !impl->has_frame || !width || !height) return;
+-    InitOnceExecuteOnce( &once, load_present_surface_handle, NULL, NULL );
++    InitOnceExecuteOnce( &present_once, load_present_surface_handle, NULL, NULL );
+     if (!present_surface_handle) return;
+     if (width > 2048 || height > 2048)
+     {
+         if (width > height) { height = max( 1, (UINT64)height * 2048 / width ); width = 2048; }
+         else { width = max( 1, (UINT64)width * 2048 / height ); height = 2048; }
+     }
++    if (impl->frame_target)
++    {
++        /* the next frame comes at another size */
++        if (width == impl->targets_width && height == impl->targets_height)
++            present_surface_handle_texture( impl->video_handle, impl->frame_target - 1,
++                                            impl->targets[impl->frame_target - 1].handle, width, height, TRUE );
++        return;
++    }
+     if (width == impl->frame_width && height == impl->frame_height)
+     {
+         present_surface_handle( impl->video_handle, impl->frame, width * 4, width, height, TRUE );
+@@ -687,11 +722,125 @@ static void draw_surface( struct media_player *impl )
+     ICompositionDrawingSurfaceInterop_Release( interop );
+ }
+ 
++static ID3D11Device *get_d3d_device(void);
++
++/* DXVK's interface to the Vulkan image of a resource */
++DEFINE_GUID(IID_IDXGIVkInteropSurface, 0x5546cf8c,0x77e7,0x4341,0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d);
++typedef struct IDXGIVkInteropSurface IDXGIVkInteropSurface;
++struct IDXGIVkInteropSurfaceVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IDXGIVkInteropSurface *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IDXGIVkInteropSurface *iface );
++    ULONG (WINAPI *Release)( IDXGIVkInteropSurface *iface );
++    HRESULT (WINAPI *GetDevice)( IDXGIVkInteropSurface *iface, IUnknown **device );
++    HRESULT (WINAPI *GetVulkanImageInfo)( IDXGIVkInteropSurface *iface, VkImage *image, VkImageLayout *layout,
++                                          VkImageCreateInfo *info );
++};
++struct IDXGIVkInteropSurface { const struct IDXGIVkInteropSurfaceVtbl *lpVtbl; };
++
++/* Shared textures for the frames at a size, given to the Unix player, which copies the frames the
++ * GPU decoded and scaled into them; FALSE if it can't. */
++static BOOL prepare_targets( struct media_player *impl, UINT64 player, UINT width, UINT height )
++{
++    D3D11_TEXTURE2D_DESC desc = {0};
++    ID3D11Texture2D *textures[PLAYER_MAX_TARGETS] = {0};
++    HANDLE handles[PLAYER_MAX_TARGETS] = {0};
++    ID3D11Device *device;
++    NTSTATUS status;
++    HRESULT hr;
++    UINT i;
++
++    if (impl->targets_off) return FALSE;
++    if (impl->targets_player == player && impl->targets_width == width && impl->targets_height == height) return TRUE;
++    InitOnceExecuteOnce( &present_once, load_present_surface_handle, NULL, NULL );
++    if (!present_surface_handle_texture || !(device = get_d3d_device())) goto off;
++
++    if (impl->targets_width != width || impl->targets_height != height)
++    {
++        desc.Width = width;
++        desc.Height = height;
++        desc.MipLevels = 1;
++        desc.ArraySize = 1;
++        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        desc.SampleDesc.Count = 1;
++        desc.Usage = D3D11_USAGE_DEFAULT;
++        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++        /* the new handles are made while the old ones are open, so surfaces that opened those see new values */
++        for (i = 0; i < PLAYER_MAX_TARGETS; i++)
++        {
++            IDXGIResource1 *resource;
++
++            if (FAILED(hr = ID3D11Device_CreateTexture2D( device, &desc, NULL, &textures[i] ))) break;
++            if (FAILED(hr = ID3D11Texture2D_QueryInterface( textures[i], &IID_IDXGIResource1, (void **)&resource ))) break;
++            hr = IDXGIResource1_CreateSharedHandle( resource, NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
++                                                    NULL, &handles[i] );
++            IDXGIResource1_Release( resource );
++            if (FAILED(hr)) break;
++        }
++        for (i = 0; i < PLAYER_MAX_TARGETS; i++)
++        {
++            if (impl->targets[i].texture) ID3D11Texture2D_Release( impl->targets[i].texture );
++            if (impl->targets[i].handle) CloseHandle( impl->targets[i].handle );
++            impl->targets[i].texture = textures[i];
++            impl->targets[i].handle = handles[i];
++        }
++        impl->targets_width = impl->targets_height = 0;
++        impl->targets_player = 0;
++        if (FAILED(hr))
++        {
++            WARN( "no shared texture, hr %#lx\n", hr );
++            goto off;
++        }
++        impl->targets_width = width;
++        impl->targets_height = height;
++    }
++
++    for (i = 0; i < PLAYER_MAX_TARGETS; i++)
++    {
++        struct player_set_target_params params = { .handle = player, .index = i, .width = width, .height = height };
++        VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
++        IDXGIVkInteropSurface *interop;
++
++        if (FAILED(hr = ID3D11Texture2D_QueryInterface( impl->targets[i].texture, &IID_IDXGIVkInteropSurface, (void **)&interop )))
++        {
++            TRACE( "the textures are not Vulkan images\n" );
++            goto off;
++        }
++        hr = interop->lpVtbl->GetVulkanImageInfo( interop, NULL, NULL, &info );
++        interop->lpVtbl->Release( interop );
++        if (FAILED(hr)) goto off;
++        params.texture = (UINT_PTR)impl->targets[i].handle;
++        params.format = info.format;
++        params.usage = info.usage;
++        /* views of a BGRA texture may be sRGB: DXVK makes its image mutable, with the formats listed */
++        params.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++        params.view_format_count = 2;
++        params.view_formats[0] = VK_FORMAT_B8G8R8A8_UNORM;
++        params.view_formats[1] = VK_FORMAT_B8G8R8A8_SRGB;
++        if ((status = PLAYER_CALL( set_target, &params )))
++        {
++            TRACE( "no copies into shared textures, status %#lx\n", status );
++            goto off;
++        }
++    }
++    impl->targets_player = player;
++    return TRUE;
++
++off:
++    impl->targets_off = TRUE;
++    return FALSE;
++}
++
+ static DWORD CALLBACK media_player_thread( void *arg )
+ {
+     struct media_player *impl = arg;
+     struct player_read_params read = {0};
+     UINT64 clock_start = 0;
++    ULONGLONG shown_since = 0, shown_check = 0, tick;
++    INT64 skip_until = -1;
++    BOOL hidden = FALSE, prefetched = FALSE;
++    UINT64 handle;
+     BYTE *buffer = NULL;
+     UINT32 buffer_size = 0;
+     BOOL playing = FALSE, preroll;
+@@ -745,6 +894,7 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             impl->seek_to = -1;
+             impl->position = seek;
+             impl->has_frame = FALSE;
++            prefetched = FALSE;
+             LeaveCriticalSection( &impl->cs );
+             PLAYER_CALL( seek, &params );
+             playing = FALSE;
+@@ -767,6 +917,75 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             WaitForSingleObject( impl->wake, INFINITE );
+             continue;
+         }
++        /* Shown only in a surface handle, a video out of sight is not decoded, until it is drawn in
++         * sight again (Windows goes on decoding it). Without sound it waits where it stopped; with
++         * sound its clock goes on (as its sound will), and the picture catches up when seen again. */
++        if (!preroll && impl->video_handle && !impl->frame_server && !impl->drawing_surface && impl->has_frame
++                && surface_handle_shown && ((tick = GetTickCount64()) - shown_check >= 100 || hidden))
++        {
++            ULONGLONG shown = surface_handle_shown( impl->video_handle );
++
++            shown_check = tick;
++            if (!playing && !hidden) shown_since = tick;
++            if (shown + 500 < tick && shown_since + 1000 < tick)
++            {
++                if (!hidden) TRACE( "%p: out of sight, video not decoded\n", impl );
++                hidden = TRUE;
++                if (impl->has_audio && playing)
++                {
++                    INT64 position = now_100ns() - clock_start;
++
++                    if (impl->duration && position >= impl->duration)
++                    {
++                        if (!impl->looping)
++                        {
++                            /* it ends as it would in sight: reading on from its end */
++                            struct player_seek_params params = { .handle = impl->handle, .time = impl->duration };
++
++                            impl->position = impl->duration;
++                            hidden = FALSE;
++                            shown_since = tick;
++                            LeaveCriticalSection( &impl->cs );
++                            PLAYER_CALL( seek, &params );
++                            continue;
++                        }
++                        else
++                        {
++                            position %= impl->duration;
++                            clock_start = now_100ns() - position;
++                        }
++                    }
++                    impl->position = position;
++                }
++                else playing = FALSE;
++                handle = impl->handle;
++                LeaveCriticalSection( &impl->cs );
++                /* the source is read on meanwhile: one left unread may not resume where it stopped */
++                if (!prefetched && handle)
++                {
++                    struct player_prefetch_params params = { .handle = handle, .count = 64 };
++                    if (PLAYER_CALL( prefetch, &params )) prefetched = TRUE;
++                }
++                WaitForSingleObject( impl->wake, prefetched ? 100 : 10 );
++                continue;
++            }
++            if (hidden)
++            {
++                TRACE( "%p: in sight again\n", impl );
++                hidden = FALSE;
++                prefetched = FALSE;
++                shown_since = tick;
++                if (impl->has_audio && playing && impl->handle)
++                {
++                    /* the picture goes to where the clock is: from the key frame before it, unseen */
++                    struct player_seek_params params = { .handle = impl->handle, .time = impl->position };
++
++                    LeaveCriticalSection( &impl->cs );
++                    if (!PLAYER_CALL( seek, &params )) skip_until = params.time;
++                    continue;
++                }
++            }
++        }
+         if (preroll) playing = FALSE;
+         else if (!playing)
+         {
+@@ -789,7 +1008,19 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             buffer = malloc( buffer_size );
+         }
+         read.handle = impl->handle;
+-        LeaveCriticalSection( &impl->cs );
++        read.target = ~0u;
++        if (read.out_width && !impl->drawing_surface)
++        {
++            UINT frame_target = impl->frame_target;
++            LeaveCriticalSection( &impl->cs );
++            if (prepare_targets( impl, read.handle, read.out_width, read.out_height ))
++            {
++                /* not the one shown */
++                if (impl->next_target + 1 == frame_target) impl->next_target = (impl->next_target + 1) % PLAYER_MAX_TARGETS;
++                read.target = impl->next_target;
++            }
++        }
++        else LeaveCriticalSection( &impl->cs );
+ 
+         read.buffer = buffer;
+         read.size = buffer ? buffer_size : 0;
+@@ -869,9 +1100,23 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             LeaveCriticalSection( &impl->cs );
+             continue;
+         }
++        if (read.time < skip_until)
++        {
++            LeaveCriticalSection( &impl->cs );
++            continue;
++        }
++        skip_until = -1;
++        if (read.on_gpu)
++        {
++            impl->frame_target = read.target + 1;
++            impl->next_target = (read.target + 1) % PLAYER_MAX_TARGETS;
++            impl->has_frame = TRUE;
++        }
++        else
+         {
+             BYTE *tmp = impl->frame;
+             UINT32 tmp_size = impl->frame ? impl->frame_width * impl->frame_height * 4 : 0;
++            impl->frame_target = 0;
+             impl->frame = buffer;
+             impl->frame_width = read.out_width;
+             impl->frame_height = read.out_height;
+@@ -1778,6 +2023,12 @@ static BOOL WINAPI create_d3d_device( INIT_ONCE *once, void *param, void **conte
+     return TRUE;
+ }
+ 
++static ID3D11Device *get_d3d_device(void)
++{
++    InitOnceExecuteOnce( &d3d_device_once, create_d3d_device, NULL, NULL );
++    return d3d_device;
++}
++
+ static HRESULT WINAPI media_player4_SetSurfaceSize( IMediaPlayer4 *iface, Size size )
+ {
+     struct media_player *impl = impl_from_IMediaPlayer4( iface );
+diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.c b/dlls/windows.media.playback.mediaplayer/unixlib.c
+index 0437c1d..e69a5d8 100644
+--- a/dlls/windows.media.playback.mediaplayer/unixlib.c
++++ b/dlls/windows.media.playback.mediaplayer/unixlib.c
+@@ -29,11 +29,20 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <errno.h>
+ 
+ #include <libavformat/avformat.h>
+ #include <libavcodec/avcodec.h>
+ #include <libavutil/imgutils.h>
++#include <libavutil/pixdesc.h>
++#include <libavutil/hwcontext.h>
++#include <libavfilter/avfilter.h>
++#include <libavfilter/buffersrc.h>
++#include <libavfilter/buffersink.h>
++#include <libavutil/hwcontext_vulkan.h>
++#include <pthread.h>
++#include <unistd.h>
+ #include <libswscale/swscale.h>
+ 
+ #include "ntstatus.h"
+@@ -50,13 +59,133 @@ struct player
+     AVCodecContext *codec;
+     AVPacket *packet;
+     AVFrame *frame;
+-    struct SwsContext *sws;
++    AVFrame *hw_frame;          /* a frame decoded by the GPU, before it is copied into frame */
++    /* frames decoded by the GPU are scaled and converted there too, only the result is read back */
++    AVFilterGraph *graph;
++    AVFilterContext *graph_in, *graph_out;
++    AVBufferRef *graph_frames;  /* the decoder's frame pool the graph was made for */
++    AVFrame *converted;
++    UINT graph_width, graph_height;
++    BOOL graph_to_vulkan;       /* the graph ends in Vulkan images, not in memory */
++    BOOL gpu_failed;            /* do it on the CPU */
++    /* shared textures the frames are copied into by the GPU (player_set_target) */
++    struct gpu_target
++    {
++        VkImage image;
++        VkDeviceMemory memory;
++        UINT width, height;
++    } targets[PLAYER_MAX_TARGETS];
++    VkCommandPool pool;
++    VkCommandBuffer commands;
++    VkFence fence;
++    BOOL targets_failed;
++    struct SwsContext *sws;     /* the frame to the output: scaled in its own format if YUV */
++    struct SwsContext *sws_rgb; /* then, if scaled that way, converted to BGRA at the output size */
++    AVFrame *scaled;            /* even sized: the SIMD conversion takes only even sizes */
++    BYTE *rgb;                  /* its conversion, when the output is not that size */
+     int stream;
+     int sws_width, sws_height, sws_format, sws_out_width, sws_out_height;
+     const LONG *abort;
+     BOOL draining;
++    /* the stream's packets, kept from the start while they fit, so that looping and seeking need
++     * not open a network stream again */
++    AVPacket **cache;
++    size_t cache_count, cache_capacity, cache_bytes;
++    size_t cache_pos;   /* the next packet to decode, if below cache_count */
++    BOOL cache_valid;   /* packets read are added: it holds every packet from the start so far */
++    BOOL cache_complete; /* and up to the end */
+ };
+ 
++#define CACHE_LIMIT (64 << 20)
++
++/* video is decoded by the GPU where VA-API can, as Windows' media engine decodes with DXVA;
++ * one device serves every player */
++static AVBufferRef *hw_device;
++
++static void create_hw_device(void)
++{
++    int ret;
++
++    if ((ret = av_hwdevice_ctx_create( &hw_device, AV_HWDEVICE_TYPE_VAAPI, NULL, NULL, 0 )) < 0)
++    {
++        TRACE( "no VA-API device, error %d; video is decoded by the CPU\n", ret );
++        hw_device = NULL;
++    }
++}
++
++static enum AVPixelFormat get_format( AVCodecContext *codec, const enum AVPixelFormat *formats )
++{
++    const enum AVPixelFormat *format;
++
++    for (format = formats; *format != AV_PIX_FMT_NONE; format++)
++        if (*format == AV_PIX_FMT_VAAPI) return *format;
++    return avcodec_default_get_format( codec, formats );
++}
++
++static void cache_free( struct player *player )
++{
++    while (player->cache_count) av_packet_free( &player->cache[--player->cache_count] );
++    free( player->cache );
++    player->cache = NULL;
++    player->cache_capacity = player->cache_bytes = player->cache_pos = 0;
++    player->cache_valid = player->cache_complete = FALSE;
++}
++
++static void cache_add( struct player *player, const AVPacket *packet )
++{
++    AVPacket **cache;
++
++    if (!player->cache_valid || player->cache_complete) return;
++    if (player->cache_bytes + packet->size > CACHE_LIMIT) goto full;
++    if (player->cache_count == player->cache_capacity)
++    {
++        size_t capacity = max( 256, player->cache_capacity * 2 );
++        if (!(cache = realloc( player->cache, capacity * sizeof(*cache) ))) goto full;
++        player->cache = cache;
++        player->cache_capacity = capacity;
++    }
++    if (!(player->cache[player->cache_count] = av_packet_clone( packet ))) goto full;
++    player->cache_count++;
++    player->cache_bytes += packet->size;
++    return;
++full:
++    /* no more is kept; what is kept is still decoded */
++    player->cache_valid = FALSE;
++}
++
++/* the stream's next packet from the source, kept if it can be; AVERROR_EOF at its end */
++static int read_packet( struct player *player )
++{
++    int ret;
++
++    for (;;)
++    {
++        if ((ret = av_read_frame( player->format, player->packet )) < 0)
++        {
++            if (ret == AVERROR_EOF && player->cache_valid) player->cache_complete = TRUE;
++            return ret;
++        }
++        if (player->packet->stream_index == player->stream) break;
++        av_packet_unref( player->packet );
++    }
++    cache_add( player, player->packet );
++    return 0;
++}
++
++/* the next packet to decode: kept ones first */
++static int next_packet( struct player *player )
++{
++    size_t count;
++    int ret;
++
++    if (player->cache_pos < player->cache_count)
++        return av_packet_ref( player->packet, player->cache[player->cache_pos++] );
++    if (player->cache_complete) return AVERROR_EOF;
++    count = player->cache_count;
++    if (!(ret = read_packet( player )) && player->cache_count > count) player->cache_pos = player->cache_count;
++    return ret;
++}
++
+ static int interrupt_callback( void *opaque )
+ {
+     struct player *player = opaque;
+@@ -87,10 +216,21 @@ static NTSTATUS player_init( void *args )
+     return STATUS_SUCCESS;
+ }
+ 
++static void targets_free( struct player *player );
++
+ static void player_free( struct player *player )
+ {
++    cache_free( player );
+     if (player->sws) sws_freeContext( player->sws );
++    if (player->sws_rgb) sws_freeContext( player->sws_rgb );
++    av_frame_free( &player->scaled );
++    free( player->rgb );
+     av_frame_free( &player->frame );
++    av_frame_free( &player->hw_frame );
++    avfilter_graph_free( &player->graph );
++    av_buffer_unref( &player->graph_frames );
++    av_frame_free( &player->converted );
++    targets_free( player );
+     av_packet_free( &player->packet );
+     avcodec_free_context( &player->codec );
+     if (player->format) avformat_close_input( &player->format );
+@@ -107,6 +247,7 @@ static NTSTATUS player_open( void *args )
+ {
+     struct player_open_params *params = args;
+     const AVCodec *decoder = NULL;
++    AVDictionary *options = NULL;
+     struct player *player;
+     AVStream *stream;
+     int ret, i;
+@@ -120,7 +261,12 @@ static NTSTATUS player_open( void *args )
+     player->format->interrupt_callback.callback = interrupt_callback;
+     player->format->interrupt_callback.opaque = player;
+ 
+-    if ((ret = avformat_open_input( &player->format, params->url, NULL, NULL )) < 0)
++    /* FFmpeg's HLS reader, on a seekable HTTP connection, ends a playlist whose segments are byte
++     * ranges of one fragmented MP4 file after the first segment */
++    av_dict_set( &options, "http_seekable", "0", 0 );
++    ret = avformat_open_input( &player->format, params->url, NULL, &options );
++    av_dict_free( &options );
++    if (ret < 0)
+     {
+         WARN( "failed to open %s, error %d\n", debugstr_a( params->url ), ret );
+         player->format = NULL;
+@@ -141,7 +287,23 @@ static NTSTATUS player_open( void *args )
+         if (!(player->codec = avcodec_alloc_context3( decoder ))) goto failed;
+         if (avcodec_parameters_to_context( player->codec, stream->codecpar ) < 0) goto failed;
+         player->codec->pkt_timebase = stream->time_base;
+-        player->codec->thread_count = 0;
++        /* playback needs real time only: one thread decodes up to 720p many times faster than that,
++         * and FFmpeg's default of a thread per CPU doubles the work on small videos */
++        player->codec->thread_count = (INT64)player->codec->width * player->codec->height <= 1280 * 720 ? 1 : 4;
++        {
++            static pthread_once_t once = PTHREAD_ONCE_INIT;
++            const AVCodecHWConfig *config;
++
++            pthread_once( &once, create_hw_device );
++            for (i = 0; hw_device && (config = avcodec_get_hw_config( decoder, i )); i++)
++            {
++                if (config->device_type != AV_HWDEVICE_TYPE_VAAPI
++                        || !(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
++                player->codec->hw_device_ctx = av_buffer_ref( hw_device );
++                player->codec->get_format = get_format;
++                break;
++            }
++        }
+         if ((ret = avcodec_open2( player->codec, decoder, NULL )) < 0)
+         {
+             WARN( "failed to open decoder %s, error %d\n", decoder->name, ret );
+@@ -164,8 +326,10 @@ static NTSTATUS player_open( void *args )
+     if (player->format->duration > 0)
+         params->duration = to_100ns( player->format->duration, AV_TIME_BASE_Q );
+ 
+-    if (!(player->packet = av_packet_alloc()) || !(player->frame = av_frame_alloc())) goto failed;
++    if (!(player->packet = av_packet_alloc()) || !(player->frame = av_frame_alloc())
++            || !(player->hw_frame = av_frame_alloc())) goto failed;
+ 
++    player->cache_valid = player->stream >= 0;
+     params->handle = (UINT_PTR)player;
+     return STATUS_SUCCESS;
+ 
+@@ -184,20 +348,427 @@ static int receive_frame( struct player *player )
+         if ((ret = avcodec_receive_frame( player->codec, player->frame )) != AVERROR(EAGAIN)) return ret;
+         if (player->draining) return AVERROR_EOF;
+ 
+-        if ((ret = av_read_frame( player->format, player->packet )) < 0)
++        ret = next_packet( player );
++        if (ret < 0)
+         {
+             if (ret != AVERROR_EOF) WARN( "read error %d\n", ret );
+             player->draining = TRUE;
+             avcodec_send_packet( player->codec, NULL );
+             continue;
+         }
+-        if (player->packet->stream_index == player->stream)
+-            ret = avcodec_send_packet( player->codec, player->packet );
++        ret = avcodec_send_packet( player->codec, player->packet );
+         av_packet_unref( player->packet );
+         if (ret < 0 && ret != AVERROR(EAGAIN)) WARN( "decoding error %d\n", ret );
+     }
+ }
+ 
++/* The Vulkan device of the VA-API device, for copying frames into shared textures; the textures of
++ * Direct3D (DXVK) are Vulkan memory, which win32u hands out as file descriptors. */
++static AVBufferRef *vk_device;
++static uint32_t vk_queue_family;
++static VkQueue vk_queue;
++
++#define VK_FUNCS \
++    VK_FUNC(vkAllocateCommandBuffers) \
++    VK_FUNC(vkAllocateMemory) \
++    VK_FUNC(vkBeginCommandBuffer) \
++    VK_FUNC(vkBindImageMemory) \
++    VK_FUNC(vkCmdCopyImage) \
++    VK_FUNC(vkCmdPipelineBarrier) \
++    VK_FUNC(vkCreateCommandPool) \
++    VK_FUNC(vkCreateFence) \
++    VK_FUNC(vkCreateImage) \
++    VK_FUNC(vkDestroyCommandPool) \
++    VK_FUNC(vkDestroyFence) \
++    VK_FUNC(vkDestroyImage) \
++    VK_FUNC(vkDeviceWaitIdle) \
++    VK_FUNC(vkEndCommandBuffer) \
++    VK_FUNC(vkFreeMemory) \
++    VK_FUNC(vkGetDeviceQueue) \
++    VK_FUNC(vkGetDeviceQueue2) \
++    VK_FUNC(vkGetImageMemoryRequirements) \
++    VK_FUNC(vkQueueSubmit) \
++    VK_FUNC(vkResetCommandBuffer) \
++    VK_FUNC(vkResetFences) \
++    VK_FUNC(vkWaitForFences)
++
++#define VK_FUNC(f) static PFN_##f p_##f;
++VK_FUNCS
++#undef VK_FUNC
++static PFN_vkGetPhysicalDeviceMemoryProperties p_vkGetPhysicalDeviceMemoryProperties;
++
++/* win32u.so: the file descriptor of a shared resource's Vulkan memory */
++extern int __wine_kmt_vk_open_fd( UINT local, UINT global, HANDLE nt_handle, UINT64 *size );
++
++static void create_vk_device(void)
++{
++    AVHWDeviceContext *context;
++    AVVulkanDeviceContext *vk;
++    PFN_vkGetDeviceProcAddr get_device_proc;
++    int i, ret;
++
++    if (!hw_device) return;
++    if ((ret = av_hwdevice_ctx_create_derived( &vk_device, AV_HWDEVICE_TYPE_VULKAN, hw_device, 0 )) < 0)
++    {
++        TRACE( "no Vulkan device for the VA-API device, error %d\n", ret );
++        vk_device = NULL;
++        return;
++    }
++    context = (AVHWDeviceContext *)vk_device->data;
++    vk = context->hwctx;
++    get_device_proc = (PFN_vkGetDeviceProcAddr)vk->get_proc_addr( vk->inst, "vkGetDeviceProcAddr" );
++    p_vkGetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)vk->get_proc_addr( vk->inst,
++            "vkGetPhysicalDeviceMemoryProperties" );
++#define VK_FUNC(f) if (!(p_##f = (PFN_##f)get_device_proc( vk->act_dev, #f ))) goto failed;
++    VK_FUNCS
++#undef VK_FUNC
++    if (!p_vkGetPhysicalDeviceMemoryProperties) goto failed;
++    for (i = 0; i < vk->nb_qf; i++)
++        if (vk->qf[i].flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) break;
++    if (i == vk->nb_qf) goto failed;
++    vk_queue_family = vk->qf[i].idx;
++    p_vkGetDeviceQueue( vk->act_dev, vk_queue_family, 0, &vk_queue );
++    if (!vk_queue)
++    {
++        /* FFmpeg makes its queues internally synchronized where the driver can */
++        VkDeviceQueueInfo2 queue_info = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2 };
++
++        queue_info.flags = VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR;
++        queue_info.queueFamilyIndex = vk_queue_family;
++        p_vkGetDeviceQueue2( vk->act_dev, &queue_info, &vk_queue );
++    }
++    if (!vk_queue) goto failed;
++    return;
++
++failed:
++    WARN( "the Vulkan device lacks what copying frames needs\n" );
++    av_buffer_unref( &vk_device );
++}
++
++static VkDevice vk_handle(void)
++{
++    return ((AVVulkanDeviceContext *)((AVHWDeviceContext *)vk_device->data)->hwctx)->act_dev;
++}
++
++static void target_free( struct gpu_target *target )
++{
++    if (target->image) p_vkDestroyImage( vk_handle(), target->image, NULL );
++    if (target->memory) p_vkFreeMemory( vk_handle(), target->memory, NULL );
++    memset( target, 0, sizeof(*target) );
++}
++
++static void targets_free( struct player *player )
++{
++    UINT i;
++
++    if (!vk_device) return;
++    for (i = 0; i < PLAYER_MAX_TARGETS; i++) target_free( &player->targets[i] );
++    if (player->fence) p_vkDestroyFence( vk_handle(), player->fence, NULL );
++    if (player->pool) p_vkDestroyCommandPool( vk_handle(), player->pool, NULL );
++    player->fence = VK_NULL_HANDLE;
++    player->pool = VK_NULL_HANDLE;
++    player->commands = VK_NULL_HANDLE;
++}
++
++static NTSTATUS player_set_target( void *args )
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    struct player_set_target_params *params = args;
++    struct player *player = (struct player *)(UINT_PTR)params->handle;
++    VkExternalMemoryImageCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
++    VkImageFormatListCreateInfo formats = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
++    VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
++    VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
++    VkImportMemoryFdInfoKHR import = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
++    VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++    VkPhysicalDeviceMemoryProperties properties;
++    VkMemoryRequirements requirements;
++    struct gpu_target *target;
++    VkDevice device;
++    UINT64 size;
++    UINT i;
++    int fd;
++
++    wine_thread = TRUE;
++
++    if (params->index >= PLAYER_MAX_TARGETS) return STATUS_INVALID_PARAMETER;
++    pthread_once( &once, create_vk_device );
++    if (!vk_device) return STATUS_NOT_SUPPORTED;
++    device = vk_handle();
++    target = &player->targets[params->index];
++    target_free( target );
++    if (!params->texture) return STATUS_SUCCESS;
++    if (params->view_format_count > ARRAY_SIZE(params->view_formats)) return STATUS_INVALID_PARAMETER;
++
++    if (!player->pool)
++    {
++        VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
++        VkCommandBufferAllocateInfo buffer_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
++        VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++
++        pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++        pool_info.queueFamilyIndex = vk_queue_family;
++        if (p_vkCreateCommandPool( device, &pool_info, NULL, &player->pool )) goto failed;
++        buffer_info.commandPool = player->pool;
++        buffer_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++        buffer_info.commandBufferCount = 1;
++        if (p_vkAllocateCommandBuffers( device, &buffer_info, &player->commands )) goto failed;
++        if (p_vkCreateFence( device, &fence_info, NULL, &player->fence )) goto failed;
++    }
++
++    /* the image as DXVK made it, or its memory is laid out otherwise */
++    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++    info.pNext = &external;
++    if (params->view_format_count)
++    {
++        formats.viewFormatCount = params->view_format_count;
++        formats.pViewFormats = (const VkFormat *)params->view_formats;
++        external.pNext = &formats;
++    }
++    info.flags = params->flags;
++    info.imageType = VK_IMAGE_TYPE_2D;
++    info.format = params->format;
++    info.extent.width = params->width;
++    info.extent.height = params->height;
++    info.extent.depth = 1;
++    info.mipLevels = 1;
++    info.arrayLayers = 1;
++    info.samples = VK_SAMPLE_COUNT_1_BIT;
++    info.tiling = VK_IMAGE_TILING_OPTIMAL;
++    info.usage = params->usage;
++    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    if (p_vkCreateImage( device, &info, NULL, &target->image )) goto failed;
++
++    if ((fd = __wine_kmt_vk_open_fd( 0, 0, (HANDLE)(UINT_PTR)params->texture, &size )) < 0)
++    {
++        WARN( "no file descriptor for texture %#llx\n", (unsigned long long)params->texture );
++        goto failed;
++    }
++    p_vkGetImageMemoryRequirements( device, target->image, &requirements );
++    p_vkGetPhysicalDeviceMemoryProperties( ((AVVulkanDeviceContext *)((AVHWDeviceContext *)vk_device->data)->hwctx)->phys_dev,
++                                           &properties );
++    for (i = 0; i < properties.memoryTypeCount; i++)
++        if ((requirements.memoryTypeBits & (1u << i))
++                && (properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) break;
++    if (i == properties.memoryTypeCount)
++    {
++        close( fd );
++        goto failed;
++    }
++    dedicated.image = target->image;
++    import.pNext = &dedicated;
++    import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++    import.fd = fd;
++    allocate.pNext = &import;
++    allocate.allocationSize = max( size, requirements.size );
++    allocate.memoryTypeIndex = i;
++    if (p_vkAllocateMemory( device, &allocate, NULL, &target->memory ))
++    {
++        close( fd );
++        goto failed;
++    }
++    if (p_vkBindImageMemory( device, target->image, target->memory, 0 )) goto failed;
++    target->width = params->width;
++    target->height = params->height;
++    TRACE( "target %u: %ux%u, usage %#x\n", params->index, params->width, params->height, params->usage );
++    return STATUS_SUCCESS;
++
++failed:
++    WARN( "could not use texture %#llx\n", (unsigned long long)params->texture );
++    target_free( target );
++    return STATUS_UNSUCCESSFUL;
++}
++
++/* the frame (a Vulkan image of the GPU's picture) into a target, by the GPU */
++static int copy_to_target( struct player *player, AVFrame *frame, struct gpu_target *target )
++{
++    AVHWFramesContext *frames = (AVHWFramesContext *)frame->hw_frames_ctx->data;
++    AVHWDeviceContext *device_context = (AVHWDeviceContext *)vk_device->data;
++    AVVulkanFramesContext *vk_frames = frames->hwctx;
++    AVVkFrame *source = (AVVkFrame *)frame->data[0];
++    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++    VkTimelineSemaphoreSubmitInfo timeline = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
++    VkImageMemoryBarrier barriers[2] = {{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }, { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }};
++    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    UINT64 wait_value, signal_value;
++    VkDevice device = vk_handle();
++    VkImageCopy region = {{ 0 }};
++    VkResult result;
++
++    if (frames->device_ref->data != vk_device->data) return AVERROR(EINVAL);
++    /* the frames FFmpeg maps from another device may come without these */
++    if (vk_frames->lock_frame) vk_frames->lock_frame( frames, source );
++
++    p_vkResetFences( device, 1, &player->fence );
++    p_vkResetCommandBuffer( player->commands, 0 );
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    p_vkBeginCommandBuffer( player->commands, &begin );
++
++    barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barriers[0].oldLayout = source->layout[0];
++    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    barriers[0].srcQueueFamilyIndex = barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    if (source->queue_family[0] != VK_QUEUE_FAMILY_IGNORED && source->queue_family[0] != vk_queue_family)
++    {
++        barriers[0].srcQueueFamilyIndex = source->queue_family[0];
++        barriers[0].dstQueueFamilyIndex = vk_queue_family;
++    }
++    barriers[0].image = source->img[0];
++    barriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    barriers[0].subresourceRange.levelCount = 1;
++    barriers[0].subresourceRange.layerCount = 1;
++    /* the target's content is replaced whole; it comes from, and goes back to, the other device */
++    barriers[1].srcAccessMask = 0;
++    barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++    barriers[1].dstQueueFamilyIndex = vk_queue_family;
++    barriers[1].image = target->image;
++    barriers[1].subresourceRange = barriers[0].subresourceRange;
++    p_vkCmdPipelineBarrier( player->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                            0, 0, NULL, 0, NULL, 2, barriers );
++
++    region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
++    region.extent.width = min( (UINT)frame->width, target->width );
++    region.extent.height = min( (UINT)frame->height, target->height );
++    region.extent.depth = 1;
++    p_vkCmdCopyImage( player->commands, source->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                      target->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
++
++    /* in the layout DXVK keeps shared images in, given back to it */
++    barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    barriers[1].dstAccessMask = 0;
++    barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
++    barriers[1].srcQueueFamilyIndex = vk_queue_family;
++    barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++    p_vkCmdPipelineBarrier( player->commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                            0, 0, NULL, 0, NULL, 1, &barriers[1] );
++    p_vkEndCommandBuffer( player->commands );
++
++    submit.commandBufferCount = 1;
++    submit.pCommandBuffers = &player->commands;
++    if (source->sem[0])
++    {
++        wait_value = source->sem_value[0];
++        signal_value = wait_value + 1;
++        timeline.waitSemaphoreValueCount = 1;
++        timeline.pWaitSemaphoreValues = &wait_value;
++        timeline.signalSemaphoreValueCount = 1;
++        timeline.pSignalSemaphoreValues = &signal_value;
++        submit.pNext = &timeline;
++        submit.waitSemaphoreCount = 1;
++        submit.pWaitSemaphores = &source->sem[0];
++        submit.pWaitDstStageMask = &wait_stage;
++        submit.signalSemaphoreCount = 1;
++        submit.pSignalSemaphores = &source->sem[0];
++    }
++    /* FFmpeg's threads submit to the queue too */
++#if FF_API_VULKAN_SYNC_QUEUES
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++    ((AVVulkanDeviceContext *)device_context->hwctx)->lock_queue( device_context, vk_queue_family, 0 );
++#endif
++    result = p_vkQueueSubmit( vk_queue, 1, &submit, player->fence );
++#if FF_API_VULKAN_SYNC_QUEUES
++    ((AVVulkanDeviceContext *)device_context->hwctx)->unlock_queue( device_context, vk_queue_family, 0 );
++#pragma GCC diagnostic pop
++#endif
++    if (!result)
++    {
++        if (source->sem[0]) source->sem_value[0]++;
++        source->layout[0] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        source->access[0] = VK_ACCESS_2_TRANSFER_READ_BIT;
++        if (barriers[0].dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) source->queue_family[0] = vk_queue_family;
++    }
++    if (vk_frames->unlock_frame) vk_frames->unlock_frame( frames, source );
++    if (result) return AVERROR(EIO);
++    /* done before the picture is shown on another device */
++    if (p_vkWaitForFences( device, 1, &player->fence, VK_TRUE, 1000000000 )) return AVERROR(EIO);
++    return 0;
++}
++
++/* The GPU's frame, scaled and converted to BGRA there (VA-API's video processor), then read back into
++ * the buffer or, to a target, mapped as a Vulkan image. */
++static int gpu_convert( struct player *player, struct player_read_params *params, BOOL to_vulkan )
++{
++    AVFrame *frame = player->frame;
++    AVFilterInOut *inputs = NULL, *outputs = NULL;
++    AVBufferSrcParameters *source;
++    char chain[128];
++    UINT i, y;
++    int ret;
++
++    if (!player->graph || player->graph_width != params->out_width || player->graph_height != params->out_height
++            || player->graph_to_vulkan != to_vulkan
++            || !player->graph_frames || player->graph_frames->data != frame->hw_frames_ctx->data)
++    {
++        avfilter_graph_free( &player->graph );
++        av_buffer_unref( &player->graph_frames );
++        if (!player->converted && !(player->converted = av_frame_alloc())) return AVERROR(ENOMEM);
++        if (!(player->graph = avfilter_graph_alloc())) return AVERROR(ENOMEM);
++        player->graph->nb_threads = 1;
++        if (!(player->graph_in = avfilter_graph_alloc_filter( player->graph, avfilter_get_by_name( "buffer" ), "in" )))
++            goto failed;
++        if (!(source = av_buffersrc_parameters_alloc())) goto failed;
++        source->format = frame->format;
++        source->width = frame->width;
++        source->height = frame->height;
++        source->time_base = (AVRational){1, 1};
++        source->sample_aspect_ratio = (AVRational){1, 1};
++        source->hw_frames_ctx = frame->hw_frames_ctx;
++        ret = av_buffersrc_parameters_set( player->graph_in, source );
++        av_free( source );
++        if (ret < 0 || avfilter_init_str( player->graph_in, NULL ) < 0) goto failed;
++        if (avfilter_graph_create_filter( &player->graph_out, avfilter_get_by_name( "buffersink" ), "out",
++                                          NULL, NULL, player->graph ) < 0) goto failed;
++        snprintf( chain, sizeof(chain), to_vulkan ? "scale_vaapi=w=%u:h=%u:format=bgra,hwmap,format=vulkan"
++                  : "scale_vaapi=w=%u:h=%u:format=bgra,hwdownload,format=bgra", params->out_width, params->out_height );
++        if (!(outputs = avfilter_inout_alloc()) || !(inputs = avfilter_inout_alloc())) goto failed;
++        outputs->name = av_strdup( "in" );
++        outputs->filter_ctx = player->graph_in;
++        inputs->name = av_strdup( "out" );
++        inputs->filter_ctx = player->graph_out;
++        if ((ret = avfilter_graph_parse_ptr( player->graph, chain, &inputs, &outputs, NULL )) < 0) goto failed;
++        /* mapped to the Vulkan device the targets are imported into */
++        for (i = 0; to_vulkan && i < player->graph->nb_filters; i++)
++            if (!strcmp( player->graph->filters[i]->filter->name, "hwmap" ))
++                player->graph->filters[i]->hw_device_ctx = av_buffer_ref( vk_device );
++        if ((ret = avfilter_graph_config( player->graph, NULL )) < 0) goto failed;
++        avfilter_inout_free( &inputs );
++        avfilter_inout_free( &outputs );
++        player->graph_frames = av_buffer_ref( frame->hw_frames_ctx );
++        player->graph_width = params->out_width;
++        player->graph_height = params->out_height;
++        player->graph_to_vulkan = to_vulkan;
++    }
++
++    if ((ret = av_buffersrc_add_frame_flags( player->graph_in, frame, AV_BUFFERSRC_FLAG_KEEP_REF )) < 0) return ret;
++    if ((ret = av_buffersink_get_frame( player->graph_out, player->converted )) < 0) return ret;
++    if (player->converted->width != params->out_width || player->converted->height != params->out_height)
++        ret = AVERROR(EINVAL);
++    else if (to_vulkan)
++        ret = player->converted->format == AV_PIX_FMT_VULKAN
++                ? copy_to_target( player, player->converted, &player->targets[params->target] ) : AVERROR(EINVAL);
++    else
++        for (y = 0; y < params->out_height; y++)
++            memcpy( (BYTE *)params->buffer + y * params->out_width * 4,
++                    player->converted->data[0] + y * player->converted->linesize[0], params->out_width * 4 );
++    av_frame_unref( player->converted );
++    return ret;
++
++failed:
++    avfilter_inout_free( &inputs );
++    avfilter_inout_free( &outputs );
++    avfilter_graph_free( &player->graph );
++    return AVERROR(EINVAL);
++}
++
+ static NTSTATUS player_read( void *args )
+ {
+     struct player_read_params *params = args;
+@@ -207,6 +778,7 @@ static NTSTATUS player_read( void *args )
+     int linesize[4], ret;
+ 
+     wine_thread = TRUE;
++    params->on_gpu = FALSE;
+ 
+     if (player->stream < 0) return STATUS_END_OF_FILE;
+     stream = player->format->streams[player->stream];
+@@ -232,14 +804,93 @@ static NTSTATUS player_read( void *args )
+         return STATUS_BUFFER_TOO_SMALL;
+     }
+ 
++    if (player->frame->hw_frames_ctx)
++    {
++        if (!player->gpu_failed && !player->targets_failed && params->target < PLAYER_MAX_TARGETS
++                && vk_device && player->targets[params->target].image
++                && player->targets[params->target].width == params->out_width
++                && player->targets[params->target].height == params->out_height)
++        {
++            if (!(ret = gpu_convert( player, params, TRUE )))
++            {
++                params->on_gpu = TRUE;
++                av_frame_unref( player->frame );
++                return STATUS_SUCCESS;
++            }
++            WARN( "copying on the GPU failed, error %d; reading the frames back\n", ret );
++            player->targets_failed = TRUE;
++            avfilter_graph_free( &player->graph );
++        }
++        if (!player->gpu_failed)
++        {
++            if (!(ret = gpu_convert( player, params, FALSE )))
++            {
++                av_frame_unref( player->frame );
++                return STATUS_SUCCESS;
++            }
++            WARN( "GPU conversion failed, error %d; converting on the CPU\n", ret );
++            player->gpu_failed = TRUE;
++            avfilter_graph_free( &player->graph );
++        }
++        /* into memory, where it is scaled and converted */
++        av_frame_move_ref( player->hw_frame, player->frame );
++        if (!(ret = av_hwframe_transfer_data( player->frame, player->hw_frame, 0 )))
++            ret = av_frame_copy_props( player->frame, player->hw_frame );
++        av_frame_unref( player->hw_frame );
++        if (ret < 0)
++        {
++            WARN( "failed to read a decoded frame, error %d\n", ret );
++            av_frame_unref( player->frame );
++            return STATUS_UNSUCCESSFUL;
++        }
++    }
++
+     if (!player->sws || player->sws_width != player->frame->width || player->sws_height != player->frame->height
+             || player->sws_format != player->frame->format || player->sws_out_width != params->out_width
+             || player->sws_out_height != params->out_height)
+     {
++        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get( player->frame->format );
++        BOOL resize = player->frame->width != params->out_width || player->frame->height != params->out_height;
++
+         if (player->sws) sws_freeContext( player->sws );
+-        player->sws = sws_getContext( player->frame->width, player->frame->height, player->frame->format,
+-                                      params->out_width, params->out_height, AV_PIX_FMT_BGRA,
+-                                      SWS_BILINEAR, NULL, NULL, NULL );
++        if (player->sws_rgb) sws_freeContext( player->sws_rgb );
++        player->sws = player->sws_rgb = NULL;
++        av_frame_free( &player->scaled );
++        free( player->rgb );
++        player->rgb = NULL;
++        /* swscale converts YUV to RGB with SIMD only at the same size; converting while scaling
++         * runs its C code, many times slower than scaling the planes first */
++        if (resize && desc && !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) && desc->nb_components >= 3
++                && (player->scaled = av_frame_alloc()))
++        {
++            player->scaled->format = player->frame->format;
++            player->scaled->width = (params->out_width + 1) & ~1;
++            player->scaled->height = (params->out_height + 1) & ~1;
++            if (av_frame_get_buffer( player->scaled, 0 ) >= 0
++                    && ((player->scaled->width == params->out_width && player->scaled->height == params->out_height)
++                        || (player->rgb = malloc( (size_t)player->scaled->width * player->scaled->height * 4 ))))
++            {
++                player->sws = sws_getContext( player->frame->width, player->frame->height, player->frame->format,
++                                              params->out_width, params->out_height, player->frame->format,
++                                              SWS_BILINEAR, NULL, NULL, NULL );
++                player->sws_rgb = sws_getContext( player->scaled->width, player->scaled->height, player->frame->format,
++                                                  player->scaled->width, player->scaled->height, AV_PIX_FMT_BGRA,
++                                                  SWS_BILINEAR, NULL, NULL, NULL );
++            }
++            if (!player->sws || !player->sws_rgb)
++            {
++                if (player->sws) sws_freeContext( player->sws );
++                if (player->sws_rgb) sws_freeContext( player->sws_rgb );
++                player->sws = player->sws_rgb = NULL;
++                av_frame_free( &player->scaled );
++                free( player->rgb );
++                player->rgb = NULL;
++            }
++        }
++        if (!player->sws)
++            player->sws = sws_getContext( player->frame->width, player->frame->height, player->frame->format,
++                                          params->out_width, params->out_height, AV_PIX_FMT_BGRA,
++                                          SWS_BILINEAR, NULL, NULL, NULL );
+         player->sws_width = player->frame->width;
+         player->sws_height = player->frame->height;
+         player->sws_format = player->frame->format;
+@@ -253,12 +904,58 @@ static NTSTATUS player_read( void *args )
+     }
+ 
+     av_image_fill_arrays( dst, linesize, params->buffer, AV_PIX_FMT_BGRA, params->out_width, params->out_height, 1 );
+-    sws_scale( player->sws, (const uint8_t * const *)player->frame->data, player->frame->linesize, 0,
+-               player->frame->height, dst, linesize );
++    if (player->sws_rgb)
++    {
++        sws_scale( player->sws, (const uint8_t * const *)player->frame->data, player->frame->linesize, 0,
++                   player->frame->height, player->scaled->data, player->scaled->linesize );
++        if (player->rgb)
++        {
++            uint8_t *rgb[4] = {player->rgb};
++            int rgb_linesize[4] = {player->scaled->width * 4};
++            UINT y;
++
++            /* the extra row or column, left over from scaling, is not copied */
++            sws_scale( player->sws_rgb, (const uint8_t * const *)player->scaled->data, player->scaled->linesize, 0,
++                       player->scaled->height, rgb, rgb_linesize );
++            for (y = 0; y < params->out_height; y++)
++                memcpy( dst[0] + y * linesize[0], player->rgb + y * rgb_linesize[0], params->out_width * 4 );
++        }
++        else sws_scale( player->sws_rgb, (const uint8_t * const *)player->scaled->data, player->scaled->linesize, 0,
++                        player->scaled->height, dst, linesize );
++    }
++    else sws_scale( player->sws, (const uint8_t * const *)player->frame->data, player->frame->linesize, 0,
++                    player->frame->height, dst, linesize );
+     av_frame_unref( player->frame );
+     return STATUS_SUCCESS;
+ }
+ 
++/* reads on into the cache, without decoding: a source left unread for long (a video out of sight)
++ * may not resume where it stopped. STATUS_END_OF_FILE when there is nothing more to read ahead. */
++static NTSTATUS player_prefetch( void *args )
++{
++    struct player_prefetch_params *params = args;
++    struct player *player = (struct player *)(UINT_PTR)params->handle;
++    UINT i;
++    int ret;
++
++    wine_thread = TRUE;
++
++    for (i = 0; i < params->count; i++)
++    {
++        /* a packet read must be kept: with room for any packet */
++        if (!player->cache_valid || player->cache_complete || player->stream < 0
++                || player->cache_bytes + (4 << 20) > CACHE_LIMIT)
++            return STATUS_END_OF_FILE;
++        if ((ret = read_packet( player )) < 0)
++        {
++            if (ret != AVERROR_EOF) WARN( "read error %d\n", ret );
++            return STATUS_END_OF_FILE;
++        }
++        av_packet_unref( player->packet );
++    }
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS player_seek( void *args )
+ {
+     struct player_seek_params *params = args;
+@@ -269,10 +966,32 @@ static NTSTATUS player_seek( void *args )
+     wine_thread = TRUE;
+ 
+     if (player->format->start_time != AV_NOPTS_VALUE) time += player->format->start_time;
+-    if ((ret = avformat_seek_file( player->format, -1, INT64_MIN, time, time, 0 )) < 0)
++    if (player->cache_complete && player->cache_count)
+     {
+-        WARN( "seek error %d\n", ret );
+-        return STATUS_UNSUCCESSFUL;
++        AVStream *stream = player->format->streams[player->stream];
++        INT64 target = av_rescale_q( time, AV_TIME_BASE_Q, stream->time_base ), ts;
++        size_t i;
++
++        /* from the last key frame at or before the time */
++        player->cache_pos = 0;
++        for (i = 0; i < player->cache_count; i++)
++        {
++            if (!(player->cache[i]->flags & AV_PKT_FLAG_KEY)) continue;
++            ts = player->cache[i]->pts != AV_NOPTS_VALUE ? player->cache[i]->pts : player->cache[i]->dts;
++            if (ts != AV_NOPTS_VALUE && ts > target) break;
++            player->cache_pos = i;
++        }
++    }
++    else
++    {
++        cache_free( player );
++        if ((ret = avformat_seek_file( player->format, -1, INT64_MIN, time, time, 0 )) < 0)
++        {
++            WARN( "seek error %d\n", ret );
++            return STATUS_UNSUCCESSFUL;
++        }
++        /* read again from the start, the stream is kept again */
++        player->cache_valid = !params->time && player->stream >= 0;
+     }
+     if (player->codec) avcodec_flush_buffers( player->codec );
+     player->draining = FALSE;
+@@ -295,6 +1014,8 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     player_read,
+     player_seek,
+     player_close,
++    player_prefetch,
++    player_set_target,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_player_funcs_count);
+@@ -313,6 +1034,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     wow64_player_unsupported,
+     wow64_player_unsupported,
+     wow64_player_unsupported,
++    wow64_player_unsupported,
++    wow64_player_unsupported,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_player_funcs_count);
+diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.h b/dlls/windows.media.playback.mediaplayer/unixlib.h
+index 87369c2..bda0da1 100644
+--- a/dlls/windows.media.playback.mediaplayer/unixlib.h
++++ b/dlls/windows.media.playback.mediaplayer/unixlib.h
+@@ -48,6 +48,25 @@ struct player_read_params
+     UINT32 height;
+     UINT32 out_width;       /* the size to scale it to, 0 for its own; the size it was scaled to */
+     UINT32 out_height;
++    UINT32 target;          /* in: the GPU target to put it in instead (player_set_target), or ~0u */
++    BOOL on_gpu;            /* out: it went there; the buffer is left alone */
++};
++
++#define PLAYER_MAX_TARGETS 3
++
++/* A shared Direct3D 11 texture (as DXVK made it, over Vulkan memory) that frames decoded by the GPU
++ * are copied into there, without being read back. */
++struct player_set_target_params
++{
++    UINT64 handle;
++    UINT32 index;           /* below PLAYER_MAX_TARGETS */
++    UINT64 texture;         /* its NT handle, 0 to drop the target */
++    UINT32 width, height;
++    UINT32 format;          /* the Vulkan image's parameters, as DXVK made it */
++    UINT32 flags;
++    UINT32 usage;
++    UINT32 view_format_count;
++    UINT32 view_formats[4];
+ };
+ 
+ struct player_seek_params
+@@ -56,6 +75,12 @@ struct player_seek_params
+     INT64 time;
+ };
+ 
++struct player_prefetch_params
++{
++    UINT64 handle;
++    UINT32 count;           /* packets to read at most */
++};
++
+ struct player_close_params
+ {
+     UINT64 handle;
+@@ -68,6 +93,8 @@ enum player_funcs
+     unix_player_read,
+     unix_player_seek,
+     unix_player_close,
++    unix_player_prefetch,
++    unix_player_set_target,
+     unix_player_funcs_count,
+ };
+ 
