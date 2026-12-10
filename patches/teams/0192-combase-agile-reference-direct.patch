@@ -1,0 +1,352 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] combase: Resolve agile references to agile objects and on their own thread without marshaling.
+
+On Windows RoGetAgileReference holds an object that implements
+IAgileObject as it is, with either option: it is not marshaled, so its
+interfaces need no proxy/stub, and Resolve returns the object itself on
+any thread. A reference to another object resolves to the object itself
+on the thread it was made on; a delayed reference marshals the object
+only when it is first resolved on another thread, in the context it was
+made in (the creating apartment, entered as by IContextCallback), and
+Resolve returns E_UNEXPECTED when that marshaling fails. A failed
+AGILEREFERENCE_DEFAULT reference sets the returned pointer to NULL.
+
+Wine marshaled every object, agile or not, at creation or at the first
+Resolve in the resolving thread's apartment, so references to agile
+objects of interfaces without a registered proxy failed with
+REGDB_E_IIDNOTREG, and a delayed reference resolved first on another
+thread was marshaled in the wrong apartment.
+
+Tested against Windows 11 with the new roapi tests; the delayed
+reference's reference counts now match Windows.
+---
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+index 4db54b8..5074600 100644
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -21,6 +21,7 @@
+ #include <stdlib.h>
+ 
+ #include "objbase.h"
++#include "ctxtcall.h"
+ #include "initguid.h"
+ #include "roapi.h"
+ #include "roparameterizediid.h"
+@@ -1060,6 +1061,11 @@ struct agile_reference
+     IStream *marshal_stream;
+     CRITICAL_SECTION cs;
+     IUnknown *obj;
++    IID iid;
++    IContextCallback *context; /* the context the reference was made in */
++    DWORD thread;  /* the thread the reference was made on */
++    BOOL agile;    /* the object is agile: it is used as it is everywhere */
++    BOOL obj_held; /* obj holds a reference; once marshaled, the marshal data holds the object */
+     LONG ref;
+ };
+ 
+@@ -1080,6 +1086,24 @@ static HRESULT marshal_object_in_agile_reference(struct agile_reference *ref, RE
+     return hr;
+ }
+ 
++static HRESULT CALLBACK agile_reference_marshal_callback(ComCallData *data)
++{
++    struct agile_reference *ref = data->pUserDefined;
++    return marshal_object_in_agile_reference(ref, &ref->iid, ref->obj);
++}
++
++/* As on Windows, a delayed reference marshals its object in the context it was made in. */
++static HRESULT marshal_delayed_agile_reference(struct agile_reference *ref)
++{
++    ComCallData data = { 0 };
++
++    data.pUserDefined = ref;
++    if (!ref->context)
++        return marshal_object_in_agile_reference(ref, &ref->iid, ref->obj);
++    return IContextCallback_ContextCallback(ref->context, agile_reference_marshal_callback, &data,
++            &IID_IUnknown, 0, NULL);
++}
++
+ static inline struct agile_reference *impl_from_IAgileReference(IAgileReference *iface)
+ {
+     return CONTAINING_RECORD(iface, struct agile_reference, IAgileReference_iface);
+@@ -1120,8 +1144,10 @@ static ULONG WINAPI agile_ref_Release(IAgileReference *iface)
+     {
+         TRACE("destroying %p\n", iface);
+ 
+-        if (impl->obj)
++        if (impl->obj_held)
+             IUnknown_Release(impl->obj);
++        if (impl->context)
++            IContextCallback_Release(impl->context);
+ 
+         if (impl->marshal_stream)
+         {
+@@ -1146,17 +1172,25 @@ static HRESULT WINAPI agile_ref_Resolve(IAgileReference *iface, REFIID riid, voi
+ 
+     TRACE("(%p, %s, %p)\n", iface, debugstr_guid(riid), obj);
+ 
++    if (!obj) return E_POINTER;
++    *obj = NULL;
++
++    /* As on Windows, an agile object, or one resolved on the thread the reference was
++     * made on, is used as it is: its interfaces need no marshaling. */
++    if (impl->obj && (impl->agile || impl->thread == GetCurrentThreadId()))
++        return IUnknown_QueryInterface(impl->obj, riid, obj);
++
+     EnterCriticalSection(&impl->cs);
+     if (impl->option == AGILEREFERENCE_DELAYEDMARSHAL && impl->marshal_stream == NULL)
+     {
+-        if (FAILED(hr = marshal_object_in_agile_reference(impl, riid, impl->obj)))
++        if (FAILED(hr = marshal_delayed_agile_reference(impl)))
+         {
++            WARN("failed to marshal %s, hr %#lx.\n", debugstr_guid(&impl->iid), hr);
+             LeaveCriticalSection(&impl->cs);
+-            return hr;
++            return E_UNEXPECTED;
+         }
+-
+         IUnknown_Release(impl->obj);
+-        impl->obj = NULL;
++        impl->obj_held = FALSE;
+     }
+ 
+     if (SUCCEEDED(hr = IStream_Seek(impl->marshal_stream, zero, STREAM_SEEK_SET, NULL)))
+@@ -1213,20 +1247,32 @@ HRESULT WINAPI RoGetAgileReference(enum AgileReferenceOptions option, REFIID rii
+ 
+     impl->IAgileReference_iface.lpVtbl = &agile_ref_vtbl;
+     impl->option = option;
++    impl->iid = *riid;
++    impl->thread = GetCurrentThreadId();
+     impl->ref = 1;
+ 
+-    if (option == AGILEREFERENCE_DEFAULT)
++    if (SUCCEEDED(IUnknown_QueryInterface(obj, &IID_IAgileObject, (void **)&unknown)))
++    {
++        IUnknown_Release(unknown);
++        impl->agile = TRUE;
++    }
++
++    if (option == AGILEREFERENCE_DEFAULT && !impl->agile)
+     {
+         if (FAILED(hr = marshal_object_in_agile_reference(impl, riid, obj)))
+         {
+             free(impl);
++            *agile_reference = NULL;
+             return hr;
+         }
+     }
+-    else if (option == AGILEREFERENCE_DELAYEDMARSHAL)
++    else
+     {
+         impl->obj = obj;
+         IUnknown_AddRef(impl->obj);
++        impl->obj_held = TRUE;
++        if (!impl->agile && FAILED(CoGetObjectContext(&IID_IContextCallback, (void **)&impl->context)))
++            impl->context = NULL;
+     }
+ 
+     InitializeCriticalSection(&impl->cs);
+diff --git a/dlls/combase/tests/roapi.c b/dlls/combase/tests/roapi.c
+index cb01bb2..df529d5 100644
+--- a/dlls/combase/tests/roapi.c
++++ b/dlls/combase/tests/roapi.c
+@@ -502,7 +502,7 @@ static void test_RoGetAgileReference(void)
+             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+             ok(!!unknown, "Expected pointer not NULL.\n");
+             ok(unknown == &unk_obj.IUnknown_iface, "Expected the same object.\n");
+-            todo_wine
++            todo_wine_if(option == AGILEREFERENCE_DEFAULT)
+             EXPECT_REF(&unk_obj, 3);
+ 
+             /* Resolve twice */
+@@ -511,7 +511,7 @@ static void test_RoGetAgileReference(void)
+             ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+             ok(!!unknown2, "Expected pointer not NULL.\n");
+             ok(unknown2 == &unk_obj.IUnknown_iface, "Expected the same object.\n");
+-            todo_wine
++            todo_wine_if(option == AGILEREFERENCE_DEFAULT)
+             EXPECT_REF(&unk_obj, 4);
+ 
+             /* Resolve in another apartment */
+@@ -539,6 +539,173 @@ static void test_RoGetAgileReference(void)
+     }
+ }
+ 
++/* an interface no proxy/stub is registered for */
++static const GUID IID_unregistered = {0x5d4bc48e,0x8a3e,0x4c6a,{0x9e,0x41,0x31,0x7c,0x52,0x61,0x0a,0xd7}};
++
++struct plain_object
++{
++    IUnknown IUnknown_iface;
++    LONG ref;
++    BOOL agile;
++};
++
++static struct plain_object *impl_from_plain( IUnknown *iface )
++{
++    return CONTAINING_RECORD(iface, struct plain_object, IUnknown_iface);
++}
++
++static HRESULT WINAPI plain_QueryInterface(IUnknown *iface, REFIID riid, void **out)
++{
++    struct plain_object *impl = impl_from_plain(iface);
++
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_unregistered) ||
++        (impl->agile && IsEqualGUID(riid, &IID_IAgileObject)))
++    {
++        *out = iface;
++        IUnknown_AddRef(iface);
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI plain_AddRef(IUnknown *iface)
++{
++    return InterlockedIncrement(&impl_from_plain(iface)->ref);
++}
++
++static ULONG WINAPI plain_Release(IUnknown *iface)
++{
++    return InterlockedDecrement(&impl_from_plain(iface)->ref);
++}
++
++static const IUnknownVtbl plain_vtbl = { plain_QueryInterface, plain_AddRef, plain_Release };
++
++struct agile_resolve_param
++{
++    IAgileReference *agile_reference;
++    IUnknown *object;
++    RO_INIT_TYPE type;
++    HRESULT expect;
++};
++
++static DWORD CALLBACK agile_resolve_thread(void *arg)
++{
++    struct agile_resolve_param *param = arg;
++    IUnknown *unknown = NULL;
++    HRESULT hr;
++
++    RoInitialize(param->type);
++    hr = IAgileReference_Resolve(param->agile_reference, &IID_unregistered, (void **)&unknown);
++    ok(hr == param->expect, "type %d: Resolve returned %#lx.\n", param->type, hr);
++    if (SUCCEEDED(param->expect))
++        ok(unknown == param->object, "type %d: got %p, expected the object %p.\n", param->type, unknown, param->object);
++    else
++        ok(!unknown, "type %d: got %p.\n", param->type, unknown);
++    if (unknown) IUnknown_Release(unknown);
++    RoUninitialize();
++    return 0;
++}
++
++/* an agile object is held as it is: its interfaces need no proxy/stub */
++static void test_RoGetAgileReference_agile(void)
++{
++    struct plain_object agile = {{&plain_vtbl}, 1, TRUE}, plain = {{&plain_vtbl}, 1, FALSE};
++    struct agile_resolve_param param;
++    IAgileReference *agile_reference;
++    enum AgileReferenceOptions option;
++    IUnknown *unknown;
++    RO_INIT_TYPE type;
++    HANDLE thread;
++    HRESULT hr;
++
++    RoInitialize(RO_INIT_SINGLETHREADED);
++    for (option = AGILEREFERENCE_DEFAULT; option <= AGILEREFERENCE_DELAYEDMARSHAL; option++)
++    {
++        winetest_push_context("option %d", option);
++        agile_reference = (void *)0xdeadbeef;
++        hr = RoGetAgileReference(option, &IID_unregistered, &plain.IUnknown_iface, &agile_reference);
++        if (option == AGILEREFERENCE_DEFAULT)
++        {
++            ok(hr == REGDB_E_IIDNOTREG, "Got unexpected hr %#lx.\n", hr);
++            ok(!agile_reference, "Got agile_reference %p.\n", agile_reference);
++        }
++        else
++        {
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            /* in its own apartment it needs no marshaling */
++            hr = IAgileReference_Resolve(agile_reference, &IID_unregistered, (void **)&unknown);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            ok(unknown == &plain.IUnknown_iface, "got %p.\n", unknown);
++            if (unknown) IUnknown_Release(unknown);
++            for (type = RO_INIT_SINGLETHREADED; type <= RO_INIT_MULTITHREADED; type++)
++            {
++                param.agile_reference = agile_reference;
++                param.object = &plain.IUnknown_iface;
++                param.type = type;
++                param.expect = E_UNEXPECTED;
++                thread = CreateThread(NULL, 0, agile_resolve_thread, &param, 0, NULL);
++                flush_events();
++                ok(!WaitForSingleObject(thread, 1000), "thread did not end.\n");
++                CloseHandle(thread);
++            }
++            IAgileReference_Release(agile_reference);
++
++            /* resolved first from another apartment */
++            hr = RoGetAgileReference(option, &IID_unregistered, &plain.IUnknown_iface, &agile_reference);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            param.agile_reference = agile_reference;
++            param.object = &plain.IUnknown_iface;
++            param.type = RO_INIT_MULTITHREADED;
++            param.expect = E_UNEXPECTED;
++            thread = CreateThread(NULL, 0, agile_resolve_thread, &param, 0, NULL);
++            flush_events();
++            ok(!WaitForSingleObject(thread, 1000), "thread did not end.\n");
++            CloseHandle(thread);
++            param.expect = E_UNEXPECTED;
++            thread = CreateThread(NULL, 0, agile_resolve_thread, &param, 0, NULL);
++            flush_events();
++            ok(!WaitForSingleObject(thread, 1000), "thread did not end.\n");
++            CloseHandle(thread);
++            hr = IAgileReference_Resolve(agile_reference, &IID_unregistered, (void **)&unknown);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            if (unknown) IUnknown_Release(unknown);
++            IAgileReference_Release(agile_reference);
++        }
++        ok(plain.ref == 1, "got %ld references.\n", plain.ref);
++
++        hr = RoGetAgileReference(option, &IID_unregistered, &agile.IUnknown_iface, &agile_reference);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++        if (FAILED(hr))
++        {
++            winetest_pop_context();
++            continue;
++        }
++        ok(agile.ref == 2, "got %ld references.\n", agile.ref);
++        hr = IAgileReference_Resolve(agile_reference, &IID_unregistered, (void **)&unknown);
++        ok(hr == S_OK, "Resolve returned %#lx.\n", hr);
++        ok(unknown == &agile.IUnknown_iface, "got %p.\n", unknown);
++        if (unknown) IUnknown_Release(unknown);
++        hr = IAgileReference_Resolve(agile_reference, &IID_IActivationFactory, (void **)&unknown);
++        ok(hr == E_NOINTERFACE, "Resolve returned %#lx.\n", hr);
++        for (type = RO_INIT_SINGLETHREADED; type <= RO_INIT_MULTITHREADED; type++)
++        {
++            param.agile_reference = agile_reference;
++            param.object = &agile.IUnknown_iface;
++            param.type = type;
++            param.expect = S_OK;
++            thread = CreateThread(NULL, 0, agile_resolve_thread, &param, 0, NULL);
++            flush_events();
++            ok(!WaitForSingleObject(thread, 1000), "thread did not end.\n");
++            CloseHandle(thread);
++        }
++        IAgileReference_Release(agile_reference);
++        ok(agile.ref == 1, "got %ld references.\n", agile.ref);
++        winetest_pop_context();
++    }
++    RoUninitialize();
++}
++
+ static HRESULT WINAPI locator_Locate(IRoMetaDataLocator *iface, const WCHAR *name, IRoSimpleMetaDataBuilder *builder)
+ {
+     static const GUID piid_async_operation = {0x9fc2b0bb,0xe446,0x44e2,{0xaa,0x61,0x9c,0xab,0x8f,0x63,0x6a,0xf2}};
+@@ -632,6 +799,7 @@ START_TEST(roapi)
+     test_implicit_mta();
+     test_ActivationFactories();
+     test_RoGetAgileReference();
++    test_RoGetAgileReference_agile();
+     test_RoGetParameterizedTypeInstanceIID();
+     test_RoReportUnhandledError();
+ 
