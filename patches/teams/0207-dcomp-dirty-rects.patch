@@ -1,0 +1,251 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Draw and present only what changed in a picture.
+
+When a target's picture is drawn from the same surfaces in the same
+places as the last one, into the same buffer, and only some of those
+surfaces hold something new (a video's next frame), the composer clears
+and draws again only where those surfaces show. It presents with those
+rectangles as dirty rectangles, as DWM's clients do on Windows. Any
+other change still draws the whole picture, and a picture in which
+nothing visible changed is not presented.
+---
+diff --git a/dlls/dcomp/compose.c b/dlls/dcomp/compose.c
+index 2176651..81d0ffe 100644
+--- a/dlls/dcomp/compose.c
++++ b/dlls/dcomp/compose.c
+@@ -98,8 +98,121 @@ struct dc_composer
+         ID3D11Texture2D *local;     /* on the composer's device */
+         BOOL used;
+     } copies[8];
++    /* what the last picture was drawn from, into which buffer (references held): a picture drawn
++     * from the same layers, only some of which hold something new, is drawn again only there */
++    struct dc_layer *drawn;
++    unsigned int drawn_count;
++    ID3D11Texture2D *drawn_buffer;
+ };
+ 
++#define MAX_DIRTY_RECTS 16
++
++static void composer_forget_drawn(struct dc_composer *composer)
++{
++    unsigned int i;
++
++    for (i = 0; i < composer->drawn_count; ++i)
++        if (composer->drawn[i].texture) ID3D11Texture2D_Release(composer->drawn[i].texture);
++    free(composer->drawn);
++    composer->drawn = NULL;
++    composer->drawn_count = 0;
++    if (composer->drawn_buffer) ID3D11Texture2D_Release(composer->drawn_buffer);
++    composer->drawn_buffer = NULL;
++}
++
++static void composer_remember_drawn(struct dc_composer *composer, const struct dc_layer *layers, unsigned int count,
++        ID3D11Texture2D *buffer)
++{
++    unsigned int i;
++
++    composer_forget_drawn(composer);
++    if (count && !(composer->drawn = malloc(count * sizeof(*layers)))) return;
++    for (i = 0; i < count; ++i)
++    {
++        composer->drawn[i] = layers[i];
++        composer->drawn[i].device = NULL;
++        composer->drawn[i].content = NULL;
++        composer->drawn[i].shared_name = NULL;
++        if (layers[i].texture) ID3D11Texture2D_AddRef(composer->drawn[i].texture);
++    }
++    composer->drawn_count = count;
++    ID3D11Texture2D_AddRef(composer->drawn_buffer = buffer);
++}
++
++/* where LAYER can show in the target, as a rectangle of whole pixels; FALSE if nowhere */
++static BOOL layer_bounds(const struct dc_composer *composer, const struct dc_layer *layer, D3D11_RECT *rect)
++{
++    const D2D_MATRIX_3X2_F *m = &layer->matrix;
++    float x[4], y[4], left, top, right, bottom;
++    unsigned int i;
++
++    for (i = 0; i < 4; ++i)
++    {
++        float u = (i & 1) ? layer->width : 0.0f, v = (i & 2) ? layer->height : 0.0f;
++        x[i] = u * m->_11 + v * m->_21 + m->_31;
++        y[i] = u * m->_12 + v * m->_22 + m->_32;
++    }
++    left = min(min(x[0], x[1]), min(x[2], x[3]));
++    right = max(max(x[0], x[1]), max(x[2], x[3]));
++    top = min(min(y[0], y[1]), min(y[2], y[3]));
++    bottom = max(max(y[0], y[1]), max(y[2], y[3]));
++    left = max(left, layer->clip.left);
++    top = max(top, layer->clip.top);
++    right = min(right, layer->clip.right);
++    bottom = min(bottom, layer->clip.bottom);
++    /* a pixel more: linear sampling reaches over the edge */
++    rect->left = max(floorf(min(max(left, 0.0f), (float)composer->width)) - 1, 0);
++    rect->top = max(floorf(min(max(top, 0.0f), (float)composer->height)) - 1, 0);
++    rect->right = min(ceilf(min(max(right, 0.0f), (float)composer->width)) + 1, (LONG)composer->width);
++    rect->bottom = min(ceilf(min(max(bottom, 0.0f), (float)composer->height)) + 1, (LONG)composer->height);
++    return rect->left < rect->right && rect->top < rect->bottom;
++}
++
++static BOOL same_placement(const struct dc_layer *a, const struct dc_layer *b)
++{
++    return a->texture == b->texture && a->width == b->width && a->height == b->height
++            && !memcmp(&a->matrix, &b->matrix, sizeof(a->matrix)) && !memcmp(&a->clip, &b->clip, sizeof(a->clip))
++            && !memcmp(&a->rounded, &b->rounded, sizeof(a->rounded)) && a->opacity == b->opacity
++            && a->opaque == b->opaque && a->linear == b->linear;
++}
++
++/* The parts of the picture in BUFFER to draw again: FALSE for all of it. Only the layers whose
++ * surfaces hold something new changed when the picture is drawn from the same layers into the
++ * buffer that holds the last one. */
++static BOOL composer_dirty_rects(const struct dc_composer *composer, const struct dc_layer *layers, unsigned int count,
++        ID3D11Texture2D *buffer, D3D11_RECT *rects, unsigned int *rect_count)
++{
++    unsigned int i, j;
++    D3D11_RECT rect;
++
++    *rect_count = 0;
++    if (buffer != composer->drawn_buffer || count != composer->drawn_count) return FALSE;
++    for (i = 0; i < count; ++i)
++    {
++        if (!same_placement(&layers[i], &composer->drawn[i])) return FALSE;
++        if (layers[i].generation == composer->drawn[i].generation) continue;
++        if (!layers[i].generation) return FALSE;
++        if (!layer_bounds(composer, &layers[i], &rect)) continue;
++        /* overlapping rectangles are merged */
++        for (j = 0; j < *rect_count; ++j)
++        {
++            if (rect.left < rects[j].right && rects[j].left < rect.right
++                    && rect.top < rects[j].bottom && rects[j].top < rect.bottom)
++            {
++                rects[j].left = min(rects[j].left, rect.left);
++                rects[j].top = min(rects[j].top, rect.top);
++                rects[j].right = max(rects[j].right, rect.right);
++                rects[j].bottom = max(rects[j].bottom, rect.bottom);
++                break;
++            }
++        }
++        if (j < *rect_count) continue;
++        if (*rect_count == MAX_DIRTY_RECTS) return FALSE;
++        rects[(*rect_count)++] = rect;
++    }
++    return TRUE;
++}
++
+ /* m: the matrix's _11 _12 _21 _22; t: _31 _32 and the surface's size; p: 2 / the target's size,
+  * the opacity, and whether the surface's alpha is ignored; r, rx, ry: a rounded clip's rectangle in
+  * the target and its corners' radii (top left, top right, bottom right, bottom left), none if r is
+@@ -229,6 +342,7 @@ static void composer_release_device(struct dc_composer *composer)
+     unsigned int i;
+ 
+     for (i = 0; i < ARRAY_SIZE(composer->copies); ++i) foreign_copy_release(&composer->copies[i]);
++    composer_forget_drawn(composer);
+ 
+     if (composer->chain) IDXGISwapChain1_Release(composer->chain);
+     if (composer->raster) ID3D11RasterizerState_Release(composer->raster);
+@@ -342,6 +456,8 @@ static HRESULT composer_update_chain(struct dc_composer *composer, UINT width, U
+ 
+     if (composer->chain && composer->width == width && composer->height == height)
+         return S_OK;
++    /* the next picture is drawn whole */
++    composer_forget_drawn(composer);
+     if (composer->chain)
+     {
+         if (SUCCEEDED(hr = IDXGISwapChain1_ResizeBuffers(composer->chain, 0, width, height, DXGI_FORMAT_UNKNOWN, 0)))
+@@ -394,7 +510,8 @@ void dc_composer_destroy(struct dc_composer *composer)
+     free(composer);
+ }
+ 
+-static void draw_layer(struct dc_composer *composer, const struct dc_layer *layer)
++/* LAYER, within LIMIT (none: everywhere) */
++static void draw_layer(struct dc_composer *composer, const struct dc_layer *layer, const D3D11_RECT *limit)
+ {
+     ID3D11ShaderResourceView *view;
+     struct layer_constants c;
+@@ -405,6 +522,13 @@ static void draw_layer(struct dc_composer *composer, const struct dc_layer *laye
+     scissor.top = floorf(min(max(layer->clip.top, 0.0f), (float)composer->height) + 0.5f);
+     scissor.right = floorf(min(max(layer->clip.right, 0.0f), (float)composer->width) + 0.5f);
+     scissor.bottom = floorf(min(max(layer->clip.bottom, 0.0f), (float)composer->height) + 0.5f);
++    if (limit)
++    {
++        scissor.left = max(scissor.left, limit->left);
++        scissor.top = max(scissor.top, limit->top);
++        scissor.right = min(scissor.right, limit->right);
++        scissor.bottom = min(scissor.bottom, limit->bottom);
++    }
+     TRACE("%ux%u at %s, matrix %.2f %.2f %.2f %.2f, clip %s, opacity %.2f.\n", layer->width, layer->height,
+             wine_dbgstr_point(&(POINT){ (LONG)layer->matrix._31, (LONG)layer->matrix._32 }), layer->matrix._11,
+             layer->matrix._12, layer->matrix._21, layer->matrix._22, wine_dbgstr_rect((RECT *)&scissor), layer->opacity);
+@@ -456,6 +580,10 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     ID3D11Texture2D *buffer;
+     D3D11_VIEWPORT viewport;
+     ID3D11Texture2D **foreign = NULL;
++    D3D11_RECT dirty[MAX_DIRTY_RECTS];
++    DXGI_PRESENT_PARAMETERS params = {0};
++    unsigned int dirty_count = 0, k;
++    BOOL partial;
+     IUnknown *ret = NULL;
+     unsigned int i;
+     RECT rect;
+@@ -480,9 +608,20 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     if (FAILED(IDXGISwapChain1_GetBuffer(composer->chain, 0, &IID_ID3D11Texture2D, (void **)&buffer)))
+         return NULL;
+     ID3D11Device_CreateRenderTargetView(composer->device, (ID3D11Resource *)buffer, NULL, &target_view);
+-    ID3D11Texture2D_Release(buffer);
+     if (!target_view)
++    {
++        ID3D11Texture2D_Release(buffer);
+         return NULL;
++    }
++    partial = composer_dirty_rects(composer, layers, count, buffer, dirty, &dirty_count);
++    composer_remember_drawn(composer, layers, count, buffer);
++    ID3D11Texture2D_Release(buffer);
++    if (partial && !dirty_count)
++    {
++        /* nothing that shows changed */
++        ID3D11RenderTargetView_Release(target_view);
++        return NULL;
++    }
+ 
+     for (i = 0; i < ARRAY_SIZE(composer->copies); ++i) composer->copies[i].used = FALSE;
+     if (count && (foreign = calloc(count, sizeof(*foreign))))
+@@ -499,7 +638,8 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     multithread = dc_lock_device_context((ID3D11DeviceContext *)composer->context);
+ 
+     ID3D11DeviceContext1_SwapDeviceContextState(composer->context, composer->state, &previous);
+-    ID3D11DeviceContext1_ClearRenderTargetView(composer->context, target_view, clear);
++    if (partial) ID3D11DeviceContext1_ClearView(composer->context, (ID3D11View *)target_view, clear, dirty, dirty_count);
++    else ID3D11DeviceContext1_ClearRenderTargetView(composer->context, target_view, clear);
+     viewport.TopLeftX = viewport.TopLeftY = 0.0f;
+     viewport.Width = composer->width;
+     viewport.Height = composer->height;
+@@ -527,17 +667,26 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+             }
+             copy.texture = foreign[i];
+             copy.device = composer->device;
+-            draw_layer(composer, &copy);
++            if (!partial) draw_layer(composer, &copy, NULL);
++            else for (k = 0; k < dirty_count; ++k) draw_layer(composer, &copy, &dirty[k]);
+             continue;
+         }
+-        draw_layer(composer, &layers[i]);
++        if (!partial) draw_layer(composer, &layers[i], NULL);
++        else for (k = 0; k < dirty_count; ++k) draw_layer(composer, &layers[i], &dirty[k]);
+     }
+     ID3D11DeviceContext1_ClearState(composer->context);
+     ID3D11DeviceContext1_SwapDeviceContextState(composer->context, previous, NULL);
+     if (previous) ID3DDeviceContextState_Release(previous);
+     ID3D11RenderTargetView_Release(target_view);
+ 
+-    IDXGISwapChain1_Present(composer->chain, 0, 0);
++    if (partial)
++    {
++        /* D3D11_RECT is a RECT */
++        params.DirtyRectsCount = dirty_count;
++        params.pDirtyRects = (RECT *)dirty;
++        TRACE("%u dirty rectangles, the first %s.\n", dirty_count, wine_dbgstr_rect((RECT *)&dirty[0]));
++    }
++    IDXGISwapChain1_Present1(composer->chain, 0, 0, partial ? &params : NULL);
+     dc_unlock_device_context(multithread);
+     IDXGISwapChain1_QueryInterface(composer->chain, &IID_IUnknown, (void **)&ret);
+     free(foreign);
