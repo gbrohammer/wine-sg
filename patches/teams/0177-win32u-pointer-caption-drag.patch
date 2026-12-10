@@ -1,0 +1,209 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: Let a caption drawn by the program be dragged in mouse-in-pointer mode.
+
+With the mouse in pointer mode, a press on a part of the frame that a
+program's WM_NCHITTEST answers with HTCAPTION comes as WM_NCPOINTERDOWN.
+When the program leaves that to DefWindowProc, Windows gives it the
+WM_NCLBUTTONDOWN with HTCAPTION. Wine went through the hardware message
+again as if the pointer held the window, which made it a client
+WM_LBUTTONDOWN, so a title bar the program draws itself could not be
+dragged. The mouse message of a non-client pointer message now keeps its
+part of the frame.
+
+The system's move and size loop, and menus, read the mouse as mouse
+messages, as on Windows; in pointer mode they got pointer messages, which
+the loop does not look at.
+
+WM_SYSCOMMAND SC_MOVE with any value in its low four bits is a move with
+the mouse on Windows, among them 9, which follows the eight WMSZ_ sides and
+which programs send for their own title bars. Wine took 9 for HTMAXBUTTON
+and moved nothing.
+
+The test drags such a caption on Windows and Wine. Windows then gives the
+release as WM_NCPOINTERUP; Wine's move loop keeps it.
+---
+diff --git a/dlls/user32/tests/input.c b/dlls/user32/tests/input.c
+index e93ef52..11ec4ed 100644
+--- a/dlls/user32/tests/input.c
++++ b/dlls/user32/tests/input.c
+@@ -5719,6 +5719,107 @@ static void test_mouse_in_pointer_messages(void)
+     UnregisterClassW( L"mip", GetModuleHandleW( NULL ) );
+ }
+ 
++static UINT mipnc_msgs[64];
++static WPARAM mipnc_wparams[64];
++static int mipnc_count;
++
++static LRESULT CALLBACK mipnc_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    switch (msg)
++    {
++    case WM_NCHITTEST:
++    {
++        POINT pt = { (short)LOWORD(lparam), (short)HIWORD(lparam) };
++        ScreenToClient( hwnd, &pt );
++        return pt.y < 40 ? HTCAPTION : HTCLIENT;
++    }
++    case WM_NCPOINTERDOWN: case WM_NCPOINTERUP: case WM_POINTERDOWN: case WM_POINTERUP:
++    case WM_NCLBUTTONDOWN: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_ENTERSIZEMOVE: case WM_EXITSIZEMOVE:
++        if (mipnc_count < ARRAY_SIZE(mipnc_msgs))
++        {
++            mipnc_wparams[mipnc_count] = wparam;
++            mipnc_msgs[mipnc_count++] = msg;
++        }
++        /* as programs that draw their own title bar do: a move with the mouse */
++        if (msg == WM_NCLBUTTONDOWN && wparam == HTCAPTION)
++        {
++            SendMessageW( hwnd, WM_SYSCOMMAND, SC_MOVE | 9, 0 );
++            return 0;
++        }
++        break;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static int mipnc_find( UINT msg )
++{
++    int i;
++    for (i = 0; i < mipnc_count; i++) if (mipnc_msgs[i] == msg) return i;
++    return -1;
++}
++
++/* the drag goes on while the button is held: from another thread */
++static DWORD WINAPI mipnc_drag_thread( void *arg )
++{
++    Sleep( 300 );
++    SetCursorPos( 230, 140 );
++    Sleep( 100 );
++    SetCursorPos( 250, 160 );
++    Sleep( 100 );
++    mouse_event( MOUSEEVENTF_LEFTUP, 0, 0, 0, 0 );
++    Sleep( 300 );
++    return 0;
++}
++
++/* a non-client pointer message left to DefWindowProc comes again as the
++ * non-client mouse message, with the part of the frame; and the system's move
++ * loop reads the mouse */
++static void test_mouse_in_pointer_caption(void)
++{
++    WNDCLASSW cls =
++    {
++        .lpfnWndProc   = mipnc_wndproc,
++        .hInstance     = GetModuleHandleW( NULL ),
++        .hbrBackground = GetStockObject( WHITE_BRUSH ),
++        .lpszClassName = L"mipnc",
++    };
++    HANDLE thread;
++    RECT rect;
++    HWND hwnd;
++    int i, j;
++
++    RegisterClassW( &cls );
++    hwnd = CreateWindowW( L"mipnc", L"mipnc", WS_POPUP | WS_VISIBLE, 100, 100, 200, 200, 0, 0, NULL, 0 );
++    SetForegroundWindow( hwnd );
++    SetCursorPos( 200, 120 );
++    empty_message_queue();
++
++    mipnc_count = 0;
++    thread = CreateThread( NULL, 0, mipnc_drag_thread, NULL, 0, NULL );
++    mouse_event( MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0 );
++    while (MsgWaitForMultipleObjects( 1, &thread, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
++        empty_message_queue();
++    CloseHandle( thread );
++    empty_message_queue();
++
++    i = mipnc_find( WM_NCPOINTERDOWN );
++    ok( i >= 0, "no WM_NCPOINTERDOWN\n" );
++    j = mipnc_find( WM_NCLBUTTONDOWN );
++    ok( j > i, "WM_NCLBUTTONDOWN %d, WM_NCPOINTERDOWN %d\n", j, i );
++    if (j >= 0) ok( mipnc_wparams[j] == HTCAPTION, "got wparam %#Ix\n", mipnc_wparams[j] );
++    ok( mipnc_find( WM_LBUTTONDOWN ) < 0, "got WM_LBUTTONDOWN\n" );
++    ok( mipnc_find( WM_POINTERDOWN ) < 0, "got WM_POINTERDOWN\n" );
++    ok( mipnc_find( WM_ENTERSIZEMOVE ) > j, "no WM_ENTERSIZEMOVE\n" );
++    ok( mipnc_find( WM_EXITSIZEMOVE ) > j, "no WM_EXITSIZEMOVE\n" );
++    /* the moves went to the move loop (Windows gives the release afterwards as WM_NCPOINTERUP) */
++    ok( mipnc_find( WM_POINTERUP ) < 0, "got WM_POINTERUP\n" );
++    GetWindowRect( hwnd, &rect );
++    ok( rect.left == 150 && rect.top == 140, "got %s\n", wine_dbgstr_rect( &rect ) );
++
++    DestroyWindow( hwnd );
++    UnregisterClassW( L"mipnc", GetModuleHandleW( NULL ) );
++}
++
+ static void test_EnableMouseInPointer( const char *arg )
+ {
+     DWORD enable = strtoul( arg, 0, 10 );
+@@ -5743,6 +5844,7 @@ static void test_EnableMouseInPointer( const char *arg )
+ 
+     test_GetPointerInfo( enable );
+     if (enable && pGetPointerInfo) test_mouse_in_pointer_messages();
++    if (enable && pGetPointerInfo) test_mouse_in_pointer_caption();
+ 
+     winetest_pop_context();
+ }
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index 4814abb..da93e65 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -780,6 +780,15 @@ static void sys_command_size_move( HWND hwnd, WPARAM wparam )
+     HDC hdc;
+     MSG msg;
+ 
++    /* SC_MOVE with any value in its low four bits is a move with the mouse, as on Windows: not only
++     * HTCAPTION's (SC_MOVE | HTCAPTION, "SC_DRAGMOVE"), but also the system's own 9 after the eight
++     * WMSZ_ sides, which programs that draw their own title bar send */
++    if (syscommand == SC_MOVE && hittest)
++    {
++        hittest = HTCAPTION;
++        wparam = SC_MOVE | HTCAPTION;
++    }
++
+     if (!is_window_visible( hwnd )) return;
+     if (is_zoomed( hwnd ))
+     {
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 53d07bc..b35999c 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2887,6 +2887,17 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+ 
+     info.cbSize = sizeof(info);
+     NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info );
++    /* the system's own move and size loop and menus read the mouse as mouse messages */
++    if (info.flags & (GUI_INMOVESIZE | GUI_INMENUMODE))
++    {
++        as_pointer = FALSE;
++        /* the press that started it ends in there */
++        if (pointer_state && !replay)
++        {
++            pointer_state->capture = 0;
++            pointer_state->promoted_press = FALSE;
++        }
++    }
+     if (info.hwndCapture)
+     {
+         hittest = HTCLIENT;
+@@ -2894,12 +2905,19 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+         sink = is_input_sink_target( msg->hwnd );
+     }
+     /* the mouse as a pointer: to the window its buttons went down in (the
+-     * window under it is still hit-tested, as on Windows) */
++     * window under it is still hit-tested, as on Windows). The mouse message
++     * of a non-client pointer message left to DefWindowProc keeps its part of
++     * the frame: a press on a caption drawn by the program is a
++     * WM_NCLBUTTONDOWN with HTCAPTION. */
+     else if (pointer_state && pointer_state->capture && is_window( pointer_state->capture ) &&
+              (as_pointer || replay))
+     {
+-        if (!is_input_sink_target( msg->hwnd )) window_from_point( msg->hwnd, msg->pt, &hittest );
+-        hittest = HTCLIENT;
++        HWND under = 0;
++
++        if (!is_input_sink_target( msg->hwnd )) under = window_from_point( msg->hwnd, msg->pt, &hittest );
++        if (!(replay && under == pointer_state->capture &&
++              pointer_state->pointer_msg >= WM_NCPOINTERUPDATE && pointer_state->pointer_msg <= WM_NCPOINTERUP))
++            hittest = HTCLIENT;
+         msg->hwnd = pointer_state->capture;
+         sink = is_input_sink_target( msg->hwnd );
+     }
