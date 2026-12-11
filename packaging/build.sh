@@ -239,6 +239,7 @@ cp -a %{stage}/. %{buildroot}/
 /opt/wine-sg
 /usr/bin/wine-sg
 /usr/bin/wine-sg-install
+/usr/bin/wine-sg-update
 SPEC
     } > "$RPMTOP/SPECS/wine-sg.spec"
     rpmbuild -bb --quiet --define "_topdir $RPMTOP" --define "stage $STAGE" \
