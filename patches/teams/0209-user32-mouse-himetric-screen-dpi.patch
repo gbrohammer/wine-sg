@@ -1,0 +1,209 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] user32: Give the mouse's himetric pointer locations at the screen's DPI.
+
+A mouse's pointer messages (EnableMouseInPointer) carried himetric locations
+computed at 96 pixels to the inch whatever the DPI, and
+GetPointerDeviceRects(INVALID_HANDLE_VALUE) returned the device rectangle at
+96 DPI and the display rectangle in physical pixels for every caller.
+
+Windows 11 (measured at 163 DPI on a 3840x2160 screen): the device rectangle
+is the physical screen times 2540 divided by the screen's DPI, truncated
+(0,0-59838,33658), in every DPI awareness; the display rectangle is the
+screen in the caller's coordinates (2262x1272 for a DPI-unaware thread); and
+a pointer's himetric location is its location at the DPI of the thread's
+coordinates. Code that maps himetric locations through the two rectangles,
+as the interaction context does, put a DPI-aware window's pointer at 1.7
+times its place.
+
+The user32 input tests check the rectangles in an aware and an unaware
+thread and the himetric location of a mouse move; they pass on Windows 11
+and here. test_mouse_pointer_device can now be run alone.
+---
+diff --git a/dlls/user32/misc.c b/dlls/user32/misc.c
+index a8a6684..6a89029 100644
+--- a/dlls/user32/misc.c
++++ b/dlls/user32/misc.c
+@@ -899,6 +899,20 @@ BOOL WINAPI GetPointerDevices(UINT32 *device_count, POINTER_DEVICE_INFO *devices
+     return TRUE;
+ }
+ 
++/* the mouse's himetric locations: the screen's pixels at the primary monitor's
++ * pixels to the inch */
++static UINT mouse_himetric_dpi(void)
++{
++    DPI_AWARENESS_CONTEXT context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
++    POINT origin = {0, 0};
++    UINT x = 0, y = 0;
++
++    if (!NtUserGetDpiForMonitor( MonitorFromPoint( origin, MONITOR_DEFAULTTOPRIMARY ), 0 /* MDT_EFFECTIVE_DPI */, &x, &y ) || !x)
++        x = GetDpiForSystem();
++    SetThreadDpiAwarenessContext( context );
++    return x;
++}
++
+ /**********************************************************************
+  * GetPointerDeviceRects [USER32.@]
+  *
+@@ -914,21 +928,27 @@ BOOL WINAPI GetPointerDeviceRects( HANDLE device, RECT *device_rect, RECT *displ
+     TRACE("(%p %p %p)\n", device, device_rect, display_rect);
+ 
+     /* the mouse's pointer messages have no device (INVALID_HANDLE_VALUE): on
+-     * Windows its space is the screen's, in pixels and in himetric at 96
+-     * pixels to the inch, as its messages' locations */
++     * Windows its space is the screen's, in pixels and in himetric at the
++     * screen's pixels to the inch (truncated), as its messages' locations */
+     if (device == INVALID_HANDLE_VALUE && device_rect && display_rect)
+     {
++        UINT dpi = mouse_himetric_dpi();
++
+         context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
+         rect.left = GetSystemMetrics( SM_XVIRTUALSCREEN );
+         rect.top = GetSystemMetrics( SM_YVIRTUALSCREEN );
+         rect.right = rect.left + GetSystemMetrics( SM_CXVIRTUALSCREEN );
+         rect.bottom = rect.top + GetSystemMetrics( SM_CYVIRTUALSCREEN );
+         SetThreadDpiAwarenessContext( context );
+-        *display_rect = rect;
+-        device_rect->left = MulDiv( rect.left, 2540, 96 );
+-        device_rect->top = MulDiv( rect.top, 2540, 96 );
+-        device_rect->right = MulDiv( rect.right, 2540, 96 );
+-        device_rect->bottom = MulDiv( rect.bottom, 2540, 96 );
++        device_rect->left = rect.left * 2540 / (LONG)dpi;
++        device_rect->top = rect.top * 2540 / (LONG)dpi;
++        device_rect->right = rect.right * 2540 / (LONG)dpi;
++        device_rect->bottom = rect.bottom * 2540 / (LONG)dpi;
++        /* the display's rectangle is in the caller's coordinates */
++        display_rect->left = GetSystemMetrics( SM_XVIRTUALSCREEN );
++        display_rect->top = GetSystemMetrics( SM_YVIRTUALSCREEN );
++        display_rect->right = display_rect->left + GetSystemMetrics( SM_CXVIRTUALSCREEN );
++        display_rect->bottom = display_rect->top + GetSystemMetrics( SM_CYVIRTUALSCREEN );
+         return TRUE;
+     }
+     if (!device_rect || !display_rect || !find_pen_device( device, &dev ))
+@@ -1114,11 +1134,16 @@ static void fill_pointer_info( const struct sg_pointer_data *data, POINTER_INFO
+     info->ButtonChangeType = data->button_change;
+     if (data->type == PT_MOUSE)
+     {
+-        /* the mouse, as on Windows: no device of its own, HIMETRIC at 96
+-         * pixels to the inch, the wheel's turn, and its MK_* key state */
++        /* the mouse, as on Windows: no device of its own, HIMETRIC at the
++         * screen's pixels to the inch, the wheel's turn, and its MK_* key state */
++        /* the location is in the thread's coordinates */
++        DPI_AWARENESS awareness = GetAwarenessFromDpiAwarenessContext( GetThreadDpiAwarenessContext() );
++        UINT dpi = awareness == DPI_AWARENESS_UNAWARE ? USER_DEFAULT_SCREEN_DPI :
++                   awareness == DPI_AWARENESS_SYSTEM_AWARE ? GetDpiForSystem() : mouse_himetric_dpi();
++
+         info->sourceDevice = INVALID_HANDLE_VALUE;
+-        info->ptHimetricLocation.x = MulDiv( data->x, 2540, 96 );
+-        info->ptHimetricLocation.y = MulDiv( data->y, 2540, 96 );
++        info->ptHimetricLocation.x = data->x * 2540 / (LONG)dpi;
++        info->ptHimetricLocation.y = data->y * 2540 / (LONG)dpi;
+         info->ptHimetricLocationRaw = info->ptHimetricLocation;
+         info->InputData = data->input_data;
+         info->dwKeyStates = data->key_states;
+diff --git a/dlls/user32/tests/input.c b/dlls/user32/tests/input.c
+index 11ec4ed..ff57dc1 100644
+--- a/dlls/user32/tests/input.c
++++ b/dlls/user32/tests/input.c
+@@ -5611,6 +5611,21 @@ static void mip_input( DWORD flags, int dx, int dy, int data )
+ /* in mouse-in-pointer mode, the mouse comes as WM_POINTER* messages: a
+  * message the window leaves to DefWindowProc comes again as the mouse
+  * message, one the window handles does not */
++/* the mouse's himetric locations are the screen's pixels at the primary monitor's pixels to
++ * the inch, truncated */
++static UINT mouse_himetric_dpi(void)
++{
++    HRESULT (WINAPI *pGetDpiForMonitor)( HMONITOR, int, UINT *, UINT * );
++    DPI_AWARENESS_CONTEXT context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
++    POINT origin = {0, 0};
++    UINT x = 96, y = 96;
++
++    pGetDpiForMonitor = (void *)GetProcAddress( LoadLibraryA( "shcore.dll" ), "GetDpiForMonitor" );
++    if (pGetDpiForMonitor) pGetDpiForMonitor( MonitorFromPoint( origin, MONITOR_DEFAULTTOPRIMARY ), 0, &x, &y );
++    SetThreadDpiAwarenessContext( context );
++    return x;
++}
++
+ static void test_mouse_in_pointer_messages(void)
+ {
+     WNDCLASSW cls =
+@@ -5664,8 +5679,21 @@ static void test_mouse_in_pointer_messages(void)
+             "got pointerFlags %#x\n", info.pointerFlags );
+         ok( info.ptPixelLocation.x == pt.x && info.ptPixelLocation.y == pt.y, "got %s\n",
+             wine_dbgstr_point( &info.ptPixelLocation ) );
+-        ok( info.ptHimetricLocation.x == MulDiv( pt.x, 2540, 96 ), "got himetric x %ld\n",
+-            info.ptHimetricLocation.x );
++        {
++            DPI_AWARENESS_CONTEXT context = SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
++            POINT physical;
++            LONG himetric;
++
++            GetCursorPos( &physical );
++            SetThreadDpiAwarenessContext( context );
++            /* at the screen's pixels to the inch, and finer than the pixel location */
++            himetric = physical.x * 2540 / (LONG)mouse_himetric_dpi();
++            ok( abs( info.ptHimetricLocation.x - himetric ) <= 30, "got himetric x %ld, pixel %ld\n",
++                info.ptHimetricLocation.x, physical.x );
++            himetric = physical.y * 2540 / (LONG)mouse_himetric_dpi();
++            ok( abs( info.ptHimetricLocation.y - himetric ) <= 30, "got himetric y %ld, pixel %ld\n",
++                info.ptHimetricLocation.y, physical.y );
++        }
+ 
+         mip_input( MOUSEEVENTF_LEFTDOWN, 0, 0, 0 );
+         i = mip_find( WM_POINTERDOWN, 0 );
+@@ -5862,8 +5890,9 @@ static void test_mouse_pointer_device(void)
+     POINTER_DEVICE_CURSOR_INFO cursors[4];
+     DPI_AWARENESS_CONTEXT context;
+     POINTER_DEVICE_INFO info;
+-    RECT device, display, screen;
++    RECT device, display, screen, unaware;
+     UINT32 count;
++    LONG dpi;
+     BOOL ret;
+ 
+     pGetPointerDeviceRects = (void *)GetProcAddress( user32, "GetPointerDeviceRects" );
+@@ -5880,17 +5909,32 @@ static void test_mouse_pointer_device(void)
+     SetRect( &screen, GetSystemMetrics( SM_XVIRTUALSCREEN ), GetSystemMetrics( SM_YVIRTUALSCREEN ),
+              GetSystemMetrics( SM_XVIRTUALSCREEN ) + GetSystemMetrics( SM_CXVIRTUALSCREEN ),
+              GetSystemMetrics( SM_YVIRTUALSCREEN ) + GetSystemMetrics( SM_CYVIRTUALSCREEN ) );
+-    SetThreadDpiAwarenessContext( context );
+ 
++    /* the mouse: the device's rectangle is the screen in himetric, whatever the caller's DPI
++     * awareness; the display's is the screen in the caller's coordinates */
++    dpi = mouse_himetric_dpi();
+     memset( &device, 0xcc, sizeof(device) );
+     memset( &display, 0xcc, sizeof(display) );
+     ret = pGetPointerDeviceRects( INVALID_HANDLE_VALUE, &device, &display );
+     ok( ret, "GetPointerDeviceRects failed, error %lu\n", GetLastError() );
+     ok( EqualRect( &display, &screen ), "got display %s, expected %s\n", wine_dbgstr_rect( &display ),
+         wine_dbgstr_rect( &screen ) );
+-    ok( device.left == MulDiv( screen.left, 2540, 96 ) && device.top == MulDiv( screen.top, 2540, 96 ) &&
+-        device.right == MulDiv( screen.right, 2540, 96 ) && device.bottom == MulDiv( screen.bottom, 2540, 96 ),
+-        "got device %s\n", wine_dbgstr_rect( &device ) );
++    ok( device.left == screen.left * 2540 / dpi && device.top == screen.top * 2540 / dpi &&
++        device.right == screen.right * 2540 / dpi && device.bottom == screen.bottom * 2540 / dpi,
++        "got device %s, screen %s, dpi %ld\n", wine_dbgstr_rect( &device ), wine_dbgstr_rect( &screen ), dpi );
++    SetThreadDpiAwarenessContext( DPI_AWARENESS_CONTEXT_UNAWARE );
++    SetRect( &unaware, GetSystemMetrics( SM_XVIRTUALSCREEN ), GetSystemMetrics( SM_YVIRTUALSCREEN ),
++             GetSystemMetrics( SM_XVIRTUALSCREEN ) + GetSystemMetrics( SM_CXVIRTUALSCREEN ),
++             GetSystemMetrics( SM_YVIRTUALSCREEN ) + GetSystemMetrics( SM_CYVIRTUALSCREEN ) );
++    memset( &device, 0xcc, sizeof(device) );
++    memset( &display, 0xcc, sizeof(display) );
++    ret = pGetPointerDeviceRects( INVALID_HANDLE_VALUE, &device, &display );
++    ok( ret, "GetPointerDeviceRects failed, error %lu\n", GetLastError() );
++    ok( EqualRect( &display, &unaware ), "got display %s, expected %s\n", wine_dbgstr_rect( &display ),
++        wine_dbgstr_rect( &unaware ) );
++    ok( device.right == screen.right * 2540 / dpi && device.bottom == screen.bottom * 2540 / dpi,
++        "got device %s, screen %s, dpi %ld\n", wine_dbgstr_rect( &device ), wine_dbgstr_rect( &screen ), dpi );
++    SetThreadDpiAwarenessContext( context );
+     SetLastError( 0xdeadbeef );
+     ret = pGetPointerDeviceRects( INVALID_HANDLE_VALUE, NULL, &display );
+     ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
+@@ -6467,6 +6511,8 @@ START_TEST(input)
+         return test_GetMouseMovePointsEx_process();
+     if (argc >= 4 && !strcmp( argv[2], "test_EnableMouseInPointer" ))
+         return test_EnableMouseInPointer( argv[3] );
++    if (argc >= 3 && !strcmp( argv[2], "test_mouse_pointer_device" ))
++        return test_mouse_pointer_device();
+     if (argc >= 4 && !strcmp( argv[2], "test_ClipCursor_dirty" ))
+         return test_ClipCursor_dirty( argv[3] );
+     if (argc >= 3 && !strcmp( argv[2], "test_ClipCursor_process" ))
