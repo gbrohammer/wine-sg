@@ -18,6 +18,33 @@ prefix_in_use() {
     return 1
 }
 
+# app_pids EXE: this prefix's processes running EXE (by its file name, any case)
+app_pids() {
+    want=$(readlink -f "$WINEPREFIX" 2>/dev/null || echo "$WINEPREFIX")
+    exe=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    for pid in $(pgrep -u "$(id -u)" -i -f "$1" 2>/dev/null); do
+        a0=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/cmdline" | head -n 1)
+        a0=$(printf '%s' "${a0##*[\\/]}" | tr '[:upper:]' '[:lower:]')
+        [ "$a0" = "$exe" ] || continue
+        p=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | sed -n 's/^WINEPREFIX=//p')
+        [ -n "$p" ] && [ "$(readlink -f "$p" 2>/dev/null || echo "$p")" = "$want" ] && echo "$pid"
+    done
+    return 0
+}
+
+# close_app EXE: close this prefix's EXE as its window's close button would, then end it
+# if it is still there after 10 seconds
+close_app() {
+    [ -n "$(app_pids "$1")" ] || return 0
+    WINEDEBUG=-all "$WINE" taskkill /im "$1" >/dev/null 2>&1 || true
+    i=0
+    while [ -n "$(app_pids "$1")" ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+    [ -z "$(app_pids "$1")" ] || WINEDEBUG=-all "$WINE" taskkill /f /im "$1" >/dev/null 2>&1 || true
+    i=0
+    while [ -n "$(app_pids "$1")" ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+    return 0
+}
+
 ensure_prefix() {
     release=$(cat "$ROOT/share/wine-sg/release")
     stamp="$WINEPREFIX/.wine-sg-release"
@@ -50,9 +77,18 @@ Windows Registry Editor Version 5.00
 
 [HKEY_CURRENT_USER\\Software\\Wine\\WebAuth]
 "Helper"="$helper"
+
+[HKEY_CURRENT_USER\\Software\\Wine\\MenuBuilder]
+"SystemPrograms"="N"
 REG
     WINEDEBUG=-all "$WINE" reg import 'C:\windows\temp\wine-sg-setup.reg' >/dev/null 2>&1
     rm -f "$reg"
+    # Wine's own tools in the all-users Start menu (regedit, the administrative tools) are
+    # not applications on this desktop: take back the menu entries wineboot made for them
+    find "$WINEPREFIX/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs" -name '*.lnk' 2>/dev/null |
+    while IFS= read -r lnk; do
+        WINEDEBUG=-all "$WINE" winemenubuilder -w "$(WINEDEBUG=-all "$WINE" winepath -w "$lnk")" >/dev/null 2>&1 || true
+    done
     # the registry reaches the disk when the server ends
     WINEDEBUG=-all "$ROOT/bin/wineserver" -w
     echo "$release" > "$stamp"
