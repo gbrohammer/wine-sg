@@ -53,7 +53,8 @@ ensure_prefix() {
         # a newer release: wait until nothing runs in the prefix
         prefix_in_use && return 0
         echo "wine-sg: updating $WINEPREFIX" >&2
-        WINEDEBUG=-all "$WINE" wineboot -u
+        # without starting its startup programs: the server must end below
+        SG_SIGN_IN_SCREEN=1 WINEDEBUG=-all "$WINE" wineboot -u
     else
         echo "wine-sg: creating $WINEPREFIX" >&2
         mkdir -p "$WINEPREFIX"
