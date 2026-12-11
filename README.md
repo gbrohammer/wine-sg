@@ -59,14 +59,24 @@ Options:
 
 ### Where things are
 
-The applications live in their own prefix, `~/.local/share/wine-sg/prefix`.
+Each application gets its own prefix: `~/.local/share/wine-sg/teams` and
+`~/.local/share/wine-sg/apple-music` (set `WINEPREFIX` to choose another).
 wine-sg leaves a distribution's Wine and `~/.wine` alone, so both can be
-installed side by side. To use another prefix, set `WINEPREFIX` (for example
-one per application). Wine's own tools (Registry Editor, the administrative
+installed side by side. Wine's own tools (Registry Editor, the administrative
 tools) stay out of the application menu.
 
 To run any other Windows program, use `wine-sg PROGRAM.exe`, as you would use
-`wine`.
+`wine`; its prefix is `~/.local/share/wine-sg/prefix`.
+
+Without root (on an image-based system such as Fedora Atomic), unpack the
+Fedora package instead of installing it, and the commands work from there:
+
+```sh
+mkdir -p ~/.local/opt && cd ~/.local/opt
+rpm2cpio /path/to/wine-sg-*.x86_64.rpm | cpio -idm --quiet './opt/wine-sg/*'
+mv opt/wine-sg . && rmdir opt
+ln -sf ~/.local/opt/wine-sg/bin/wine-sg* ~/.local/bin/
+```
 
 ## New WoW64
 
