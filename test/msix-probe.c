@@ -2,6 +2,8 @@
  * winget) use it, for test/msix-gate.sh.
  *
  *   msix-probe add PATH [DEP...]    AddPackageAsync(PATH, dependencies DEP...), then wait
+ *   msix-probe reinstall PATH [DEP...]  the same with ForceUpdateFromAnyVersion: the version
+ *                                   installed, the same one too, is replaced; its data stays
  *   msix-probe request PATH         IPackageManager6.RequestAddPackageAsync (winget's call)
  *   msix-probe remove FULLNAME      RemovePackageAsync
  *   msix-probe info FULLNAME        FindPackageByPackageFullName: kind, date, location, dependencies
@@ -281,15 +283,16 @@ int main( int argc, char **argv )
         return 1;
     }
 
-    if (argc >= 3 && !strcmp( argv[1], "add" ))
+    if (argc >= 3 && (!strcmp( argv[1], "add" ) || !strcmp( argv[1], "reinstall" )))
     {
+        UINT32 options = !strcmp( argv[1], "reinstall" ) ? 0x40000 /* ForceUpdateFromAnyVersion */ : 0;
         struct uri_list list = { &list_vtbl, 1 };
         void *uri = make_uri( argv[2] );
         int i;
 
         list.uris = calloc( argc, sizeof(void *) );
         for (i = 3; i < argc; i++) list.uris[list.count++] = make_uri( argv[i] );
-        hr = VT(manager, ManagerVtbl)->AddPackageAsync( manager, uri, list.count ? &list : NULL, 0, &op );
+        hr = VT(manager, ManagerVtbl)->AddPackageAsync( manager, uri, list.count ? &list : NULL, options, &op );
         printf( "AddPackageAsync=0x%08lx\n", (unsigned long)hr );
         return SUCCEEDED(hr) ? wait_op( "Add", op ) : 1;
     }

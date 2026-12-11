@@ -8,7 +8,7 @@
 #   wine-sg-VERSION-1.DISTRO.x86_64.rpm     Fedora (dnf install ./...)
 #
 # Usage: VERSION=10.0.1 packaging/build.sh   (after packaging/build-deps.sh, as root)
-# Nothing goes to /usr but two links in /usr/bin and the package's own files; the prefix
+# Nothing goes to /usr but three links in /usr/bin and the package's own files; the prefix
 # is ~/.local/share/wine-sg/prefix, so a distribution's Wine and ~/.wine are untouched.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -126,9 +126,10 @@ x86_64-w64-mingw32-strip "$R/lib/wine-sg/msix-install.exe"
 install -m 644 "$HERE/bin/prefix-setup.sh" "$R/lib/wine-sg/"
 install -m 755 "$HERE/bin/store-download.py" "$R/lib/wine-sg/"
 install -m 644 "$HERE/certs/MicRooCerAut2011.pem" "$R/share/wine-sg/"
-install -m 755 "$HERE/bin/wine-sg" "$HERE/bin/wine-sg-install" "$R/bin/"
+install -m 755 "$HERE/bin/wine-sg" "$HERE/bin/wine-sg-install" "$HERE/bin/wine-sg-update" "$R/bin/"
 ln -sf "$P/bin/wine-sg" "$STAGE/usr/bin/wine-sg"
 ln -sf "$P/bin/wine-sg-install" "$STAGE/usr/bin/wine-sg-install"
+ln -sf "$P/bin/wine-sg-update" "$STAGE/usr/bin/wine-sg-update"
 # what this release is made of; a prefix set up by another release is set up again
 {
     echo "wine-sg $VERSION"
@@ -177,7 +178,7 @@ Architecture: amd64
 Maintainer: wine-sg builds <noreply@github.com>
 Installed-Size: $size
 Depends: $linked${loaded:+, $loaded}, python3 (>= 3.10), curl
-Recommends: ${recs:+$recs, }gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, mesa-vulkan-drivers
+Recommends: ${recs:+$recs, }gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, mesa-vulkan-drivers, libnotify-bin, libglib2.0-bin
 Section: otherosfs
 Priority: optional
 Homepage: https://github.com/gbrohammer/wine-sg
@@ -210,6 +211,8 @@ Requires:       curl
 Recommends:     gstreamer1-plugins-base
 Recommends:     gstreamer1-plugins-good
 Recommends:     mesa-vulkan-drivers
+Recommends:     libnotify
+Recommends:     glib2
 SPEC
         for so in $required; do echo "Requires:       $so()(64bit)"; done
         for so in $recommended; do echo "Recommends:     $so()(64bit)"; done

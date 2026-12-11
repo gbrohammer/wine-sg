@@ -1,7 +1,76 @@
 # wine-sg
 
-Wine built for [Stained Glass OS](https://github.com/Stained-Glass-OS/stained-glass),
-with one property the packaged builds do not have:
+Wine built for [Stained Glass OS](https://github.com/Stained-Glass-OS/stained-glass).
+This fork's releases also run **Microsoft Teams** and **Apple Music** from the
+Microsoft Store on an ordinary Linux desktop.
+
+## Getting started
+
+### 1. Install wine-sg
+
+Download the package for your distribution from the
+[latest release](https://github.com/gbrohammer/wine-sg/releases/latest)
+(Ubuntu 26.04 or Fedora 45) and install it:
+
+```sh
+sudo apt install ./wine-sg_*_amd64.deb      # Ubuntu
+sudo dnf install ./wine-sg-*.x86_64.rpm     # Fedora
+```
+
+Each release is this Wine with the application fixes (`patches/teams/`),
+DXVK for Direct3D, and a Microsoft account sign-in helper. Everything goes
+into `/opt/wine-sg`, plus the commands `wine-sg`, `wine-sg-install` and
+`wine-sg-update` in `/usr/bin`.
+
+### 2. Install an application
+
+```sh
+wine-sg-install teams          # Microsoft Teams
+wine-sg-install apple-music    # Apple Music
+```
+
+`wine-sg-install` downloads the application and what it needs (WebView2,
+the Visual C++ runtime) from Microsoft, installs it into the prefix, adds it
+to your application menu and starts it. From then on, start it from the
+menu like any other application. Sign in as you would on Windows: Teams
+opens your default browser for a Microsoft account.
+
+Options:
+
+| Option | What it does |
+|---|---|
+| `--no-start` | install without starting the application |
+| `--reinstall` | install an application that is already there again, keeping its data and sign-in (in a terminal, `wine-sg-install` asks) |
+| `--updates` / `--no-updates` | turn the daily update check on or off (see below) |
+
+### 3. Updates
+
+- **Teams** updates itself, as on Windows: it shows **Update and restart**
+  when a new version is ready.
+- **Apple Music** and other Microsoft Store applications are checked once a
+  day by `wine-sg-update` (a systemd user timer; on by default for them). A
+  new version is offered with **Update and restart**, **Skip this version**
+  (that version is not offered again) and **Later** (asked again at the next
+  check): in a notification on desktops whose notifications have buttons
+  (KDE, GNOME, Xfce, Cinnamon, mako, dunst...), else in a zenity, kdialog or
+  yad dialog. Run `wine-sg-update` to check at once.
+- **wine-sg** itself updates with your distribution's packages. The next
+  `wine-sg` or `wine-sg-install` command brings the prefix up to date.
+
+### Where things are
+
+The applications live in their own prefix, `~/.local/share/wine-sg/prefix`.
+wine-sg leaves a distribution's Wine and `~/.wine` alone, so both can be
+installed side by side. To use another prefix, set `WINEPREFIX` (for example
+one per application). Wine's own tools (Registry Editor, the administrative
+tools) stay out of the application menu.
+
+To run any other Windows program, use `wine-sg PROGRAM.exe`, as you would use
+`wine`.
+
+## New WoW64
+
+One property the packaged Wine builds do not have:
 
 > **A single amd64 installation runs 32-bit Windows applications, with no i386
 > Linux libraries and no multiarch.**
@@ -25,37 +94,7 @@ PASS  no i386 Linux libraries mapped while running 32-bit code
 The last line is the one that matters, and it is measured from
 `/proc/<pid>/maps` of the live 32-bit process.
 
-## Install on Ubuntu or Fedora, and Microsoft Teams
-
-This fork's releases are built for Ubuntu 26.04 and Fedora 45. Each release
-combines this Wine with the fixes for Microsoft Teams (`patches/teams/`),
-DXVK, and a Microsoft account sign-in helper. Download the files from the
-[latest release](https://github.com/gbrohammer/wine-sg/releases/latest).
-
-```sh
-sudo apt install ./wine-sg_*_amd64.deb      # Ubuntu
-sudo dnf install ./wine-sg-*.x86_64.rpm     # Fedora
-```
-
-Everything goes into `/opt/wine-sg`, plus the commands `wine-sg` and
-`wine-sg-install` in `/usr/bin`. wine-sg keeps its own prefix in
-`~/.local/share/wine-sg/prefix`. It leaves a distribution's Wine and
-`~/.wine` alone, so both can be installed side by side. To use another prefix,
-set `WINEPREFIX`.
-
-To install Microsoft Teams, run:
-
-```sh
-wine-sg-install teams
-```
-
-It downloads WebView2 and Teams from Microsoft, installs them into the prefix,
-and starts Teams. After that, start Teams from the application menu. Teams
-updates itself, as it does on Windows.
-
-To run any other Windows program, use `wine-sg PROGRAM.exe`, as you would use
-`wine`. The first run sets up the prefix. After you upgrade the package, the
-next `wine-sg` or `wine-sg-install` command brings the prefix up to date.
+## Releases
 
 A tag `v*` pushed to this fork builds a release with
 [`packaging/build.sh`](packaging/build.sh) (workflow `release.yml`).
