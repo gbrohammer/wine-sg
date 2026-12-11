@@ -1,0 +1,77 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winemenubuilder: Make no host menu entries for the system's own programs.
+
+A Start menu shortcut whose target is in the Windows directory starts one
+of the system's own programs (the administrative tools wine.inf puts in
+the all-users Start menu, regedit, the control panel and so on). On a host
+desktop these are not applications the user installed: most only hand off
+to tools the host does not have, and the host has its own equivalents.
+winemenubuilder now writes no menu entry for such a shortcut and removes
+the entry and menu files an earlier run wrote for it, so an existing
+prefix is cleaned up at the next wineboot -u. Desktop shortcuts and
+programs installed outside the Windows directory are exported as before.
+---
+diff --git a/programs/winemenubuilder/winemenubuilder.c b/programs/winemenubuilder/winemenubuilder.c
+index 778b681..0f54398 100644
+--- a/programs/winemenubuilder/winemenubuilder.c
++++ b/programs/winemenubuilder/winemenubuilder.c
+@@ -2271,6 +2271,44 @@ static BOOL generate_associations(const WCHAR *packages_dir, const WCHAR *applic
+     return hasChanged;
+ }
+ 
++/* Is the path in the Windows directory? The programs there are the system's own,
++ * which the host has its own tools for: they get no host menu entries. */
++static BOOL is_system_program( const WCHAR *path )
++{
++    WCHAR windir[MAX_PATH], full[MAX_PATH];
++    UINT len = GetWindowsDirectoryW( windir, ARRAY_SIZE(windir) );
++
++    if (!len || len >= ARRAY_SIZE(windir) - 1) return FALSE;
++    if (!GetFullPathNameW( path, ARRAY_SIZE(full), full, NULL )) return FALSE;
++    if (windir[len - 1] != '\\') windir[len++] = '\\';
++    windir[len] = 0;
++    return !wcsnicmp( full, windir, len );
++}
++
++/* Remove what earlier runs wrote for a link (its menu files and their records). */
++static void remove_menus_for_link( const WCHAR *link )
++{
++    WCHAR value[MAX_PATH * 2], data[MAX_PATH * 2];
++    DWORD value_size, data_size, type, i = 0;
++    HKEY hkey;
++
++    if (!(hkey = open_menus_reg_key())) return;
++    for (;;)
++    {
++        value_size = ARRAY_SIZE(value);
++        data_size = sizeof(data);
++        if (RegEnumValueW( hkey, i, value, &value_size, NULL, &type, (BYTE *)data, &data_size )) break;
++        if (type == REG_SZ && !wcsicmp( data, link ))
++        {
++            WINE_TRACE( "removing menu related file %s\n", debugstr_w(value) );
++            DeleteFileW( value );
++            RegDeleteValueW( hkey, value );
++        }
++        else i++;
++    }
++    RegCloseKey( hkey );
++}
++
+ static BOOL InvokeShellLinker( IShellLinkW *sl, LPCWSTR link, BOOL bWait )
+ {
+     WCHAR *icon_name, *link_name;
+@@ -2329,6 +2367,14 @@ static BOOL InvokeShellLinker( IShellLinkW *sl, LPCWSTR link, BOOL bWait )
+             WINE_TRACE("pidl path  : %s\n", wine_dbgstr_w(szPath));
+     }
+ 
++    if (in_startmenu(csidl) && szPath[0] && is_system_program( szPath ))
++    {
++        WINE_TRACE("%s starts a system program: no menu entry\n", wine_dbgstr_w(link));
++        remove_menus_for_link( link );
++        free(link_name);
++        return TRUE;
++    }
++
+     /* extract the icon */
+     if( szIconPath[0] )
+         icon_name = extract_icon( szIconPath , iIconId, NULL, bWait );
