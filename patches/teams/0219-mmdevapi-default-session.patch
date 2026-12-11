@@ -1,0 +1,375 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mmdevapi: One default session per device, and enumerate the sessions themselves.
+
+A session asked for without a GUID was made anew each time, and the session
+enumerator, which kept GUIDs, looked each session up again in GetSession:
+for the GUID-less ones that made another session on every call, so the
+list grew with each enumeration and the states shown were those of empty
+sessions. A session without streams read as expired.
+
+On Windows the GUID-less session is the process's default session on the
+device: every control and every stream that names no GUID shares it. The
+enumerator now hands out the sessions it listed, and a session without
+streams is inactive for those who hold it.
+
+New tests (mmdevapi:session), same results on Windows 11.
+---
+diff --git a/dlls/mmdevapi/audiosessionmanager.c b/dlls/mmdevapi/audiosessionmanager.c
+index cb4df7b..dc43686 100644
+--- a/dlls/mmdevapi/audiosessionmanager.c
++++ b/dlls/mmdevapi/audiosessionmanager.c
+@@ -28,6 +28,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(mmdevapi);
+ 
+ extern HRESULT get_audio_session_wrapper(const GUID *guid, IMMDevice *device,
+                                          struct audio_session_wrapper **out);
++extern HRESULT get_enumerated_session_wrapper(struct audio_session *session,
++                                              struct audio_session_wrapper **out);
+ 
+ static CRITICAL_SECTION g_sessions_lock;
+ static CRITICAL_SECTION_DEBUG g_sessions_lock_debug =
+@@ -52,7 +54,7 @@ struct session_enum
+ {
+     IAudioSessionEnumerator IAudioSessionEnumerator_iface;
+     IMMDevice *device;
+-    GUID *sessions;
++    struct audio_session **sessions;
+     int session_count;
+     LONG ref;
+ };
+@@ -248,12 +250,13 @@ static HRESULT WINAPI enumerator_GetSession(IAudioSessionEnumerator *iface, int
+     TRACE("%p -> %d %p.\n", iface, index, session);
+ 
+     if (!session) return E_POINTER;
+-    if (index >= enumerator->session_count)
++    if (index < 0 || index >= enumerator->session_count)
+         return E_FAIL;
+ 
+     *session = NULL;
+     sessions_lock();
+-    hr = get_audio_session_wrapper(&enumerator->sessions[index], enumerator->device, &session_wrapper);
++    /* the session itself: looking it up by its GUID again found, or made, another one */
++    hr = get_enumerated_session_wrapper(enumerator->sessions[index], &session_wrapper);
+     sessions_unlock();
+     if (FAILED(hr))
+         return hr;
+diff --git a/dlls/mmdevapi/mmdevapi_private.h b/dlls/mmdevapi/mmdevapi_private.h
+index c83be2f..5425150 100644
+--- a/dlls/mmdevapi/mmdevapi_private.h
++++ b/dlls/mmdevapi/mmdevapi_private.h
+@@ -88,7 +88,8 @@ extern void main_loop_stop(void);
+ extern const WCHAR drv_keyW[];
+ extern void session_volume_watch(void);
+ 
+-extern HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count);
++struct audio_session;
++extern HRESULT get_audio_sessions(IMMDevice *device, struct audio_session ***ret, int *ret_count);
+ 
+ /* topology.c (Stained Glass OS 1666) */
+ extern HRESULT DeviceTopology_Create(IMMDevice *device, IDeviceTopology **ppv);
+diff --git a/dlls/mmdevapi/session.c b/dlls/mmdevapi/session.c
+index a3c1d44..f751ba1 100644
+--- a/dlls/mmdevapi/session.c
++++ b/dlls/mmdevapi/session.c
+@@ -337,13 +337,9 @@ static HRESULT WINAPI control_GetState(IAudioSessionControl2 *iface, AudioSessio
+ 
+     sessions_lock();
+ 
+-    if (list_empty(&This->session->clients)) {
+-        *state = AudioSessionStateExpired;
+-        sessions_unlock();
+-        return S_OK;
+-    }
+-
++    /* a session without streams is inactive to those who hold it, as on Windows */
+     LIST_FOR_EACH_ENTRY(client, &This->session->clients, struct audio_client, entry) {
++        if (!client->stream) continue;
+         params.stream = client->stream;
+         wine_unix_call(is_started, &params);
+         if (params.result == S_OK) {
+@@ -996,13 +992,9 @@ HRESULT get_audio_session(const GUID *guid, IMMDevice *device, UINT channels,
+ 
+     TRACE("(%s, %p, %u, %p)\n", debugstr_guid(guid), device, channels, out);
+ 
+-    if (!guid || IsEqualGUID(guid, &GUID_NULL)) {
+-        *out = session_create(&GUID_NULL, device, channels);
+-        if (!*out)
+-            return E_OUTOFMEMORY;
+-
+-        return S_OK;
+-    }
++    /* no GUID: the process's default session on the device, one for all who ask */
++    if (!guid)
++        guid = &GUID_NULL;
+ 
+     *out = NULL;
+     LIST_FOR_EACH_ENTRY(session, &sessions, struct audio_session, entry) {
+@@ -1040,7 +1032,19 @@ HRESULT get_audio_session_wrapper(const GUID *guid, IMMDevice *device,
+     return S_OK;
+ }
+ 
+-HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count)
++/* the wrapper of a session from get_audio_sessions (sessions last as long as the process) */
++HRESULT get_enumerated_session_wrapper(struct audio_session *session, struct audio_session_wrapper **out)
++{
++    *out = session_wrapper_create(NULL);
++    if (!*out)
++        return E_OUTOFMEMORY;
++
++    (*out)->session = session;
++
++    return S_OK;
++}
++
++HRESULT get_audio_sessions(IMMDevice *device, struct audio_session ***ret, int *ret_count)
+ {
+     struct audio_session *session;
+ 
+@@ -1058,7 +1062,7 @@ HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count)
+     *ret_count = 0;
+     LIST_FOR_EACH_ENTRY(session, &sessions, struct audio_session, entry) {
+         if (session->device == device)
+-            (*ret)[(*ret_count)++] = session->guid;
++            (*ret)[(*ret_count)++] = session;
+     }
+     return S_OK;
+ }
+diff --git a/dlls/mmdevapi/tests/Makefile.in b/dlls/mmdevapi/tests/Makefile.in
+index d7408be..6d3c843 100644
+--- a/dlls/mmdevapi/tests/Makefile.in
++++ b/dlls/mmdevapi/tests/Makefile.in
+@@ -7,4 +7,5 @@ SOURCES = \
+ 	mmdevenum.c \
+ 	propstore.c \
+ 	render.c \
++	session.c \
+ 	spatialaudio.c
+diff --git a/dlls/mmdevapi/tests/session.c b/dlls/mmdevapi/tests/session.c
+new file mode 100644
+index 0000000..a4f13d1
+--- /dev/null
++++ b/dlls/mmdevapi/tests/session.c
+@@ -0,0 +1,224 @@
++/*
++ * Audio session tests: the default session and the session enumerator
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include "wine/test.h"
++
++#include "initguid.h"
++#include "mmdeviceapi.h"
++#include "audioclient.h"
++#include "audiopolicy.h"
++
++static IAudioSessionManager2 *manager;
++static const GUID null_guid;
++
++/* the number of this process's sessions on the device, and how many of them are in STATE */
++static int count_sessions(AudioSessionState state, int *in_state)
++{
++    IAudioSessionEnumerator *enumerator;
++    int i, count = 0, ours = 0;
++    HRESULT hr;
++
++    *in_state = 0;
++    hr = IAudioSessionManager2_GetSessionEnumerator(manager, &enumerator);
++    ok(hr == S_OK, "GetSessionEnumerator failed: %#lx\n", hr);
++    if (FAILED(hr)) return 0;
++    hr = IAudioSessionEnumerator_GetCount(enumerator, &count);
++    ok(hr == S_OK, "GetCount failed: %#lx\n", hr);
++    for (i = 0; i < count; i++)
++    {
++        IAudioSessionControl2 *control2;
++        IAudioSessionControl *control;
++        AudioSessionState session_state = 0xdead;
++        DWORD pid = 0;
++
++        hr = IAudioSessionEnumerator_GetSession(enumerator, i, &control);
++        ok(hr == S_OK, "GetSession %d failed: %#lx\n", i, hr);
++        if (FAILED(hr)) continue;
++        hr = IAudioSessionControl_QueryInterface(control, &IID_IAudioSessionControl2, (void **)&control2);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        IAudioSessionControl2_GetProcessId(control2, &pid);
++        IAudioSessionControl2_Release(control2);
++        if (pid == GetCurrentProcessId())
++        {
++            ours++;
++            hr = IAudioSessionControl_GetState(control, &session_state);
++            ok(hr == S_OK, "GetState failed: %#lx\n", hr);
++            if (session_state == state) ++*in_state;
++        }
++        IAudioSessionControl_Release(control);
++    }
++    IAudioSessionEnumerator_Release(enumerator);
++    return ours;
++}
++
++static WCHAR *instance_id(IAudioSessionControl *control)
++{
++    IAudioSessionControl2 *control2;
++    WCHAR *id = NULL;
++    HRESULT hr;
++
++    hr = IAudioSessionControl_QueryInterface(control, &IID_IAudioSessionControl2, (void **)&control2);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IAudioSessionControl2_GetSessionInstanceIdentifier(control2, &id);
++    ok(hr == S_OK, "GetSessionInstanceIdentifier failed: %#lx\n", hr);
++    IAudioSessionControl2_Release(control2);
++    return id;
++}
++
++static void test_default_session(IMMDevice *dev)
++{
++    static const GUID session_guid = {0x7b1e4f2a,0x3c5d,0x4e6f,{0x80,0x91,0xa2,0xb3,0xc4,0xd5,0xe6,0xf7}};
++    IAudioSessionControl *control1, *control2, *control3, *client_control1, *client_control2;
++    IAudioClient *client1, *client2;
++    WCHAR *id1, *id2, *id3;
++    AudioSessionState state;
++    WAVEFORMATEX *format;
++    int count, in_state, i;
++    HRESULT hr;
++
++    count = count_sessions(AudioSessionStateInactive, &in_state);
++    ok(!count, "got %d sessions at the start\n", count);
++
++    /* no GUID: the process's default session, the same one each time */
++    hr = IAudioSessionManager2_GetAudioSessionControl(manager, NULL, 0, &control1);
++    ok(hr == S_OK, "GetAudioSessionControl failed: %#lx\n", hr);
++    state = 0xdead;
++    hr = IAudioSessionControl_GetState(control1, &state);
++    ok(hr == S_OK, "GetState failed: %#lx\n", hr);
++    ok(state == AudioSessionStateInactive, "got state %d\n", state);
++    count = count_sessions(AudioSessionStateInactive, &in_state);
++    ok(count == 1 && in_state == 1, "got %d sessions, %d inactive\n", count, in_state);
++
++    hr = IAudioSessionManager2_GetAudioSessionControl(manager, &null_guid, 0, &control2);
++    ok(hr == S_OK, "GetAudioSessionControl failed: %#lx\n", hr);
++    /* enumerating does not make sessions */
++    for (i = 0; i < 3; i++)
++    {
++        count = count_sessions(AudioSessionStateInactive, &in_state);
++        ok(count == 1 && in_state == 1, "%d: got %d sessions, %d inactive\n", i, count, in_state);
++    }
++    id1 = instance_id(control1);
++    id2 = instance_id(control2);
++    ok(id1 && id2 && !wcscmp(id1, id2), "got %s and %s\n", debugstr_w(id1), debugstr_w(id2));
++
++    hr = IAudioSessionManager2_GetAudioSessionControl(manager, &session_guid, 0, &control3);
++    ok(hr == S_OK, "GetAudioSessionControl failed: %#lx\n", hr);
++    count = count_sessions(AudioSessionStateInactive, &in_state);
++    ok(count == 2 && in_state == 2, "got %d sessions, %d inactive\n", count, in_state);
++    id3 = instance_id(control3);
++    CoTaskMemFree(id3);
++
++    /* streams without a session GUID are in the default session */
++    hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&client1);
++    ok(hr == S_OK, "Activate failed: %#lx\n", hr);
++    hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&client2);
++    ok(hr == S_OK, "Activate failed: %#lx\n", hr);
++    hr = IAudioClient_GetMixFormat(client1, &format);
++    ok(hr == S_OK, "GetMixFormat failed: %#lx\n", hr);
++    hr = IAudioClient_Initialize(client1, AUDCLNT_SHAREMODE_SHARED, 0, 5000000, 0, format, NULL);
++    ok(hr == S_OK, "Initialize failed: %#lx\n", hr);
++    hr = IAudioClient_Initialize(client2, AUDCLNT_SHAREMODE_SHARED, 0, 5000000, 0, format, &null_guid);
++    ok(hr == S_OK, "Initialize failed: %#lx\n", hr);
++    CoTaskMemFree(format);
++    count = count_sessions(AudioSessionStateInactive, &in_state);
++    ok(count == 2 && in_state == 2, "got %d sessions, %d inactive\n", count, in_state);
++
++    hr = IAudioClient_GetService(client1, &IID_IAudioSessionControl, (void **)&client_control1);
++    ok(hr == S_OK, "GetService failed: %#lx\n", hr);
++    hr = IAudioClient_GetService(client2, &IID_IAudioSessionControl, (void **)&client_control2);
++    ok(hr == S_OK, "GetService failed: %#lx\n", hr);
++    id3 = instance_id(client_control1);
++    ok(id3 && !wcscmp(id1, id3), "got %s, expected %s\n", debugstr_w(id3), debugstr_w(id1));
++    CoTaskMemFree(id3);
++    id3 = instance_id(client_control2);
++    ok(id3 && !wcscmp(id1, id3), "got %s, expected %s\n", debugstr_w(id3), debugstr_w(id1));
++    CoTaskMemFree(id3);
++    CoTaskMemFree(id1);
++    CoTaskMemFree(id2);
++
++    /* one of its streams running makes the default session active, for all who hold it */
++    hr = IAudioClient_Start(client1);
++    ok(hr == S_OK, "Start failed: %#lx\n", hr);
++    Sleep(100);
++    count = count_sessions(AudioSessionStateActive, &in_state);
++    ok(count == 2 && in_state == 1, "got %d sessions, %d active\n", count, in_state);
++    hr = IAudioSessionControl_GetState(control1, &state);
++    ok(hr == S_OK && state == AudioSessionStateActive, "got %#lx, state %d\n", hr, state);
++    hr = IAudioSessionControl_GetState(control2, &state);
++    ok(hr == S_OK && state == AudioSessionStateActive, "got %#lx, state %d\n", hr, state);
++    hr = IAudioSessionControl_GetState(client_control2, &state);
++    ok(hr == S_OK && state == AudioSessionStateActive, "got %#lx, state %d\n", hr, state);
++    hr = IAudioSessionControl_GetState(control3, &state);
++    ok(hr == S_OK && state == AudioSessionStateInactive, "got %#lx, state %d\n", hr, state);
++
++    hr = IAudioClient_Stop(client1);
++    ok(hr == S_OK, "Stop failed: %#lx\n", hr);
++    Sleep(100);
++    hr = IAudioSessionControl_GetState(control1, &state);
++    ok(hr == S_OK && state == AudioSessionStateInactive, "got %#lx, state %d\n", hr, state);
++
++    IAudioSessionControl_Release(client_control1);
++    IAudioSessionControl_Release(client_control2);
++    IAudioClient_Release(client1);
++    IAudioClient_Release(client2);
++    Sleep(100);
++    /* without streams the session is still there, inactive, for those who hold it */
++    hr = IAudioSessionControl_GetState(control1, &state);
++    ok(hr == S_OK && state == AudioSessionStateInactive, "got %#lx, state %d\n", hr, state);
++    count = count_sessions(AudioSessionStateInactive, &in_state);
++    ok(count == 2 && in_state == 2, "got %d sessions, %d inactive\n", count, in_state);
++
++    IAudioSessionControl_Release(control1);
++    IAudioSessionControl_Release(control2);
++    IAudioSessionControl_Release(control3);
++}
++
++START_TEST(session)
++{
++    IMMDeviceEnumerator *mme;
++    IMMDevice *dev;
++    HRESULT hr;
++
++    CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator, (void **)&mme);
++    if (FAILED(hr))
++    {
++        skip("mmdevapi not available: %#lx\n", hr);
++        goto done;
++    }
++    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(mme, eRender, eMultimedia, &dev);
++    if (hr != S_OK)
++    {
++        skip("no default render endpoint: %#lx\n", hr);
++        IMMDeviceEnumerator_Release(mme);
++        goto done;
++    }
++    hr = IMMDevice_Activate(dev, &IID_IAudioSessionManager2, CLSCTX_INPROC_SERVER, NULL, (void **)&manager);
++    ok(hr == S_OK, "Activate failed: %#lx\n", hr);
++    if (hr == S_OK)
++    {
++        test_default_session(dev);
++        IAudioSessionManager2_Release(manager);
++    }
++    IMMDevice_Release(dev);
++    IMMDeviceEnumerator_Release(mme);
++done:
++    CoUninitialize();
++}
