@@ -1,0 +1,512 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: Give time-critical threads realtime scheduling, and the server their priority.
+
+A thread at Windows priority 15 and above (THREAD_PRIORITY_TIME_CRITICAL,
+a multimedia class scheduler "Pro Audio" thread) runs before every normal
+thread on Windows. Wine gave it nice -15, which only buys a larger share
+of the CPU: with every CPU busy (a parallel build), such a thread still
+waited tens of milliseconds for a CPU, and an event-driven shared-mode
+stream with a 20 ms buffer broke up audibly. Every wait and every event
+it sets is also a request to the wineserver, which stayed at nice 0 and
+waited as long.
+
+Such a thread now also gets the host's realtime scheduling (SCHED_RR at
+the lowest realtime priority, below the sound server's own threads),
+directly when RLIMIT_RTPRIO allows, else from RealtimeKit. Both are
+bounded by RLIMIT_RTTIME, which the server sets for the process first
+(soft limit half the hard one, RealtimeKit's maximum by default): a
+realtime thread that keeps a CPU past the soft limit gets SIGXCPU, and
+ntdll's handler puts it back to normal scheduling at its nice value, as
+Windows' multimedia scheduler lowers a thread that overruns, instead of
+the kernel ending the process at the hard limit. SCHED_RESET_ON_FORK is
+kept when going back, since an unprivileged thread may not clear it.
+
+The server, which on Windows is the kernel working at the caller's
+priority, takes the lowest nice value any thread has been given.
+
+Checked with test/audioload-gate.sh (a private PipeWire, a 1 kHz tone
+recorded from the sink's monitor, every CPU busy): three 15 s runs of a
+"Pro Audio" stream under load lost 0 ms (before: 5 breaks, 31 ms; wakes
+later than 15 ms 8 instead of 75); two time-critical threads that never
+block, 64- and 32-bit, keep a CPU 2 s each and the program lives on.
+kernel32:thread, kernel32:process, ntdll:info and ntdll:thread give the
+same results as before.
+---
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 1a33513..c081b7e 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -53,6 +53,10 @@
+ # include <sys/prctl.h>
+ #endif
+ #include <sys/stat.h>
++#ifdef __linux__
++#include <sched.h>
++#include <sys/resource.h>
++#endif
+ #ifdef HAVE_SYS_SYSCALL_H
+ # include <sys/syscall.h>
+ #endif
+@@ -1834,6 +1838,35 @@ size_t server_init_process(void)
+ }
+ 
+ 
++/***********************************************************************
++ *           rttime_overrun
++ *
++ * The wineserver gives a thread at Windows priority 15 and above the host's realtime
++ * scheduling, under a CPU time limit (RLIMIT_RTTIME). A realtime thread that keeps a CPU
++ * past the soft limit gets SIGXCPU, whose handler calls this: the thread goes back to
++ * normal scheduling (at its nice value), as Windows' multimedia scheduler lowers a thread
++ * that overruns, and the soft limit is put back below the hard one (the kernel moved it a
++ * second on), where the process would end.
++ */
++void rttime_overrun(void)
++{
++#ifdef __linux__
++    struct sched_param param = { 0 };
++    struct rlimit limit;
++    int err = errno;
++
++    /* keeping SCHED_RESET_ON_FORK: only a privileged thread may clear it */
++    sched_setscheduler( 0, SCHED_OTHER | SCHED_RESET_ON_FORK, &param );
++    if (!getrlimit( RLIMIT_RTTIME, &limit ) && limit.rlim_max != RLIM_INFINITY)
++    {
++        limit.rlim_cur = limit.rlim_max / 2;
++        setrlimit( RLIMIT_RTTIME, &limit );
++    }
++    errno = err;
++#endif
++}
++
++
+ /***********************************************************************
+  *           server_init_process_done
+  */
+diff --git a/dlls/ntdll/unix/signal_arm.c b/dlls/ntdll/unix/signal_arm.c
+index c9ae492..2ce8f1d 100644
+--- a/dlls/ntdll/unix/signal_arm.c
++++ b/dlls/ntdll/unix/signal_arm.c
+@@ -1010,6 +1010,17 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ }
+ 
+ 
++/**********************************************************************
++ *		xcpu_handler
++ *
++ * Handler for SIGXCPU: a realtime thread kept its CPU past RLIMIT_RTTIME's soft limit.
++ */
++static void xcpu_handler( int signal, siginfo_t *siginfo, void *sigcontext )
++{
++    rttime_overrun();
++}
++
++
+ /**********************************************************************
+  *		usr1_handler
+  *
+@@ -1104,6 +1115,8 @@ void signal_init_process(void)
+     if (sigaction( SIGQUIT, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = usr1_handler;
+     if (sigaction( SIGUSR1, &sig_act, NULL ) == -1) goto error;
++    sig_act.sa_sigaction = xcpu_handler;
++    if (sigaction( SIGXCPU, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = trap_handler;
+     if (sigaction( SIGTRAP, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = segv_handler;
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 57d9c37..9ee3810 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1287,6 +1287,17 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ }
+ 
+ 
++/**********************************************************************
++ *		xcpu_handler
++ *
++ * Handler for SIGXCPU: a realtime thread kept its CPU past RLIMIT_RTTIME's soft limit.
++ */
++static void xcpu_handler( int signal, siginfo_t *siginfo, void *sigcontext )
++{
++    rttime_overrun();
++}
++
++
+ /**********************************************************************
+  *		usr1_handler
+  *
+@@ -1418,6 +1429,8 @@ void signal_init_process(void)
+     if (sigaction( SIGQUIT, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = usr1_handler;
+     if (sigaction( SIGUSR1, &sig_act, NULL ) == -1) goto error;
++    sig_act.sa_sigaction = xcpu_handler;
++    if (sigaction( SIGXCPU, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = usr2_handler;
+     if (sigaction( SIGUSR2, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = trap_handler;
+diff --git a/dlls/ntdll/unix/signal_i386.c b/dlls/ntdll/unix/signal_i386.c
+index 8ae7afc..e31888a 100644
+--- a/dlls/ntdll/unix/signal_i386.c
++++ b/dlls/ntdll/unix/signal_i386.c
+@@ -2117,6 +2117,18 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ }
+ 
+ 
++/**********************************************************************
++ *		xcpu_handler
++ *
++ * Handler for SIGXCPU: a realtime thread kept its CPU past RLIMIT_RTTIME's soft limit.
++ */
++static void xcpu_handler( int signal, siginfo_t *siginfo, void *sigcontext )
++{
++    init_handler( sigcontext );
++    rttime_overrun();
++}
++
++
+ /**********************************************************************
+  *		usr1_handler
+  *
+@@ -2479,6 +2491,8 @@ void signal_init_process(void)
+     if (sigaction( SIGQUIT, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = usr1_handler;
+     if (sigaction( SIGUSR1, &sig_act, NULL ) == -1) goto error;
++    sig_act.sa_sigaction = xcpu_handler;
++    if (sigaction( SIGXCPU, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = trap_handler;
+     if (sigaction( SIGTRAP, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = segv_handler;
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 9bbc716..ce375e5 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2224,6 +2224,20 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ }
+ 
+ 
++/**********************************************************************
++ *		xcpu_handler
++ *
++ * Handler for SIGXCPU: a realtime thread kept its CPU past RLIMIT_RTTIME's soft limit.
++ */
++static void xcpu_handler( int signal, siginfo_t *siginfo, void *sigcontext )
++{
++    ucontext_t *ucontext = init_handler( sigcontext );
++
++    rttime_overrun();
++    leave_handler( ucontext );
++}
++
++
+ /**********************************************************************
+  *		usr1_handler
+  *
+@@ -2591,6 +2605,8 @@ void signal_init_process(void)
+     if (sigaction( SIGQUIT, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = usr1_handler;
+     if (sigaction( SIGUSR1, &sig_act, NULL ) == -1) goto error;
++    sig_act.sa_sigaction = xcpu_handler;
++    if (sigaction( SIGXCPU, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = break_handler;
+     if (sigaction( SIGUSR2, &sig_act, NULL ) == -1) goto error;
+     sig_act.sa_sigaction = trap_handler;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index ccb6699..4c7dffe 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -232,6 +232,7 @@ extern void wine_server_send_fd( int fd );
+ extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
+ extern size_t server_init_process(void);
+ extern void server_init_process_done(void);
++extern void rttime_overrun(void);
+ extern void server_init_thread( void *entry_point, BOOL *suspend );
+ extern int server_pipe( int fd[2] );
+ 
+diff --git a/server/scheduler.c b/server/scheduler.c
+index b2e6261..55b964c 100644
+--- a/server/scheduler.c
++++ b/server/scheduler.c
+@@ -27,8 +27,22 @@
+  * Here each priority becomes a nice value of the thread: below normal raises
+  * it (always allowed), above normal lowers it. Lowering needs RLIMIT_NICE;
+  * without it RealtimeKit, which sound servers use for their own threads, is
+- * asked on the system bus. Realtime scheduling is not used: a realtime
+- * thread that does not block would hold a CPU. */
++ * asked on the system bus.
++ *
++ * A nice value only gives a larger share of the CPU, not precedence: with every
++ * CPU busy (a build), a thread at nice -15 still waited for a CPU for tens of
++ * milliseconds, and an audio stream ran dry. So priority 15 and above also gets
++ * the host's realtime scheduling (SCHED_RR, low priority, below the sound
++ * server's own threads), directly when RLIMIT_RTPRIO allows it, else from
++ * RealtimeKit. Both are limited by RLIMIT_RTTIME, which is set for the process
++ * first: a realtime thread that keeps a CPU past the soft limit gets SIGXCPU,
++ * and ntdll puts it back to normal scheduling (at its nice value), as Windows'
++ * multimedia scheduler lowers a thread that overruns its share.
++ *
++ * Every wait and every event such a thread sets is a request to this server,
++ * which on Windows is the kernel, working at the caller's priority. So the
++ * server takes the lowest nice value any thread has been given (never
++ * realtime: it serves every program). */
+ 
+ #include "config.h"
+ 
+@@ -41,6 +55,9 @@
+ #include <sys/resource.h>
+ #include <unistd.h>
+ #include <dlfcn.h>
++#ifdef __linux__
++#include <sched.h>
++#endif
+ #ifdef SONAME_LIBDBUS_1
+ #include <dbus/dbus.h>
+ #endif
+@@ -72,6 +89,11 @@ static int get_base_priority( const struct thread *thread )
+ /* nice values for Windows priorities 1 to 15; the realtime range takes 15's */
+ static const int priority_nice[16] = { 0, 19, 15, 12, 10, 7, 5, 2, 0, -2, -5, -7, -9, -11, -13, -15 };
+ 
++/* host realtime scheduling from this Windows priority on, and its CPU time limit */
++#define REALTIME_PRIORITY 15
++#define REALTIME_HOST_PRIORITY 1
++static long long rttime_max = 200000;  /* microseconds without blocking; RealtimeKit's maximum */
++
+ #ifdef SONAME_LIBDBUS_1
+ 
+ #define DBUS_FUNCS \
+@@ -96,12 +118,13 @@ DBUS_FUNCS;
+ static DBusConnection *rtkit_connection;
+ static int rtkit_state;  /* 0 not tried, 1 usable, -1 not available */
+ static int rtkit_min_nice = -15;
++static int rtkit_max_realtime;  /* highest realtime priority it grants, 0 none */
+ 
+ #define RTKIT_NAME "org.freedesktop.RealtimeKit1"
+ #define RTKIT_PATH "/org/freedesktop/RealtimeKit1"
+ #define RTKIT_TIMEOUT 500  /* ms; the server waits for the answer */
+ 
+-static int rtkit_get_int_property( const char *name, int *value )
++static int rtkit_get_int_property( const char *name, long long *value )
+ {
+     const char *interface = RTKIT_NAME;
+     DBusMessage *msg, *reply;
+@@ -122,7 +145,16 @@ static int rtkit_get_int_property( const char *name, int *value )
+             p_dbus_message_iter_recurse( &iter, &variant );
+             if (p_dbus_message_iter_get_arg_type( &variant ) == DBUS_TYPE_INT32)
+             {
+-                p_dbus_message_iter_get_basic( &variant, value );
++                dbus_int32_t v;
++                p_dbus_message_iter_get_basic( &variant, &v );
++                *value = v;
++                ret = 1;
++            }
++            else if (p_dbus_message_iter_get_arg_type( &variant ) == DBUS_TYPE_INT64)
++            {
++                dbus_int64_t v;
++                p_dbus_message_iter_get_basic( &variant, &v );
++                *value = v;
+                 ret = 1;
+             }
+         }
+@@ -135,6 +167,7 @@ static int rtkit_get_int_property( const char *name, int *value )
+ static int rtkit_init(void)
+ {
+     DBusError error;
++    long long value;
+     void *lib;
+ 
+     if (rtkit_state) return rtkit_state > 0;
+@@ -148,15 +181,18 @@ static int rtkit_init(void)
+     p_dbus_error_free( &error );
+     if (!rtkit_connection) return 0;
+     p_dbus_connection_set_exit_on_disconnect( rtkit_connection, FALSE );
+-    rtkit_get_int_property( "MinNiceLevel", &rtkit_min_nice );
+-    if (debug_level) fprintf( stderr, "wineserver: RealtimeKit lowest nice value %d\n", rtkit_min_nice );
++    if (rtkit_get_int_property( "MinNiceLevel", &value )) rtkit_min_nice = value;
++    if (rtkit_get_int_property( "MaxRealtimePriority", &value )) rtkit_max_realtime = value;
++    if (rtkit_get_int_property( "RTTimeUSecMax", &value ) && value > 0) rttime_max = value;
++    if (debug_level) fprintf( stderr, "wineserver: RealtimeKit lowest nice value %d, realtime priority %d, %lld us\n",
++                              rtkit_min_nice, rtkit_max_realtime, rttime_max );
+     rtkit_state = 1;
+     return 1;
+ }
+ 
+-static int rtkit_set_nice( const struct thread *thread, int nice )
++static int rtkit_set_nice_tid( pid_t unix_pid, pid_t unix_tid, int nice )
+ {
+-    dbus_uint64_t pid = thread->process->unix_pid, tid = thread->unix_tid;
++    dbus_uint64_t pid = unix_pid, tid = unix_tid;
+     dbus_int32_t value;
+     DBusMessage *msg, *reply;
+     DBusError error;
+@@ -171,7 +207,30 @@ static int rtkit_set_nice( const struct thread *thread, int nice )
+     reply = p_dbus_connection_send_with_reply_and_block( rtkit_connection, msg, RTKIT_TIMEOUT, &error );
+     p_dbus_message_unref( msg );
+     if (!reply && debug_level)
+-        fprintf( stderr, "wineserver: RealtimeKit refused nice %d for %04x: %s\n", value, thread->id, error.message );
++        fprintf( stderr, "wineserver: RealtimeKit refused nice %d for %d: %s\n", value, (int)unix_tid, error.message );
++    if (reply) p_dbus_message_unref( reply );
++    p_dbus_error_free( &error );
++    return reply != NULL;
++}
++
++static int rtkit_set_realtime( const struct thread *thread, int priority )
++{
++    dbus_uint64_t pid = thread->process->unix_pid, tid = thread->unix_tid;
++    dbus_uint32_t value;
++    DBusMessage *msg, *reply;
++    DBusError error;
++
++    if (!rtkit_init() || rtkit_max_realtime <= 0) return 0;
++    value = min( priority, rtkit_max_realtime );
++    if (!(msg = p_dbus_message_new_method_call( RTKIT_NAME, RTKIT_PATH, RTKIT_NAME, "MakeThreadRealtimeWithPID" )))
++        return 0;
++    p_dbus_message_append_args( msg, DBUS_TYPE_UINT64, &pid, DBUS_TYPE_UINT64, &tid,
++                                DBUS_TYPE_UINT32, &value, DBUS_TYPE_INVALID );
++    p_dbus_error_init( &error );
++    reply = p_dbus_connection_send_with_reply_and_block( rtkit_connection, msg, RTKIT_TIMEOUT, &error );
++    p_dbus_message_unref( msg );
++    if (!reply && debug_level)
++        fprintf( stderr, "wineserver: RealtimeKit refused realtime %u for %04x: %s\n", value, thread->id, error.message );
+     if (reply) p_dbus_message_unref( reply );
+     p_dbus_error_free( &error );
+     return reply != NULL;
+@@ -179,26 +238,107 @@ static int rtkit_set_nice( const struct thread *thread, int nice )
+ 
+ #else
+ 
+-static int rtkit_set_nice( const struct thread *thread, int nice )
++static int rtkit_set_nice_tid( pid_t unix_pid, pid_t unix_tid, int nice )
+ {
+     return 0;
+ }
+ 
++static int rtkit_set_realtime( const struct thread *thread, int priority )
++{
++    return 0;
++}
++
++#endif
++
++#ifdef __linux__
++
++/* a CPU time limit for the process's realtime threads (RealtimeKit grants none without) */
++static int set_realtime_limit( struct process *process )
++{
++    struct rlimit limit;
++
++    if (process->unix_pid == -1) return 0;
++    if (!prlimit( process->unix_pid, RLIMIT_RTTIME, NULL, &limit ) &&
++        limit.rlim_max != RLIM_INFINITY && limit.rlim_max <= rttime_max && limit.rlim_cur < limit.rlim_max)
++        return 1;
++    limit.rlim_max = rttime_max;
++    limit.rlim_cur = rttime_max / 2;
++    return !prlimit( process->unix_pid, RLIMIT_RTTIME, &limit, NULL );
++}
++
++/* give a host thread realtime scheduling, or take it away */
++static int set_thread_realtime( struct thread *thread, int realtime )
++{
++    struct sched_param param;
++
++    if (!realtime)
++    {
++        param.sched_priority = 0;
++        /* keeping SCHED_RESET_ON_FORK: only a privileged process may clear it */
++        return !sched_setscheduler( thread->unix_tid, SCHED_OTHER | SCHED_RESET_ON_FORK, &param );
++    }
++    if (!set_realtime_limit( thread->process )) return 0;
++    param.sched_priority = REALTIME_HOST_PRIORITY;
++    if (!sched_setscheduler( thread->unix_tid, SCHED_RR | SCHED_RESET_ON_FORK, &param )) return 1;
++    return (errno == EPERM || errno == EACCES) && rtkit_set_realtime( thread, REALTIME_HOST_PRIORITY );
++}
++
++#else
++
++static int set_thread_realtime( struct thread *thread, int realtime )
++{
++    return !realtime;
++}
++
+ #endif
+ 
++static int rtkit_set_nice( const struct thread *thread, int nice )
++{
++    return rtkit_set_nice_tid( thread->process->unix_pid, thread->unix_tid, nice );
++}
++
++/* the server works at the priority of the highest thread it serves */
++static void raise_server_priority( int nice )
++{
++    static int server_nice;
++    pid_t pid = getpid();
++
++    if (nice >= server_nice) return;
++    if (!setpriority( PRIO_PROCESS, 0, nice ) || ((errno == EACCES || errno == EPERM) &&
++        rtkit_set_nice_tid( pid, pid, nice )))
++        server_nice = nice;
++    else
++    {
++        if (debug_level) fprintf( stderr, "wineserver: cannot set its own nice %d\n", nice );
++        server_nice = nice;  /* not again */
++    }
++}
++
+ /* apply a thread's Windows priority to its host thread */
+ void apply_thread_priority( struct thread *thread )
+ {
+-    int priority, nice;
++    int priority, nice, realtime;
+ 
+     if (thread->unix_tid == -1 || thread->state == TERMINATED) return;
+     priority = get_base_priority( thread );
+     nice = priority_nice[min( priority, 15 )];
+-    if (nice == thread->unix_nice) return;
++    realtime = priority >= REALTIME_PRIORITY;
+ 
+-    if (!setpriority( PRIO_PROCESS, thread->unix_tid, nice ) || ((errno == EACCES || errno == EPERM) &&
+-        nice < 0 && rtkit_set_nice( thread, nice )))
+-        thread->unix_nice = nice;
+-    else if (debug_level)
+-        fprintf( stderr, "wineserver: cannot set nice %d for %04x: %s\n", nice, thread->id, strerror( errno ));
++    /* the nice value first: a realtime thread that overruns falls back to it */
++    if (nice != thread->unix_nice)
++    {
++        if (!setpriority( PRIO_PROCESS, thread->unix_tid, nice ) || ((errno == EACCES || errno == EPERM) &&
++            nice < 0 && rtkit_set_nice( thread, nice )))
++            thread->unix_nice = nice;
++        else if (debug_level)
++            fprintf( stderr, "wineserver: cannot set nice %d for %04x: %s\n", nice, thread->id, strerror( errno ));
++        raise_server_priority( nice );
++    }
++    if (realtime != thread->unix_realtime)
++    {
++        if (set_thread_realtime( thread, realtime ))
++            thread->unix_realtime = realtime;
++        else if (debug_level)
++            fprintf( stderr, "wineserver: cannot %s realtime scheduling for %04x\n", realtime ? "give" : "take", thread->id );
++    }
+ }
+diff --git a/server/thread.c b/server/thread.c
+index 0cfd67c..f7edb07 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -246,6 +246,7 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->exit_requested  = 0;
+     thread->priority        = 0;
+     thread->unix_nice       = 0;
++    thread->unix_realtime   = 0;
+     thread->suspend         = 0;
+     thread->dbg_hidden      = 0;
+     thread->desktop_users   = 0;
+diff --git a/server/thread.h b/server/thread.h
+index 5fe6502..08a167e 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -88,6 +88,7 @@ struct thread
+     affinity_t             affinity;      /* affinity mask */
+     int                    priority;      /* priority level */
+     int                    unix_nice;     /* nice value of the host thread */
++    int                    unix_realtime; /* the host thread has realtime scheduling */
+     int                    suspend;       /* suspend count */
+     int                    dbg_hidden;    /* hidden from debugger */
+     obj_handle_t           desktop;       /* desktop handle */
