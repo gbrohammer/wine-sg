@@ -3,9 +3,13 @@
 # ALPC ports within one process (patches/sg/6126): the Windows App SDK's CoreMessagingXP (WinUI 3)
 # creates its registrar port and connects to it from the same process; App Installer died at
 # NtAlpcCreatePort. test/alpc-probe.c: connection request and accept (with a port context),
-# synchronous request and reply, release, datagram, disconnect, message attributes.
+# synchronous request and reply, datagrams (release flag) and requests in both directions with
+# their replies and releases, an id-less send on the connection port, a client that does not
+# allow requests, waitable ports, disconnect, message attributes. The expected values are those
+# of Windows 11 (the probe run there).
 #   WINE=/opt/wine-sg/bin/wine test/alpc-gate.sh
-# Mutant (dlls/ntdll/alpc.c): SG_MUTANT_ALPC_REPLY_LOST.
+# Mutants (dlls/ntdll/alpc.c): SG_MUTANT_ALPC_REPLY_LOST, SG_MUTANT_ALPC_DATAGRAM_DROPPED,
+# SG_MUTANT_ALPC_REQUESTS_ALLOWED.
 set -u
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 WINE="${WINE:-/opt/wine-sg/bin/wine}"
@@ -37,14 +41,29 @@ chk '^attr_absent=1$' "an attribute not allocated is not there"
 chk '^create=0x00000000$' "a named server port is created"
 chk '^create_again=0xc0000035$' "a second port of that name: STATUS_OBJECT_NAME_COLLISION"
 chk '^srv_conn=hello$' "the server receives the connection request with its data"
-chk '^srv_accept=0x00000000$' "and accepts it"
+chk '^srv_accept_hello=0x00000000$' "and accepts it"
 chk '^connect=0x00000000$' "the client is connected"
 chk '^srv_req=ping ctx=0*c0ffee valid=1$' "the server receives the request, with the port context it accepted with"
-chk '^srv_release=0x00000000$' "a release that names no request is accepted (nothing is sent)"
 chk '^srv_reply=0x00000000$' "the reply is sent (with the release flag)"
 chk '^request=0x00000000 reply_type=2 reply=pong$' "the client's synchronous request gets that reply"
-chk '^srv_dgram=note$' "a datagram arrives"
-chk '^srv_closed=1$' "the client's disconnect reaches the server"
+chk '^srv_self=0x00000000$' "an id-less send on the connection port succeeds"
+chk '^srv_dgram=self id=1$' "and comes back to that port as a datagram"
+chk '^after_reply=none$' "the client gets nothing of it"
+chk '^srv_req=note ctx=0*c0ffee valid=1$' "a client's message without the release flag is a request"
+chk '^client_recv1=0x00000000 type=3 id=1 data=srv-datagram$' "the server's message with the release flag reaches the client as a datagram"
+chk '^client_recv2=0x00000000 type=1 id=1 data=srv-request$' "the server's message without it as a request"
+chk '^client_recv3=0x00000000 type=2 id=1 data=noted$' "the reply to the client's request is queued on its port"
+chk '^client_release_request=0x00000000$' "the client releases the server's request"
+chk '^srv_type=2 ctx=0*c0ffee$' "which the server gets as an empty reply"
+chk '^srv_dgram=relnote id=1$' "a client's message with the release flag is a datagram"
+chk '^srv_release_datagram=0xc0000702$' "a datagram cannot be released: STATUS_INVALID_MESSAGE"
+chk '^client_recv5=0x00000000 type=2 id=1 data=$' "a request released by the server: an empty reply"
+chk '^srv_release_request_again=0xc0000022$' "a request is answered once: STATUS_ACCESS_DENIED"
+chk '^srv_type=5 ctx=0*c0ffee$' "the client's disconnect reaches the server"
+chk '^srv_plain_datagram=0xc0000707$' "a client that does not allow requests gets no datagram: STATUS_LPC_REQUESTS_NOT_ALLOWED"
+chk '^srv_plain_request=0xc0000707$' "and no request"
+chk '^client_recv6=0x00000102$' "a port that is not waitable waits for a message (here: until the timeout)"
+chk '^srv_recv_empty=0xc0000001$' "a waitable port's receive does not wait: STATUS_UNSUCCESSFUL"
 chk '^connect_missing=0xc0000034$' "a port that does not exist: STATUS_OBJECT_NAME_NOT_FOUND"
 [ $RC = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
 exit $RC
