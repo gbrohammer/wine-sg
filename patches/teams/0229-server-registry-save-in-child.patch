@@ -1,0 +1,166 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: Save the registry periodically in a child process; loaded hives start clean.
+
+The periodic save wrote and synced each changed hive in the server, and every
+request of every process waited for it: 28 ms for a 5 MB system hive, measured
+with a request a millisecond. Audio threads that signal an event each period
+missed their deadline, and playback broke up every 30 seconds. Windows flushes
+hives lazily, and no registry or other request waits for the disk.
+
+On Linux the save now runs in a forked child, from a copy-on-write snapshot of
+the registry: the server marks the saved branches clean and goes on, the child
+writes and syncs the files, and its exit status is collected with the other
+children. A failed save marks the branches dirty again for the next period.
+A shutdown flush waits for a save in progress first. Other systems keep the
+synchronous save.
+
+Loading a hive also marked every key dirty, so the first save after each start
+rewrote the whole hive and walked all its keys (25,000 keys, 6 ms in the
+server) even when one value had changed. A hive just read matches its file and
+is now marked clean after loading.
+
+Checked: no request takes 2 ms or more across the save (was 28 ms); the value
+written is on disk and survives a server restart, a deletion is saved at exit;
+advapi32:registry and ntdll:reg pass.
+---
+diff --git a/server/object.h b/server/object.h
+index 95f1e24..67ed10b 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -251,6 +251,7 @@ extern unsigned short supported_machines[8];
+ extern unsigned short native_machine;
+ extern void init_registry(void);
+ extern void flush_registry(void);
++extern int registry_save_child_ended( pid_t pid, int status );
+ 
+ static inline int is_machine_32bit( unsigned short machine )
+ {
+diff --git a/server/ptrace.c b/server/ptrace.c
+index a81c446..1d06a6f 100644
+--- a/server/ptrace.c
++++ b/server/ptrace.c
+@@ -184,7 +184,11 @@ void sigchld_callback(void)
+         if (!(pid = waitpid( -1, &status, WUNTRACED | WNOHANG | __WALL ))) break;
+         if (pid != -1)
+         {
+-            struct thread *thread = get_thread_from_tid( pid );
++            struct thread *thread;
++#ifdef __linux__
++            if (registry_save_child_ended( pid, status )) continue;
++#endif
++            thread = get_thread_from_tid( pid );
+             if (!thread) thread = get_thread_from_pid( pid );
+             handle_child_status( thread, pid, status, -1 );
+         }
+diff --git a/server/registry.c b/server/registry.c
+index a754a08..08f9584 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -34,6 +34,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
++#include <sys/wait.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+@@ -2681,6 +2682,9 @@ static int load_init_registry_from_file( const char *filename, struct key *key )
+             fprintf( stderr, "%s is not a valid registry file\n", filename );
+             return 1;
+         }
++        /* what was just read is what the file holds: only later changes need a save, and the
++         * first save then no longer marks every key of the hive clean in the server */
++        make_clean( key );
+     }
+ 
+     assert( save_branch_count < MAX_SAVE_BRANCH_INFO );
+@@ -3195,12 +3199,78 @@ done:
+ }
+ 
+ /* periodic saving of the registry */
++#ifdef __linux__
++/* A periodic save is written by a child process, from its copy of the registry: writing a large
++ * hive (and syncing it to the disk) takes tens of milliseconds, and in the server that stopped
++ * every request of every process for that long, as Windows' lazy hive flushing never does. */
++static pid_t save_child;                           /* the save in progress, if any */
++static char save_child_branches[MAX_SAVE_BRANCH_INFO];  /* the branches it writes */
++
++static int save_in_child(void)
++{
++    int i, dirty = 0;
++    pid_t pid;
++
++    for (i = 0; i < save_branch_count; i++)
++        dirty |= save_child_branches[i] = !!(save_branch_info[i].key->flags & KEY_DIRTY);
++    if (!dirty) return 1;
++    if ((pid = fork()) == -1) return 0;
++    if (!pid)
++    {
++        int ret = 0;
++        if (fchdir( config_dir_fd ) == -1) _exit( 1 );
++        for (i = 0; i < save_branch_count; i++)
++            if (save_child_branches[i] && !save_branch( save_branch_info[i].key, save_branch_info[i].filename ))
++                ret = 1;
++        _exit( ret );
++    }
++    /* what changes from now on is in the next save */
++    save_child = pid;
++    for (i = 0; i < save_branch_count; i++)
++        if (save_child_branches[i]) make_clean( save_branch_info[i].key );
++    return 1;
++}
++
++/* called with the status of a child that has ended: nonzero if it was the save */
++int registry_save_child_ended( pid_t pid, int status )
++{
++    int i;
++
++    if (!save_child || pid != save_child) return 0;
++    save_child = 0;
++    if (!WIFEXITED(status) || WEXITSTATUS(status))
++    {
++        fprintf( stderr, "wineserver: could not save the registry, will try again\n" );
++        for (i = 0; i < save_branch_count; i++)
++            if (save_child_branches[i]) make_dirty( save_branch_info[i].key );
++    }
++    return 1;
++}
++
++/* the save in progress, if any, is on the disk */
++static void wait_save_child(void)
++{
++    int status;
++
++    if (!save_child) return;
++    while (waitpid( save_child, &status, __WALL ) == -1 && errno == EINTR);
++    registry_save_child_ended( save_child, status );
++}
++#endif
++
+ static void periodic_save( void *arg )
+ {
+     int i;
+ 
+-    if (fchdir( config_dir_fd ) == -1) return;
+     save_timeout_user = NULL;
++#ifdef __linux__
++    if (save_child || save_in_child())  /* a save still running: the next period's turn */
++    {
++        set_periodic_save_timer();
++        return;
++    }
++#endif
++    if (fchdir( config_dir_fd ) == -1) return;
+     for (i = 0; i < save_branch_count; i++)
+         save_branch( save_branch_info[i].key, save_branch_info[i].filename );
+     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+@@ -3219,6 +3289,9 @@ void flush_registry(void)
+ {
+     int i;
+ 
++#ifdef __linux__
++    wait_save_child();
++#endif
+     if (fchdir( config_dir_fd ) == -1) return;
+     for (i = 0; i < save_branch_count; i++)
+     {
