@@ -1,0 +1,302 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Keep a shown surface handle's section mapped and write input sink properties only when they change.
+
+A surface handle's picture was looked up for every frame by mapping its
+section, reading the header and unmapping it again, on the presenting side
+and on the composing side, and a visual's input sink wrote its window
+properties on every commit. With a video playing these were most of the
+process's server calls.
+
+The composing side now keeps the header it mapped and returns at once when
+the serial has not changed; it maps the pixels only when the picture is in
+a pixel slot. A presenter can ask for the handle's header to be kept
+(__wine_dcomp_keep_surface_handle), which the media player does for its
+video surface. The input sink's properties are written when the bounds or
+the transform changed, and once a second otherwise.
+
+Checked with dlls/dcomp/tests (composition: 66 tests, 0 failures) and the
+media player tests (224 tests, 0 failures).
+---
+diff --git a/dlls/dcomp/dcomp.spec b/dlls/dcomp/dcomp.spec
+index e0a2467..5edba33 100644
+--- a/dlls/dcomp/dcomp.spec
++++ b/dlls/dcomp/dcomp.spec
+@@ -20,6 +20,7 @@
+ @ cdecl __wine_dcomp_present_surface_handle(ptr ptr long long long long)
+ @ cdecl __wine_dcomp_present_surface_handle_texture(ptr long ptr long long long)
+ @ cdecl __wine_dcomp_surface_handle_shown(ptr)
++@ cdecl __wine_dcomp_keep_surface_handle(ptr long)
+ @ stub DeserializeEffectDescription
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index c93b32a..0e2e989 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -127,6 +127,13 @@ struct composition_visual
+     HANDLE input_sink;  /* a duplicate of the composition input sink given */
+     HWND input_sink_window;   /* the sink's window, which the mouse over the visual goes to */
+     HWND input_sink_target;   /* the window the visual put it in, as its "__wine_input_sink" property */
++    struct
++    {
++        RECT bounds;
++        BOOL unbounded;
++        float values[6];
++        ULONGLONG time;       /* when the properties were last written; 0 if they have to be */
++    } input_sink_set;         /* what the window properties say: they are server calls, not for every frame */
+     struct composition_device *device;   /* the device that made it (referenced) */
+ };
+ 
+@@ -320,6 +327,7 @@ static void visual_unregister_input_sink(struct composition_visual *visual)
+             RemovePropW(visual->input_sink_window, input_sink_transform_props[i]);
+     }
+     visual->input_sink_target = NULL;
++    visual->input_sink_set.time = 0;
+ }
+ 
+ /* A visual has one transform: setting a 2D or a 3D one, as a matrix or an object, replaces
+@@ -456,6 +464,7 @@ static void visual_register_input_sink(struct composition_visual *visual, HWND w
+     const float values[] = {matrix->m11, matrix->m12, matrix->m21, matrix->m22, matrix->dx, matrix->dy};
+     RECT bounds = {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
+     BOOL unbounded = FALSE;
++    ULONGLONG tick;
+     unsigned int i;
+ 
+     if (!visual->input_sink_window || !IsWindow(visual->input_sink_window)) return;
+@@ -465,6 +474,17 @@ static void visual_register_input_sink(struct composition_visual *visual, HWND w
+         return;
+     }
+     if (visual->input_sink_target != window) visual_unregister_input_sink(visual);
++    /* unchanged, the properties are written again only once a second, should another have changed them */
++    tick = GetTickCount64();
++    if (visual->input_sink_set.time && tick - visual->input_sink_set.time < 1000
++            && visual->input_sink_set.unbounded == unbounded
++            && (unbounded || EqualRect(&visual->input_sink_set.bounds, &bounds))
++            && !memcmp(visual->input_sink_set.values, values, sizeof(values)))
++        return;
++    visual->input_sink_set.bounds = bounds;
++    visual->input_sink_set.unbounded = unbounded;
++    memcpy(visual->input_sink_set.values, values, sizeof(values));
++    visual->input_sink_set.time = tick ? tick : 1;
+     if (GetPropW(window, input_sink_propW) != visual->input_sink_window)
+     {
+         TRACE("mouse over window %p goes to input sink window %p.\n", window, visual->input_sink_window);
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 3cd2cc0..0a7a216 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -813,6 +813,86 @@ struct dc_surface_handle_data
+ 
+ static LONG next_handle_id;
+ 
++/* Headers of surface handles their producer asked to keep mapped (__wine_dcomp_keep_surface_handle):
++ * a producer puts a picture in for every frame, and mapping the section each time costs server calls. */
++static struct kept_handle
++{
++    HANDLE handle;
++    struct dc_surface_handle_data *data;
++} *kept_handles;
++static unsigned int kept_handle_count, kept_handle_capacity;
++static SRWLOCK kept_handles_lock = SRWLOCK_INIT;
++
++/* the kept header of a handle, with the lock held shared until release_handle_header; or a new view */
++static struct dc_surface_handle_data *get_handle_header(HANDLE handle, BOOL *kept)
++{
++    unsigned int i;
++
++    AcquireSRWLockShared(&kept_handles_lock);
++    for (i = 0; i < kept_handle_count; ++i)
++    {
++        if (kept_handles[i].handle != handle) continue;
++        *kept = TRUE;
++        return kept_handles[i].data;
++    }
++    ReleaseSRWLockShared(&kept_handles_lock);
++    *kept = FALSE;
++    return MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(struct dc_surface_handle_data));
++}
++
++static void release_handle_header(struct dc_surface_handle_data *data, BOOL kept)
++{
++    if (kept) ReleaseSRWLockShared(&kept_handles_lock);
++    else UnmapViewOfFile(data);
++}
++
++/* Keeps a surface handle's header mapped for the calls below, until called with keep FALSE, which
++ * its owner does before it closes the handle. */
++void CDECL __wine_dcomp_keep_surface_handle(HANDLE handle, BOOL keep)
++{
++    struct dc_surface_handle_data *data = NULL;
++    unsigned int i;
++
++    TRACE("handle %p, keep %d.\n", handle, keep);
++
++    if (keep && !(data = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(*data)))) return;
++    if (data && data->magic != DC_SURFACE_HANDLE_MAGIC)
++    {
++        UnmapViewOfFile(data);
++        return;
++    }
++    AcquireSRWLockExclusive(&kept_handles_lock);
++    for (i = 0; i < kept_handle_count; ++i)
++    {
++        if (kept_handles[i].handle != handle) continue;
++        UnmapViewOfFile(kept_handles[i].data);
++        kept_handles[i] = kept_handles[--kept_handle_count];
++        break;
++    }
++    if (data)
++    {
++        if (kept_handle_count == kept_handle_capacity)
++        {
++            unsigned int capacity = max(16, kept_handle_capacity * 2);
++            struct kept_handle *new_handles = realloc(kept_handles, capacity * sizeof(*new_handles));
++
++            if (new_handles)
++            {
++                kept_handles = new_handles;
++                kept_handle_capacity = capacity;
++            }
++        }
++        if (kept_handle_count < kept_handle_capacity)
++        {
++            kept_handles[kept_handle_count].handle = handle;
++            kept_handles[kept_handle_count++].data = data;
++            data = NULL;
++        }
++    }
++    ReleaseSRWLockExclusive(&kept_handles_lock);
++    if (data) UnmapViewOfFile(data);
++}
++
+ HRESULT WINAPI DCompositionCreateSurfaceHandle(DWORD access, SECURITY_ATTRIBUTES *sa, HANDLE *handle)
+ {
+     struct dc_surface_handle_data *data;
+@@ -881,6 +961,7 @@ HRESULT CDECL __wine_dcomp_present_surface_handle_texture(HANDLE handle, UINT in
+         UINT width, UINT height, BOOL opaque)
+ {
+     struct dc_surface_handle_data *data;
++    BOOL kept;
+     LONG slot;
+     LONG64 id;
+ 
+@@ -889,11 +970,11 @@ HRESULT CDECL __wine_dcomp_present_surface_handle_texture(HANDLE handle, UINT in
+     if (!texture || index >= DC_SURFACE_HANDLE_TEXTURES || !width || !height
+             || width > DC_SURFACE_HANDLE_MAX || height > DC_SURFACE_HANDLE_MAX)
+         return E_INVALIDARG;
+-    if (!(data = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, sizeof(*data))))
++    if (!(data = get_handle_header(handle, &kept)))
+         return E_INVALIDARG;
+     if (data->magic != DC_SURFACE_HANDLE_MAGIC || data->version < 4 || (DWORD)(data->id >> 32) != GetCurrentProcessId())
+     {
+-        UnmapViewOfFile(data);
++        release_handle_header(data, kept);
+         return E_NOTIMPL;
+     }
+     slot = (data->serial + 1) & 1;
+@@ -904,7 +985,7 @@ HRESULT CDECL __wine_dcomp_present_surface_handle_texture(HANDLE handle, UINT in
+     data->opaque = opaque;
+     InterlockedIncrement(&data->serial);
+     id = data->id;
+-    UnmapViewOfFile(data);
++    release_handle_header(data, kept);
+     redraw_handle_surfaces(handle, id);
+     return S_OK;
+ }
+@@ -972,9 +1053,21 @@ static void surface_update_from_source(struct composition_surface *surface)
+     D3D11_BOX box;
+     LONG serial;
+     UINT width, height;
++    void *mapped = NULL;
+ 
+     if (!surface->source || !surface->texture) return;
+-    if (!(data = MapViewOfFile(surface->source, FILE_MAP_READ, 0, 0, DC_SURFACE_HANDLE_SIZE))) return;
++    /* the header stays mapped: mapping the section for every look costs server calls, at every
++     * redraw of every surface; the pixel slots are mapped only when a picture is in one */
++    if ((data = surface->source_header))
++    {
++        if (ReadNoFence(&data->serial) == ReadNoFence(&surface->source_serial)) return;
++        if (data->version < 4 || data->slot_texture[ReadNoFence(&data->serial) & 1] <= 0) data = NULL;
++    }
++    if (!data)
++    {
++        if (!(data = MapViewOfFile(surface->source, FILE_MAP_READ, 0, 0, DC_SURFACE_HANDLE_SIZE))) return;
++        mapped = (void *)data;
++    }
+     EnterCriticalSection(&surface->cs);
+     serial = ReadNoFence(&data->serial);
+     width = data->width;
+@@ -1005,7 +1098,7 @@ static void surface_update_from_source(struct composition_surface *surface)
+             if (shared)
+                 ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)surface->texture, 0,
+                         0, 0, 0, (ID3D11Resource *)shared, 0, &box);
+-            else if (index < 0)
++            else if (index < 0 && mapped)
+                 ID3D11DeviceContext_UpdateSubresource(surface->context, (ID3D11Resource *)surface->texture, 0, &box,
+                         (const BYTE *)data + DC_SURFACE_HANDLE_HEADER + (serial & 1) * DC_SURFACE_HANDLE_SLOT,
+                         width * 4, 0);
+@@ -1017,7 +1110,7 @@ static void surface_update_from_source(struct composition_surface *surface)
+         }
+     }
+     LeaveCriticalSection(&surface->cs);
+-    UnmapViewOfFile((void *)data);
++    if (mapped) UnmapViewOfFile(mapped);
+ }
+ 
+ HRESULT dc_create_surface_from_handle(IDXGIDevice *dxgi_device, void *device, HANDLE handle, void **out)
+@@ -1311,9 +1404,10 @@ ULONGLONG CDECL __wine_dcomp_surface_handle_shown(HANDLE handle)
+ {
+     struct dc_surface_handle_data *data;
+     ULONGLONG shown = 0;
++    BOOL kept;
+ 
+-    if (!(data = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(*data)))) return 0;
++    if (!(data = get_handle_header(handle, &kept))) return 0;
+     if (data->magic == DC_SURFACE_HANDLE_MAGIC && data->version >= 3) shown = data->shown;
+-    UnmapViewOfFile(data);
++    release_handle_header(data, kept);
+     return shown;
+ }
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+index 2e072d6..e2d5538 100644
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -157,6 +157,9 @@ enum session_event
+     SESSION_EVENT_COUNT,
+ };
+ 
++/* dcomp keeps a surface handle's header mapped between the pictures put in */
++static void (CDECL *keep_surface_handle)( HANDLE handle, BOOL keep );
++
+ struct media_player
+ {
+     IMediaPlayer IMediaPlayer_iface;
+@@ -254,6 +257,7 @@ static void media_player_destroy( struct media_player *impl )
+     if (impl->controls) ISystemMediaTransportControls_Release( impl->controls );
+     if (impl->window) DestroyWindow( impl->window );
+     if (impl->wake) CloseHandle( impl->wake );
++    if (impl->video_handle && keep_surface_handle) keep_surface_handle( impl->video_handle, FALSE );
+     if (impl->video_handle) CloseHandle( impl->video_handle );
+     for (i = 0; i < PLAYER_MAX_TARGETS; i++)
+     {
+@@ -634,6 +638,7 @@ static BOOL WINAPI load_present_surface_handle( INIT_ONCE *once, void *param, vo
+     HMODULE module = GetModuleHandleW( L"dcomp.dll" );
+     if (module) present_surface_handle = (void *)GetProcAddress( module, "__wine_dcomp_present_surface_handle" );
+     if (module) surface_handle_shown = (void *)GetProcAddress( module, "__wine_dcomp_surface_handle_shown" );
++    if (module) keep_surface_handle = (void *)GetProcAddress( module, "__wine_dcomp_keep_surface_handle" );
+     if (module) present_surface_handle_texture = (void *)GetProcAddress( module, "__wine_dcomp_present_surface_handle_texture" );
+     if (!present_surface_handle) WARN( "no way to show the video in a surface handle\n" );
+     return TRUE;
+@@ -2434,7 +2439,12 @@ static HRESULT WINAPI player_extension_GetVideoSwapchainHandle( IInspectable *if
+     *handle = NULL;
+     EnterCriticalSection( &impl->cs );
+     if (!impl->video_handle)
++    {
+         hr = DCompositionCreateSurfaceHandle( COMPOSITIONOBJECT_ALL_ACCESS, NULL, &impl->video_handle );
++        InitOnceExecuteOnce( &present_once, load_present_surface_handle, NULL, NULL );
++        /* a picture goes in for every frame */
++        if (SUCCEEDED(hr) && keep_surface_handle) keep_surface_handle( impl->video_handle, TRUE );
++    }
+     if (SUCCEEDED(hr) && !DuplicateHandle( GetCurrentProcess(), impl->video_handle, GetCurrentProcess(), handle,
+                                            0, FALSE, DUPLICATE_SAME_ACCESS ))
+         hr = HRESULT_FROM_WIN32( GetLastError() );
