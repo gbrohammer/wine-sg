@@ -1,0 +1,229 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ninput: Answer for a wheel glide's inertia parameters as Windows does.
+
+GetInertiaParameterInteractionContext returned the stored value at any
+time, and during a mouse wheel's glide a set parameter was dropped. On
+Windows 11:
+
+- Outside an inertia phase the parameters cannot be read: the call returns
+  E_ILLEGAL_METHOD_CALL and leaves the value alone.
+- During a wheel's glide only the translation's deceleration and
+  displacement exist (the others return E_INVALIDARG with FLT_MAX). They
+  start as what would stop the glide over its distance in its 250 ms.
+  Setting one of them (also from the output callback that reports the
+  glide's start) puts FLT_MAX in the other's place; setting FLT_MAX changes
+  nothing. The glide itself keeps its distance and time.
+- A glide's translations have no negative zeroes.
+
+The tests cover each point and pass on Windows 11 and here.
+---
+diff --git a/dlls/ninput/main.c b/dlls/ninput/main.c
+index 6a3d4fc..85fe2d3 100644
+--- a/dlls/ninput/main.c
++++ b/dlls/ninput/main.c
+@@ -55,6 +55,7 @@ struct interaction_context
+     void *data;
+     UINT32 enable[INTERACTION_COUNT];
+     float inertia[7], wheel[7], cross_slide[4];
++    float glide_inertia[7];        /* during a wheel's glide */
+     float pivot_x, pivot_y, pivot_radius;
+ 
+     struct pointer pointers[MAX_POINTERS];
+@@ -314,8 +315,15 @@ HRESULT WINAPI SetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle,
+         return E_HANDLE;
+     if (parameter < INERTIA_PARAMETER_TRANSLATION_DECELERATION || parameter > INERTIA_PARAMETER_EXPANSION_EXPANSION)
+         return E_INVALIDARG;
+-    /* a wheel's glide has its own, which stay */
+     if (!context->glide_active) context->inertia[parameter] = value;
++    /* a wheel's glide has its own: a translation's deceleration or its displacement, one in the
++     * other's place; the glide stays as it is */
++    else if (value != FLT_MAX && parameter <= INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT)
++    {
++        context->glide_inertia[INERTIA_PARAMETER_TRANSLATION_DECELERATION] = FLT_MAX;
++        context->glide_inertia[INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT] = FLT_MAX;
++        context->glide_inertia[parameter] = value;
++    }
+     return S_OK;
+ }
+ 
+@@ -333,15 +341,12 @@ HRESULT WINAPI GetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle,
+         return E_INVALIDARG;
+     if (context->glide_active)
+     {
+-        /* a wheel's glide: what would stop it over its distance in its time */
+-        if (parameter == INERTIA_PARAMETER_TRANSLATION_DECELERATION)
+-            *value = 2.0f * fabsf(context->glide_distance) / (WHEEL_GLIDE_TIME * WHEEL_GLIDE_TIME);
+-        else if (parameter == INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT)
+-            *value = fabsf(context->glide_distance);
+-        else
+-            *value = FLT_MAX;
+-        return S_OK;
++        *value = context->glide_inertia[parameter];
++        /* a wheel glides along, nothing else */
++        return parameter <= INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT ? S_OK : E_INVALIDARG;
+     }
++    /* only while there is inertia */
++    if (!context->inertia_active) return E_ILLEGAL_METHOD_CALL;
+     *value = context->inertia[parameter];
+     return S_OK;
+ }
+@@ -754,15 +759,16 @@ static void emit_glide(struct interaction_context *c, INTERACTION_FLAGS flags, f
+     args.delta.scale = args.cumulative.scale = 1.0f;
+     if (c->glide_horizontal)
+     {
+-        args.delta.translationX = delta;
+-        args.cumulative.translationX = c->glide_translation;
++        /* no negative zeroes */
++        args.delta.translationX = delta + 0.0f;
++        args.cumulative.translationX = c->glide_translation + 0.0f;
+         args.veolcity.velocityX = velocity;
+         x += c->glide_translation;
+     }
+     else
+     {
+-        args.delta.translationY = delta;
+-        args.cumulative.translationY = c->glide_translation;
++        args.delta.translationY = delta + 0.0f;
++        args.cumulative.translationY = c->glide_translation + 0.0f;
+         args.veolcity.velocityY = velocity;
+         y += c->glide_translation;
+     }
+@@ -841,6 +847,7 @@ static void process_wheel(struct interaction_context *c, const POINTER_INFO *inf
+     float notches = info->InputData / (float)WHEEL_DELTA, distance, remaining = 0.0f, velocity = 0.0f, slope;
+     UINT64 time = counter_milliseconds(info->PerformanceCount);
+     UINT system_count = 3;
++    unsigned int i;
+     float x, y;
+ 
+     if (!manipulation_enabled(c)) return;
+@@ -935,7 +942,17 @@ static void process_wheel(struct interaction_context *c, const POINTER_INFO *inf
+     c->glide_start = time;
+     c->glide_elapsed = 0;
+     c->glide_active = TRUE;
++    /* the glide's inertia parameters are unset when the callback hears of its start; unless it
++     * sets a translation's, they then are what would stop the glide over its distance in its time */
++    for (i = 0; i < ARRAY_SIZE(c->glide_inertia); i++) c->glide_inertia[i] = FLT_MAX;
+     emit_glide(c, INTERACTION_FLAG_BEGIN | INTERACTION_FLAG_INERTIA, 0.0f, c->glide_velocity);
++    if (c->glide_active && c->glide_inertia[INERTIA_PARAMETER_TRANSLATION_DECELERATION] == FLT_MAX
++            && c->glide_inertia[INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT] == FLT_MAX)
++    {
++        c->glide_inertia[INERTIA_PARAMETER_TRANSLATION_DECELERATION] =
++                2.0f * fabsf(c->glide_distance) / (WHEEL_GLIDE_TIME * WHEEL_GLIDE_TIME);
++        c->glide_inertia[INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT] = fabsf(c->glide_distance);
++    }
+ }
+ 
+ HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT handle, UINT32 entries_count,
+diff --git a/dlls/ninput/tests/ninput.c b/dlls/ninput/tests/ninput.c
+index f7f4c56..59438e1 100644
+--- a/dlls/ninput/tests/ninput.c
++++ b/dlls/ninput/tests/ninput.c
+@@ -16,6 +16,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <float.h>
++
+ #include "interactioncontext.h"
+ #include "wine/test.h"
+ 
+@@ -347,9 +349,10 @@ static void test_recognizer(void)
+     /* parameters */
+     hr = SetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, 0.5f);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    /* read only while there is inertia */
+     f = 0;
+     hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &f);
+-    ok(hr == S_OK && f == 0.5f, "Got hr %#lx, %f.\n", hr, f);
++    ok(hr == E_ILLEGAL_METHOD_CALL && f == 0.0f, "Got hr %#lx, %f.\n", hr, f);
+     hr = SetInertiaParameterInteractionContext(context, 99, 1.0f);
+     ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
+     hr = SetMouseWheelParameterInteractionContext(context, MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y, 2.0f);
+@@ -383,6 +386,8 @@ struct wheel_log
+     INTERACTION_CONTEXT_OUTPUT out[32];
+     HRESULT prediction_hr;
+     MANIPULATION_TRANSFORM prediction;
++    float set_deceleration;
++    HRESULT set_hr;
+ };
+ 
+ static void CALLBACK wheel_cb(void *data, const INTERACTION_CONTEXT_OUTPUT *output)
+@@ -391,6 +396,10 @@ static void CALLBACK wheel_cb(void *data, const INTERACTION_CONTEXT_OUTPUT *outp
+ 
+     if (log->count < ARRAY_SIZE(log->out)) log->out[log->count] = *output;
+     log->count++;
++    /* a glide's parameters can be set from the callback that hears of its start */
++    if (log->set_deceleration && output->interactionFlags == (INTERACTION_FLAG_BEGIN | INTERACTION_FLAG_INERTIA))
++        log->set_hr = SetInertiaParameterInteractionContext(log->context, INERTIA_PARAMETER_TRANSLATION_DECELERATION,
++                log->set_deceleration);
+     if (pOutputPredictionInteractionContext && log->context)
+     {
+         memset(&log->prediction, 0xcc, sizeof(log->prediction));
+@@ -565,6 +574,12 @@ static void test_wheel(void)
+     }
+     else win_skip("OutputPredictionInteractionContext is not available.\n");
+ 
++    for (i = INERTIA_PARAMETER_TRANSLATION_DECELERATION; i <= INERTIA_PARAMETER_EXPANSION_EXPANSION; i++)
++    {
++        f = -1.0f;
++        hr = GetInertiaParameterInteractionContext(context, i, &f);
++        ok(hr == E_ILLEGAL_METHOD_CALL && f == -1.0f, "%d: got hr %#lx, %f.\n", i, hr, f);
++    }
+     log.context = context;
+     hr = wheel_frame(context, POINTER_FLAG_WHEEL, -WHEEL_DELTA, 0);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+@@ -604,6 +619,19 @@ static void test_wheel(void)
+     f = 0.0f;
+     hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &f);
+     ok(hr == S_OK && f > 39.9f * lines / 62500.0f && f < 40.1f * lines / 62500.0f, "Got hr %#lx, %f.\n", hr, f);
++    /* nothing else glides */
++    for (i = INERTIA_PARAMETER_ROTATION_DECELERATION; i <= INERTIA_PARAMETER_EXPANSION_EXPANSION; i++)
++    {
++        f = 0.0f;
++        hr = GetInertiaParameterInteractionContext(context, i, &f);
++        ok(hr == E_INVALIDARG && f == FLT_MAX, "%d: got hr %#lx, %f.\n", i, hr, f);
++    }
++    /* FLT_MAX sets nothing */
++    hr = SetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, FLT_MAX);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    f = 0.0f;
++    hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT, &f);
++    ok(hr == S_OK && close_to(f, 20.0f * lines), "Got hr %#lx, %f.\n", hr, f);
+ 
+     Sleep(100);
+     log.count = 0;
+@@ -663,8 +691,34 @@ static void test_wheel(void)
+ 
+     /* stopped while it glides */
+     log.count = 0;
++    log.set_deceleration = 0.001f;
++    log.set_hr = E_FAIL;
+     hr = wheel_frame(context, POINTER_FLAG_WHEEL, WHEEL_DELTA, 0);
+     ok(hr == S_OK && log.count == 1, "Got hr %#lx, %d outputs.\n", hr, log.count);
++    /* the deceleration set (here from the callback that hears of the start) takes the
++     * displacement's place, and the other way round; the glide is the same */
++    ok(log.set_hr == S_OK, "Got hr %#lx.\n", log.set_hr);
++    log.set_deceleration = 0.0f;
++    f = 0.0f;
++    hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &f);
++    ok(hr == S_OK && f == 0.001f, "Got hr %#lx, %f.\n", hr, f);
++    f = 0.0f;
++    hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT, &f);
++    ok(hr == S_OK && f == FLT_MAX, "Got hr %#lx, %f.\n", hr, f);
++    hr = SetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT, 10.0f);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    f = 0.0f;
++    hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT, &f);
++    ok(hr == S_OK && f == 10.0f, "Got hr %#lx, %f.\n", hr, f);
++    f = 0.0f;
++    hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &f);
++    ok(hr == S_OK && f == FLT_MAX, "Got hr %#lx, %f.\n", hr, f);
++    if (pGetInertiaEndInteractionContext)
++    {
++        hr = pGetInertiaEndInteractionContext(context, &end, &duration, NULL, NULL);
++        ok(hr == S_OK && duration == 250 && close_to(end.translationY, 20.0f * lines), "Got hr %#lx, %u, %f.\n",
++                hr, duration, end.translationY);
++    }
+     hr = StopInteractionContext(context);
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+     ok(log.count == 3, "Got %d outputs.\n", log.count);
