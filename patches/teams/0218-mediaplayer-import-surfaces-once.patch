@@ -1,0 +1,485 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media.playback.mediaplayer: Import the video processor's surfaces as Vulkan images once.
+
+For a frame that goes to a shared texture, FFmpeg's hwmap filter imported
+the VA-API surface into Vulkan anew for every frame: an image, its memory,
+and the address space behind them were made and freed each time, which
+cost more than decoding the frame.
+
+The video processor fills a few surfaces in turn. Import each one when it
+is first seen (its DRM buffer with the format modifier), wait for its
+picture with vaSyncSurface, and copy from the kept image. If a surface
+cannot be imported that way, the hwmap path is used as before.
+
+Checked with the media player tests (224 tests, 0 failures).
+---
+diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.c b/dlls/windows.media.playback.mediaplayer/unixlib.c
+index e69a5d8..e58ecf2 100644
+--- a/dlls/windows.media.playback.mediaplayer/unixlib.c
++++ b/dlls/windows.media.playback.mediaplayer/unixlib.c
+@@ -41,8 +41,10 @@
+ #include <libavfilter/buffersrc.h>
+ #include <libavfilter/buffersink.h>
+ #include <libavutil/hwcontext_vulkan.h>
++#include <libavutil/hwcontext_drm.h>
+ #include <pthread.h>
+ #include <unistd.h>
++#include <dlfcn.h>
+ #include <libswscale/swscale.h>
+ 
+ #include "ntstatus.h"
+@@ -53,6 +55,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
+ 
++#define PLAYER_MAX_SOURCES 16
++
+ struct player
+ {
+     AVFormatContext *format;
+@@ -79,6 +83,17 @@ struct player
+     VkCommandBuffer commands;
+     VkFence fence;
+     BOOL targets_failed;
++    /* The video processor's pictures as Vulkan images, imported once each: it has a few surfaces
++     * that it fills in turn, and importing one for every frame cost more than decoding it. */
++    struct gpu_source
++    {
++        unsigned int surface;   /* VASurfaceID */
++        VkImage image;
++        VkDeviceMemory memory;
++        BOOL prepared;          /* in the layout it is left in between frames */
++    } sources[PLAYER_MAX_SOURCES];
++    UINT source_count;
++    BOOL sources_failed;        /* FFmpeg maps each frame instead */
+     struct SwsContext *sws;     /* the frame to the output: scaled in its own format if YUV */
+     struct SwsContext *sws_rgb; /* then, if scaled that way, converted to BGRA at the output size */
+     AVFrame *scaled;            /* even sized: the SIMD conversion takes only even sizes */
+@@ -217,6 +232,7 @@ static NTSTATUS player_init( void *args )
+ }
+ 
+ static void targets_free( struct player *player );
++static void graph_free( struct player *player );
+ 
+ static void player_free( struct player *player )
+ {
+@@ -227,7 +243,7 @@ static void player_free( struct player *player )
+     free( player->rgb );
+     av_frame_free( &player->frame );
+     av_frame_free( &player->hw_frame );
+-    avfilter_graph_free( &player->graph );
++    graph_free( player );
+     av_buffer_unref( &player->graph_frames );
+     av_frame_free( &player->converted );
+     targets_free( player );
+@@ -457,6 +473,27 @@ static void target_free( struct gpu_target *target )
+     memset( target, 0, sizeof(*target) );
+ }
+ 
++static void sources_free( struct player *player )
++{
++    UINT i;
++
++    for (i = 0; vk_device && i < player->source_count; i++)
++    {
++        if (player->sources[i].image) p_vkDestroyImage( vk_handle(), player->sources[i].image, NULL );
++        if (player->sources[i].memory) p_vkFreeMemory( vk_handle(), player->sources[i].memory, NULL );
++    }
++    memset( player->sources, 0, sizeof(player->sources) );
++    player->source_count = 0;
++}
++
++/* the graph goes, with its surfaces */
++static void graph_free( struct player *player )
++{
++    /* each copy was waited for: nothing uses the images */
++    sources_free( player );
++    avfilter_graph_free( &player->graph );
++}
++
+ static void targets_free( struct player *player )
+ {
+     UINT i;
+@@ -580,43 +617,38 @@ failed:
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
+-/* the frame (a Vulkan image of the GPU's picture) into a target, by the GPU */
+-static int copy_to_target( struct player *player, AVFrame *frame, struct gpu_target *target )
++/* the Vulkan device's queue, which FFmpeg's threads submit to as well */
++static VkResult queue_submit( const VkSubmitInfo *submit, VkFence fence )
+ {
+-    AVHWFramesContext *frames = (AVHWFramesContext *)frame->hw_frames_ctx->data;
+     AVHWDeviceContext *device_context = (AVHWDeviceContext *)vk_device->data;
+-    AVVulkanFramesContext *vk_frames = frames->hwctx;
+-    AVVkFrame *source = (AVVkFrame *)frame->data[0];
+-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+-    VkTimelineSemaphoreSubmitInfo timeline = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+-    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+-    VkImageMemoryBarrier barriers[2] = {{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }, { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }};
+-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+-    UINT64 wait_value, signal_value;
+-    VkDevice device = vk_handle();
+-    VkImageCopy region = {{ 0 }};
+     VkResult result;
+ 
+-    if (frames->device_ref->data != vk_device->data) return AVERROR(EINVAL);
+-    /* the frames FFmpeg maps from another device may come without these */
+-    if (vk_frames->lock_frame) vk_frames->lock_frame( frames, source );
++#if FF_API_VULKAN_SYNC_QUEUES
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++    ((AVVulkanDeviceContext *)device_context->hwctx)->lock_queue( device_context, vk_queue_family, 0 );
++#endif
++    result = p_vkQueueSubmit( vk_queue, 1, submit, fence );
++#if FF_API_VULKAN_SYNC_QUEUES
++    ((AVVulkanDeviceContext *)device_context->hwctx)->unlock_queue( device_context, vk_queue_family, 0 );
++#pragma GCC diagnostic pop
++#endif
++    return result;
++}
++
++/* the commands that copy an image into a target; BARRIERS[0] is the source's way in */
++static void record_copy( struct player *player, VkImage image, UINT width, UINT height, struct gpu_target *target,
++                         VkImageMemoryBarrier *barriers )
++{
++    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++    VkImageCopy region = {{ 0 }};
+ 
+-    p_vkResetFences( device, 1, &player->fence );
++    p_vkResetFences( vk_handle(), 1, &player->fence );
+     p_vkResetCommandBuffer( player->commands, 0 );
+     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     p_vkBeginCommandBuffer( player->commands, &begin );
+ 
+-    barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+-    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+-    barriers[0].oldLayout = source->layout[0];
+-    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-    barriers[0].srcQueueFamilyIndex = barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-    if (source->queue_family[0] != VK_QUEUE_FAMILY_IGNORED && source->queue_family[0] != vk_queue_family)
+-    {
+-        barriers[0].srcQueueFamilyIndex = source->queue_family[0];
+-        barriers[0].dstQueueFamilyIndex = vk_queue_family;
+-    }
+-    barriers[0].image = source->img[0];
++    barriers[0].image = image;
+     barriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+     barriers[0].subresourceRange.levelCount = 1;
+     barriers[0].subresourceRange.layerCount = 1;
+@@ -634,10 +666,10 @@ static int copy_to_target( struct player *player, AVFrame *frame, struct gpu_tar
+ 
+     region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+     region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
+-    region.extent.width = min( (UINT)frame->width, target->width );
+-    region.extent.height = min( (UINT)frame->height, target->height );
++    region.extent.width = min( width, target->width );
++    region.extent.height = min( height, target->height );
+     region.extent.depth = 1;
+-    p_vkCmdCopyImage( player->commands, source->img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++    p_vkCmdCopyImage( player->commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       target->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region );
+ 
+     /* in the layout DXVK keeps shared images in, given back to it */
+@@ -647,6 +679,37 @@ static int copy_to_target( struct player *player, AVFrame *frame, struct gpu_tar
+     barriers[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+     barriers[1].srcQueueFamilyIndex = vk_queue_family;
+     barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++}
++
++/* the frame (a Vulkan image of the GPU's picture, mapped by FFmpeg) into a target, by the GPU */
++static int copy_to_target( struct player *player, AVFrame *frame, struct gpu_target *target )
++{
++    AVHWFramesContext *frames = (AVHWFramesContext *)frame->hw_frames_ctx->data;
++    AVVulkanFramesContext *vk_frames = frames->hwctx;
++    AVVkFrame *source = (AVVkFrame *)frame->data[0];
++    VkTimelineSemaphoreSubmitInfo timeline = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
++    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
++    VkImageMemoryBarrier barriers[2] = {{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }, { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }};
++    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    UINT64 wait_value, signal_value;
++    VkDevice device = vk_handle();
++    VkResult result;
++
++    if (frames->device_ref->data != vk_device->data) return AVERROR(EINVAL);
++    /* the frames FFmpeg maps from another device may come without these */
++    if (vk_frames->lock_frame) vk_frames->lock_frame( frames, source );
++
++    barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barriers[0].oldLayout = source->layout[0];
++    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    barriers[0].srcQueueFamilyIndex = barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    if (source->queue_family[0] != VK_QUEUE_FAMILY_IGNORED && source->queue_family[0] != vk_queue_family)
++    {
++        barriers[0].srcQueueFamilyIndex = source->queue_family[0];
++        barriers[0].dstQueueFamilyIndex = vk_queue_family;
++    }
++    record_copy( player, source->img[0], frame->width, frame->height, target, barriers );
+     p_vkCmdPipelineBarrier( player->commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, NULL, 0, NULL, 1, &barriers[1] );
+     p_vkEndCommandBuffer( player->commands );
+@@ -668,17 +731,7 @@ static int copy_to_target( struct player *player, AVFrame *frame, struct gpu_tar
+         submit.signalSemaphoreCount = 1;
+         submit.pSignalSemaphores = &source->sem[0];
+     }
+-    /* FFmpeg's threads submit to the queue too */
+-#if FF_API_VULKAN_SYNC_QUEUES
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+-    ((AVVulkanDeviceContext *)device_context->hwctx)->lock_queue( device_context, vk_queue_family, 0 );
+-#endif
+-    result = p_vkQueueSubmit( vk_queue, 1, &submit, player->fence );
+-#if FF_API_VULKAN_SYNC_QUEUES
+-    ((AVVulkanDeviceContext *)device_context->hwctx)->unlock_queue( device_context, vk_queue_family, 0 );
+-#pragma GCC diagnostic pop
+-#endif
++    result = queue_submit( &submit, player->fence );
+     if (!result)
+     {
+         if (source->sem[0]) source->sem_value[0]++;
+@@ -693,6 +746,164 @@ static int copy_to_target( struct player *player, AVFrame *frame, struct gpu_tar
+     return 0;
+ }
+ 
++/* libva's wait for a surface's picture, from the library FFmpeg uses (its headers are not needed to build) */
++static int (*p_vaSyncSurface)( void *display, unsigned int surface );
++
++static void load_va_sync(void)
++{
++    void *libva = dlopen( "libva.so.2", RTLD_NOW );
++
++    if (libva) p_vaSyncSurface = dlsym( libva, "vaSyncSurface" );
++    if (!p_vaSyncSurface) WARN( "no vaSyncSurface\n" );
++}
++
++/* The video processor's surface that holds FRAME (a VA-API frame in BGRA) as an image of the Vulkan
++ * device, imported when first seen, with its picture complete. */
++static struct gpu_source *get_source( struct player *player, AVFrame *frame )
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    AVHWFramesContext *frames = (AVHWFramesContext *)frame->hw_frames_ctx->data;
++    unsigned int surface = (unsigned int)(UINT_PTR)frame->data[3];
++    VkExternalMemoryImageCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
++    VkImageDrmFormatModifierExplicitCreateInfoEXT modifier = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT };
++    VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
++    VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
++    VkImportMemoryFdInfoKHR import = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
++    VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++    VkSubresourceLayout layout = { 0 };
++    VkMemoryRequirements requirements;
++    const AVDRMFrameDescriptor *desc;
++    struct gpu_source *source = NULL;
++    VkDevice device = vk_handle();
++    AVFrame *drm = NULL;
++    off_t size;
++    UINT i;
++    int fd;
++
++    pthread_once( &once, load_va_sync );
++    if (!p_vaSyncSurface || frames->device_ctx->type != AV_HWDEVICE_TYPE_VAAPI) return NULL;
++
++    for (i = 0; i < player->source_count; i++)
++    {
++        if (player->sources[i].surface != surface) continue;
++        /* the device context starts with its VADisplay */
++        if (p_vaSyncSurface( *(void **)frames->device_ctx->hwctx, surface )) return NULL;
++        return &player->sources[i];
++    }
++    /* more surfaces than expected: start over */
++    if (player->source_count == PLAYER_MAX_SOURCES) sources_free( player );
++
++    /* its DRM buffer, complete (FFmpeg waits for the picture) */
++    if (!(drm = av_frame_alloc())) return NULL;
++    drm->format = AV_PIX_FMT_DRM_PRIME;
++    if (av_hwframe_map( drm, frame, AV_HWFRAME_MAP_READ ) < 0) goto done;
++    desc = (const AVDRMFrameDescriptor *)drm->data[0];
++    if (desc->nb_objects != 1 || desc->nb_layers != 1 || desc->layers[0].nb_planes != 1
++            || (desc->layers[0].format != 0x34325241 /* DRM_FORMAT_ARGB8888 */
++                && desc->layers[0].format != 0x34325258 /* DRM_FORMAT_XRGB8888 */)
++            || desc->objects[0].format_modifier == 0x00ffffffffffffffull /* DRM_FORMAT_MOD_INVALID */)
++    {
++        TRACE( "surface %#x: %d objects, %d layers, format %#x: not imported\n", surface, desc->nb_objects,
++               desc->nb_layers, desc->nb_layers ? desc->layers[0].format : 0 );
++        goto done;
++    }
++
++    source = &player->sources[player->source_count];
++    memset( source, 0, sizeof(*source) );
++    layout.offset = desc->layers[0].planes[0].offset;
++    layout.rowPitch = desc->layers[0].planes[0].pitch;
++    modifier.drmFormatModifier = desc->objects[0].format_modifier;
++    modifier.drmFormatModifierPlaneCount = 1;
++    modifier.pPlaneLayouts = &layout;
++    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    external.pNext = &modifier;
++    info.pNext = &external;
++    info.imageType = VK_IMAGE_TYPE_2D;
++    info.format = VK_FORMAT_B8G8R8A8_UNORM;
++    info.extent.width = frame->width;
++    info.extent.height = frame->height;
++    info.extent.depth = 1;
++    info.mipLevels = 1;
++    info.arrayLayers = 1;
++    info.samples = VK_SAMPLE_COUNT_1_BIT;
++    info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    if (p_vkCreateImage( device, &info, NULL, &source->image )) goto failed;
++
++    p_vkGetImageMemoryRequirements( device, source->image, &requirements );
++    for (i = 0; i < 32; i++) if (requirements.memoryTypeBits & (1u << i)) break;
++    if (i == 32 || (fd = dup( desc->objects[0].fd )) < 0) goto failed;
++    size = lseek( fd, 0, SEEK_END );
++    dedicated.image = source->image;
++    import.pNext = &dedicated;
++    import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    import.fd = fd;
++    allocate.pNext = &import;
++    allocate.allocationSize = size > 0 ? size : max( desc->objects[0].size, requirements.size );
++    allocate.memoryTypeIndex = i;
++    if (p_vkAllocateMemory( device, &allocate, NULL, &source->memory ))
++    {
++        close( fd );
++        goto failed;
++    }
++    if (p_vkBindImageMemory( device, source->image, source->memory, 0 )) goto failed;
++    source->surface = surface;
++    player->source_count++;
++    TRACE( "surface %#x: image %ux%u, modifier %#llx\n", surface, frame->width, frame->height,
++           (unsigned long long)desc->objects[0].format_modifier );
++    goto done;
++
++failed:
++    WARN( "could not import surface %#x\n", surface );
++    if (source->image) p_vkDestroyImage( device, source->image, NULL );
++    if (source->memory) p_vkFreeMemory( device, source->memory, NULL );
++    memset( source, 0, sizeof(*source) );
++    source = NULL;
++done:
++    av_frame_free( &drm );
++    return source;
++}
++
++/* a surface's picture into a target, by the GPU */
++static int copy_source_to_target( struct player *player, struct gpu_source *source, UINT width, UINT height,
++                                  struct gpu_target *target )
++{
++    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
++    VkImageMemoryBarrier barriers[2] = {{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }, { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER }};
++    VkImageMemoryBarrier back;
++
++    /* from the video processor, whose picture it keeps, and back to it */
++    barriers[0].srcAccessMask = 0;
++    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barriers[0].oldLayout = source->prepared ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
++    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++    barriers[0].dstQueueFamilyIndex = vk_queue_family;
++    record_copy( player, source->image, width, height, target, barriers );
++    back = barriers[0];
++    back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    back.dstAccessMask = 0;
++    back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    back.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++    back.srcQueueFamilyIndex = vk_queue_family;
++    back.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
++    barriers[0] = barriers[1];
++    barriers[1] = back;
++    p_vkCmdPipelineBarrier( player->commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                            0, 0, NULL, 0, NULL, 2, barriers );
++    p_vkEndCommandBuffer( player->commands );
++
++    submit.commandBufferCount = 1;
++    submit.pCommandBuffers = &player->commands;
++    if (queue_submit( &submit, player->fence )) return AVERROR(EIO);
++    source->prepared = TRUE;
++    /* done before the picture is shown on another device */
++    if (p_vkWaitForFences( vk_handle(), 1, &player->fence, VK_TRUE, 1000000000 )) return AVERROR(EIO);
++    return 0;
++}
++
+ /* The GPU's frame, scaled and converted to BGRA there (VA-API's video processor), then read back into
+  * the buffer or, to a target, mapped as a Vulkan image. */
+ static int gpu_convert( struct player *player, struct player_read_params *params, BOOL to_vulkan )
+@@ -700,15 +911,17 @@ static int gpu_convert( struct player *player, struct player_read_params *params
+     AVFrame *frame = player->frame;
+     AVFilterInOut *inputs = NULL, *outputs = NULL;
+     AVBufferSrcParameters *source;
++    struct gpu_source *surface;
+     char chain[128];
+     UINT i, y;
+     int ret;
+ 
++again:
+     if (!player->graph || player->graph_width != params->out_width || player->graph_height != params->out_height
+             || player->graph_to_vulkan != to_vulkan
+             || !player->graph_frames || player->graph_frames->data != frame->hw_frames_ctx->data)
+     {
+-        avfilter_graph_free( &player->graph );
++        graph_free( player );
+         av_buffer_unref( &player->graph_frames );
+         if (!player->converted && !(player->converted = av_frame_alloc())) return AVERROR(ENOMEM);
+         if (!(player->graph = avfilter_graph_alloc())) return AVERROR(ENOMEM);
+@@ -727,8 +940,10 @@ static int gpu_convert( struct player *player, struct player_read_params *params
+         if (ret < 0 || avfilter_init_str( player->graph_in, NULL ) < 0) goto failed;
+         if (avfilter_graph_create_filter( &player->graph_out, avfilter_get_by_name( "buffersink" ), "out",
+                                           NULL, NULL, player->graph ) < 0) goto failed;
+-        snprintf( chain, sizeof(chain), to_vulkan ? "scale_vaapi=w=%u:h=%u:format=bgra,hwmap,format=vulkan"
+-                  : "scale_vaapi=w=%u:h=%u:format=bgra,hwdownload,format=bgra", params->out_width, params->out_height );
++        /* to a target, the result is imported as a Vulkan image here (get_source), or mapped by FFmpeg */
++        snprintf( chain, sizeof(chain), !to_vulkan ? "scale_vaapi=w=%u:h=%u:format=bgra,hwdownload,format=bgra"
++                  : player->sources_failed ? "scale_vaapi=w=%u:h=%u:format=bgra,hwmap,format=vulkan"
++                  : "scale_vaapi=w=%u:h=%u:format=bgra", params->out_width, params->out_height );
+         if (!(outputs = avfilter_inout_alloc()) || !(inputs = avfilter_inout_alloc())) goto failed;
+         outputs->name = av_strdup( "in" );
+         outputs->filter_ctx = player->graph_in;
+@@ -752,6 +967,20 @@ static int gpu_convert( struct player *player, struct player_read_params *params
+     if ((ret = av_buffersink_get_frame( player->graph_out, player->converted )) < 0) return ret;
+     if (player->converted->width != params->out_width || player->converted->height != params->out_height)
+         ret = AVERROR(EINVAL);
++    else if (to_vulkan && player->converted->format == AV_PIX_FMT_VAAPI)
++    {
++        if ((surface = get_source( player, player->converted )))
++            ret = copy_source_to_target( player, surface, params->out_width, params->out_height,
++                                         &player->targets[params->target] );
++        else
++        {
++            /* FFmpeg's mapping of every frame instead */
++            av_frame_unref( player->converted );
++            player->sources_failed = TRUE;
++            graph_free( player );
++            goto again;
++        }
++    }
+     else if (to_vulkan)
+         ret = player->converted->format == AV_PIX_FMT_VULKAN
+                 ? copy_to_target( player, player->converted, &player->targets[params->target] ) : AVERROR(EINVAL);
+@@ -765,7 +994,7 @@ static int gpu_convert( struct player *player, struct player_read_params *params
+ failed:
+     avfilter_inout_free( &inputs );
+     avfilter_inout_free( &outputs );
+-    avfilter_graph_free( &player->graph );
++    graph_free( player );
+     return AVERROR(EINVAL);
+ }
+ 
+@@ -819,7 +1048,7 @@ static NTSTATUS player_read( void *args )
+             }
+             WARN( "copying on the GPU failed, error %d; reading the frames back\n", ret );
+             player->targets_failed = TRUE;
+-            avfilter_graph_free( &player->graph );
++            graph_free( player );
+         }
+         if (!player->gpu_failed)
+         {
+@@ -830,7 +1059,7 @@ static NTSTATUS player_read( void *args )
+             }
+             WARN( "GPU conversion failed, error %d; converting on the CPU\n", ret );
+             player->gpu_failed = TRUE;
+-            avfilter_graph_free( &player->graph );
++            graph_free( player );
+         }
+         /* into memory, where it is scaled and converted */
+         av_frame_move_ref( player->hw_frame, player->frame );
