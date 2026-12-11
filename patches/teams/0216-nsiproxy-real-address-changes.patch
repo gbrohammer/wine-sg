@@ -1,0 +1,135 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] nsiproxy.sys: Notify of address and link changes only when something changed.
+
+The kernel sends RTM_NEWADDR again whenever it renews an address's
+lifetimes (for an IPv6 address with every router advertisement, every few
+seconds on some networks), and wireless drivers send RTM_NEWLINK for their
+own events with nothing of the link changed. Each one raised a change
+notification, on which the listeners read all adapters and the Tcpip
+registry keys were written again.
+
+Remember the addresses heard of with their prefix length, scope and state
+flags, and notify only for an address that came, went or changed those.
+Skip RTM_NEWLINK messages that carry only wireless events.
+---
+diff --git a/dlls/nsiproxy.sys/nsi.c b/dlls/nsiproxy.sys/nsi.c
+index fbf3c58..e4d9ede 100644
+--- a/dlls/nsiproxy.sys/nsi.c
++++ b/dlls/nsiproxy.sys/nsi.c
+@@ -29,6 +29,7 @@
+ #include <sys/socket.h>
+ #include <limits.h>
+ #ifdef HAVE_LINUX_RTNETLINK_H
++#include <stdlib.h>
+ #include <linux/rtnetlink.h>
+ #endif
+ 
+@@ -182,6 +183,95 @@ static NTSTATUS add_notification( const NPI_MODULEID *module, UINT32 table )
+     return STATUS_SUCCESS;
+ }
+ 
++/* The addresses heard of so far. The kernel sends RTM_NEWADDR again whenever it renews an address's
++ * lifetimes (every router advertisement, for an IPv6 address: every few seconds on some networks).
++ * Nothing that Windows reports as a change changed then, and each notification makes its listeners
++ * read all adapters again. */
++static struct known_address
++{
++    unsigned char family, prefix_len, scope;
++    unsigned int index, flags;
++    unsigned char addr[16];
++} *known_addresses;
++static unsigned int known_address_count, known_address_capacity;
++
++/* the flags that tell in what Windows reports of an address (its DAD state, deprecated or not) */
++#define KNOWN_ADDRESS_FLAGS (IFA_F_TENTATIVE | IFA_F_DEPRECATED | IFA_F_DADFAILED | IFA_F_OPTIMISTIC)
++
++/* whether the message tells of a change: an address that came, went or changed its state */
++static BOOL address_changed( const struct nlmsghdr *nlh )
++{
++    const struct ifaddrmsg *msg = (const struct ifaddrmsg *)(nlh + 1);
++    int len = nlh->nlmsg_len - NLMSG_LENGTH( sizeof(*msg) );
++    const struct rtattr *rta;
++    struct known_address addr = { 0 };
++    const void *local = NULL, *address = NULL;
++    unsigned int i, size = msg->ifa_family == AF_INET ? 4 : 16;
++
++    if (len < 0) return TRUE;
++    addr.family = msg->ifa_family;
++    addr.prefix_len = msg->ifa_prefixlen;
++    addr.scope = msg->ifa_scope;
++    addr.index = msg->ifa_index;
++    addr.flags = msg->ifa_flags;
++    for (rta = IFA_RTA( msg ); RTA_OK( rta, len ); rta = RTA_NEXT( rta, len ))
++    {
++        if (rta->rta_type == IFA_LOCAL && RTA_PAYLOAD( rta ) >= size) local = RTA_DATA( rta );
++        else if (rta->rta_type == IFA_ADDRESS && RTA_PAYLOAD( rta ) >= size) address = RTA_DATA( rta );
++#ifdef IFA_FLAGS
++        else if (rta->rta_type == IFA_FLAGS && RTA_PAYLOAD( rta ) >= sizeof(unsigned int))
++            memcpy( &addr.flags, RTA_DATA( rta ), sizeof(unsigned int) );
++#endif
++    }
++    if (!local) local = address;
++    if (!local) return TRUE;
++    memcpy( addr.addr, local, size );
++    addr.flags &= KNOWN_ADDRESS_FLAGS;
++
++    for (i = 0; i < known_address_count; ++i)
++    {
++        struct known_address *known = &known_addresses[i];
++
++        if (known->family != addr.family || known->index != addr.index || memcmp( known->addr, addr.addr, 16 ))
++            continue;
++        if (nlh->nlmsg_type == RTM_DELADDR)
++        {
++            *known = known_addresses[--known_address_count];
++            return TRUE;
++        }
++        if (known->prefix_len == addr.prefix_len && known->scope == addr.scope && known->flags == addr.flags)
++            return FALSE;
++        *known = addr;
++        return TRUE;
++    }
++    if (nlh->nlmsg_type == RTM_DELADDR) return TRUE;
++    if (known_address_count == known_address_capacity)
++    {
++        unsigned int capacity = max( 32, known_address_capacity * 2 );
++        struct known_address *new_addresses = realloc( known_addresses, capacity * sizeof(*new_addresses) );
++
++        if (!new_addresses) return TRUE;
++        known_addresses = new_addresses;
++        known_address_capacity = capacity;
++    }
++    known_addresses[known_address_count++] = addr;
++    return TRUE;
++}
++
++/* A wireless driver's events (scan results, signal levels) come as RTM_NEWLINK with nothing of the
++ * link changed. */
++static BOOL link_changed( const struct nlmsghdr *nlh )
++{
++    const struct ifinfomsg *msg = (const struct ifinfomsg *)(nlh + 1);
++    int len = nlh->nlmsg_len - NLMSG_LENGTH( sizeof(*msg) );
++    const struct rtattr *rta;
++
++    if (nlh->nlmsg_type != RTM_NEWLINK || len < 0 || msg->ifi_change) return TRUE;
++    for (rta = IFLA_RTA( msg ); RTA_OK( rta, len ); rta = RTA_NEXT( rta, len ))
++        if (rta->rta_type == IFLA_WIRELESS) return FALSE;
++    return TRUE;
++}
++
+ static NTSTATUS poll_netlink(void)
+ {
+     static int netlink_fd = -1;
+@@ -241,10 +331,12 @@ static NTSTATUS poll_netlink(void)
+                     WARN( "Unknown addrmsg->ifa_family %d.\n", addrmsg->ifa_family );
+                     continue;
+                 }
++                if (!address_changed( nlh )) continue;
+                 if ((status = add_notification( module, NSI_IP_UNICAST_TABLE))) return status;
+             }
+             else if (nlh->nlmsg_type == RTM_NEWLINK || nlh->nlmsg_type == RTM_DELLINK)
+             {
++                if (!link_changed( nlh )) continue;
+                 if ((status = add_notification( &NPI_MS_NDIS_MODULEID, NSI_NDIS_IFINFO_TABLE ))) return status;
+             }
+             else if (nlh->nlmsg_type == RTM_NEWROUTE || nlh->nlmsg_type == RTM_DELROUTE)
