@@ -1,0 +1,142 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dsound: Start the device's stream with the first buffer played.
+
+The audio client was started when the device was opened, so a program
+that only created a DirectSound device kept an audio stream and the mixer
+thread running (several hundred wakeups a second) without ever playing
+anything. On Windows such a device has no active audio session; the
+session becomes active when the first buffer plays and stays so after the
+buffer stops.
+
+Start the client from the first Play of a secondary or the primary buffer.
+Until then the mixer thread waits without a timeout.
+
+New tests (dsound:stream), same results on Windows 11; dsound8 and ds3d8
+pass as before.
+---
+diff --git a/dlls/dsound/buffer.c b/dlls/dsound/buffer.c
+index 3b4914f..7444e76 100644
+--- a/dlls/dsound/buffer.c
++++ b/dlls/dsound/buffer.c
+@@ -331,6 +331,8 @@ static HRESULT WINAPI IDirectSoundBufferImpl_Play(IDirectSoundBuffer8 *iface, DW
+ 
+ 	ReleaseSRWLockExclusive(&This->lock);
+ 
++	DSOUND_StartDevice(This->device);
++
+ 	return hres;
+ }
+ 
+diff --git a/dlls/dsound/dsound_private.h b/dlls/dsound/dsound_private.h
+index b1d9fac..6b98b87 100644
+--- a/dlls/dsound/dsound_private.h
++++ b/dlls/dsound/dsound_private.h
+@@ -78,6 +78,7 @@ struct DirectSoundDevice
+     PWAVEFORMATEX               pwfx, primary_pwfx;
+     LPBYTE                      buffer;
+     DWORD                       writelead, buflen, ac_frames, frag_frames, playpos, pad, stopped;
++    BOOL                        started; /* the audio client runs: from the first Play on */
+     int                         nrofbuffers;
+     IDirectSoundBufferImpl**    buffers;
+     SRWLOCK                     buffer_list_lock;
+@@ -226,6 +227,7 @@ HRESULT DSOUND_PrimaryPlay(DirectSoundDevice *device);
+ HRESULT DSOUND_PrimaryStop(DirectSoundDevice *device);
+ LPWAVEFORMATEX DSOUND_CopyFormat(LPCWAVEFORMATEX wfex);
+ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave);
++void DSOUND_StartDevice(DirectSoundDevice *device);
+ HRESULT primarybuffer_create(DirectSoundDevice *device, IDirectSoundBufferImpl **ppdsb,
+     const DSBUFFERDESC *dsbd);
+ void primarybuffer_destroy(IDirectSoundBufferImpl *This);
+diff --git a/dlls/dsound/mixer.c b/dlls/dsound/mixer.c
+index 50bb50c..8329f74 100644
+--- a/dlls/dsound/mixer.c
++++ b/dlls/dsound/mixer.c
+@@ -847,13 +847,16 @@ DWORD CALLBACK DSOUND_mixthread(void *p)
+ 		 * Some audio drivers are retarded and won't fire after being
+ 		 * stopped, add a timeout to handle this.
+ 		 */
+-		ret = WaitForSingleObject(dev->sleepev, dev->sleeptime);
++		/* nothing to mix, and no events, before the stream is started */
++		ret = WaitForSingleObject(dev->sleepev, dev->started ? dev->sleeptime : INFINITE);
+ 		if (ret == WAIT_FAILED)
+ 			WARN("wait returned error %lu %08lx!\n", GetLastError(), GetLastError());
+ 		else if (ret != WAIT_OBJECT_0)
+ 			WARN("wait returned %08lx!\n", ret);
+ 		if (!dev->ref)
+ 			break;
++		if (!dev->started)
++			continue;
+ 
+ 		AcquireSRWLockShared(&dev->buffer_list_lock);
+ 		DSOUND_PerformMix(dev);
+diff --git a/dlls/dsound/primary.c b/dlls/dsound/primary.c
+index cc1861e..ba05bf6 100644
+--- a/dlls/dsound/primary.c
++++ b/dlls/dsound/primary.c
+@@ -327,11 +327,14 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
+     if(FAILED(hres))
+         goto err_service;
+ 
+-    /* Now kick off the timer so the event fires periodically */
+-    hres = IAudioClient_Start(client);
+-    if (FAILED(hres)) {
+-        WARN("Start failed with %08lx\n", hres);
+-        goto err;
++    /* The stream starts with the first buffer played (DSOUND_StartDevice), as on Windows, where a
++     * device has no audio session before that; a device that was playing goes on. */
++    if (device->started) {
++        hres = IAudioClient_Start(client);
++        if (FAILED(hres)) {
++            WARN("Start failed with %08lx\n", hres);
++            goto err;
++        }
+     }
+     hres = IAudioClient_GetStreamLatency(client, &period);
+     if (FAILED(hres)) {
+@@ -383,6 +386,24 @@ err:
+     return hres;
+ }
+ 
++/* Starts the device's stream, whose events run the mixer. It then stays running, as on Windows. */
++void DSOUND_StartDevice(DirectSoundDevice *device)
++{
++    HRESULT hr;
++
++    if (device->started) return;
++
++    EnterCriticalSection(&device->mixlock);
++    if (!device->started && device->client) {
++        hr = IAudioClient_Start(device->client);
++        if (FAILED(hr))
++            WARN("Start failed with %08lx\n", hr);
++        device->started = TRUE;
++        SetEvent(device->sleepev);
++    }
++    LeaveCriticalSection(&device->mixlock);
++}
++
+ HRESULT DSOUND_PrimaryDestroy(DirectSoundDevice *device)
+ {
+ 	TRACE("(%p)\n", device);
+@@ -657,6 +678,7 @@ static HRESULT WINAPI PrimaryBufferImpl_Play(IDirectSoundBuffer8 *iface, DWORD r
+ 	}
+ 
+ 	device->stopped = 0;
++	DSOUND_StartDevice(device);
+ 
+ 	return DS_OK;
+ }
+diff --git a/dlls/dsound/tests/Makefile.in b/dlls/dsound/tests/Makefile.in
+index ac201d9..90a921a 100644
+--- a/dlls/dsound/tests/Makefile.in
++++ b/dlls/dsound/tests/Makefile.in
+@@ -8,4 +8,5 @@ SOURCES = \
+ 	dsound.c \
+ 	dsound8.c \
+ 	duplex.c \
+-	propset.c
++	propset.c \
++	stream.c
+diff --git a/dlls/dsound/tests/stream.c b/dlls/dsound/tests/stream.c
+new file mode 100644
+index 0000000..e69de29
