@@ -1,0 +1,338 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11: Take the wheel from the X server's scroll valuators.
+
+The wheel came only from the core protocol's buttons 4 to 7, which the X
+server sends once for every whole notch. A wheel or touchpad that scrolls
+in finer steps (a high-resolution or free-spinning wheel, two-finger
+scrolling; Xwayland passes the compositor's fractions on) therefore moved a
+Windows program's content in jumps of whole notches, and late: nothing
+until the fractions added up to one.
+
+The scrolling devices' XI_Motion events are now selected on our windows by
+device, as the pens' are (the core events still come). Their XInput 2.1
+scroll valuators give the wheel in parts of a notch, as Windows gives it
+for such a wheel: WM_MOUSEWHEEL with less than WHEEL_DELTA, the remainder
+kept for the next event. The core wheel button of the same server time is
+the server's emulation of that scrolling and is dropped. When the pointer
+enters one of our windows the valuators are read again, so scrolling done
+over another program's window is not counted and the first step is not
+lost. Devices without scroll valuators (XTEST, Xvfb) keep the buttons.
+
+Checked on Xwayland in a headless compositor with a virtual pointer: ten
+steps of 0.3 notch give ten wheel messages that sum to 360, a discrete
+notch gives 120 once, seven notches over the root window give nothing, and
+the first step after coming back is counted alone.
+---
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+index 13f0770..fb99c39 100644
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -320,6 +320,22 @@ struct touch_device
+ static struct touch_device touch_devices[4];
+ static int touch_device_count;
+ 
++/* Wheels and touchpads that scroll in fine steps: the X server gives their scrolling as
++ * valuators (XInput 2.1), and its core wheel buttons only for every whole notch of it. */
++struct scroll_device
++{
++    int    id;
++    int    axis[2];         /* the vertical and the horizontal valuator, -1: none */
++    double increment[2];    /* a notch of each */
++    double last[2];         /* their values at the last event */
++    BOOL   valid[2];
++    double rest[2];         /* wheel delta not yet sent */
++};
++
++static struct scroll_device scroll_devices[8];
++static int scroll_device_count;
++static pthread_mutex_t scroll_devices_lock = PTHREAD_MUTEX_INITIALIZER;
++
+ static const struct pen_device *find_pen_device( int id )
+ {
+     int i;
+@@ -357,6 +373,8 @@ static void load_pen_devices( Display *display )
+     struct touch_device touches[ARRAY_SIZE(touch_devices)];
+     int major = 2, minor = 2, count, i, j, npens = 0, ntouches = 0, ndevs = 0, ngone = 0;
+     int gone[SG_MAX_POINTER_DEVICES];
++    struct scroll_device scrolls[ARRAY_SIZE(scroll_devices)];
++    int nscrolls = 0;
+     XIDeviceInfo *info;
+ 
+     if (pXIQueryVersion( display, &major, &minor )) return;
+@@ -366,6 +384,45 @@ static void load_pen_devices( Display *display )
+         struct pen_device pen = {.id = info[i].deviceid, .pressure = -1, .tilt_x = -1, .tilt_y = -1};
+ 
+         if (info[i].use != XISlavePointer || !info[i].name || !info[i].enabled) continue;
++#ifdef XIScrollClass
++        if (nscrolls < ARRAY_SIZE(scrolls))
++        {
++            struct scroll_device scroll = {.id = info[i].deviceid, .axis = {-1, -1}};
++
++            for (j = 0; j < info[i].num_classes; j++)
++            {
++                XIScrollClassInfo *c = (XIScrollClassInfo *)info[i].classes[j];
++                int a;
++
++                if (c->type != XIScrollClass || !c->increment) continue;
++                if (c->scroll_type != XIScrollTypeVertical && c->scroll_type != XIScrollTypeHorizontal) continue;
++                a = c->scroll_type == XIScrollTypeHorizontal;
++                if (scroll.axis[a] >= 0 && !(c->flags & XIScrollFlagPreferred)) continue;
++                scroll.axis[a] = c->number;
++                scroll.increment[a] = c->increment;
++            }
++            /* where its valuators are now */
++            for (j = 0; j < info[i].num_classes; j++)
++            {
++                XIValuatorClassInfo *v = (XIValuatorClassInfo *)info[i].classes[j];
++                int a;
++
++                if (v->type != XIValuatorClass) continue;
++                for (a = 0; a < 2; a++)
++                {
++                    if (v->number != scroll.axis[a]) continue;
++                    scroll.last[a] = v->value;
++                    scroll.valid[a] = TRUE;
++                }
++            }
++            if (scroll.axis[0] >= 0 || scroll.axis[1] >= 0)
++            {
++                TRACE( "scrolling device %d %s: vertical %d (%f), horizontal %d (%f)\n", scroll.id, debugstr_a(info[i].name),
++                       scroll.axis[0], scroll.increment[0], scroll.axis[1], scroll.increment[1] );
++                scrolls[nscrolls++] = scroll;
++            }
++        }
++#endif
+         for (j = 0; j < info[i].num_classes && ntouches < ARRAY_SIZE(touches); j++)
+         {
+             XITouchClassInfo *t = (XITouchClassInfo *)info[i].classes[j];
+@@ -438,6 +495,11 @@ static void load_pen_devices( Display *display )
+         ndevs++;
+     }
+ 
++    pthread_mutex_lock( &scroll_devices_lock );
++    memcpy( scroll_devices, scrolls, nscrolls * sizeof(*scrolls) );
++    scroll_device_count = nscrolls;
++    pthread_mutex_unlock( &scroll_devices_lock );
++
+     pthread_mutex_lock( &pen_devices_lock );
+     /* the pens gone since the list was last read */
+     for (i = 0; i < pen_device_count; i++)
+@@ -504,6 +566,28 @@ void x11drv_xinput2_enable( Display *display, Window window )
+         pXISelectEvents( display, window, pen_masks, pen_device_count );
+     }
+ 
++    /* and the scrolling devices' motion, for their scroll valuators (devices of their own
++     * too: the core pointer events still come) */
++    if (window != DefaultRootWindow( display ))
++    {
++        XIEventMask scroll_masks[ARRAY_SIZE(scroll_devices)];
++        unsigned char scroll_bits[XIMaskLen(XI_LASTEVENT)];
++        int count;
++
++        memset( scroll_bits, 0, sizeof(scroll_bits) );
++        XISetMask( scroll_bits, XI_Motion );
++        pthread_mutex_lock( &scroll_devices_lock );
++        count = scroll_device_count;
++        for (i = 0; i < count; i++)
++        {
++            scroll_masks[i].deviceid = scroll_devices[i].id;
++            scroll_masks[i].mask_len = sizeof(scroll_bits);
++            scroll_masks[i].mask     = scroll_bits;
++        }
++        pthread_mutex_unlock( &scroll_devices_lock );
++        if (count) pXISelectEvents( display, window, scroll_masks, count );
++    }
++
+     mask.mask     = mask_bits;
+     mask.mask_len = sizeof(mask_bits);
+     mask.deviceid = XIAllMasterDevices;
+@@ -1861,6 +1945,13 @@ static ULONG_PTR pen_extra_info( Time time )
+     return data && data->pen_time && data->pen_time == time ? MI_WP_SIGNATURE : 0;
+ }
+ 
++static BOOL is_scroll_emulation( Time time )
++{
++    struct x11drv_thread_data *data = x11drv_thread_data();
++
++    return data && data->scroll_time && data->scroll_time == time;
++}
++
+ /***********************************************************************
+  *           X11DRV_ButtonPress
+  */
+@@ -1874,6 +1965,8 @@ BOOL X11DRV_ButtonPress( HWND hwnd, XEvent *xev )
+      * window (sg_embed.c's grab) activates it and goes on to the program */
+     if (hwnd && sg_embed_button( hwnd, event )) return FALSE;
+     if (buttonNum >= NB_BUTTONS) return FALSE;
++    /* the X server's wheel button for scrolling that was taken from the valuators */
++    if (buttonNum >= 3 && buttonNum <= 6 && is_scroll_emulation( event->time )) return FALSE;
+ 
+     TRACE( "hwnd %p/%lx button %u pos %d,%d\n", hwnd, event->window, buttonNum, event->x, event->y );
+ 
+@@ -1901,6 +1994,7 @@ BOOL X11DRV_ButtonRelease( HWND hwnd, XEvent *xev )
+     INPUT input;
+ 
+     if (buttonNum >= NB_BUTTONS || !button_up_flags[buttonNum]) return FALSE;
++    if (buttonNum >= 3 && buttonNum <= 6 && is_scroll_emulation( event->time )) return FALSE;
+ 
+     TRACE( "hwnd %p/%lx button %u pos %d,%d\n", hwnd, event->window, buttonNum, event->x, event->y );
+ 
+@@ -1946,6 +2040,51 @@ BOOL X11DRV_MotionNotify( HWND hwnd, XEvent *xev )
+ }
+ 
+ 
++/* The pointer is back over one of our windows: the scrolling devices may have scrolled other
++ * programs' windows since, so their valuators are read again. */
++static void scroll_devices_rebase( Display *display )
++{
++#if defined(HAVE_X11_EXTENSIONS_XINPUT2_H) && defined(XIScrollClass)
++    int ids[ARRAY_SIZE(scroll_devices)], count, i, j, a, n;
++
++    if (!xinput2_available) return;
++    pthread_mutex_lock( &scroll_devices_lock );
++    count = scroll_device_count;
++    for (i = 0; i < count; i++) ids[i] = scroll_devices[i].id;
++    pthread_mutex_unlock( &scroll_devices_lock );
++
++    for (i = 0; i < count; i++)
++    {
++        XIDeviceInfo *info;
++        struct scroll_device *dev = NULL;
++
++        X11DRV_expect_error( display, NULL, NULL );
++        info = pXIQueryDevice( display, ids[i], &n );
++        if (X11DRV_check_error() || !info) continue;
++        pthread_mutex_lock( &scroll_devices_lock );
++        for (j = 0; j < scroll_device_count; j++) if (scroll_devices[j].id == ids[i]) dev = &scroll_devices[j];
++        if (dev)
++        {
++            dev->valid[0] = dev->valid[1] = FALSE;
++            for (j = 0; n == 1 && j < info->num_classes; j++)
++            {
++                XIValuatorClassInfo *v = (XIValuatorClassInfo *)info->classes[j];
++
++                if (v->type != XIValuatorClass) continue;
++                for (a = 0; a < 2; a++)
++                {
++                    if (v->number != dev->axis[a]) continue;
++                    dev->last[a] = v->value;
++                    dev->valid[a] = TRUE;
++                }
++            }
++        }
++        pthread_mutex_unlock( &scroll_devices_lock );
++        pXIFreeDeviceInfo( info );
++    }
++#endif
++}
++
+ /***********************************************************************
+  *           X11DRV_EnterNotify
+  */
+@@ -1956,6 +2095,7 @@ BOOL X11DRV_EnterNotify( HWND hwnd, XEvent *xev )
+ 
+     TRACE( "hwnd %p/%lx pos %d,%d detail %d\n", hwnd, event->window, event->x, event->y, event->detail );
+ 
++    scroll_devices_rebase( event->display );
+     x11drv_thread_data()->keymapnotify_hwnd = hwnd;
+     if (event->detail != NotifyInferior) NtUserCallHwnd( hwnd, NtUserCallHwnd_MouseEnteredWindow );
+ 
+@@ -2187,6 +2327,77 @@ static void send_pen_message( struct x11drv_thread_data *data, const struct pen_
+     NtUserSendHardwareInput( hwnd, 0, &input, lparam );
+ }
+ 
++/***********************************************************************
++ *           X11DRV_ScrollEvent
++ *
++ * A scrolling device's own motion over one of our windows: what its scroll valuators moved is
++ * the wheel, in parts of a notch as Windows gives a wheel with fine steps (WHEEL_DELTA is one
++ * notch). The X server's core wheel button for the same scrolling is dropped.
++ */
++static BOOL X11DRV_ScrollEvent( XGenericEventCookie *xev )
++{
++#ifdef XIScrollClass
++    static const DWORD flags[2] = { MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL };
++    XIDeviceEvent *event = xev->data;
++    struct x11drv_thread_data *data = x11drv_thread_data();
++    struct scroll_device *dev = NULL;
++    int i, a, delta[2] = {0, 0};
++    unsigned int state;
++    BOOL scrolled = FALSE;
++    double value;
++    HWND hwnd;
++
++    if (event->evtype != XI_Motion || event->deviceid != event->sourceid) return FALSE;
++
++    pthread_mutex_lock( &scroll_devices_lock );
++    for (i = 0; i < scroll_device_count; i++) if (scroll_devices[i].id == event->deviceid) dev = &scroll_devices[i];
++    for (a = 0; dev && a < 2; a++)
++    {
++        if (!pen_valuator( &event->valuators, dev->axis[a], &value )) continue;
++        if (dev->valid[a])
++        {
++            double notches = (value - dev->last[a]) / dev->increment[a];
++
++            /* down and to the left are negative */
++            if (fabs( notches ) < 100) dev->rest[a] += (a ? notches : -notches) * WHEEL_DELTA;
++            delta[a] = (int)dev->rest[a];
++            dev->rest[a] -= delta[a];
++            scrolled = TRUE;
++        }
++        dev->last[a] = value;
++        dev->valid[a] = TRUE;
++    }
++    pthread_mutex_unlock( &scroll_devices_lock );
++    if (!scrolled) return FALSE;
++
++    if (data) data->scroll_time = event->time;
++    if (XFindContext( event->display, event->event, winContext, (char **)&hwnd )) hwnd = 0;
++    state = event->mods.effective;
++    for (i = 1; i <= 5; i++)
++        if (i < event->buttons.mask_len * 8 && XIMaskIsSet( event->buttons.mask, i )) state |= Button1Mask << (i - 1);
++
++    for (a = 0; a < 2; a++)
++    {
++        INPUT input;
++
++        if (!delta[a]) continue;
++        TRACE( "hwnd %p/%lx device %d %s wheel %d\n", hwnd, event->event, event->deviceid, a ? "horizontal" : "vertical", delta[a] );
++        input.mi.dx          = lround( event->event_x );
++        input.mi.dy          = lround( event->event_y );
++        input.mi.mouseData   = delta[a];
++        input.mi.dwFlags     = flags[a] | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
++        input.mi.time        = EVENT_x11_time_to_win32_time( event->time );
++        input.mi.dwExtraInfo = 0;
++        update_user_time( event->time );
++        map_event_coords( hwnd, event->event, event->root, lround( event->root_x ), lround( event->root_y ), &input );
++        send_mouse_input( hwnd, event->event, state, &input );
++    }
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
++
+ /***********************************************************************
+  *           X11DRV_PenEvent
+  *
+@@ -2657,7 +2868,7 @@ BOOL X11DRV_GenericEvent( HWND hwnd, XEvent *xev )
+     case XI_Motion:
+     case XI_ButtonPress:
+     case XI_ButtonRelease:
+-        ret = X11DRV_PenEvent( event );
++        if (!(ret = X11DRV_PenEvent( event ))) ret = X11DRV_ScrollEvent( event );
+         break;
+ 
+     default:
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 925c012..cfdb1f1 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -529,6 +529,7 @@ struct x11drv_thread_data
+     int      xinput2_pointer;      /* XInput2 master pointer device id */
+ #endif /* HAVE_X11_EXTENSIONS_XINPUT2_H */
+     /* Stained Glass OS: a pen (wine-sg 1000) */
++    Time     scroll_time;          /* X time of the last scrolling taken from a device's scroll valuators */
+     Time     pen_time;             /* X time of the pen's last event: the core pointer event of that time is the pen's */
+     int      pen_last_device;      /* the X device of the pen's last pointer message */
+     UINT     pen_pressure;         /* its last pressure (0..1024) and tilt */
