@@ -1,0 +1,363 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: ALPC sends, replies and waitable ports as on Windows
+
+The in-process ALPC ports took every send with ALPC_MSGFLG_RELEASE_MESSAGE
+that did not answer a waiting request for the release of a received message
+and sent nothing. On Windows that flag makes a new message a datagram: a
+server's datagram to its client through the communication port was lost, and
+so was a connection port's message to itself. A program whose registrar tells
+a client that way that its server has arrived never connected the two when
+the client registered first, depending on thread timing at start.
+
+As Windows 11 answers (test/alpc-probe.c, run there):
+- a new message with the release flag is a datagram (type 3), without it a
+  request (type 1); a request not sent to wait for its reply gets the reply
+  queued on its port (type 2);
+- a message that names a received request is its reply; without data it
+  releases the request, which the requester gets as an empty reply; a second
+  answer is STATUS_ACCESS_DENIED, naming a datagram STATUS_INVALID_MESSAGE;
+- an id-less send on a connection port comes back to that port;
+- a server communication port sends to its client only if the client's port
+  attributes allow requests (STATUS_LPC_REQUESTS_NOT_ALLOWED otherwise);
+- a waitable port's receive does not wait: with nothing queued it fails with
+  STATUS_UNSUCCESSFUL, and the port is waited for through its handle;
+- a port whose handle value is used again was closed: it is disconnected and
+  no longer found by that handle.
+
+Not done: the port-closed message at NtClose without a disconnect (it is
+sent when the handle value comes again).
+
+Gate: make test-alpc (32 checks, the values of Windows 11).
+---
+diff --git a/dlls/ntdll/alpc.c b/dlls/ntdll/alpc.c
+index e0086d6..a4629f7 100644
+--- a/dlls/ntdll/alpc.c
++++ b/dlls/ntdll/alpc.c
+@@ -23,10 +23,17 @@
+  * an ALPC server port ("CoreMessagingRegistrar-<pid>:...") and connects to it from the same
+  * process.  This is ALPC for ports whose server and clients are in one process: a server
+  * connection port with a name, the communication ports a connection makes on either side, and
+- * messages queued on them -- connection requests, synchronous requests with their replies,
+- * datagrams, and port-closed notices.  Each port is a handle (an event stands in for it) that is
+- * signalled while messages wait on it, so it can be waited on, also through a wait completion
+- * packet.  Ports of other processes are not reached (STATUS_OBJECT_NAME_NOT_FOUND).
++ * messages queued on them -- connection requests, requests with their replies, datagrams, and
++ * port-closed notices.  Each port is a handle (an event stands in for it) that is signalled while
++ * messages wait on it, so it can be waited on, also through a wait completion packet.  Ports of
++ * other processes are not reached (STATUS_OBJECT_NAME_NOT_FOUND).
++ *
++ * What a send is follows its flags and message id, as on Windows: a message that names a request
++ * received here is its reply (without data: its release, which the requester gets as an empty
++ * reply); a new message is a datagram with ALPC_MSGFLG_RELEASE_MESSAGE and a request without it,
++ * whose reply is queued on the sender's port unless it waits for it (ALPC_MSGFLG_SYNC_REQUEST).
++ * A client's messages go to the server's connection port, a server communication port's to its
++ * client (if that allows requests), and a connection port's own come back to it.
+  *
+  * The message header and attribute layouts follow the public descriptions of the interface.
+  */
+@@ -70,6 +77,9 @@ struct port_message
+ 
+ #define ALPC_ATTR_CONTEXT 0x20000000
+ 
++#define ALPC_PORFLG_ALLOW_LPC_REQUESTS 0x00020000
++#define ALPC_PORFLG_WAITABLE_PORT      0x00040000
++
+ enum port_kind { PORT_CONNECTION, PORT_CLIENT, PORT_SERVER };
+ 
+ struct alpc_port;
+@@ -95,9 +105,19 @@ struct alpc_port
+     struct alpc_port *server;         /* a communication port's connection port */
+     struct alpc_port *peer;           /* the other side of a connection */
+     void *context;                    /* a server communication port's context (given at accept) */
++    ULONG flags;                      /* port attribute flags */
+     BOOL closed;
+ };
+ 
++/* a request that was not sent to wait for its reply: the reply is queued on the sender's port */
++struct alpc_request
++{
++    struct list entry;
++    ULONG id;
++    struct alpc_port *from;
++    BOOL answered;
++};
++
+ /* a sender waiting: for its connection to be accepted, or for the reply to its request */
+ struct alpc_wait
+ {
+@@ -114,6 +134,7 @@ void * WINAPI AlpcGetMessageAttribute( void *buffer, ULONG flag );
+ 
+ static struct list ports = LIST_INIT( ports );
+ static struct list waits = LIST_INIT( waits );
++static struct list requests = LIST_INIT( requests );
+ static ULONG next_message_id = 1;
+ static RTL_CRITICAL_SECTION alpc_cs;
+ static RTL_CRITICAL_SECTION_DEBUG alpc_cs_debug =
+@@ -154,9 +175,43 @@ static struct alpc_wait *find_wait( ULONG id )
+     return NULL;
+ }
+ 
++static struct alpc_request *find_request( ULONG id )
++{
++    struct alpc_request *request;
++
++    LIST_FOR_EACH_ENTRY( request, &requests, struct alpc_request, entry )
++        if (request->id == id) return request;
++    return NULL;
++}
++
++static struct alpc_msg *new_msg( USHORT type, struct alpc_port *sender, const void *data, USHORT length );
++static void post_msg( struct alpc_port *port, struct alpc_msg *msg );
++static void finish_wait( struct alpc_wait *wait, NTSTATUS status, struct alpc_msg *reply );
++
++/* a port is disconnected: the other side is told, and requests that wait on it end */
++static void disconnect_port( struct alpc_port *port )
++{
++    struct alpc_port *other = NULL;
++    struct alpc_wait *wait, *next;
++    struct alpc_msg *msg;
++
++    if (port->closed) return;
++    port->closed = TRUE;
++    if (port->kind == PORT_CLIENT && port->peer) other = port->server;
++    else if (port->kind == PORT_SERVER) other = port->peer;
++    if (other && !other->closed && (msg = new_msg( LPC_PORT_CLOSED, port, NULL, 0 )))
++    {
++        msg->id = next_message_id++;
++        post_msg( other, msg );
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( wait, next, &waits, struct alpc_wait, entry )
++        if (!wait->done && (wait->client == port || (port->peer && wait->client == port->peer)))
++            finish_wait( wait, STATUS_PORT_DISCONNECTED, NULL );
++}
++
+ static struct alpc_port *new_port( enum port_kind kind )
+ {
+-    struct alpc_port *port;
++    struct alpc_port *port, *old;
+ 
+     if (!(port = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*port) ))) return NULL;
+     if (NtCreateEvent( &port->handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))
+@@ -164,6 +219,13 @@ static struct alpc_port *new_port( enum port_kind kind )
+         RtlFreeHeap( GetProcessHeap(), 0, port );
+         return NULL;
+     }
++    /* a port whose handle value comes again was closed: it is gone for its other side, and no
++     * longer found by that handle */
++    if ((old = find_port( port->handle )))
++    {
++        disconnect_port( old );
++        old->handle = 0;
++    }
+     port->kind = kind;
+     list_init( &port->queue );
+     list_add_tail( &ports, &port->entry );
+@@ -188,7 +250,7 @@ static struct alpc_msg *new_msg( USHORT type, struct alpc_port *sender, const vo
+ static void post_msg( struct alpc_port *port, struct alpc_msg *msg )
+ {
+     list_add_tail( &port->queue, &msg->entry );
+-    NtSetEvent( port->handle, NULL );
++    if (port->handle) NtSetEvent( port->handle, NULL );
+ }
+ 
+ static struct alpc_wait *new_wait( ULONG id, struct alpc_port *client )
+@@ -285,7 +347,8 @@ NTSTATUS WINAPI NtAlpcCreatePort( HANDLE *handle, OBJECT_ATTRIBUTES *attr, void
+     struct alpc_port *port;
+     UNICODE_STRING *name = attr ? attr->ObjectName : NULL;
+ 
+-    TRACE( "%p %s %p\n", handle, name ? debugstr_us(name) : "(null)", port_attr );
++    TRACE( "%p %s %p (flags %#lx)\n", handle, name ? debugstr_us(name) : "(null)", port_attr,
++           port_attr ? *(ULONG *)port_attr : 0 );
+ 
+     if (!handle) return STATUS_ACCESS_VIOLATION;
+     RtlEnterCriticalSection( &alpc_cs );
+@@ -304,6 +367,7 @@ NTSTATUS WINAPI NtAlpcCreatePort( HANDLE *handle, OBJECT_ATTRIBUTES *attr, void
+         memcpy( port->name, name->Buffer, name->Length );
+         port->name[name->Length / sizeof(WCHAR)] = 0;
+     }
++    if (port_attr) port->flags = *(ULONG *)port_attr;
+     *handle = port->handle;
+     RtlLeaveCriticalSection( &alpc_cs );
+     return STATUS_SUCCESS;
+@@ -321,7 +385,8 @@ NTSTATUS WINAPI NtAlpcConnectPort( HANDLE *handle, UNICODE_STRING *name, OBJECT_
+     struct alpc_wait *wait;
+     NTSTATUS status;
+ 
+-    TRACE( "%p %s %#lx %p %p\n", handle, debugstr_us(name), flags, msg, timeout );
++    TRACE( "%p %s %#lx %p %p, attributes %p (flags %#lx)\n", handle, debugstr_us(name), flags, msg, timeout,
++           port_attr, port_attr ? *(ULONG *)port_attr : 0 );
+ 
+     if (!handle || !name) return STATUS_INVALID_PARAMETER;
+     RtlEnterCriticalSection( &alpc_cs );
+@@ -340,6 +405,7 @@ NTSTATUS WINAPI NtAlpcConnectPort( HANDLE *handle, UNICODE_STRING *name, OBJECT_
+         return STATUS_NO_MEMORY;
+     }
+     client->server = server;
++    if (port_attr) client->flags = *(ULONG *)port_attr;
+     request->id = next_message_id++;
+     post_msg( server, request );
+     RtlLeaveCriticalSection( &alpc_cs );
+@@ -371,7 +437,8 @@ NTSTATUS WINAPI NtAlpcAcceptConnectPort( HANDLE *handle, HANDLE connection, ULON
+     struct alpc_wait *wait;
+     struct alpc_msg *reply;
+ 
+-    TRACE( "%p %p %#lx %p %p %d\n", handle, connection, flags, context, msg, accept );
++    TRACE( "%p %p %#lx %p %p %d, attributes %p (flags %#lx)\n", handle, connection, flags, context, msg, accept,
++           port_attr, port_attr ? *(ULONG *)port_attr : 0 );
+ 
+     if (!msg) return STATUS_INVALID_PARAMETER;
+     RtlEnterCriticalSection( &alpc_cs );
+@@ -391,6 +458,7 @@ NTSTATUS WINAPI NtAlpcAcceptConnectPort( HANDLE *handle, HANDLE connection, ULON
+         }
+         port->server = server;
+         port->context = context;
++        if (port_attr) port->flags = *(ULONG *)port_attr;
+         port->peer = wait->client;
+         wait->client->peer = port;
+         if (handle) *handle = port->handle;
+@@ -427,20 +495,12 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, ULONG flags, struct po
+                send->data_length );
+     if (send)
+     {
+-        ULONG reply_id = send->message_id;
++        ULONG reply_id = (flags & ALPC_MSGFLG_SYNC_REQUEST) ? 0 : send->message_id;
++        struct alpc_request *pending;
+ 
+-        /* releasing a received message (its data view, handles; nothing is kept here) -- unless it
+-         * names a request waiting for its reply: a reply is sent and its request released at once */
+-        if ((flags & ALPC_MSGFLG_RELEASE_MESSAGE) && !(reply_id && port->kind != PORT_CLIENT && find_wait( reply_id )))
+-        {
+-            RtlLeaveCriticalSection( &alpc_cs );
+-            send = NULL;
+-            goto receive;
+-        }
+-        /* a reply to a request that was received: its sender waits for it */
+-        if (port->kind != PORT_CLIENT && reply_id && (request = find_wait( reply_id )) &&
+-            !(flags & ALPC_MSGFLG_SYNC_REQUEST))
++        if (reply_id && (request = find_wait( reply_id )) && request->client != port)
+         {
++            /* the reply to a request whose sender waits for it */
+             if (!(msg = new_msg( LPC_REPLY, port, send + 1, send->data_length ))) status = STATUS_NO_MEMORY;
+             else
+             {
+@@ -450,17 +510,46 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, ULONG flags, struct po
+ #endif
+             }
+         }
++        else if (reply_id && (pending = find_request( reply_id )) && pending->from != port)
++        {
++            /* the reply to a request (or its release: a reply without data), queued on the port
++             * the request was sent from; a request is answered once */
++            if (pending->answered) status = STATUS_ACCESS_DENIED;
++            else if (pending->from->closed) status = STATUS_PORT_DISCONNECTED;
++            else if (!(msg = new_msg( LPC_REPLY, port, send + 1, send->data_length ))) status = STATUS_NO_MEMORY;
++            else
++            {
++                msg->id = reply_id;
++                pending->answered = TRUE;
++                /* a server receives on its connection port */
++                post_msg( pending->from->kind == PORT_SERVER ? pending->from->server : pending->from, msg );
++            }
++        }
++        else if (reply_id) status = STATUS_INVALID_MESSAGE;  /* a datagram, or nothing received here */
+         else
+         {
+-            /* a client's message goes to the server's connection port; a server's to its client */
++            /* a new message.  A client's goes to the server's connection port, a server
++             * communication port's to its client, a connection port's own comes back to it */
++            BOOL datagram = (flags & ALPC_MSGFLG_RELEASE_MESSAGE) && !(flags & ALPC_MSGFLG_SYNC_REQUEST);
++
++            pending = NULL;
+             if (port->closed || (port->kind != PORT_CONNECTION && !port->peer)) status = STATUS_PORT_DISCONNECTED;
+             else if (port->kind == PORT_CLIENT) target = port->server;
+             else if (port->kind == PORT_SERVER) target = port->peer;
+-            else status = STATUS_INVALID_PARAMETER;
++            else target = port;
+             if (!status && target->closed) status = STATUS_PORT_DISCONNECTED;
+-            if (!status && !(msg = new_msg( (flags & ALPC_MSGFLG_SYNC_REQUEST) ? LPC_REQUEST : LPC_DATAGRAM,
+-                                            port, send + 1, send->data_length )))
++#ifndef SG_MUTANT_ALPC_REQUESTS_ALLOWED
++            if (!status && port->kind == PORT_SERVER && !(target->flags & ALPC_PORFLG_ALLOW_LPC_REQUESTS))
++                status = STATUS_LPC_REQUESTS_NOT_ALLOWED;
++#endif
++            if (!status && !(msg = new_msg( datagram ? LPC_DATAGRAM : LPC_REQUEST, port, send + 1, send->data_length )))
+                 status = STATUS_NO_MEMORY;
++            if (!status && !datagram && !(flags & ALPC_MSGFLG_SYNC_REQUEST) &&
++                !(pending = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*pending) )))
++            {
++                RtlFreeHeap( GetProcessHeap(), 0, msg );
++                status = STATUS_NO_MEMORY;
++            }
+             if (!status)
+             {
+                 msg->id = next_message_id++;
+@@ -471,8 +560,18 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, ULONG flags, struct po
+                 }
+                 else
+                 {
++                    if (pending)
++                    {
++                        pending->id = msg->id;
++                        pending->from = port;
++                        list_add_tail( &requests, &pending->entry );
++                    }
+                     send->message_id = msg->id;
++#ifndef SG_MUTANT_ALPC_DATAGRAM_DROPPED
+                     post_msg( target, msg );
++#else
++                    if (!datagram) post_msg( target, msg );
++#endif
+                 }
+             }
+         }
+@@ -480,7 +579,6 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, ULONG flags, struct po
+     RtlLeaveCriticalSection( &alpc_cs );
+     if (status) return status;
+ 
+-receive:
+     /* a synchronous request: the reply is what is received */
+     if (wait)
+     {
+@@ -513,6 +611,8 @@ receive:
+         }
+         NtResetEvent( port->handle, NULL );
+         RtlLeaveCriticalSection( &alpc_cs );
++        /* a waitable port is waited for through its handle: a receive that finds nothing fails */
++        if (port->flags & ALPC_PORFLG_WAITABLE_PORT) return STATUS_UNSUCCESSFUL;
+         status = NtWaitForSingleObject( port->handle, (flags & 0x200000) != 0, timeout );
+         if (status) return status;   /* STATUS_TIMEOUT, STATUS_USER_APC, ... */
+     }
+@@ -523,9 +623,7 @@ receive:
+  */
+ NTSTATUS WINAPI NtAlpcDisconnectPort( HANDLE handle, ULONG flags )
+ {
+-    struct alpc_port *port, *other = NULL;
+-    struct alpc_wait *wait, *next;
+-    struct alpc_msg *msg;
++    struct alpc_port *port;
+ 
+     TRACE( "%p %#lx\n", handle, flags );
+ 
+@@ -535,21 +633,7 @@ NTSTATUS WINAPI NtAlpcDisconnectPort( HANDLE handle, ULONG flags )
+         RtlLeaveCriticalSection( &alpc_cs );
+         return STATUS_INVALID_HANDLE;
+     }
+-    if (!port->closed)
+-    {
+-        port->closed = TRUE;
+-        /* the other side is told; requests it waits for end */
+-        if (port->kind == PORT_CLIENT && port->peer) other = port->server;
+-        else if (port->kind == PORT_SERVER) other = port->peer;
+-        if (other && !other->closed && (msg = new_msg( LPC_PORT_CLOSED, port, NULL, 0 )))
+-        {
+-            msg->id = next_message_id++;
+-            post_msg( other, msg );
+-        }
+-        LIST_FOR_EACH_ENTRY_SAFE( wait, next, &waits, struct alpc_wait, entry )
+-            if (!wait->done && (wait->client == port || (port->peer && wait->client == port->peer)))
+-                finish_wait( wait, STATUS_PORT_DISCONNECTED, NULL );
+-    }
++    disconnect_port( port );
+     RtlLeaveCriticalSection( &alpc_cs );
+     return STATUS_SUCCESS;
+ }
