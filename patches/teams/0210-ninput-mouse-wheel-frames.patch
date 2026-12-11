@@ -1,0 +1,891 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ninput: Scroll and zoom from mouse wheel frames.
+
+An interaction context ignored a pointer frame with POINTER_FLAG_WHEEL or
+POINTER_FLAG_HWHEEL, so a scroller driven by Direct Manipulation did not
+move with the wheel. The mouse's himetric location was also taken at 96
+DPI instead of through GetPointerDeviceRects.
+
+As on Windows 11:
+- the wheel parameters default to 16, 16, 1.1, 0.2618, 16, 16 pixels (in
+  the context's units), and reject parameter 0 and 7, translations <= 0,
+  a delta scale <= 1 and a rotation of 0;
+- a turn moves (delta / 120) * lines * the character translation; with
+  only the X translation configured a vertical wheel moves X; Ctrl zooms
+  when scaling is configured;
+- without translation inertia a turn is BEGIN, one delta, END; with it,
+  BEGIN|INERTIA starts a 250 ms glide along cubic-bezier(0.25, 0.5, 0.5, 1)
+  that ProcessInertiaInteractionContext steps, and a further turn ends the
+  glide and starts one for the rest plus the new distance;
+- during a glide the inertia parameters give its deceleration and distance
+  and cannot be set, StopInteractionContext ends it, and
+  ProcessInertiaWithTime takes it to its end.
+
+Adds the two exports by ordinal that Direct Manipulation calls for a wheel
+frame: 2500, GetInertiaEndInteractionContext (what is left of the glide and
+its milliseconds; E_ILLEGAL_METHOD_CALL without one), and 2505,
+OutputPredictionInteractionContext (only valid inside the output callback,
+where it returns the identity transform for a wheel).
+
+test_wheel passes on Windows 11 and here. The eleven failures of
+test_recognizer on Windows 11 build 26100 were there before.
+---
+diff --git a/dlls/ninput/main.c b/dlls/ninput/main.c
+index c0b6fb3..6a3d4fc 100644
+--- a/dlls/ninput/main.c
++++ b/dlls/ninput/main.c
+@@ -19,6 +19,8 @@
+ #include <stdarg.h>
+ 
+ #include <math.h>
++#include <limits.h>
++#include <float.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -34,6 +36,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(ninput);
+ #define MOVE_THRESHOLD 4.0f      /* pixels before a touch becomes a drag or a manipulation */
+ #define HOLD_TIME 800            /* milliseconds */
+ #define DOUBLE_TAP_TIME 500
++#define WHEEL_GLIDE_TIME 250     /* milliseconds a wheel turn's translation takes with inertia */
+ #define INTERACTION_COUNT 7      /* interaction ids 0..6 */
+ 
+ struct pointer
+@@ -71,6 +74,17 @@ struct interaction_context
+     BOOL inertia_active;
+     BOOL inertia_time_set;
+     UINT64 inertia_time; /* milliseconds, the caller's clock (the *WithTime functions) */
++
++    /* A wheel turn's translation with inertia: a glide of WHEEL_GLIDE_TIME along a cubic Bezier
++     * curve (0.25, glide_y1) (0.5, 1) over glide_distance. */
++    BOOL glide_active, glide_horizontal;
++    float glide_x, glide_y;              /* where the wheel turned */
++    float glide_distance;                /* in the manipulation's cumulative translation */
++    float glide_x1, glide_y1;
++    float glide_translation, glide_velocity;
++    UINT64 glide_start;                  /* milliseconds of the performance counter */
++    UINT32 glide_elapsed;                /* at the last step */
++    unsigned int in_callback;
+ };
+ 
+ static struct interaction_context *context_from_handle(HINTERACTIONCONTEXT handle)
+@@ -92,7 +106,9 @@ static void emit(struct interaction_context *c, INTERACTION_ID id, INTERACTION_F
+     if (id == INTERACTION_ID_TAP && arguments) output.arguments.tap = *(const INTERACTION_ARGUMENTS_TAP *)arguments;
+     else if (id == INTERACTION_ID_MANIPULATION && arguments)
+         output.arguments.manipulation = *(const INTERACTION_ARGUMENTS_MANIPULATION *)arguments;
++    c->in_callback++;
+     c->callback(c->data, &output);
++    c->in_callback--;
+ }
+ 
+ HRESULT WINAPI CreateInteractionContext(HINTERACTIONCONTEXT *handle)
+@@ -109,7 +125,13 @@ HRESULT WINAPI CreateInteractionContext(HINTERACTIONCONTEXT *handle)
+ 
+     context->filter_pointers = TRUE;
+     context->units = INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN;
+-    context->wheel[MOUSE_WHEEL_PARAMETER_DELTA_SCALE] = 1.0f;
++    /* the wheel's translations are kept in pixels */
++    context->wheel[MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X] = 16.0f;
++    context->wheel[MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y] = 16.0f;
++    context->wheel[MOUSE_WHEEL_PARAMETER_DELTA_SCALE] = 1.1f;
++    context->wheel[MOUSE_WHEEL_PARAMETER_DELTA_ROTATION] = 0.2617994f; /* 15 degrees */
++    context->wheel[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X] = 16.0f;
++    context->wheel[MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y] = 16.0f;
+ 
+     TRACE("Created context %p.\n", context);
+ 
+@@ -220,7 +242,10 @@ HRESULT WINAPI SetInteractionConfigurationInteractionContext(HINTERACTIONCONTEXT
+                 || configuration[i].interactionId > INTERACTION_ID_CROSS_SLIDE)
+             return E_INVALIDARG;
+     for (i = 0; i < count; i++)
++    {
++        TRACE("interaction %u: %#x.\n", configuration[i].interactionId, configuration[i].enable);
+         context->enable[configuration[i].interactionId] = configuration[i].enable;
++    }
+ 
+     return S_OK;
+ }
+@@ -289,7 +314,8 @@ HRESULT WINAPI SetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle,
+         return E_HANDLE;
+     if (parameter < INERTIA_PARAMETER_TRANSLATION_DECELERATION || parameter > INERTIA_PARAMETER_EXPANSION_EXPANSION)
+         return E_INVALIDARG;
+-    context->inertia[parameter] = value;
++    /* a wheel's glide has its own, which stay */
++    if (!context->glide_active) context->inertia[parameter] = value;
+     return S_OK;
+ }
+ 
+@@ -305,10 +331,37 @@ HRESULT WINAPI GetInertiaParameterInteractionContext(HINTERACTIONCONTEXT handle,
+         return E_POINTER;
+     if (parameter < INERTIA_PARAMETER_TRANSLATION_DECELERATION || parameter > INERTIA_PARAMETER_EXPANSION_EXPANSION)
+         return E_INVALIDARG;
++    if (context->glide_active)
++    {
++        /* a wheel's glide: what would stop it over its distance in its time */
++        if (parameter == INERTIA_PARAMETER_TRANSLATION_DECELERATION)
++            *value = 2.0f * fabsf(context->glide_distance) / (WHEEL_GLIDE_TIME * WHEEL_GLIDE_TIME);
++        else if (parameter == INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT)
++            *value = fabsf(context->glide_distance);
++        else
++            *value = FLT_MAX;
++        return S_OK;
++    }
+     *value = context->inertia[parameter];
+     return S_OK;
+ }
+ 
++/* The wheel's translations are lengths in the context's units: a value set in pixels reads back
++ * in HIMETRIC after the units change, as on Windows. */
++static BOOL wheel_parameter_is_length(MOUSE_WHEEL_PARAMETER parameter)
++{
++    return parameter != MOUSE_WHEEL_PARAMETER_DELTA_SCALE && parameter != MOUSE_WHEEL_PARAMETER_DELTA_ROTATION;
++}
++
++static float wheel_parameter(const struct interaction_context *c, MOUSE_WHEEL_PARAMETER parameter)
++{
++    float value = c->wheel[parameter];
++
++    if (wheel_parameter_is_length(parameter) && c->units == INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC)
++        value = value * 2540.0 / 96.0;
++    return value;
++}
++
+ HRESULT WINAPI SetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT handle, MOUSE_WHEEL_PARAMETER parameter, float value)
+ {
+     struct interaction_context *context = context_from_handle(handle);
+@@ -319,6 +372,11 @@ HRESULT WINAPI SetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT hand
+         return E_HANDLE;
+     if (parameter < MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X || parameter > MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y)
+         return E_INVALIDARG;
++    /* a scale step enlarges; the others are positive */
++    if (parameter == MOUSE_WHEEL_PARAMETER_DELTA_SCALE ? !(value > 1.0f) : !(value > 0.0f))
++        return E_INVALIDARG;
++    if (wheel_parameter_is_length(parameter) && context->units == INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC)
++        value = value * 96.0 / 2540.0;
+     context->wheel[parameter] = value;
+     return S_OK;
+ }
+@@ -335,7 +393,7 @@ HRESULT WINAPI GetMouseWheelParameterInteractionContext(HINTERACTIONCONTEXT hand
+         return E_POINTER;
+     if (parameter < MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X || parameter > MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y)
+         return E_INVALIDARG;
+-    *value = context->wheel[parameter];
++    *value = wheel_parameter(context, parameter);
+     return S_OK;
+ }
+ 
+@@ -620,8 +678,9 @@ static void recognize(struct interaction_context *c, DWORD time, BOOL went_down,
+ }
+ 
+ /* Where a frame puts its pointer, in the context's units. Windows reads the raw HIMETRIC location:
+- * in screen units it is mapped through the pointer device's rectangles, and for a pointer without
+- * one (the mouse) taken at 96 pixels to the inch. */
++ * in screen units it is mapped through the pointer device's rectangles (the mouse's messages name
++ * INVALID_HANDLE_VALUE, whose rectangles are the screen's), and for a frame without a device taken
++ * at 96 pixels to the inch. */
+ static void pointer_location(struct interaction_context *c, const POINTER_INFO *info, float *x, float *y)
+ {
+     RECT device, display;
+@@ -630,8 +689,7 @@ static void pointer_location(struct interaction_context *c, const POINTER_INFO *
+     *y = info->ptHimetricLocationRaw.y;
+     if (c->units != INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_SCREEN)
+         return;
+-    if (info->sourceDevice && info->sourceDevice != INVALID_HANDLE_VALUE
+-            && GetPointerDeviceRects(info->sourceDevice, &device, &display)
++    if (info->sourceDevice && GetPointerDeviceRects(info->sourceDevice, &device, &display)
+             && device.right > device.left && device.bottom > device.top)
+     {
+         *x = display.left + (*x - device.left) * (display.right - display.left) / (device.right - device.left);
+@@ -679,6 +737,207 @@ static void process_info(struct interaction_context *c, const POINTER_INFO *info
+     }
+ }
+ 
++/* Milliseconds of the performance counter. Windows counts a wheel glide's time in whole ones. */
++static UINT64 counter_milliseconds(UINT64 counter)
++{
++    LARGE_INTEGER frequency;
++
++    QueryPerformanceFrequency(&frequency);
++    return counter / frequency.QuadPart * 1000 + counter % frequency.QuadPart * 1000 / frequency.QuadPart;
++}
++
++static void emit_glide(struct interaction_context *c, INTERACTION_FLAGS flags, float delta, float velocity)
++{
++    INTERACTION_ARGUMENTS_MANIPULATION args = {0};
++    float x = c->glide_x, y = c->glide_y;
++
++    args.delta.scale = args.cumulative.scale = 1.0f;
++    if (c->glide_horizontal)
++    {
++        args.delta.translationX = delta;
++        args.cumulative.translationX = c->glide_translation;
++        args.veolcity.velocityX = velocity;
++        x += c->glide_translation;
++    }
++    else
++    {
++        args.delta.translationY = delta;
++        args.cumulative.translationY = c->glide_translation;
++        args.veolcity.velocityY = velocity;
++        y += c->glide_translation;
++    }
++    args.railsState = MANIPULATION_RAILS_STATE_FREE;
++    emit(c, INTERACTION_ID_MANIPULATION, flags, x, y, &args);
++}
++
++/* Moves the glide on to the given time and returns how far that took it. The glide follows the
++ * cubic Bezier curve (0, 0) (glide_x1, glide_y1) (0.5, 1) (1, 1) of its time and its distance. */
++static float advance_glide(struct interaction_context *c, UINT64 time)
++{
++    double elapsed = time > c->glide_start ? time - c->glide_start : 0;
++    double x = elapsed / WHEEL_GLIDE_TIME, low = 0.0, high = 1.0, u, v, dx, dy;
++    float translation, delta;
++    unsigned int i;
++
++    c->glide_elapsed = min(elapsed, WHEEL_GLIDE_TIME);
++    if (x >= 1.0)
++    {
++        translation = c->glide_distance;
++        c->glide_velocity = 0.0f;
++    }
++    else
++    {
++        for (i = 0; i < 40; i++)
++        {
++            u = (low + high) / 2; v = 1.0 - u;
++            if (3 * v * v * u * c->glide_x1 + 3 * v * u * u * 0.5 + u * u * u < x) low = u;
++            else high = u;
++        }
++        u = (low + high) / 2; v = 1.0 - u;
++        translation = c->glide_distance * (3 * v * v * u * c->glide_y1 + 3 * v * u * u + u * u * u);
++        dx = 3 * v * v * c->glide_x1 + 6 * v * u * (0.5 - c->glide_x1) + 3 * u * u * 0.5;
++        dy = 3 * v * v * c->glide_y1 + 6 * v * u * (1.0 - c->glide_y1);
++        c->glide_velocity = dx > 0.0 ? c->glide_distance * dy / dx / WHEEL_GLIDE_TIME : 0.0f;
++    }
++    translation += 0.0f; /* no negative zero */
++    delta = translation - c->glide_translation;
++    c->glide_translation = translation;
++    return delta;
++}
++
++/* Inertia's step for a glide: what it moved, and its end once it has arrived. */
++static void process_glide(struct interaction_context *c, UINT64 time)
++{
++    float delta = advance_glide(c, time);
++
++    emit_glide(c, INTERACTION_FLAG_INERTIA, delta, c->glide_velocity);
++    if (c->glide_translation == c->glide_distance)
++    {
++        c->glide_active = FALSE;
++        emit_glide(c, INTERACTION_FLAG_END | INTERACTION_FLAG_INERTIA, 0.0f, 0.0f);
++    }
++}
++
++/* Ends a glide where it is. */
++static void end_glide(struct interaction_context *c, float delta, float velocity)
++{
++    c->glide_active = FALSE;
++    emit_glide(c, INTERACTION_FLAG_INERTIA, delta, velocity);
++    emit_glide(c, INTERACTION_FLAG_END | INTERACTION_FLAG_INERTIA, 0.0f, 0.0f);
++}
++
++/* A mouse wheel's turn (a WM_POINTERWHEEL or WM_POINTERHWHEEL frame) is a manipulation of its own,
++ * as on Windows:
++ *  - with Ctrl, where scaling is configured, a scale by the wheel's scale step for each notch;
++ *  - otherwise a translation by the system's lines (or characters) for a notch times the wheel's
++ *    translation for one, along the configured axis. With translation inertia it is a glide of a
++ *    quarter of a second that the inertia calls move on, and a turn during a glide starts a new
++ *    one for what was left plus its own, from the old one's velocity if it goes the same way.
++ *    Without inertia it is begun, moved and ended at once. */
++static void process_wheel(struct interaction_context *c, const POINTER_INFO *info)
++{
++    UINT32 enable = c->enable[INTERACTION_ID_MANIPULATION];
++    BOOL horizontal_wheel = !(info->pointerFlags & POINTER_FLAG_WHEEL), horizontal;
++    float notches = info->InputData / (float)WHEEL_DELTA, distance, remaining = 0.0f, velocity = 0.0f, slope;
++    UINT64 time = counter_milliseconds(info->PerformanceCount);
++    UINT system_count = 3;
++    float x, y;
++
++    if (!manipulation_enabled(c)) return;
++    if (c->filter_pointers && !find_pointer(c, info->pointerId)) return;
++
++    c->input_type = info->pointerType;
++    pointer_location(c, info, &x, &y);
++
++    if (info->dwKeyStates & POINTER_MOD_CTRL)
++    {
++        INTERACTION_ARGUMENTS_MANIPULATION args = {0};
++
++        if (!(enable & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_SCALING)) return;
++        if (c->glide_active)
++        {
++            float delta = advance_glide(c, time);
++
++            end_glide(c, delta, c->glide_velocity);
++        }
++
++        args.delta.scale = args.cumulative.scale = 1.0f;
++        args.railsState = MANIPULATION_RAILS_STATE_FREE;
++        distance = notches * wheel_parameter(c, MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y);
++        args.veolcity.velocityExpansion = distance * 2 / WHEEL_GLIDE_TIME;
++        emit(c, INTERACTION_ID_MANIPULATION, INTERACTION_FLAG_BEGIN, x, y, &args);
++        args.veolcity.velocityExpansion = 0.0f;
++        args.delta.scale = args.cumulative.scale = powf(c->wheel[MOUSE_WHEEL_PARAMETER_DELTA_SCALE], notches);
++        args.delta.expansion = args.cumulative.expansion = distance;
++        emit(c, INTERACTION_ID_MANIPULATION, INTERACTION_FLAG_NONE, x, y, &args);
++        args.delta.scale = 1.0f;
++        args.delta.expansion = 0.0f;
++        emit(c, INTERACTION_ID_MANIPULATION, INTERACTION_FLAG_END, x, y, &args);
++        return;
++    }
++
++    /* the wheel's own axis if it is configured, else the other one */
++    if (horizontal_wheel)
++    {
++        if (enable & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X) horizontal = TRUE;
++        else if (enable & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y) horizontal = FALSE;
++        else return;
++        SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &system_count, 0);
++        notches = -notches;
++    }
++    else
++    {
++        if (enable & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y) horizontal = FALSE;
++        else if (enable & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X) horizontal = TRUE;
++        else return;
++        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &system_count, 0);
++    }
++    if (system_count == WHEEL_PAGESCROLL)
++        distance = notches * wheel_parameter(c, horizontal ? MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_X
++                                                              : MOUSE_WHEEL_PARAMETER_PAGE_TRANSLATION_Y);
++    else
++        distance = notches * system_count * wheel_parameter(c, horizontal ? MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X
++                                                                              : MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y);
++
++    if (c->glide_active)
++    {
++        float delta = advance_glide(c, time);
++
++        if (c->glide_horizontal == horizontal)
++        {
++            remaining = c->glide_distance - c->glide_translation;
++            velocity = c->glide_velocity;
++        }
++        end_glide(c, delta, c->glide_velocity);
++    }
++    if (!(distance += remaining)) return;
++
++    c->glide_horizontal = horizontal;
++    c->glide_x = x;
++    c->glide_y = y;
++    c->glide_translation = 0.0f;
++
++    if (!(enable & INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA))
++    {
++        emit_glide(c, INTERACTION_FLAG_BEGIN, 0.0f, distance * 2 / WHEEL_GLIDE_TIME);
++        c->glide_translation = distance;
++        emit_glide(c, INTERACTION_FLAG_NONE, distance, 0.0f);
++        emit_glide(c, INTERACTION_FLAG_END, 0.0f, 0.0f);
++        return;
++    }
++
++    /* the curve leaves at the old glide's velocity, or at twice the glide's mean one */
++    slope = velocity && (velocity > 0) == (distance > 0) ? velocity * WHEEL_GLIDE_TIME / distance : 2.0f;
++    c->glide_y1 = min(0.25f * slope, 1.0f);
++    c->glide_x1 = c->glide_y1 / slope;
++    c->glide_distance = distance;
++    c->glide_velocity = distance * slope / WHEEL_GLIDE_TIME;
++    c->glide_start = time;
++    c->glide_elapsed = 0;
++    c->glide_active = TRUE;
++    emit_glide(c, INTERACTION_FLAG_BEGIN | INTERACTION_FLAG_INERTIA, 0.0f, c->glide_velocity);
++}
++
+ HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT handle, UINT32 entries_count,
+         UINT32 pointer_count, const POINTER_INFO *pointer_info)
+ {
+@@ -702,6 +961,11 @@ HRESULT WINAPI ProcessPointerFramesInteractionContext(HINTERACTIONCONTEXT handle
+         BOOL went_down = FALSE, went_up = FALSE;
+         DWORD time = 0;
+ 
++        if (pointer_count == 1 && (info->pointerFlags & (POINTER_FLAG_WHEEL | POINTER_FLAG_HWHEEL)))
++        {
++            process_wheel(context, info);
++            continue;
++        }
+         for (i = 0; i < pointer_count; i++)
+             process_info(context, &info[i], &went_down, &went_up, &time);
+         recognize(context, time, went_down, went_up);
+@@ -755,6 +1019,11 @@ HRESULT WINAPI ProcessBufferedPacketsInteractionContext(HINTERACTIONCONTEXT hand
+         BOOL went_down = FALSE, went_up = FALSE;
+         DWORD time = 0;
+ 
++        if (packets[i].pointerFlags & (POINTER_FLAG_WHEEL | POINTER_FLAG_HWHEEL))
++        {
++            process_wheel(context, &packets[i]);
++            continue;
++        }
+         process_info(context, &packets[i], &went_down, &went_up, &time);
+         recognize(context, time, went_down, went_up);
+     }
+@@ -775,7 +1044,7 @@ HRESULT WINAPI GetStateInteractionContext(HINTERACTIONCONTEXT handle, const POIN
+         return E_POINTER;
+ 
+     if (context->hold_active || context->drag_active || context->manip_active || context->inertia_active
+-            || active_pointers(context, NULL, NULL))
++            || context->glide_active || active_pointers(context, NULL, NULL))
+         *state = INTERACTION_STATE_IN_INTERACTION;
+     else if (context->tap_pending && (context->enable[INTERACTION_ID_TAP] & INTERACTION_CONFIGURATION_FLAG_TAP_DOUBLE)
+              && (!pointer_info || pointer_info->dwTime - context->last_tap_time <= DOUBLE_TAP_TIME))
+@@ -798,7 +1067,7 @@ HRESULT WINAPI ResetInteractionContext(HINTERACTIONCONTEXT handle)
+     for (i = 0; i < MAX_POINTERS; i++) context->pointers[i].down = FALSE;
+     context->tap_candidate = context->hold_active = context->drag_active = context->manip_active = FALSE;
+     context->hold_cancelled = context->tap_pending = context->inertia_active = FALSE;
+-    context->inertia_time_set = FALSE;
++    context->inertia_time_set = context->glide_active = FALSE;
+     free(context->buffered);
+     context->buffered = NULL;
+     context->buffered_count = 0;
+@@ -815,6 +1084,8 @@ HRESULT WINAPI StopInteractionContext(HINTERACTIONCONTEXT handle)
+     if (!context)
+         return E_HANDLE;
+ 
++    /* a wheel's glide stays where it was */
++    if (context->glide_active) end_glide(context, 0.0f, 0.0f);
+     end_interactions(context, INTERACTION_FLAG_END, context->last_cx, context->last_cy);
+     context->inertia_active = context->inertia_time_set = FALSE;
+     for (i = 0; i < MAX_POINTERS; i++) context->pointers[i].down = FALSE;
+@@ -861,6 +1132,13 @@ HRESULT WINAPI ProcessInertiaInteractionContext(HINTERACTIONCONTEXT handle)
+ 
+     if (!c)
+         return E_HANDLE;
++    if (c->glide_active)
++    {
++        LARGE_INTEGER counter;
++
++        QueryPerformanceCounter(&counter);
++        process_glide(c, counter_milliseconds(counter.QuadPart));
++    }
+     if (c->inertia_active)
+         process_inertia(c, 16);
+     return S_OK;
+@@ -885,6 +1163,13 @@ HRESULT WINAPI ProcessInertiaWithTimeInteractionContext(HINTERACTIONCONTEXT hand
+ 
+     if (!c)
+         return E_HANDLE;
++    if (c->glide_active)
++    {
++        /* Windows took a wheel's glide to its end here, for times in the performance counter's
++         * milliseconds times 10000 */
++        process_glide(c, ~(UINT64)0);
++        return S_OK;
++    }
+     if (!c->inertia_active)
+         return S_OK;
+     if (c->inertia_time_set && ms > c->inertia_time)
+@@ -920,9 +1205,73 @@ HRESULT WINAPI SetInertiaInitialTimeInteractionContext(HINTERACTIONCONTEXT handl
+ 
+     if (!c)
+         return E_HANDLE;
++    if (c->glide_active)
++        return S_OK;
+     if (!c->inertia_active)
+         return E_ILLEGAL_METHOD_CALL;
+     c->inertia_time = time / 10000;
+     c->inertia_time_set = TRUE;
+     return S_OK;
+ }
++
++/***********************************************************************
++ *              GetInertiaEndInteractionContext (NINPUT.2500)
++ *
++ * What is left of a wheel's glide as of its last step: the way to go and the milliseconds it
++ * takes. A caller that animates the glide by itself asks at the glide's begin. Windows writes
++ * zero to the last two.
++ */
++HRESULT WINAPI GetInertiaEndInteractionContext(HINTERACTIONCONTEXT handle, MANIPULATION_TRANSFORM *transform,
++        UINT32 *duration, UINT32 *unknown1, UINT32 *unknown2)
++{
++    struct interaction_context *c = context_from_handle(handle);
++
++    TRACE("context %p, transform %p, duration %p, %p, %p.\n", c, transform, duration, unknown1, unknown2);
++
++    if (!c)
++        return E_HANDLE;
++    if (!c->glide_active)
++    {
++        if (c->inertia_active) FIXME("Not implemented for a contact's inertia.\n");
++        return E_ILLEGAL_METHOD_CALL;
++    }
++    if (transform)
++    {
++        memset(transform, 0, sizeof(*transform));
++        transform->scale = 1.0f;
++        if (c->glide_horizontal) transform->translationX = c->glide_distance - c->glide_translation;
++        else transform->translationY = c->glide_distance - c->glide_translation;
++    }
++    if (duration) *duration = WHEEL_GLIDE_TIME - c->glide_elapsed;
++    if (unknown1) *unknown1 = 0;
++    if (unknown2) *unknown2 = 0;
++    return S_OK;
++}
++
++/***********************************************************************
++ *              OutputPredictionInteractionContext (NINPUT.2505)
++ *
++ * Only from the output callback; the times count in the given units to the second. For a wheel
++ * Windows predicts no movement.
++ */
++HRESULT WINAPI OutputPredictionInteractionContext(HINTERACTIONCONTEXT handle, UINT64 frequency, UINT64 input_time,
++        UINT64 output_time, UINT64 target_time, MANIPULATION_TRANSFORM *transform)
++{
++    struct interaction_context *c = context_from_handle(handle);
++
++    TRACE("context %p, frequency %I64u, times %I64u, %I64u, %I64u, transform %p.\n", c, frequency, input_time,
++            output_time, target_time, transform);
++
++    if (!c)
++        return E_HANDLE;
++    if (!transform)
++        return E_POINTER;
++    if (!frequency || target_time < input_time || target_time < output_time)
++        return E_INVALIDARG;
++    if (!c->in_callback)
++        return E_ILLEGAL_METHOD_CALL;
++    if (!c->glide_active) FIXME("No prediction for a contact.\n");
++    memset(transform, 0, sizeof(*transform));
++    transform->scale = 1.0f;
++    return S_OK;
++}
+diff --git a/dlls/ninput/ninput.spec b/dlls/ninput/ninput.spec
+index a564126..d567fe7 100644
+--- a/dlls/ninput/ninput.spec
++++ b/dlls/ninput/ninput.spec
+@@ -22,6 +22,8 @@
+ @ stdcall SetPivotInteractionContext(ptr float float float)
+ @ stdcall SetPropertyInteractionContext(ptr long long)
+ @ stdcall StopInteractionContext(ptr)
++2500 stdcall -noname GetInertiaEndInteractionContext(ptr ptr ptr ptr ptr)
+ 2501 stdcall -noname ProcessInertiaWithTimeInteractionContext(ptr int64)
+ 2502 stdcall -noname StopWithTimeInteractionContext(ptr int64)
+ 2504 stdcall -noname SetInertiaInitialTimeInteractionContext(ptr int64)
++2505 stdcall -noname OutputPredictionInteractionContext(ptr int64 int64 int64 int64 ptr)
+diff --git a/dlls/ninput/tests/ninput.c b/dlls/ninput/tests/ninput.c
+index 19684d8..f7f4c56 100644
+--- a/dlls/ninput/tests/ninput.c
++++ b/dlls/ninput/tests/ninput.c
+@@ -373,6 +373,308 @@ static void test_recognizer(void)
+     ok(hr == S_OK, "Got hr %#lx.\n", hr);
+ }
+ 
++static HRESULT (WINAPI *pGetInertiaEndInteractionContext)(HINTERACTIONCONTEXT, MANIPULATION_TRANSFORM *, UINT32 *, UINT32 *, UINT32 *);
++static HRESULT (WINAPI *pOutputPredictionInteractionContext)(HINTERACTIONCONTEXT, UINT64, UINT64, UINT64, UINT64, MANIPULATION_TRANSFORM *);
++
++struct wheel_log
++{
++    HINTERACTIONCONTEXT context;
++    int count;
++    INTERACTION_CONTEXT_OUTPUT out[32];
++    HRESULT prediction_hr;
++    MANIPULATION_TRANSFORM prediction;
++};
++
++static void CALLBACK wheel_cb(void *data, const INTERACTION_CONTEXT_OUTPUT *output)
++{
++    struct wheel_log *log = data;
++
++    if (log->count < ARRAY_SIZE(log->out)) log->out[log->count] = *output;
++    log->count++;
++    if (pOutputPredictionInteractionContext && log->context)
++    {
++        memset(&log->prediction, 0xcc, sizeof(log->prediction));
++        log->prediction_hr = pOutputPredictionInteractionContext(log->context, 1000, 5000, 5000, 5016, &log->prediction);
++    }
++}
++
++static HINTERACTIONCONTEXT wheel_context(struct wheel_log *log, UINT32 flags)
++{
++    INTERACTION_CONTEXT_CONFIGURATION config = { INTERACTION_ID_MANIPULATION, flags };
++    HINTERACTIONCONTEXT context;
++    HRESULT hr;
++
++    hr = CreateInteractionContext(&context);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    SetPropertyInteractionContext(context, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS,
++            INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC);
++    SetPropertyInteractionContext(context, INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS, FALSE);
++    hr = SetInteractionConfigurationInteractionContext(context, 1, &config);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    memset(log, 0, sizeof(*log));
++    RegisterOutputCallbackInteractionContext(context, wheel_cb, log);
++    hr = SetMouseWheelParameterInteractionContext(context, MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_X, 10.0f);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    hr = SetMouseWheelParameterInteractionContext(context, MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y, 20.0f);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    return context;
++}
++
++/* a wheel message's frame: the turn is the frame's InputData */
++static HRESULT wheel_frame(HINTERACTIONCONTEXT context, UINT32 flag, int delta, DWORD keys)
++{
++    POINTER_INFO info = make_info(1, flag | POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE, 400, 300, GetTickCount());
++    static UINT32 frame_id = 100;
++    LARGE_INTEGER counter;
++
++    QueryPerformanceCounter(&counter);
++    info.PerformanceCount = counter.QuadPart;
++    info.historyCount = 1;
++    info.frameId = ++frame_id;
++    info.InputData = delta;
++    info.dwKeyStates = keys;
++    return ProcessPointerFramesInteractionContext(context, 1, 1, &info);
++}
++
++#define MANIPULATION_XY (INTERACTION_CONFIGURATION_FLAG_MANIPULATION | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X | \
++                         INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_Y)
++
++static void test_wheel(void)
++{
++    static const float defaults[] = { 16.0f, 16.0f, 1.1f, 0.2618f, 16.0f, 16.0f };
++    const INTERACTION_ARGUMENTS_MANIPULATION *m;
++    HINTERACTIONCONTEXT context;
++    MANIPULATION_TRANSFORM end;
++    UINT32 duration, extra1, extra2;
++    INTERACTION_STATE state;
++    struct wheel_log log;
++    UINT lines = 3;
++    HMODULE module;
++    HRESULT hr;
++    float f;
++    int i;
++
++    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
++    if (!lines || lines > 100)
++    {
++        skip("Wheel scroll lines %u.\n", lines);
++        return;
++    }
++    module = GetModuleHandleA("ninput.dll");
++    pGetInertiaEndInteractionContext = (void *)GetProcAddress(module, (const char *)2500);
++    pOutputPredictionInteractionContext = (void *)GetProcAddress(module, (const char *)2505);
++
++    /* the parameters: in pixels at 96 to the inch by default, in the context's units */
++    hr = CreateInteractionContext(&context);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    for (i = 1; i <= 6; i++)
++    {
++        f = -1.0f;
++        hr = GetMouseWheelParameterInteractionContext(context, i, &f);
++        ok(hr == S_OK, "%d: got hr %#lx.\n", i, hr);
++        ok(f > defaults[i - 1] - 0.001f && f < defaults[i - 1] + 0.001f, "%d: got %f.\n", i, f);
++    }
++    hr = GetMouseWheelParameterInteractionContext(context, 0, &f);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++    hr = GetMouseWheelParameterInteractionContext(context, 7, &f);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++    hr = SetMouseWheelParameterInteractionContext(context, 0, 1.0f);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++    hr = SetMouseWheelParameterInteractionContext(context, 7, 1.0f);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++    hr = SetMouseWheelParameterInteractionContext(context, MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y, -5.0f);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++    hr = SetMouseWheelParameterInteractionContext(context, MOUSE_WHEEL_PARAMETER_DELTA_SCALE, 0.0f);
++    ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++    SetPropertyInteractionContext(context, INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS,
++            INTERACTION_CONTEXT_PROPERTY_MEASUREMENT_UNITS_HIMETRIC);
++    hr = GetMouseWheelParameterInteractionContext(context, MOUSE_WHEEL_PARAMETER_CHAR_TRANSLATION_Y, &f);
++    ok(hr == S_OK && f > 423.3f && f < 423.4f, "Got hr %#lx, %f.\n", hr, f);
++    DestroyInteractionContext(context);
++
++    /* without inertia a turn is a whole manipulation: its start, the move, its end */
++    context = wheel_context(&log, MANIPULATION_XY);
++    hr = wheel_frame(context, POINTER_FLAG_WHEEL, -WHEEL_DELTA, 0);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(log.count == 3, "Got %d outputs.\n", log.count);
++    ok(log.out[0].interactionId == INTERACTION_ID_MANIPULATION && log.out[0].interactionFlags == INTERACTION_FLAG_BEGIN,
++            "Got id %d, flags %#x.\n", log.out[0].interactionId, log.out[0].interactionFlags);
++    ok(log.out[0].inputType == PT_MOUSE, "Got type %d.\n", (int)log.out[0].inputType);
++    ok(log.out[1].interactionFlags == INTERACTION_FLAG_NONE, "Got flags %#x.\n", log.out[1].interactionFlags);
++    m = &log.out[1].arguments.manipulation;
++    ok(close_to(m->delta.translationY, -20.0f * lines) && m->delta.translationX == 0.0f && m->delta.scale == 1.0f,
++            "Got delta %f,%f scale %f.\n", m->delta.translationX, m->delta.translationY, m->delta.scale);
++    ok(close_to(log.out[1].y - log.out[0].y, -20.0f * lines), "Got y %f after %f.\n", log.out[1].y, log.out[0].y);
++    ok(log.out[2].interactionFlags == INTERACTION_FLAG_END, "Got flags %#x.\n", log.out[2].interactionFlags);
++    m = &log.out[2].arguments.manipulation;
++    ok(close_to(m->cumulative.translationY, -20.0f * lines) && m->delta.translationY == 0.0f,
++            "Got %f, delta %f.\n", m->cumulative.translationY, m->delta.translationY);
++    hr = GetStateInteractionContext(context, NULL, &state);
++    ok(hr == S_OK && state == INTERACTION_STATE_IDLE, "Got hr %#lx, state %d.\n", hr, state);
++    if (pGetInertiaEndInteractionContext)
++    {
++        hr = pGetInertiaEndInteractionContext(context, &end, &duration, &extra1, &extra2);
++        ok(hr == E_ILLEGAL_METHOD_CALL, "Got hr %#lx.\n", hr);
++    }
++
++    /* a part of a notch, and up */
++    log.count = 0;
++    hr = wheel_frame(context, POINTER_FLAG_WHEEL, -30, 0);
++    ok(hr == S_OK && log.count == 3, "Got hr %#lx, %d outputs.\n", hr, log.count);
++    ok(close_to(log.out[1].arguments.manipulation.delta.translationY, -5.0f * lines), "Got %f.\n",
++            log.out[1].arguments.manipulation.delta.translationY);
++    log.count = 0;
++    hr = wheel_frame(context, POINTER_FLAG_WHEEL, 3 * WHEEL_DELTA, 0);
++    ok(hr == S_OK && log.count == 3, "Got hr %#lx, %d outputs.\n", hr, log.count);
++    ok(close_to(log.out[1].arguments.manipulation.delta.translationY, 60.0f * lines), "Got %f.\n",
++            log.out[1].arguments.manipulation.delta.translationY);
++    DestroyInteractionContext(context);
++
++    /* only the X translation: the vertical wheel moves it */
++    context = wheel_context(&log, INTERACTION_CONFIGURATION_FLAG_MANIPULATION | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_X);
++    hr = wheel_frame(context, POINTER_FLAG_WHEEL, -WHEEL_DELTA, 0);
++    ok(hr == S_OK && log.count == 3, "Got hr %#lx, %d outputs.\n", hr, log.count);
++    m = &log.out[1].arguments.manipulation;
++    ok(m->delta.translationX != 0.0f && m->delta.translationY == 0.0f, "Got delta %f,%f.\n",
++            m->delta.translationX, m->delta.translationY);
++    DestroyInteractionContext(context);
++
++    /* with inertia the turn starts a glide of 250 ms, which ProcessInertiaInteractionContext steps */
++    context = wheel_context(&log, MANIPULATION_XY | INTERACTION_CONFIGURATION_FLAG_MANIPULATION_TRANSLATION_INERTIA);
++    if (pGetInertiaEndInteractionContext)
++    {
++        hr = pGetInertiaEndInteractionContext(NULL, NULL, NULL, NULL, NULL);
++        ok(hr == E_HANDLE, "Got hr %#lx.\n", hr);
++        hr = pGetInertiaEndInteractionContext(context, &end, &duration, &extra1, &extra2);
++        ok(hr == E_ILLEGAL_METHOD_CALL, "Got hr %#lx.\n", hr);
++    }
++    else win_skip("GetInertiaEndInteractionContext is not available.\n");
++    if (pOutputPredictionInteractionContext)
++    {
++        hr = pOutputPredictionInteractionContext(NULL, 1000, 0, 0, 0, NULL);
++        ok(hr == E_HANDLE, "Got hr %#lx.\n", hr);
++        hr = pOutputPredictionInteractionContext(context, 1000, 5000, 5000, 5016, NULL);
++        ok(hr == E_POINTER, "Got hr %#lx.\n", hr);
++        hr = pOutputPredictionInteractionContext(context, 0, 5000, 5000, 5016, &end);
++        ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++        hr = pOutputPredictionInteractionContext(context, 1000, 5050, 5060, 5040, &end);
++        ok(hr == E_INVALIDARG, "Got hr %#lx.\n", hr);
++        /* only from the output callback */
++        hr = pOutputPredictionInteractionContext(context, 1000, 5000, 5000, 5016, &end);
++        ok(hr == E_ILLEGAL_METHOD_CALL, "Got hr %#lx.\n", hr);
++    }
++    else win_skip("OutputPredictionInteractionContext is not available.\n");
++
++    log.context = context;
++    hr = wheel_frame(context, POINTER_FLAG_WHEEL, -WHEEL_DELTA, 0);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(log.count == 1, "Got %d outputs.\n", log.count);
++    ok(log.out[0].interactionFlags == (INTERACTION_FLAG_BEGIN | INTERACTION_FLAG_INERTIA), "Got flags %#x.\n",
++            log.out[0].interactionFlags);
++    m = &log.out[0].arguments.manipulation;
++    ok(m->delta.translationY == 0.0f && m->cumulative.translationY == 0.0f && m->veolcity.velocityY < 0.0f,
++            "Got delta %f, cumulative %f, velocity %f.\n", m->delta.translationY, m->cumulative.translationY, m->veolcity.velocityY);
++    if (pOutputPredictionInteractionContext)
++    {
++        ok(log.prediction_hr == S_OK, "Got hr %#lx.\n", log.prediction_hr);
++        ok(log.prediction.translationX == 0.0f && log.prediction.translationY == 0.0f && log.prediction.scale == 1.0f
++                && log.prediction.expansion == 0.0f && log.prediction.rotation == 0.0f, "Got %f,%f scale %f.\n",
++                log.prediction.translationX, log.prediction.translationY, log.prediction.scale);
++    }
++    hr = GetStateInteractionContext(context, NULL, &state);
++    ok(hr == S_OK && state == INTERACTION_STATE_IN_INTERACTION, "Got hr %#lx, state %d.\n", hr, state);
++    if (pGetInertiaEndInteractionContext)
++    {
++        /* what is left of the glide, and its milliseconds */
++        memset(&end, 0xcc, sizeof(end));
++        duration = extra1 = extra2 = 0xdeadbeef;
++        hr = pGetInertiaEndInteractionContext(context, &end, &duration, &extra1, &extra2);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        ok(end.translationX == 0.0f && close_to(end.translationY, -20.0f * lines) && end.scale == 1.0f
++                && end.expansion == 0.0f && end.rotation == 0.0f, "Got %f,%f scale %f.\n",
++                end.translationX, end.translationY, end.scale);
++        ok(duration == 250 && !extra1 && !extra2, "Got %u, %u, %u.\n", duration, extra1, extra2);
++        hr = pGetInertiaEndInteractionContext(context, NULL, NULL, NULL, NULL);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    }
++    /* the glide's parameters: its deceleration and its distance; they cannot be set */
++    f = 0.0f;
++    hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DISPLACEMENT, &f);
++    ok(hr == S_OK && close_to(f, 20.0f * lines), "Got hr %#lx, %f.\n", hr, f);
++    f = 0.0f;
++    hr = GetInertiaParameterInteractionContext(context, INERTIA_PARAMETER_TRANSLATION_DECELERATION, &f);
++    ok(hr == S_OK && f > 39.9f * lines / 62500.0f && f < 40.1f * lines / 62500.0f, "Got hr %#lx, %f.\n", hr, f);
++
++    Sleep(100);
++    log.count = 0;
++    hr = ProcessInertiaInteractionContext(context);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(log.count == 1 && log.out[0].interactionFlags == INTERACTION_FLAG_INERTIA, "Got %d outputs, flags %#x.\n",
++            log.count, log.out[0].interactionFlags);
++    m = &log.out[0].arguments.manipulation;
++    /* more than half the way in under half the time */
++    ok(m->delta.translationY < -10.0f * lines && m->delta.translationY > -20.0f * lines, "Got %f.\n", m->delta.translationY);
++    if (pGetInertiaEndInteractionContext)
++    {
++        hr = pGetInertiaEndInteractionContext(context, &end, &duration, NULL, NULL);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        ok(close_to(end.translationY, -20.0f * lines - m->cumulative.translationY), "Got %f after %f.\n",
++                end.translationY, m->cumulative.translationY);
++        ok(duration > 0 && duration <= 150, "Got %u.\n", duration);
++    }
++
++    /* a second turn ends the glide and starts one for what was left and the new turn */
++    log.count = 0;
++    f = m->cumulative.translationY;
++    hr = wheel_frame(context, POINTER_FLAG_WHEEL, -WHEEL_DELTA, 0);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(log.count == 3, "Got %d outputs.\n", log.count);
++    ok(log.out[0].interactionFlags == INTERACTION_FLAG_INERTIA, "Got flags %#x.\n", log.out[0].interactionFlags);
++    ok(log.out[1].interactionFlags == (INTERACTION_FLAG_END | INTERACTION_FLAG_INERTIA), "Got flags %#x.\n",
++            log.out[1].interactionFlags);
++    ok(log.out[2].interactionFlags == (INTERACTION_FLAG_BEGIN | INTERACTION_FLAG_INERTIA), "Got flags %#x.\n",
++            log.out[2].interactionFlags);
++    if (pGetInertiaEndInteractionContext)
++    {
++        hr = pGetInertiaEndInteractionContext(context, &end, &duration, NULL, NULL);
++        ok(hr == S_OK && duration == 250, "Got hr %#lx, %u.\n", hr, duration);
++        ok(close_to(end.translationY, -40.0f * lines - log.out[1].arguments.manipulation.cumulative.translationY),
++                "Got %f after %f.\n", end.translationY, log.out[1].arguments.manipulation.cumulative.translationY);
++    }
++
++    /* past its time the glide ends at its distance */
++    Sleep(300);
++    log.count = 0;
++    hr = ProcessInertiaInteractionContext(context);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(log.count == 2, "Got %d outputs.\n", log.count);
++    ok(log.out[0].interactionFlags == INTERACTION_FLAG_INERTIA, "Got flags %#x.\n", log.out[0].interactionFlags);
++    ok(log.out[1].interactionFlags == (INTERACTION_FLAG_END | INTERACTION_FLAG_INERTIA), "Got flags %#x.\n",
++            log.out[1].interactionFlags);
++    m = &log.out[1].arguments.manipulation;
++    ok(close_to(m->cumulative.translationY, end.translationY), "Got %f, expected %f.\n", m->cumulative.translationY, end.translationY);
++    hr = GetStateInteractionContext(context, NULL, &state);
++    ok(hr == S_OK && state == INTERACTION_STATE_IDLE, "Got hr %#lx, state %d.\n", hr, state);
++    if (pGetInertiaEndInteractionContext)
++    {
++        hr = pGetInertiaEndInteractionContext(context, &end, &duration, NULL, NULL);
++        ok(hr == E_ILLEGAL_METHOD_CALL, "Got hr %#lx.\n", hr);
++    }
++
++    /* stopped while it glides */
++    log.count = 0;
++    hr = wheel_frame(context, POINTER_FLAG_WHEEL, WHEEL_DELTA, 0);
++    ok(hr == S_OK && log.count == 1, "Got hr %#lx, %d outputs.\n", hr, log.count);
++    hr = StopInteractionContext(context);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    ok(log.count == 3, "Got %d outputs.\n", log.count);
++    ok(log.out[2].interactionFlags == (INTERACTION_FLAG_END | INTERACTION_FLAG_INERTIA), "Got flags %#x.\n",
++            log.out[2].interactionFlags);
++    hr = GetStateInteractionContext(context, NULL, &state);
++    ok(hr == S_OK && state == INTERACTION_STATE_IDLE, "Got hr %#lx, state %d.\n", hr, state);
++    DestroyInteractionContext(context);
++}
++
+ START_TEST(ninput)
+ {
+     test_contact();
+@@ -380,4 +682,5 @@ START_TEST(ninput)
+     test_properties();
+     test_configuration();
+     test_recognizer();
++    test_wheel();
+ }
