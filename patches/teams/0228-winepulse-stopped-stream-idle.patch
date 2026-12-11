@@ -1,0 +1,78 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winepulse.drv: A stopped render stream goes idle after about 40 periods.
+
+A program may stop a shared-mode render stream, release its IAudioClient and
+keep only the session control from GetService: the session control holds
+the client, so the stream lives on, Inactive, on Windows as here. Windows
+signals such a stream's event for about 40 periods after Stop, then the
+stream does nothing until it is started again. winepulse's timer kept
+running for it every period, asking the server for timing and setting the
+event under the driver's lock, so every kept stream cost about 100 wake-ups
+a second in the program, its sound server and the wineserver, and held up
+the lock the playing stream's timer needs.
+
+The timer now waits on the driver's condition once a stopped render stream
+has had 40 periods, until Start or release wakes it.
+
+Checked with a probe (stop, keep the session control, count the event per
+250 ms; 8 such streams' CPU) on Windows 11 and on Wine: before, Wine
+signalled for good (23-25 per 250 ms) and 8 kept streams used 210 ms of CPU
+in 3 s; now both give 23-26, 14-17, then none, and no CPU.
+mmdevapi:render, capture, mmdevenum, propstore and spatialaudio: same
+results as before, 0 failures.
+---
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+index 45d74a1..28f7806 100644
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -81,6 +81,7 @@ struct pulse_stream
+     void *locked_ptr;
+     BOOL please_quit, just_started, just_underran;
+     pa_usec_t mmdev_period_usec;
++    UINT32 stopped_periods;
+ 
+     INT64 clock_lastpos, clock_written;
+ 
+@@ -2106,7 +2107,10 @@ static NTSTATUS pulse_release_stream(void *args)
+     SIZE_T size;
+ 
+     if(params->timer_thread) {
++        pulse_lock();
+         stream->please_quit = TRUE;
++        pulse_broadcast();  /* a stopped render stream's timer may be waiting for a start */
++        pulse_unlock();
+         NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
+         NtClose(params->timer_thread);
+     }
+@@ -2459,6 +2463,23 @@ static NTSTATUS pulse_timer_loop(void *args)
+ 
+         pulse_lock();
+ 
++        /* Windows signals a stopped render stream for about 40 periods more, then the stream
++         * is idle until it is started again: its program may keep it (with its session
++         * control) for good, and it must cost nothing then. */
++        if (stream->dataflow == eRender && !stream->started && stream->stopped_periods >= 40)
++        {
++            while (!stream->started && !stream->please_quit)
++                pulse_cond_wait();
++            if (stream->please_quit)
++            {
++                pulse_unlock();
++                break;
++            }
++            pa_stream_get_time(stream->stream, &last_time);
++        }
++        if (stream->started) stream->stopped_periods = 0;
++        else stream->stopped_periods++;
++
+         delay.QuadPart = -stream->mmdev_period_usec * 10;
+ 
+         wait_pa_operation_complete(pa_stream_update_timing_info(stream->stream, pulse_op_cb, &success));
+@@ -2580,6 +2601,7 @@ static NTSTATUS pulse_start(void *args)
+     {
+         stream->started = TRUE;
+         stream->just_started = TRUE;
++        pulse_broadcast();  /* wakes the timer of a stream that was idle */
+     }
+     pulse_unlock();
+     return STATUS_SUCCESS;
