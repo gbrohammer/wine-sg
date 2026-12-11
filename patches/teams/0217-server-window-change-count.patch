@@ -1,0 +1,419 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server, winex11: Count the desktop's window changes and keep the flip-model layers worked out from them.
+
+For every frame presented, winex11 walked the window tree and read window
+properties from the server to find the flip-model layers of a top-level
+window and what covers them (several hundred get_window_tree and
+get_window_property calls a second with a video playing).
+
+The server now counts, in the desktop's shared memory, the changes to
+windows that this depends on (links, positions, styles, regions,
+properties, destruction). win32u gives the count through
+NtUserCallNoParam, and winex11 keeps a top-level's layers, a layer's
+visible region and the layers above a window while the count stands.
+
+Checked with user32's win, monitor, dce and gdi32's clipping tests with and
+without the cache (no new failures), and dlls/dcomp/tests.
+---
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 80e978a..6978ff2 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2778,6 +2778,20 @@ static UINT64 get_monitor_update_serial(void)
+     return status ? 0 : serial;
+ }
+ 
++/* how often the desktop's windows changed; never 0, which is "not known" */
++static ULONG_PTR get_windows_change_count(void)
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const desktop_shm_t *desktop_shm;
++    UINT64 serial = 0;
++    NTSTATUS status;
++
++    while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
++        serial = desktop_shm->window_serial;
++
++    return status ? 0 : (ULONG_PTR)serial | ((ULONG_PTR)1 << (sizeof(ULONG_PTR) * 8 - 1));
++}
++
+ void reset_monitor_update_serial(void)
+ {
+     pthread_mutex_lock( &display_lock );
+@@ -8218,6 +8232,9 @@ ULONG_PTR WINAPI NtUserCallNoParam( ULONG code )
+     case NtUserCallNoParam_DestroyCaret:
+         return destroy_caret();
+ 
++    case NtUserCallNoParam_GetWindowsChangeCount:
++        return get_windows_change_count();
++
+     case NtUserCallNoParam_GetDesktopWindow:
+         return HandleToUlong( get_desktop_window() );
+ 
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index ee00bb1..bd52a77 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -292,7 +292,16 @@ const WCHAR layer_propW[] = {'_','_','w','i','n','e','_','x','1','1','_','l','a'
+ const WCHAR layer_alpha_propW[] =
+     {'_','_','w','i','n','e','_','x','1','1','_','l','a','y','e','r','_','a','l','p','h','a',0};
+ 
+-static void exclude_flip_layers( HWND hwnd, HRGN region )
++/* how often the desktop's windows changed (places, order, styles, regions, properties), from
++ * shared memory; 0 if not known. What was worked out from the windows holds while it stands:
++ * asking the server again for every frame shown was most of a playing video's server calls. */
++ULONG_PTR windows_change_count(void)
++{
++    return NtUserCallNoParam( NtUserCallNoParam_GetWindowsChangeCount );
++}
++
++/* adds the flip-model layers in HWND and its children to REGION */
++static void add_flip_layers( HWND hwnd, HRGN region )
+ {
+     HWND child;
+     HDC hdc;
+@@ -306,23 +315,65 @@ static void exclude_flip_layers( HWND hwnd, HRGN region )
+     {
+         if ((layer = get_dc_monitor_region( hwnd, hdc )))
+         {
+-            NtGdiCombineRgn( region, region, layer, RGN_DIFF );
++            NtGdiCombineRgn( region, region, layer, RGN_OR );
+             NtGdiDeleteObjectApp( layer );
+         }
+         NtUserReleaseDC( hwnd, hdc );
+     }
+     for (child = NtUserGetWindowRelative( hwnd, GW_CHILD ); child; child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
+-        exclude_flip_layers( child, region );
++        add_flip_layers( child, region );
+ }
+ 
++/* what the flip-model layers above a window cover, kept while the desktop's windows stay as they are */
++static struct flip_layers_above
++{
++    HWND      hwnd;
++    ULONG_PTR count;
++    HRGN      region;
++} flip_layers_above[16];
++static unsigned int flip_layers_above_next;
++static pthread_mutex_t flip_layers_above_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ void exclude_flip_layers_above( HWND hwnd, HRGN region )
+ {
+-    HWND toplevel = NtUserGetAncestor( hwnd, GA_ROOT ), win, above;
++    ULONG_PTR count = windows_change_count();
++    HWND toplevel, win, above;
++    struct flip_layers_above *entry;
++    HRGN layers;
++    unsigned int i;
++
++    pthread_mutex_lock( &flip_layers_above_mutex );
++    for (i = 0; count && i < ARRAY_SIZE(flip_layers_above); i++)
++    {
++        entry = &flip_layers_above[i];
++        if (entry->hwnd != hwnd || entry->count != count || !entry->region) continue;
++        NtGdiCombineRgn( region, region, entry->region, RGN_DIFF );
++        pthread_mutex_unlock( &flip_layers_above_mutex );
++        return;
++    }
++    pthread_mutex_unlock( &flip_layers_above_mutex );
+ 
++    if (!(layers = NtGdiCreateRectRgn( 0, 0, 0, 0 ))) return;
++    toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+     for (win = hwnd; win && win != toplevel; win = NtUserGetAncestor( win, GA_PARENT ))
+         for (above = NtUserGetWindowRelative( win, GW_HWNDPREV ); above;
+              above = NtUserGetWindowRelative( above, GW_HWNDPREV ))
+-            exclude_flip_layers( above, region );
++            add_flip_layers( above, layers );
++    NtGdiCombineRgn( region, region, layers, RGN_DIFF );
++    if (!count)
++    {
++        NtGdiDeleteObjectApp( layers );
++        return;
++    }
++    pthread_mutex_lock( &flip_layers_above_mutex );
++    for (i = 0; i < ARRAY_SIZE(flip_layers_above); i++) if (flip_layers_above[i].hwnd == hwnd) break;
++    if (i == ARRAY_SIZE(flip_layers_above)) i = flip_layers_above_next++ % ARRAY_SIZE(flip_layers_above);
++    entry = &flip_layers_above[i];
++    if (entry->region) NtGdiDeleteObjectApp( entry->region );
++    entry->hwnd = hwnd;
++    entry->count = count;
++    entry->region = layers;
++    pthread_mutex_unlock( &flip_layers_above_mutex );
+ }
+ 
+ /**********************************************************************
+diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
+index 90711ca..3510677 100644
+--- a/dlls/winex11.drv/vulkan.c
++++ b/dlls/winex11.drv/vulkan.c
+@@ -560,7 +560,7 @@ struct layers
+ };
+ 
+ /* the layers in HWND and its children, bottom to top */
+-static void add_layers( HWND hwnd, HWND toplevel, struct layers *layers )
++static void add_layers_walk( HWND hwnd, HWND toplevel, struct layers *layers )
+ {
+     HWND child;
+     Window window;
+@@ -577,21 +577,102 @@ static void add_layers( HWND hwnd, HWND toplevel, struct layers *layers )
+     }
+     if (!(child = NtUserGetWindowRelative( hwnd, GW_CHILD ))) return;
+     for (child = NtUserGetWindowRelative( child, GW_HWNDLAST ); child; child = NtUserGetWindowRelative( child, GW_HWNDPREV ))
+-        add_layers( child, toplevel, layers );
++        add_layers_walk( child, toplevel, layers );
++}
++
++/* a top-level's layers, and the visible parts of layers, kept while the desktop's windows stay as
++ * they are (windows_change_count): they are asked for with every frame shown */
++static struct layers_cache
++{
++    HWND          toplevel;
++    ULONG_PTR     count;
++    struct layers layers;
++} layers_cache[8];
++static struct layer_region_cache
++{
++    HWND      hwnd;
++    ULONG_PTR count;
++    HRGN      region;   /* 0: all of it */
++} layer_region_cache[16];
++static unsigned int layers_cache_next, layer_region_cache_next;
++static pthread_mutex_t layers_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static void add_layers( HWND hwnd, HWND toplevel, struct layers *layers )
++{
++    ULONG_PTR count = hwnd == toplevel && !layers->count ? windows_change_count() : 0;
++    unsigned int i;
++
++    if (!count)
++    {
++        add_layers_walk( hwnd, toplevel, layers );
++        return;
++    }
++    pthread_mutex_lock( &layers_cache_mutex );
++    for (i = 0; i < ARRAY_SIZE(layers_cache); i++)
++    {
++        if (layers_cache[i].toplevel != toplevel || layers_cache[i].count != count) continue;
++        *layers = layers_cache[i].layers;
++        pthread_mutex_unlock( &layers_cache_mutex );
++        return;
++    }
++    pthread_mutex_unlock( &layers_cache_mutex );
++
++    add_layers_walk( hwnd, toplevel, layers );
++
++    pthread_mutex_lock( &layers_cache_mutex );
++    for (i = 0; i < ARRAY_SIZE(layers_cache); i++) if (layers_cache[i].toplevel == toplevel) break;
++    if (i == ARRAY_SIZE(layers_cache)) i = layers_cache_next++ % ARRAY_SIZE(layers_cache);
++    layers_cache[i].toplevel = toplevel;
++    layers_cache[i].count = count;
++    layers_cache[i].layers = *layers;
++    pthread_mutex_unlock( &layers_cache_mutex );
+ }
+ 
+ /* HWND's visible part (relative to its RECT's corner, as get_dc_monitor_region
+  * gives it) without what opaque flip-model layers above it cover */
+ static HRGN layer_region( HWND hwnd )
+ {
+-    HRGN region = 0;
++    ULONG_PTR count = windows_change_count();
++    struct layer_region_cache *entry;
++    HRGN region = 0, copy = 0;
++    unsigned int i;
+     HDC hdc;
+ 
++    pthread_mutex_lock( &layers_cache_mutex );
++    for (i = 0; count && i < ARRAY_SIZE(layer_region_cache); i++)
++    {
++        entry = &layer_region_cache[i];
++        if (entry->hwnd != hwnd || entry->count != count) continue;
++        if (entry->region && (region = NtGdiCreateRectRgn( 0, 0, 0, 0 )))
++            NtGdiCombineRgn( region, entry->region, 0, RGN_COPY );
++        if (!entry->region || region)
++        {
++            pthread_mutex_unlock( &layers_cache_mutex );
++            return region;
++        }
++    }
++    pthread_mutex_unlock( &layers_cache_mutex );
++
+     if ((hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE )))
+     {
+         if ((region = get_dc_monitor_region( hwnd, hdc ))) exclude_flip_layers_above( hwnd, region );
+         NtUserReleaseDC( hwnd, hdc );
+     }
++    if (!count) return region;
++    if (region)
++    {
++        if (!(copy = NtGdiCreateRectRgn( 0, 0, 0, 0 ))) return region;
++        NtGdiCombineRgn( copy, region, 0, RGN_COPY );
++    }
++    pthread_mutex_lock( &layers_cache_mutex );
++    for (i = 0; i < ARRAY_SIZE(layer_region_cache); i++) if (layer_region_cache[i].hwnd == hwnd) break;
++    if (i == ARRAY_SIZE(layer_region_cache)) i = layer_region_cache_next++ % ARRAY_SIZE(layer_region_cache);
++    entry = &layer_region_cache[i];
++    if (entry->region) NtGdiDeleteObjectApp( entry->region );
++    entry->hwnd = hwnd;
++    entry->count = count;
++    entry->region = copy;
++    pthread_mutex_unlock( &layers_cache_mutex );
+     return region;
+ }
+ 
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index cfdb1f1..e388936 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -479,6 +479,7 @@ extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
+ extern void exclude_flip_layers_above( HWND hwnd, HRGN region );
+ extern const WCHAR layer_propW[];
+ extern const WCHAR layer_alpha_propW[];
++extern ULONG_PTR windows_change_count(void);
+ 
+ /**************************************************************************
+  * X11 USER driver
+diff --git a/include/ntuser.h b/include/ntuser.h
+index c56f9ab..e0be01d 100644
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1013,6 +1013,9 @@ enum
+     /* temporary exports */
+     NtUserExitingThread,
+     NtUserThreadDetach,
++    /* the desktop's count of changes to its windows (places, order, styles, regions, properties):
++     * read from shared memory, for the display drivers */
++    NtUserCallNoParam_GetWindowsChangeCount,
+ };
+ 
+ static inline BOOL NtUserDestroyCaret(void)
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index c7d18cf..df7e2e1 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1000,6 +1000,7 @@ typedef volatile struct
+     struct shared_cursor cursor;
+     unsigned char        keystate[256];
+     unsigned __int64     monitor_serial;
++    unsigned __int64     window_serial;
+ } desktop_shm_t;
+ 
+ /* the bits start as Windows' CLIENTTHREADINFO does (flags, changed bits, wake bits), which
+@@ -7612,6 +7613,6 @@ union generic_reply
+     struct get_hive_file_reply get_hive_file_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 889
++#define SERVER_PROTOCOL_VERSION 890
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/protocol.def b/server/protocol.def
+index a97aa17..2f0246b 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1016,6 +1016,7 @@ typedef volatile struct
+     struct shared_cursor cursor;           /* global cursor information */
+     unsigned char        keystate[256];    /* asynchronous key state */
+     unsigned __int64     monitor_serial;   /* winstation monitor update counter */
++    unsigned __int64     window_serial;    /* counts the changes to the desktop's windows: places, order, styles, regions, properties */
+ } desktop_shm_t;
+ 
+ /* the bits start as Windows' CLIENTTHREADINFO does (flags, changed bits, wake bits), which
+diff --git a/server/window.c b/server/window.c
+index 9933775..83a2c78 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -33,6 +33,7 @@
+ #include "request.h"
+ #include "thread.h"
+ #include "process.h"
++#include "file.h"
+ #include "user.h"
+ #include "unicode.h"
+ 
+@@ -339,6 +340,21 @@ static unsigned int get_window_dpi( struct window *win )
+ }
+ 
+ /* link a window at the right place in the siblings list */
++/* Something about the desktop's windows changed (a place, the order, a style, a region, a property).
++ * What a client worked out from them (which windows cover which) holds while the counter stands,
++ * so it need not ask again for every frame it shows. */
++static void windows_changed( struct window *win )
++{
++    struct desktop *desktop = win->desktop;
++
++    if (!desktop) return;
++    SHARED_WRITE_BEGIN( desktop->shared, desktop_shm_t )
++    {
++        shared->window_serial++;
++    }
++    SHARED_WRITE_END;
++}
++
+ static int link_window( struct window *win, struct window *previous )
+ {
+     struct list *old_prev;
+@@ -352,6 +368,7 @@ static int link_window( struct window *win, struct window *previous )
+ 
+     old_prev = win->is_linked ? win->entry.prev : NULL;
+     list_remove( &win->entry );  /* unlink it from the previous location */
++    windows_changed( win );
+ 
+     if (previous == WINPTR_BOTTOM)
+     {
+@@ -474,6 +491,7 @@ static void set_property( struct window *win, atom_t atom, lparam_t data, enum p
+         }
+         if (win->properties[i].atom == atom)
+         {
++            if (win->properties[i].data != data) windows_changed( win );
+             win->properties[i].type = type;
+             win->properties[i].data = data;
+             return;
+@@ -500,6 +518,7 @@ static void set_property( struct window *win, atom_t atom, lparam_t data, enum p
+         }
+         free = win->prop_inuse++;
+     }
++    windows_changed( win );
+     win->properties[free].atom = atom;
+     win->properties[free].type = type;
+     win->properties[free].data = data;
+@@ -517,6 +536,7 @@ static lparam_t remove_property( struct window *win, atom_t atom )
+         {
+             release_global_atom( NULL, atom );
+             win->properties[i].type = PROP_TYPE_FREE;
++            windows_changed( win );
+             return win->properties[i].data;
+         }
+     }
+@@ -2247,6 +2267,8 @@ static void set_window_pos( struct window *win, struct window *previous,
+     struct rectangle rect;
+     int client_changed, frame_changed;
+     int visible = (win->style & WS_VISIBLE) || (swp_flags & SWP_SHOWWINDOW);
++
++    windows_changed( win );
+ #ifdef SG_MUTANT_CLOAKNOPAINT
+     if (cloaked) visible = 0;
+ #endif
+@@ -2415,6 +2437,7 @@ static void set_window_region( struct window *win, struct region *region, int re
+ {
+     struct region *old_vis_rgn = NULL, *exposed_rgn;
+ 
++    windows_changed( win );
+     /* no need to redraw if window is not visible */
+     if (redraw && !is_visible( win )) redraw = 0;
+ 
+@@ -2441,6 +2464,7 @@ void free_window_handle( struct window *win )
+     struct window *child, *next;
+ 
+     assert( win->handle );
++    windows_changed( win );
+ 
+     /* hide the window */
+     if (is_visible(win))
+@@ -2723,6 +2747,7 @@ DECL_HANDLER(set_window_info)
+     reply->old_id        = win->id;
+     reply->old_instance  = win->instance;
+     reply->old_user_data = win->user_data;
++    if (req->flags & (SET_WIN_STYLE | SET_WIN_EXSTYLE)) windows_changed( win );
+     if (req->flags & SET_WIN_STYLE) win->style = req->style;
+     if (req->flags & SET_WIN_EXSTYLE)
+     {
