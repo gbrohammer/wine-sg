@@ -1,0 +1,272 @@
+#!/bin/sh
+# wine-sg-update: offer updates of the Microsoft Store applications that wine-sg-install
+# installed, as the Store does on Windows.
+#
+#   wine-sg-update          check this prefix's applications now
+#   wine-sg-update --all    check every prefix that has any (what the daily timer runs)
+#
+# wine-sg-install signs an application up (by default for Store applications such as
+# Apple Music; Teams updates itself), with
+#
+#   wine-sg-update --register PRODUCT FAMILY EXE NAME
+#   wine-sg-update --unregister FAMILY
+#
+# The applications are lines "PRODUCT<TAB>FAMILY<TAB>EXE<TAB>NAME" in
+# $WINEPREFIX/.wine-sg-updates; the prefixes, "ROOT<TAB>PREFIX" lines in
+# ~/.config/wine-sg/update-prefixes; the check runs once a day from a systemd user
+# timer (wine-sg-update.timer), and at the next login when the computer was off.
+#
+# A newer version than the installed one is offered on any desktop: as a notification with
+# buttons when the desktop's notification service has them (KDE, GNOME, Xfce, Cinnamon,
+# mako, dunst...), else in a dialog (zenity, kdialog or yad), else as a plain notification
+# that names this command:
+#   Update and restart   installs it: the application is closed first and started again
+#                        after ("Update" when it is not running)
+#   Skip this version    that version is not offered again ($WINEPREFIX/.wine-sg-updates-skipped)
+#   Later                asks again at the next check (as does closing the notification)
+#
+# WINE_SG_NOTIFY names a stand-in for notify-send, WINE_SG_ASK forces one way of asking
+# (notify, zenity, kdialog, yad or none; tests).
+set -eu
+ROOT=$(dirname "$(dirname "$(readlink -f "$0")")")
+. "$ROOT/lib/wine-sg/prefix-setup.sh"
+
+say() { echo "wine-sg-update: $*" >&2; }
+
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/wine-sg
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/wine-sg
+UNITS=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+LIST=$CONF/update-prefixes
+APPS=$WINEPREFIX/.wine-sg-updates
+SKIPPED=$WINEPREFIX/.wine-sg-updates-skipped
+NOTIFY=${WINE_SG_NOTIFY:-notify-send}
+TAB=$(printf '\t')
+
+# the newest installed version of a package family, from the prefix's registry file (no
+# Wine is started for a check)
+installed_version() {
+    name=${1%_*} pub=${1##*_}
+    grep -F "AppModel\\\\Packages\\\\${name}_" "$WINEPREFIX/user.reg" 2>/dev/null |
+        sed -n 's/^\[.*Packages\\\\\([^]]*\)\].*/\1/p' |
+        while IFS=_ read -r n v rest; do
+            case $rest in *_"$pub") echo "$v" ;; esac
+        done | sort -V | tail -n 1
+}
+
+# the Store's current version of a product's package
+latest_version() {
+    name=${2%_*}
+    timeout 120 python3 -I "$ROOT/lib/wine-sg/store-download.py" "$1" "$CACHE/unused" --list 2>/dev/null |
+        sed -n "s/^\* ${name}_\([0-9.]*\)_.*/\1/p" | sort -V | tail -n 1
+}
+
+# is B newer than A?
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$2" ]; }
+
+# the prefix's wineserver when this updater started it (it is in our control group: a
+# service's leftover processes are killed when it ends, so nothing may stay attached to it)
+own_server() {
+    want=$(readlink -f "$WINEPREFIX") mine=$(cat /proc/self/cgroup 2>/dev/null)
+    for pid in $(pgrep -u "$(id -u)" -x wineserver 2>/dev/null); do
+        p=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^WINEPREFIX=//p')
+        [ -n "$p" ] && [ "$(readlink -f "$p" 2>/dev/null)" = "$want" ] &&
+            [ "$(cat "/proc/$pid/cgroup" 2>/dev/null)" = "$mine" ] && echo "$pid"
+    done
+    return 0
+}
+
+release_server() {
+    [ -n "$(own_server)" ] || return 0
+    timeout 20 "$ROOT/bin/wineserver" -w 2>/dev/null || "$ROOT/bin/wineserver" -k 2>/dev/null || true
+}
+
+start_app() {
+    alias=$(find "$WINEPREFIX/drive_c/users" -path "*/AppData/Local/Microsoft/WindowsApps/$1" -print -quit 2>/dev/null)
+    [ -n "$alias" ] || { say "no $1 to start"; return 0; }
+    win=$(WINEDEBUG=-all "$WINE" winepath -w "$alias")
+    release_server
+    if [ -n "${INVOCATION_ID:-}" ] && command -v systemd-run >/dev/null; then
+        # its own unit: the updater's service ends after this
+        systemd-run --user --collect --quiet --setenv=WINEPREFIX="$WINEPREFIX" --setenv=WINEDEBUG=-all \
+            "$WINE" "$win"
+    else
+        WINEDEBUG=-all setsid "$WINE" "$win" >/dev/null 2>&1 < /dev/null &
+    fi
+}
+
+notify() { "$NOTIFY" --app-name=wine-sg --icon=system-software-update "$@" >/dev/null 2>&1 || true; }
+
+# PRODUCT FAMILY EXE NAME VERSION: install the Store's current package
+apply_update() {
+    name=${2%_*} dir=$CACHE/update-${2%_*}
+    mkdir -p "$dir"
+    say "downloading $4 $5"
+    if ! timeout 3600 python3 -I "$ROOT/lib/wine-sg/store-download.py" "$1" "$dir" >&2; then
+        notify "Updating $4 failed" "The download from the Microsoft Store failed; it is offered again at the next check."
+        return 1
+    fi
+    main=$(find "$dir" -maxdepth 1 -name "${name}_${5}_*" -print -quit)
+    [ -n "$main" ] || { notify "Updating $4 failed" "The Microsoft Store gave no package for $5."; return 1; }
+    running=no
+    if [ -n "$(app_pids "$3")" ]; then
+        running=yes
+        say "closing $4"
+        close_app "$3"
+    fi
+    say "installing $4 $5"
+    set -- "$1" "$2" "$3" "$4" "$5" "$main" $(find "$dir" -maxdepth 1 -type f ! -name "${name}_*" | sort)
+    args=$(shift 5; for f in "$@"; do WINEDEBUG=-all "$WINE" winepath -w "$f"; done)
+    out=$(IFS='
+'; WINEDEBUG=-all "$WINE" "$ROOT/lib/wine-sg/msix-install.exe" add $args 2>&1) || true
+    case $out in
+    *AddStatus=1*)
+        rm -rf "$dir"
+        say "$4 $5 is installed"
+        [ "$running" = yes ] && start_app "$3"
+        release_server
+        return 0 ;;
+    esac
+    printf '%s\n' "$out" >&2
+    release_server
+    notify "Updating $4 failed" "$(printf '%s\n' "$out" | sed -n 's/^AddText=//p' | head -n 1)"
+    [ "$running" = yes ] && start_app "$3"
+    return 1
+}
+
+# how to ask on this desktop
+ask_with() {
+    if [ -n "${WINE_SG_ASK:-}" ]; then echo "$WINE_SG_ASK"; return; fi
+    # the freedesktop notification service, if it shows buttons
+    if command -v "$NOTIFY" >/dev/null 2>&1 && command -v gdbus >/dev/null 2>&1 &&
+        timeout 5 gdbus call --session --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.GetCapabilities 2>/dev/null | grep -q "'actions'"; then
+        echo notify
+        return
+    fi
+    for tool in zenity kdialog yad; do
+        command -v $tool >/dev/null 2>&1 && { echo $tool; return; }
+    done
+    echo none
+}
+
+# ask LABEL SUMMARY BODY: "update", "skip", or anything else for later
+ask() {
+    case $(ask_with) in
+    notify)
+        "$NOTIFY" --app-name=wine-sg --icon=system-software-update --expire-time=0 --wait \
+            --action=update="$1" --action=skip="Skip this version" --action=later=Later \
+            "$2" "$3" 2>/dev/null || true ;;
+    zenity)
+        # OK: update; the extra button: skip; Cancel or closing: later
+        out=$(zenity --question --title=wine-sg --icon=system-software-update --text="$2\n\n$3" \
+            --ok-label="$1" --cancel-label=Later --extra-button="Skip this version" 2>/dev/null) && echo update ||
+            { [ "$out" = "Skip this version" ] && echo skip; } || true ;;
+    kdialog)
+        kdialog --title wine-sg --yesnocancel "$2\n\n$3" --yes-label "$1" --no-label "Skip this version" \
+            --cancel-label Later >/dev/null 2>&1 && rc=0 || rc=$?
+        case $rc in 0) echo update ;; 1) echo skip ;; esac ;;
+    yad)
+        yad --title=wine-sg --image=system-software-update --text="$2\n\n$3" \
+            --button="$1:0" --button="Skip this version:2" --button="Later:1" >/dev/null 2>&1 && rc=0 || rc=$?
+        case $rc in 0) echo update ;; 2) echo skip ;; esac ;;
+    *)
+        notify "$2" "$3 Run wine-sg-update to install it." ;;
+    esac
+}
+
+# PRODUCT FAMILY EXE NAME
+check_app() {
+    installed=$(installed_version "$2")
+    [ -n "$installed" ] || { say "$4 is not installed in $WINEPREFIX"; return 0; }
+    latest=$(latest_version "$1" "$2")
+    [ -n "$latest" ] || { say "the Microsoft Store did not answer for $4"; return 0; }
+    if ! newer "$installed" "$latest"; then
+        say "$4 $installed is up to date"
+        return 0
+    fi
+    if grep -qxF "$2$TAB$latest" "$SKIPPED" 2>/dev/null; then
+        say "$4 $latest is skipped"
+        return 0
+    fi
+    label=Update
+    [ -n "$(app_pids "$3")" ] && label="Update and restart"
+    say "$4 $latest is available ($installed is installed)"
+    answer=$(ask "$label" "$4 $latest is available" "Version $installed is installed.")
+    case $answer in
+    update) apply_update "$1" "$2" "$3" "$4" "$latest" || true ;;
+    skip) echo "$2$TAB$latest" >> "$SKIPPED"; say "$4 $latest will not be offered again" ;;
+    *) say "$4 $latest: asked again at the next check" ;;
+    esac
+}
+
+check_prefix() {
+    [ -f "$APPS" ] || return 0
+    while IFS="$TAB" read -r product family exe name <&3; do
+        [ -n "$family" ] && check_app "$product" "$family" "$exe" "$name"
+    done 3< "$APPS"
+}
+
+write_units() {
+    command -v systemctl >/dev/null || { say "no systemd: run wine-sg-update yourself to check for updates"; return 0; }
+    mkdir -p "$UNITS"
+    cat > "$UNITS/wine-sg-update.service" <<EOF
+[Unit]
+Description=Check for updates of the Microsoft Store applications installed with wine-sg
+
+[Service]
+Type=oneshot
+ExecStart=$ROOT/bin/wine-sg-update --all
+# a notification waits for an answer
+TimeoutStartSec=infinity
+EOF
+    cat > "$UNITS/wine-sg-update.timer" <<EOF
+[Unit]
+Description=Daily check for updates of the Microsoft Store applications installed with wine-sg
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl --user daemon-reload 2>/dev/null || true
+    systemctl --user enable --now wine-sg-update.timer >/dev/null 2>&1 ||
+        say "the daily check could not be switched on (systemctl --user enable --now wine-sg-update.timer)"
+}
+
+case ${1:-} in
+--register)
+    [ $# -eq 5 ] || { echo "usage: wine-sg-update --register PRODUCT FAMILY EXE NAME" >&2; exit 2; }
+    { grep -vF "$TAB$3$TAB" "$APPS" 2>/dev/null || true; printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5"; } > "$APPS.new"
+    mv "$APPS.new" "$APPS"
+    mkdir -p "$CONF"
+    { grep -vF "$TAB$WINEPREFIX" "$LIST" 2>/dev/null || true; printf '%s\t%s\n' "$ROOT" "$WINEPREFIX"; } > "$LIST.new"
+    mv "$LIST.new" "$LIST"
+    write_units
+    say "$5 is checked for updates once a day"
+    ;;
+--unregister)
+    [ $# -eq 2 ] || { echo "usage: wine-sg-update --unregister FAMILY" >&2; exit 2; }
+    if [ -f "$APPS" ]; then
+        { grep -vF "$TAB$2$TAB" "$APPS" || true; } > "$APPS.new"
+        mv "$APPS.new" "$APPS"
+    fi
+    ;;
+--all)
+    [ -f "$LIST" ] || exit 0
+    while IFS="$TAB" read -r root prefix <&3; do
+        [ -n "$prefix" ] && [ -f "$prefix/.wine-sg-updates" ] && [ -x "$root/bin/wine-sg-update" ] || continue
+        WINEPREFIX=$prefix "$root/bin/wine-sg-update" || say "checking $prefix failed"
+    done 3< "$LIST"
+    ;;
+"")
+    check_prefix
+    ;;
+*)
+    echo "usage: wine-sg-update [--all]" >&2
+    exit 2
+    ;;
+esac

@@ -162,6 +162,15 @@ def wanted(name, family, arch):
     return package_arch == arch
 
 
+def sha1_of(path):
+    """The file's SHA-1 in base64, as the service gives its digests."""
+    sha1 = hashlib.sha1()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            sha1.update(block)
+    return base64.b64encode(sha1.digest()).decode()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("product")
@@ -195,13 +204,12 @@ def main():
         if not url:
             sys.exit(f"no download address for {name}")
         target = os.path.join(args.output, name)
+        if os.path.exists(target) and sha1_of(target) == digest:
+            print(f"{name} is downloaded already")
+            continue
         print(f"downloading {name}")
         urllib.request.urlretrieve(url, target)
-        sha1 = hashlib.sha1()
-        with open(target, "rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
-                sha1.update(block)
-        if base64.b64encode(sha1.digest()).decode() != digest:
+        if sha1_of(target) != digest:
             os.unlink(target)
             sys.exit(f"{name}: SHA-1 does not match the service's digest")
         print(f"  SHA-1 matches the service's digest")
