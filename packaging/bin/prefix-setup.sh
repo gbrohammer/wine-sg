@@ -91,6 +91,8 @@ REG
         WINEDEBUG=-all "$WINE" winemenubuilder -w "$(WINEDEBUG=-all "$WINE" winepath -w "$lnk")" >/dev/null 2>&1 || true
     done
     # the registry reaches the disk when the server ends
-    WINEDEBUG=-all "$ROOT/bin/wineserver" -w
+    # the update can leave a program running that never ends on its own (an idle updater): wait
+    # a while for the prefix to go, then end what is left
+    timeout 20 "$ROOT/bin/wineserver" -w 2>/dev/null || "$ROOT/bin/wineserver" -k 2>/dev/null || true
     echo "$release" > "$stamp"
 }
