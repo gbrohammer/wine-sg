@@ -1,0 +1,111 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: NtCreateToken makes a token as Windows does.
+
+A token made by NtCreateToken differed from the same token on Windows:
+
+- A group with SE_GROUP_INTEGRITY was only listed: the token kept the
+  medium label, so a token given the system label (S-1-16-16384) had
+  medium integrity. Windows takes it as the token's integrity level and
+  keeps it listed (attributes 0x60). The label is assigned after the
+  handle is made, since it also marks the token object itself and its
+  creator, at a lower level, could no longer open it for writing.
+- Its elevation type was 0, not TokenElevationTypeDefault (1).
+- Its owner was its primary group. Windows makes Administrators the owner
+  of what such a token creates when it holds that group enabled.
+- Its primary group had to be one of its groups (STATUS_INVALID_PRIMARY_
+  GROUP otherwise). Windows also accepts the user's own SID; SYSTEM's
+  token has primary group S-1-5-18 and no S-1-5-18 group.
+
+Checked against a LocalSystem service's token on Windows 11 24H2: user,
+groups with their attributes, integrity, elevation, owner, primary group
+and default DACL now match.
+---
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index 2afee55..5e85a47 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -89,7 +89,8 @@ NTSTATUS WINAPI NtCreateToken( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIB
+             primary_group = i;
+     }
+ 
+-    if (primary_group == -1)
++    /* the user's own SID is a valid primary group too, as on Windows (-1 tells the server) */
++    if (primary_group == -1 && !is_equal_sid( user->User.Sid, group->PrimaryGroup ))
+     {
+         free( objattr );
+         return STATUS_INVALID_PRIMARY_GROUP;
+diff --git a/server/token.c b/server/token.c
+index da57cb7..60d9ab2 100644
+--- a/server/token.c
++++ b/server/token.c
+@@ -1189,6 +1189,13 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
+             }
+         }
+ 
++        /* a primary group that is none of the groups: the user's own SID, which Windows accepts */
++        if (primary_group == ~0u)
++        {
++            token->owner = token->user;
++            token->primary_group = token->user;
++        }
++
+         /* copy privileges */
+         for (i = 0; i < priv_count; i++)
+         {
+@@ -1352,6 +1359,7 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
+         if (src_token->owner == &group->sid) owner_group = newgroup;
+ #endif
+     }
++    if (src_token->primary_group == src_token->user) token->primary_group = token->user;
+     assert( token->primary_group );
+ #ifndef SG_MUTANT_OWNER_PRIMARY_GROUP
+     if (src_token->owner == src_token->user ||
+@@ -2405,6 +2413,7 @@ int check_object_access(struct token *token, struct object *obj, unsigned int *a
+ DECL_HANDLER(create_token)
+ {
+     struct token *token;
++    const struct sid *label = NULL;
+     struct object_attributes *objattr;
+     struct sid *user;
+     struct sid_attrs *groups;
+@@ -2441,7 +2450,8 @@ DECL_HANDLER(create_token)
+         return;
+     }
+ 
+-    if (req->primary_group < 0 || req->primary_group >= req->group_count)
++    /* -1: the user's own SID */
++    if (req->primary_group < -1 || req->primary_group >= (int)req->group_count)
+     {
+         set_error( STATUS_INVALID_PARAMETER );
+         return;
+@@ -2494,11 +2504,29 @@ DECL_HANDLER(create_token)
+     else
+         dacl = default_dacl = create_default_dacl( &domain_users_sid );
+ 
++    /* a mandatory label among the groups is the token's integrity level, as Windows takes it (the
++     * group stays listed, as there) */
++    for (i = 0; i < req->group_count && !label; i++)
++        if (groups[i].attrs & SE_GROUP_INTEGRITY) label = groups[i].sid;
++
++    /* a token made so is not one half of a split token: elevation type Default */
+     token = create_token( req->primary, default_session_id, user, groups, req->group_count,
+-                          privs, req->priv_count, dacl, NULL, req->primary_group, req->impersonation_level, 0 );
++                          privs, req->priv_count, dacl, NULL, req->primary_group, req->impersonation_level,
++                          TokenElevationTypeDefault );
+     if (token)
+     {
++        /* the handle first: the label also marks the token object itself, and its creator, at a
++         * lower level than a system label, could not then open it for writing */
+         reply->token = alloc_handle( current->process, token, req->access, objattr->attributes );
++        if (reply->token && label && !token_assign_label( token, label ))
++        {
++            close_handle( current->process, reply->token );
++            reply->token = 0;
++            set_error( STATUS_NO_MEMORY );
++        }
++        /* the owner of what it creates is Administrators when it holds that group enabled, as
++         * Windows sets it */
++        sg_token_set_windows_owner( token, 1 );
+         release_object( token );
+     }
+     free( default_dacl );
