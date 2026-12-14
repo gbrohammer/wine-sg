@@ -1,0 +1,58 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: The SYSTEM account has its own registry hive.
+
+In a prefix of one Unix account the server loaded no hive for S-1-5-18:
+HKEY_CURRENT_USER of a process with SYSTEM's token was a key created on
+first open, empty and never saved, so the shell fell back to defaults
+and a service's settings were lost at every restart. Windows loads
+SYSTEM's hive as HKEY_USERS\S-1-5-18, with its own shell folders under
+its profile. It is now loaded from systemprofile.reg in the prefix and
+saved there; a new one starts from userdef.reg, as every new hive does.
+A shared prefix already has one: its owner's account is SYSTEM there.
+---
+diff --git a/server/registry.c b/server/registry.c
+index 08f9584..3ce2212 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -161,7 +161,7 @@ struct save_branch_info
+  * adds one per user who logs in, and with the original limit there is no room
+  * for even one: the assertion in load_init_registry_from_file() fires on the
+  * first user hive rather than on some later edge case. */
+-#define MAX_SAVE_BRANCH_INFO (3 + SG_MAX_USER_HIVES)
++#define MAX_SAVE_BRANCH_INFO (4 + SG_MAX_USER_HIVES)   /* and SYSTEM's hive */
+ #define SG_MAX_USER_HIVES 64
+ static int save_branch_count;
+ static struct save_branch_info save_branch_info[MAX_SAVE_BRANCH_INFO];
+@@ -3005,6 +3005,32 @@ void init_registry(void)
+     load_init_registry_from_file( "userdef.reg", key );
+     release_object( key );
+ 
++    /* the SYSTEM account's hive, HKEY_CURRENT_USER of a service or task that runs as SYSTEM, as on
++     * Windows; a new one starts from userdef.reg, as every new hive does. A shared prefix has it
++     * already: the prefix owner's account is SYSTEM there, with its user-<uid>.reg. */
++    if (!sg_system_prefix)
++    {
++        struct unicode_str system_str;
++        WCHAR *system_path = format_user_registry_path( &local_system_sid, &system_str );
++
++        if (system_path && (key = create_key_recursive( root_key, &system_str, current_time )))
++        {
++            if (access( "systemprofile.reg", F_OK ) != 0)
++            {
++                FILE *f;
++                if ((f = fopen( "userdef.reg", "r" )))
++                {
++                    load_keys( key, "userdef.reg", f, 0 );
++                    fclose( f );
++                    clear_error();
++                }
++            }
++            load_init_registry_from_file( "systemprofile.reg", key );
++            release_object( key );
++        }
++        free( system_path );
++    }
++
+     /* load user.reg into HKEY_CURRENT_USER */
+ 
+     /* FIXME: match default user in token.c. should get from process token instead */
