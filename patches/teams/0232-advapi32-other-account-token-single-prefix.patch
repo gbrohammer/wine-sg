@@ -1,0 +1,45 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] advapi32: Start another account's process with its token where no launcher can.
+
+CreateProcessAsUserW and CreateProcessWithTokenW hand a token of another
+account to the launcher, which starts the process as that account's Unix
+user in a shared prefix. In a prefix of one Unix account there is no
+launcher and the call failed with ERROR_NOT_SUPPORTED (50): a LocalSystem
+service could not be started with SYSTEM's token. There every account's
+processes run as that one Unix user anyway, so the process is now created
+with the token given, as on Windows, where the process then reports that
+token's user, groups and integrity.
+---
+diff --git a/dlls/advapi32/security.c b/dlls/advapi32/security.c
+index 58ce13d..38c49bd 100644
+--- a/dlls/advapi32/security.c
++++ b/dlls/advapi32/security.c
+@@ -3938,7 +3938,14 @@ BOOL WINAPI CreateProcessAsUserW( HANDLE token, const WCHAR *app, WCHAR *cmdline
+ {
+     TRACE( "%p %s %s %#lx\n", token, debugstr_w(app), debugstr_w(cmdline), flags );
+ 
+-    if (token_is_other_account( token )) return launch_as( token, app, cmdline, dir, info, inherit, flags, startup );
++    /* another account's process is started by the system for that account; in a prefix of one
++     * Unix account (no launcher: not supported) every account's processes are that account's,
++     * and the token is given to the process here */
++    if (token_is_other_account( token ))
++    {
++        if (launch_as( token, app, cmdline, dir, info, inherit, flags, startup )) return TRUE;
++        if (GetLastError() != ERROR_NOT_SUPPORTED) return FALSE;
++    }
+     return CreateProcessInternalW( token, app, cmdline, process_attr, thread_attr, inherit, flags, env,
+                                    dir, startup, info, NULL );
+ }
+@@ -3979,7 +3986,11 @@ BOOL WINAPI CreateProcessWithTokenW(HANDLE token, DWORD logon_flags, LPCWSTR app
+            creation_flags );
+ 
+     if (token_is_other_account( token ))
+-        return launch_as( token, application_name, command_line, current_directory, process_information, FALSE, 0, NULL );
++    {
++        if (launch_as( token, application_name, command_line, current_directory, process_information, FALSE, 0, NULL ))
++            return TRUE;
++        if (GetLastError() != ERROR_NOT_SUPPORTED) return FALSE;
++    }
+     /* FIXME: check if handles should be inherited */
+     return CreateProcessAsUserW( token, application_name, command_line, NULL, NULL, FALSE, creation_flags,
+                                  environment, current_directory, startup_info, process_information );
