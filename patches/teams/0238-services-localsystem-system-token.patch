@@ -1,0 +1,232 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] services: Another program's LocalSystem service runs as SYSTEM.
+
+Every service ran with the prefix user's limited token. On Windows a
+service whose account is LocalSystem runs as S-1-5-18, and programs decide
+from that what they are: an updater's service and the tasks it starts
+take a per-user install for themselves unless they are SYSTEM, and their
+update checks then failed, every time, for a machine-wide product.
+
+A LocalSystem service whose program is not one of Wine's own (Wine's
+were written to run as the person whose prefix this is, and keep doing
+so) now starts with SYSTEM's token and SYSTEM's environment block, as
+Windows gives it: user SYSTEM, Administrators (owner), Everyone,
+Authenticated Users, the system integrity label, SYSTEM's privileges with
+Windows' enabled set, primary group SYSTEM, a default DACL of SYSTEM full
+and Administrators read/execute, logon session 0x3e7. The token is made in
+include/wine/sg_system_token.h, shared with the task scheduler.
+
+Checked with a probe service on Windows 11 24H2 and in Wine: token user,
+groups, privileges, integrity, elevation, owner, primary group, default
+DACL, USERPROFILE, USERNAME, APPDATA, LOCALAPPDATA, TEMP and the shell's
+Local AppData match (Windows lists one more privilege, which Wine does not
+know). Wine's advapi32 security and service tests and the services tests
+show the same results as before.
+---
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 1a98698..e133766 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -997,6 +997,7 @@ SOURCES = \
+ 	wine/sg_drag.h \
+ 	wine/sg_mountpath.h \
+ 	wine/sg_smooth.h \
++	wine/sg_system_token.h \
+ 	wine/sgshellnew.h \
+ 	wine/strmbase.h \
+ 	wine/svcctl.idl \
+diff --git a/include/wine/sg_system_token.h b/include/wine/sg_system_token.h
+new file mode 100644
+index 0000000..b6abb5e
+--- /dev/null
++++ b/include/wine/sg_system_token.h
+@@ -0,0 +1,136 @@
++/*
++ * Programs of other publishers that run as SYSTEM: the token Windows gives them
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* On Windows a LocalSystem service, and a scheduled task whose principal is SYSTEM, run as the
++ * SYSTEM account. Wine's own services were written to run as the person whose prefix this is and
++ * keep doing so; another publisher's run as SYSTEM, and some decide from it what they are (an
++ * updater's machine-wide install against a per-user one). Needs windows.h and winternl.h. */
++
++#ifndef __WINE_SG_SYSTEM_TOKEN_H
++#define __WINE_SG_SYSTEM_TOKEN_H
++
++/* whether the program a command line starts is one of Wine's own (its built-in signature) */
++static inline BOOL sg_is_wine_builtin(const WCHAR *cmdline)
++{
++    static const char signature[] = "Wine builtin DLL";
++    WCHAR file[MAX_PATH], *end;
++    char header[0x40 + sizeof(signature)];
++    const WCHAR *start = cmdline;
++    DWORD read = 0;
++    HANDLE handle;
++
++    if (*start == '"') end = wcschr(++start, '"');
++    else end = wcschr(start, ' ');
++    if (!end) end = (WCHAR *)start + wcslen(start);
++    if (end - start >= MAX_PATH) return FALSE;
++    memcpy(file, start, (end - start) * sizeof(WCHAR));
++    file[end - start] = 0;
++
++    handle = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
++    if (handle == INVALID_HANDLE_VALUE) return TRUE;  /* not known to be another program's */
++    ReadFile(handle, header, sizeof(header), &read, NULL);
++    CloseHandle(handle);
++    return read == sizeof(header) && !memcmp(header + 0x40, signature, sizeof(signature) - 1);
++}
++
++/* a primary token of the SYSTEM account, as Windows gives its services: user SYSTEM,
++ * Administrators, Everyone, Authenticated Users, SYSTEM's privileges, system integrity, a default
++ * DACL of SYSTEM and Administrators; NULL (the status in *status) when it cannot be made */
++static inline HANDLE sg_create_system_token(NTSTATUS *status_ret)
++{
++    static const char *const privilege_names[] =
++    {
++        SE_ASSIGNPRIMARYTOKEN_NAME, SE_LOCK_MEMORY_NAME, SE_INCREASE_QUOTA_NAME, SE_TCB_NAME, SE_SECURITY_NAME,
++        SE_TAKE_OWNERSHIP_NAME, SE_LOAD_DRIVER_NAME, SE_SYSTEM_PROFILE_NAME, SE_SYSTEMTIME_NAME,
++        SE_PROF_SINGLE_PROCESS_NAME, SE_INC_BASE_PRIORITY_NAME, SE_CREATE_PAGEFILE_NAME, SE_CREATE_PERMANENT_NAME,
++        SE_BACKUP_NAME, SE_RESTORE_NAME, SE_SHUTDOWN_NAME, SE_DEBUG_NAME, SE_AUDIT_NAME, SE_SYSTEM_ENVIRONMENT_NAME,
++        SE_CHANGE_NOTIFY_NAME, SE_UNDOCK_NAME, SE_MANAGE_VOLUME_NAME, SE_IMPERSONATE_NAME, SE_CREATE_GLOBAL_NAME,
++        SE_INC_WORKING_SET_NAME, SE_TIME_ZONE_NAME, SE_CREATE_SYMBOLIC_LINK_NAME,
++    };
++    /* enabled in SYSTEM's token on Windows */
++    static const BOOL privilege_enabled[] =
++    {
++        FALSE, TRUE, FALSE, TRUE, FALSE, FALSE, FALSE, TRUE, FALSE, TRUE, TRUE, TRUE, TRUE,
++        FALSE, FALSE, FALSE, TRUE, TRUE, FALSE, TRUE, FALSE, FALSE, TRUE, TRUE, TRUE, TRUE, TRUE,
++    };
++    SID_IDENTIFIER_AUTHORITY nt = { SECURITY_NT_AUTHORITY }, world = { SECURITY_WORLD_SID_AUTHORITY };
++    SID_IDENTIFIER_AUTHORITY label = { SECURITY_MANDATORY_LABEL_AUTHORITY };
++    PSID system = NULL, admins = NULL, everyone = NULL, authenticated = NULL, system_label = NULL;
++    BYTE groups_buffer[offsetof(TOKEN_GROUPS, Groups[4])];
++    BYTE privs_buffer[offsetof(TOKEN_PRIVILEGES, Privileges[ARRAY_SIZE(privilege_names)])];
++    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)groups_buffer;
++    TOKEN_PRIVILEGES *privs = (TOKEN_PRIVILEGES *)privs_buffer;
++    BYTE dacl_buffer[256];
++    ACL *dacl = (ACL *)dacl_buffer;
++    TOKEN_USER user;
++    TOKEN_OWNER owner;
++    TOKEN_PRIMARY_GROUP primary;
++    TOKEN_DEFAULT_DACL default_dacl;
++    TOKEN_SOURCE source = { "*SYSTEM*" };
++    OBJECT_ATTRIBUTES attr;
++    LUID id = SYSTEM_LUID;   /* SYSTEM's logon session, 0x3e7 */
++    LARGE_INTEGER expire = {{ 0xffffffff, 0x7fffffff }};
++    HANDLE token = NULL;
++    unsigned int i, count = 0;
++    NTSTATUS status = STATUS_NO_MEMORY;
++
++    if (!AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &system) ||
++        !AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &admins) ||
++        !AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone) ||
++        !AllocateAndInitializeSid(&nt, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0, 0, 0, &authenticated) ||
++        !AllocateAndInitializeSid(&label, 1, SECURITY_MANDATORY_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &system_label))
++        goto done;
++
++    user.User.Sid = system;
++    user.User.Attributes = 0;
++    groups->GroupCount = 4;
++    groups->Groups[0].Sid = admins;
++    groups->Groups[0].Attributes = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_OWNER;
++    groups->Groups[1].Sid = everyone;
++    groups->Groups[1].Attributes = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY;
++    groups->Groups[2].Sid = authenticated;
++    groups->Groups[2].Attributes = SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_MANDATORY;
++    groups->Groups[3].Sid = system_label;
++    groups->Groups[3].Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
++    for (i = 0; i < ARRAY_SIZE(privilege_names); i++)
++    {
++        if (!LookupPrivilegeValueA(NULL, privilege_names[i], &privs->Privileges[count].Luid)) continue;
++        privs->Privileges[count++].Attributes = privilege_enabled[i] ? SE_PRIVILEGE_ENABLED | SE_PRIVILEGE_ENABLED_BY_DEFAULT : 0;
++    }
++    privs->PrivilegeCount = count;
++    owner.Owner = admins;
++    primary.PrimaryGroup = system;   /* the user itself, as Windows has it */
++    if (!InitializeAcl(dacl, sizeof(dacl_buffer), ACL_REVISION) ||
++        !AddAccessAllowedAce(dacl, ACL_REVISION, GENERIC_ALL, system) ||
++        !AddAccessAllowedAce(dacl, ACL_REVISION, READ_CONTROL | GENERIC_EXECUTE | GENERIC_READ, admins))
++        goto done;
++    default_dacl.DefaultDacl = dacl;
++    AllocateLocallyUniqueId(&source.SourceIdentifier);
++
++    InitializeObjectAttributes(&attr, NULL, 0, NULL, NULL);
++    status = NtCreateToken(&token, TOKEN_ALL_ACCESS, &attr, TokenPrimary, &id, &expire, &user, groups, privs,
++                           &owner, &primary, &default_dacl, &source);
++    if (status) token = NULL;
++
++done:
++    if (status_ret) *status_ret = status;
++    FreeSid(system); FreeSid(admins); FreeSid(everyone); FreeSid(authenticated); FreeSid(system_label);
++    return token;
++}
++
++#endif /* __WINE_SG_SYSTEM_TOKEN_H */
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 4c01855..72948c8 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -31,6 +31,7 @@
+ #include <setupapi.h>
+ 
+ #include "wine/debug.h"
++#include "wine/sg_system_token.h"
+ #include "svcctl.h"
+ 
+ #include "services.h"
+@@ -1248,8 +1249,9 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+     PROCESS_INFORMATION pi;
+     STARTUPINFOW si;
+     BOOL is_wow64 = FALSE;
+-    HANDLE token;
++    HANDLE token, system_token = NULL;
+     WCHAR *path, *own_env;
++    void *system_env = NULL;
+     DWORD err;
+     BOOL r;
+ 
+@@ -1385,10 +1387,26 @@ found:
+     process->use_count++;
+     service_unlock(service_entry);
+ 
+-    own_env = service_environment(service_entry, environment);
+-    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+-                       own_env ? own_env : environment, NULL, &si, &pi);
++    /* another program's LocalSystem service runs as SYSTEM, with SYSTEM's environment (its
++     * profile is the system profile), as on Windows */
++    if ((!service_entry->config.lpServiceStartName || !wcsicmp(service_entry->config.lpServiceStartName, L"LocalSystem")) &&
++        !sg_is_wine_builtin(path))
++    {
++        NTSTATUS status;
++        if (!(system_token = sg_create_system_token(&status)))
++            WINE_WARN("%s: could not create SYSTEM's token, status %#lx\n", wine_dbgstr_w(service_entry->name), status);
++    }
++    if (system_token) CreateEnvironmentBlock(&system_env, system_token, FALSE);
++    own_env = service_environment(service_entry, system_env ? system_env : environment);
++    if (system_token)
++        r = CreateProcessAsUserW(system_token, NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
++                                 own_env ? own_env : system_env ? system_env : environment, NULL, &si, &pi);
++    else
++        r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
++                           own_env ? own_env : environment, NULL, &si, &pi);
+     if (own_env) RtlDestroyEnvironment(own_env);
++    if (system_env) DestroyEnvironmentBlock(system_env);
++    if (system_token) CloseHandle(system_token);
+     free(path);
+     if (!r)
+     {
