@@ -1,0 +1,74 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: A token of no split with Administrators enabled is elevated.
+
+TokenElevation answered TokenIsElevated only for the full half of a split
+token (elevation type Full). On Windows a token that is no half of a split
+-- SYSTEM's, or an administrator's without UAC, elevation type Default -- is
+elevated when it has the Administrators group enabled: a LocalSystem
+service's token reports TokenIsElevated 1 with type Default (probed in a
+service on Windows 11 24H2). Programs that check elevation before
+machine-wide work took such a token for an unelevated one.
+---
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index b1928fd..2afee55 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -262,6 +262,31 @@ NTSTATUS WINAPI NtDuplicateToken( HANDLE token, ACCESS_MASK access, OBJECT_ATTRI
+ }
+ 
+ 
++/* whether a token has the Administrators group enabled */
++static BOOL token_admins_enabled( HANDLE token )
++{
++    static const struct { BYTE revision, count; SID_IDENTIFIER_AUTHORITY authority; DWORD sub[2]; } admins =
++        { SID_REVISION, 2, { SECURITY_NT_AUTHORITY }, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS } };
++    ULONG size = 1024, i;
++    TOKEN_GROUPS *groups;
++    NTSTATUS status;
++    BOOL ret = FALSE;
++
++    for (;;)
++    {
++        if (!(groups = malloc( size ))) return FALSE;
++        status = NtQueryInformationToken( token, TokenGroups, groups, size, &size );
++        if (status != STATUS_BUFFER_TOO_SMALL) break;
++        free( groups );
++    }
++    if (!status)
++        for (i = 0; i < groups->GroupCount; i++)
++            if ((groups->Groups[i].Attributes & SE_GROUP_ENABLED) && is_equal_sid( groups->Groups[i].Sid, (const SID *)&admins ))
++                ret = TRUE;
++    free( groups );
++    return ret;
++}
++
+ /***********************************************************************
+  *             NtQueryInformationToken  (NTDLL.@)
+  */
+@@ -527,16 +552,23 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         break;
+ 
+     case TokenElevation:
++    {
++        TOKEN_ELEVATION *elevation = info;
++        int type = 0;
++
+         SERVER_START_REQ( get_token_info )
+         {
+-            TOKEN_ELEVATION *elevation = info;
+-
+             req->handle = wine_server_obj_handle( token );
+             status = wine_server_call( req );
+-            if (!status) elevation->TokenIsElevated = (reply->elevation == TokenElevationTypeFull);
++            if (!status) type = reply->elevation;
+         }
+         SERVER_END_REQ;
++        /* a token of no split (SYSTEM's, an administrator's without UAC) is elevated when it has
++         * Administrators enabled, as Windows answers */
++        if (!status) elevation->TokenIsElevated = type == TokenElevationTypeFull ||
++                                                  (type == TokenElevationTypeDefault && token_admins_enabled( token ));
+         break;
++    }
+ 
+     case TokenSessionId:
+         SERVER_START_REQ( get_token_info )
