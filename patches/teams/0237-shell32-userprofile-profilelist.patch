@@ -1,0 +1,71 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] shell32: %USERPROFILE% in a shell folder is the account's profile from the ProfileList.
+
+The shell expanded %USERPROFILE% as the profiles folder plus the account's
+name, so SYSTEM's folders were C:\users\SYSTEM\... (or the prefix user's).
+On Windows a profile is where the account's ProfileList entry says:
+SYSTEM's Local AppData is %systemroot%\system32\config\systemprofile\
+AppData\Local (probed in a LocalSystem service). The entry of the
+thread's or process's account is now used when there is one; the old
+rule remains for an account without one.
+---
+diff --git a/dlls/shell32/shellpath.c b/dlls/shell32/shellpath.c
+index dbc4708..bbf1732 100644
+--- a/dlls/shell32/shellpath.c
++++ b/dlls/shell32/shellpath.c
+@@ -1023,6 +1023,37 @@ typedef enum _CSIDL_Type {
+ #define CSIDL_SAVED_GAMES      0x0062
+ #define CSIDL_SEARCHES         0x0063
+ 
++
++/* the profile folder of the thread's account from its ProfileList entry, expanded */
++static BOOL get_token_profile_path(WCHAR *path)
++{
++    WCHAR *sid_str, key_name[128], value[MAX_PATH];
++    char buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++    DWORD size = sizeof(value), type, got;
++    HANDLE token;
++    HKEY key;
++    BOOL ret = FALSE;
++
++    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) &&
++        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
++        return FALSE;
++    if (GetTokenInformation(token, TokenUser, buf, sizeof(buf), &got) &&
++        ConvertSidToStringSidW(((TOKEN_USER *)buf)->User.Sid, &sid_str))
++    {
++        swprintf(key_name, ARRAY_SIZE(key_name), L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\%s", sid_str);
++        LocalFree(sid_str);
++        if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_name, 0, KEY_READ, &key))
++        {
++            if (!RegQueryValueExW(key, L"ProfileImagePath", NULL, &type, (BYTE *)value, &size) &&
++                (type == REG_SZ || type == REG_EXPAND_SZ) && value[0])
++                ret = ExpandEnvironmentStringsW(value, path, MAX_PATH) && wcschr(path, '%') == NULL;
++            RegCloseKey(key);
++        }
++    }
++    CloseHandle(token);
++    return ret;
++}
++
+ /* ApplicationDestinations and ApplicationDocumentLists: jumplist.c */
+ 
+ typedef struct
+@@ -2608,9 +2639,14 @@ static HRESULT _SHExpandEnvironmentStrings(LPCWSTR szSrc, LPWSTR szDest)
+             WCHAR userName[MAX_PATH];
+             DWORD userLen = MAX_PATH;
+ 
+-            lstrcpyW(szDest, szProfilesPrefix);
+-            GetUserNameW(userName, &userLen);
+-            PathAppendW(szDest, userName);
++            /* the account's profile is where its ProfileList entry says, as on Windows (SYSTEM's
++             * is not "<profiles>\\SYSTEM"); else the profiles folder and the account's name */
++            if (!get_token_profile_path(szDest))
++            {
++                lstrcpyW(szDest, szProfilesPrefix);
++                GetUserNameW(userName, &userLen);
++                PathAppendW(szDest, userName);
++            }
+             PathAppendW(szDest, szTemp + lstrlenW(L"%USERPROFILE%"));
+         }
+         else if (!wcsnicmp(szTemp, L"%SystemDrive%", lstrlenW(L"%SystemDrive%")))
