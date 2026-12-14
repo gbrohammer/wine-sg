@@ -1,0 +1,102 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.web: Send request headers of any length whole.
+
+Each request header was formatted into a 1024-character stack buffer
+with _snwprintf, which leaves the buffer unterminated when the header
+is longer, and the line was then passed to WinHttpAddRequestHeaders
+with a length of -1. A header over about 1016 characters was cut and
+followed by whatever came next on the stack, typically the request's
+URL path, so a long Cookie header lost its last cookies and carried
+the path in their place. The Content-Type line had the same 512-
+character limit.
+
+The lines are now allocated to the header's length. Windows sends such
+headers unchanged; the new test sends a 1500-character header to a
+loopback server and checks it arrives whole (passes on Windows 11 and
+on Wine; failed at character 1016 before).
+---
+diff --git a/dlls/windows.web/http_filter.c b/dlls/windows.web/http_filter.c
+index 162cd55..9d1dc7b 100644
+--- a/dlls/windows.web/http_filter.c
++++ b/dlls/windows.web/http_filter.c
+@@ -785,18 +785,28 @@ static HRESULT filter_do_winhttp( struct http_filter *filter, const WCHAR *metho
+     for (i = 0; i < count; i++)
+     {
+         const WCHAR *name, *value;
+-        WCHAR line[1024];
++        WCHAR *line;
++        size_t n;
+         if (!http_request_headers_at( headers, i, &name, &value )) continue;
+-        _snwprintf( line, ARRAY_SIZE(line), L"%ls: %ls", name, value );
++        /* a header of any length goes out whole */
++        n = wcslen( name ) + wcslen( value ) + 3;
++        if (!(line = malloc( n * sizeof(WCHAR) ))) continue;
++        swprintf( line, n, L"%ls: %ls", name, value );
+         WinHttpAddRequestHeaders( request, line, -1, WINHTTP_ADDREQ_FLAG_ADD );
++        free( line );
+     }
+     /* as Windows: the content's headers go out with it, even for an empty body,
+      * and its Content-Length header is what is sent; a length of 0 sends no body */
+     if (has_content && content_type)
+     {
+-        WCHAR line[512];
+-        _snwprintf( line, ARRAY_SIZE(line), L"Content-Type: %ls", content_type );
+-        WinHttpAddRequestHeaders( request, line, -1, WINHTTP_ADDREQ_FLAG_ADD );
++        size_t n = wcslen( content_type ) + 15;
++        WCHAR *line = malloc( n * sizeof(WCHAR) );
++        if (line)
++        {
++            swprintf( line, n, L"Content-Type: %ls", content_type );
++            WinHttpAddRequestHeaders( request, line, -1, WINHTTP_ADDREQ_FLAG_ADD );
++            free( line );
++        }
+     }
+     if (has_content && content_headers && *content_headers)
+         WinHttpAddRequestHeaders( request, content_headers, -1, WINHTTP_ADDREQ_FLAG_ADD );
+diff --git a/dlls/windows.web/tests/web.c b/dlls/windows.web/tests/web.c
+index 8e91940..87faf72 100644
+--- a/dlls/windows.web/tests/web.c
++++ b/dlls/windows.web/tests/web.c
+@@ -669,6 +669,8 @@ static void test_client_async(void)
+     HRESULT hr, error;
+     HSTRING str, str2;
+     int port;
++    static WCHAR long_value[1501];
++    unsigned int i;
+ 
+     WSAStartup( MAKEWORD(2, 2), &wsa );
+     server_gate = CreateEventW( NULL, TRUE, FALSE, NULL );
+@@ -713,6 +715,15 @@ static void test_client_async(void)
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     WindowsDeleteString( str );
+     WindowsDeleteString( str2 );
++    /* a long header goes out whole */
++    for (i = 0; i < ARRAY_SIZE(long_value) - 1; i++) long_value[i] = 'a' + i % 26;
++    long_value[i] = 0;
++    str = hs( L"X-Long" );
++    str2 = hs( long_value );
++    hr = IHttpRequestHeaderCollection_Append( headers, str, str2 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    WindowsDeleteString( str2 );
+     IHttpRequestHeaderCollection_Release( headers );
+ 
+     hr = IHttpClient2_TrySendRequestAsync( client2, (IInspectable *)request, (IInspectable **)&op );
+@@ -746,6 +757,17 @@ static void test_client_async(void)
+     ok( !!strstr( server_request, "GET /test HTTP/1.1\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
+     ok( !!strstr( server_request, "\r\nUser-Agent: Wine/1.0\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
+     ok( !!strstr( server_request, "\r\nX-Test: a\r\n" ), "got request %s.\n", debugstr_a( server_request ) );
++    {
++        char *p = strstr( server_request, "\r\nX-Long: " );
++        ok( p != NULL, "no long header in %s.\n", debugstr_a( server_request ) );
++        if (p)
++        {
++            p += 10;
++            for (i = 0; i < ARRAY_SIZE(long_value) - 1; i++) if (p[i] != long_value[i]) break;
++            ok( i == ARRAY_SIZE(long_value) - 1, "long header differs at %u.\n", i );
++            ok( !strncmp( p + ARRAY_SIZE(long_value) - 1, "\r\n", 2 ), "long header not ended there.\n" );
++        }
++    }
+ 
+     result = NULL;
+     hr = op->lpVtbl->GetResults( op, &result );
