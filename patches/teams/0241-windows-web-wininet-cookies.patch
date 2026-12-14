@@ -1,0 +1,576 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.web: Keep the cookie manager's cookies in WinINet's store.
+
+On Windows, HttpBaseProtocolFilter's cookie manager and the cookies a
+filter receives live in WinINet's per-user cookie store: WinINet's
+InternetGetCookieEx sees what the manager sets (InternetGetCookie
+leaves out HttpOnly ones), a deleted cookie is gone there too, and a
+cookie with an expiry date is still there for the next process, while
+a session cookie is not. Wine kept them in a list per process, so
+every cookie was lost at exit and WinINet never saw them.
+
+The manager now sets, reads and deletes through InternetSetCookieEx
+and InternetGetCookieEx2 with INTERNET_COOKIE_HTTPONLY, keeping the
+expiry, path, Secure and HttpOnly flags; Set-Cookie parsing is
+unchanged. A probe with a loopback server matched Windows 11 for the
+same process, a new process, and WinINet's view (apart from WinINet's
+own ordering of reloaded persistent cookies). The new test sets a
+persistent and a session cookie through the manager, finds both with
+InternetGetCookieEx, and checks DeleteCookie removes them (passes on
+Windows 11 and on Wine; fails with the old store).
+---
+diff --git a/dlls/windows.web/Makefile.in b/dlls/windows.web/Makefile.in
+index aba9895..1f0a14f 100644
+--- a/dlls/windows.web/Makefile.in
++++ b/dlls/windows.web/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = windows.web.dll
+-IMPORTS = combase winhttp crypt32 msvcrt
++IMPORTS = combase winhttp wininet crypt32 msvcrt
+ 
+ SOURCES = \
+ 	classes.idl \
+@@ -14,6 +14,7 @@ SOURCES = \
+ 	http_content.c \
+ 	http_content_headers.c \
+ 	http_cookie.c \
++	http_cookie_store.c \
+ 	http_props.c \
+ 	http_async.c \
+ 	http_response.c \
+diff --git a/dlls/windows.web/http_cookie.c b/dlls/windows.web/http_cookie.c
+index 7b196a8..aafd7d2 100644
+--- a/dlls/windows.web/http_cookie.c
++++ b/dlls/windows.web/http_cookie.c
+@@ -22,6 +22,7 @@
+ 
+ #include "private.h"
+ #include "winhttp.h"
++#include "http_cookie_store.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(web);
+@@ -276,18 +277,6 @@ static HRESULT cookie_create( const WCHAR *name, const WCHAR *domain, const WCHA
+     return S_OK;
+ }
+ 
+-/* a copy of a cookie, as the manager stores and hands out */
+-static struct cookie *cookie_copy( struct cookie *src )
+-{
+-    struct cookie *impl = cookie_alloc( src->name, src->domain, src->path, src->value );
+-
+-    if (!impl) return NULL;
+-    impl->http_only = src->http_only;
+-    impl->secure = src->secure;
+-    if ((impl->expires = src->expires)) IReference_DateTime_AddRef( impl->expires );
+-    return impl;
+-}
+-
+ static struct cookie *cookie_from_iface( IHttpCookie *iface )
+ {
+     if (!iface || iface->lpVtbl != &cookie_vtbl) return NULL;
+@@ -650,14 +639,13 @@ static HRESULT cookie_view_create( IHttpCookie **items, UINT32 count, IVectorVie
+ }
+ 
+ /* ---- HttpCookieManager -------------------------------------------------- */
+-/* The cookies of an app: one store shared by every filter of the process. */
++/* The cookies of an app live in WinINet's store, as on Windows: WinINet sees them,
++ * cookies with an expiry date reach the user's other processes and later runs,
++ * session cookies stay in the process.  Every filter shares the one manager. */
+ struct manager
+ {
+     IHttpCookieManager IHttpCookieManager_iface;
+     LONG ref;
+-    CRITICAL_SECTION cs;
+-    struct cookie **cookies;
+-    unsigned int count, capacity;
+ };
+ 
+ static inline struct manager *impl_from_IHttpCookieManager( IHttpCookieManager *iface )
+@@ -713,11 +701,6 @@ static BOOL cookie_expired( struct cookie *cookie )
+     return (UINT64)when.UniversalTime <= now;
+ }
+ 
+-static BOOL same_cookie( struct cookie *a, struct cookie *b )
+-{
+-    return !wcscmp( a->name, b->name ) && !wcsicmp( a->domain, b->domain ) && !wcscmp( a->path, b->path );
+-}
+-
+ /* the domain of a cookie without the leading dot of a domain cookie */
+ static const WCHAR *bare_domain( const WCHAR *domain )
+ {
+@@ -738,69 +721,45 @@ static BOOL domain_matches( const WCHAR *cookie_domain, const WCHAR *host )
+     return hlen > dlen && host[hlen - dlen - 1] == '.' && !wcsicmp( host + hlen - dlen, domain );
+ }
+ 
+-static BOOL path_matches( const WCHAR *cookie_path, const WCHAR *path )
+-{
+-    size_t clen = wcslen( cookie_path );
+-
+-#ifdef SG_MUTANT_WEBB1_PATH
+-    return TRUE;
+-#endif
++static HRESULT date_reference( const SYSTEMTIME *st, IReference_DateTime **out );
+ 
+-    if (!clen || !wcscmp( cookie_path, L"/" )) return TRUE;
+-    if (wcsncmp( path, cookie_path, clen )) return FALSE;
+-    return !path[clen] || cookie_path[clen - 1] == '/' || path[clen] == '/';
+-}
+-
+-static void manager_remove_at( struct manager *impl, unsigned int i )
++static void stored_from_cookie( struct cookie *c, struct stored_cookie *s )
+ {
+-    cookie_release( impl->cookies[i] );
+-    memmove( &impl->cookies[i], &impl->cookies[i + 1], (impl->count - i - 1) * sizeof(*impl->cookies) );
+-    impl->count--;
+-}
++    DateTime when;
+ 
+-static void manager_prune( struct manager *impl )
+-{
+-    unsigned int i = 0;
+-    while (i < impl->count)
++    memset( s, 0, sizeof(*s) );
++    s->name = c->name;
++    s->value = c->value;
++    s->domain = c->domain;
++    s->path = *c->path ? c->path : (WCHAR *)L"/";
++    s->http_only = c->http_only;
++    s->secure = c->secure;
++    if (c->expires && SUCCEEDED( IReference_DateTime_get_Value( c->expires, &when ) ))
+     {
+-        if (cookie_expired( impl->cookies[i] )) manager_remove_at( impl, i );
+-        else i++;
++        s->has_expiry = TRUE;
++        s->expiry = when.UniversalTime;
+     }
+ }
+ 
+ static HRESULT manager_store( struct manager *impl, struct cookie *src, boolean *result )
+ {
+-    struct cookie *copy;
+-    unsigned int i;
++    struct stored_cookie stored;
+ 
+     *result = FALSE;
+     /* a cookie without a domain can never be sent anywhere */
+     if (!*bare_domain( src->domain )) return S_OK;
+-
+-    EnterCriticalSection( &impl->cs );
+-    for (i = 0; i < impl->count; i++)
+-    {
+-        if (same_cookie( impl->cookies[i], src )) { manager_remove_at( impl, i ); break; }
+-    }
++#ifdef SG_MUTANT_WEBB2_NOSTORE
++    return S_OK;
++#endif
++    stored_from_cookie( src, &stored );
+     if (cookie_expired( src ))
+     {
+         /* setting an expired cookie deletes it */
+-        LeaveCriticalSection( &impl->cs );
++        cookie_store_set( bare_domain( src->domain ), &stored );
+         *result = TRUE;
+         return S_OK;
+     }
+-    if (impl->count == impl->capacity)
+-    {
+-        unsigned int cap = impl->capacity ? impl->capacity * 2 : 8;
+-        struct cookie **grown = realloc( impl->cookies, cap * sizeof(*grown) );
+-        if (!grown) { LeaveCriticalSection( &impl->cs ); return E_OUTOFMEMORY; }
+-        impl->cookies = grown;
+-        impl->capacity = cap;
+-    }
+-    if (!(copy = cookie_copy( src ))) { LeaveCriticalSection( &impl->cs ); return E_OUTOFMEMORY; }
+-    impl->cookies[impl->count++] = copy;
+-    LeaveCriticalSection( &impl->cs );
+-    *result = TRUE;
++    *result = cookie_store_set( bare_domain( src->domain ), &stored );
+     return S_OK;
+ }
+ 
+@@ -822,47 +781,57 @@ static HRESULT WINAPI manager_SetCookieWithThirdParty( IHttpCookieManager *iface
+ }
+ static HRESULT WINAPI manager_DeleteCookie( IHttpCookieManager *iface, IHttpCookie *cookie )
+ {
+-    struct manager *impl = impl_from_IHttpCookieManager( iface );
+     struct cookie *src = cookie_from_iface( (IHttpCookie *)cookie );
+-    unsigned int i;
++    struct stored_cookie stored;
+ 
+     TRACE( "iface %p, cookie %p.\n", iface, cookie );
+     if (!src) return E_INVALIDARG;
+-    EnterCriticalSection( &impl->cs );
+-    for (i = 0; i < impl->count; i++)
+-    {
+-        if (same_cookie( impl->cookies[i], src )) { manager_remove_at( impl, i ); break; }
+-    }
+-    LeaveCriticalSection( &impl->cs );
++    if (!*bare_domain( src->domain )) return S_OK;
++    /* WinINet deletes a cookie set again with an expiry in the past */
++    stored_from_cookie( src, &stored );
++    stored.has_expiry = TRUE;
++    stored.expiry = 116444736000000000; /* 1 January 1970 */
++    cookie_store_set( bare_domain( src->domain ), &stored );
+     return S_OK;
+ }
+ 
+-/* collect copies of the cookies a request for host/path/secure carries */
++/* collect the cookies a request for host/path/secure carries */
+ static HRESULT manager_collect( struct manager *impl, const WCHAR *host, const WCHAR *path, BOOL secure,
+         IHttpCookie ***items, UINT32 *count )
+ {
+-    unsigned int i;
++    struct stored_cookie *stored = NULL;
++    unsigned int n = 0, i;
+     IHttpCookie **list;
+ 
+     *items = NULL;
+     *count = 0;
+-    EnterCriticalSection( &impl->cs );
+-    manager_prune( impl );
+-    if (!(list = calloc( impl->count + 1, sizeof(*list) )))
++    if (!cookie_store_get( host, path, secure, &stored, &n )) n = 0;
++    if (!(list = calloc( n + 1, sizeof(*list) )))
+     {
+-        LeaveCriticalSection( &impl->cs );
++        cookie_store_free( stored, n );
+         return E_OUTOFMEMORY;
+     }
+-    for (i = 0; i < impl->count; i++)
++    for (i = 0; i < n; i++)
+     {
+-        struct cookie *c = impl->cookies[i], *copy;
++        struct stored_cookie *s = &stored[i];
++        struct cookie *c;
++
++        if (s->secure && !secure) continue;
++        if (!(c = cookie_alloc( s->name, s->domain, s->path, s->value ))) continue;
++        c->http_only = s->http_only;
++        c->secure = s->secure;
++        if (s->has_expiry)
++        {
++            FILETIME ft;
++            SYSTEMTIME st;
+ 
+-        if (!domain_matches( c->domain, host ) || !path_matches( c->path, path )) continue;
+-        if (c->secure && !secure) continue;
+-        if (!(copy = cookie_copy( c ))) continue;
+-        list[(*count)++] = &copy->IHttpCookie_iface;
++            ft.dwLowDateTime = (DWORD)s->expiry;
++            ft.dwHighDateTime = (DWORD)(s->expiry >> 32);
++            if (FileTimeToSystemTime( &ft, &st )) date_reference( &st, &c->expires );
++        }
++        list[(*count)++] = &c->IHttpCookie_iface;
+     }
+-    LeaveCriticalSection( &impl->cs );
++    cookie_store_free( stored, n );
+     *items = list;
+     return S_OK;
+ }
+@@ -911,10 +880,8 @@ static struct manager *get_global_manager( void )
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+     impl->IHttpCookieManager_iface.lpVtbl = &manager_vtbl;
+     impl->ref = 1;
+-    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+     if ((old = InterlockedCompareExchangePointer( (void **)&global_manager, impl, NULL )))
+     {
+-        DeleteCriticalSection( &impl->cs );
+         free( impl );
+         return old;
+     }
+diff --git a/dlls/windows.web/http_cookie_store.c b/dlls/windows.web/http_cookie_store.c
+new file mode 100644
+index 0000000..e82f519
+--- /dev/null
++++ b/dlls/windows.web/http_cookie_store.c
+@@ -0,0 +1,129 @@
++/* The cookie store behind Windows.Web.Http: WinINet's
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* On Windows the HttpBaseProtocolFilter keeps its cookies in WinINet's store:
++ * WinINet's own functions see them, cookies with an expiry date are written to
++ * disk and reach the user's other processes and later runs, session cookies
++ * stay in the process.  This file talks to WinINet; winhttp.h, which the rest
++ * of the module uses, can't be included together with wininet.h. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wininet.h"
++#include "wine/debug.h"
++
++#include "http_cookie_store.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(web);
++
++static WCHAR *store_url( const WCHAR *host, const WCHAR *path, BOOL secure )
++{
++    size_t len = wcslen( host ) + wcslen( path ) + 16;
++    WCHAR *url = malloc( len * sizeof(WCHAR) );
++
++    if (url) swprintf( url, len, L"%ls://%ls%ls", secure ? L"https" : L"http", host, *path == '/' ? path : L"/" );
++    return url;
++}
++
++/* Store a cookie for host; an expiry in the past deletes it. */
++BOOL cookie_store_set( const WCHAR *host, const struct stored_cookie *cookie )
++{
++    WCHAR expires[INTERNET_RFC1123_BUFSIZE], *url, *data;
++    size_t len;
++    DWORD state;
++
++    if (!(url = store_url( host, cookie->path, cookie->secure ))) return FALSE;
++    len = wcslen( cookie->value ) + wcslen( cookie->path ) + ARRAY_SIZE(expires) + 64;
++    if (!(data = malloc( len * sizeof(WCHAR) ))) { free( url ); return FALSE; }
++    swprintf( data, len, L"%ls; path=%ls", cookie->value, cookie->path );
++    if (cookie->has_expiry)
++    {
++        FILETIME ft;
++        SYSTEMTIME st;
++
++        ft.dwLowDateTime = (DWORD)cookie->expiry;
++        ft.dwHighDateTime = (DWORD)(cookie->expiry >> 32);
++        if (FileTimeToSystemTime( &ft, &st ) &&
++            InternetTimeFromSystemTimeW( &st, INTERNET_RFC1123_FORMAT, expires, sizeof(expires) ))
++        {
++            wcscat( data, L"; expires=" );
++            wcscat( data, expires );
++        }
++    }
++    if (cookie->secure) wcscat( data, L"; secure" );
++    if (cookie->http_only) wcscat( data, L"; httponly" );
++
++    state = InternetSetCookieExW( url, cookie->name, data, INTERNET_COOKIE_HTTPONLY, 0 );
++    TRACE( "%s %s=%s -> %lu\n", debugstr_w(url), debugstr_w(cookie->name), debugstr_w(data), state );
++    free( data );
++    free( url );
++    return state == COOKIE_STATE_ACCEPT || state == COOKIE_STATE_LEASH || state == COOKIE_STATE_DOWNGRADE;
++}
++
++/* The cookies a request to host and path carries, HttpOnly ones included. */
++BOOL cookie_store_get( const WCHAR *host, const WCHAR *path, BOOL secure,
++                       struct stored_cookie **cookies, unsigned int *count )
++{
++    INTERNET_COOKIE2 *list = NULL;
++    struct stored_cookie *out;
++    DWORD n = 0, i, res;
++    WCHAR *url;
++
++    *cookies = NULL;
++    *count = 0;
++    if (!(url = store_url( host, path, secure ))) return FALSE;
++    res = InternetGetCookieEx2( url, NULL, INTERNET_COOKIE_HTTPONLY, &list, &n );
++    free( url );
++    if (res != ERROR_SUCCESS) return res == ERROR_NO_MORE_ITEMS;
++    if (!n) { InternetFreeCookies( list, n ); return TRUE; }
++    if (!(out = calloc( n, sizeof(*out) ))) { InternetFreeCookies( list, n ); return FALSE; }
++    for (i = 0; i < n; i++)
++    {
++        out[i].name = wcsdup( list[i].pwszName );
++        out[i].value = wcsdup( list[i].pwszValue );
++        out[i].domain = wcsdup( list[i].pwszDomain );
++        out[i].path = wcsdup( list[i].pwszPath );
++        out[i].http_only = !!(list[i].dwFlags & INTERNET_COOKIE_HTTPONLY);
++        out[i].secure = !!(list[i].dwFlags & INTERNET_COOKIE_IS_SECURE);
++        out[i].has_expiry = list[i].fExpiresSet && !(list[i].dwFlags & INTERNET_COOKIE_IS_SESSION);
++        out[i].expiry = ((UINT64)list[i].ftExpires.dwHighDateTime << 32) | list[i].ftExpires.dwLowDateTime;
++    }
++    InternetFreeCookies( list, n );
++    *cookies = out;
++    *count = n;
++    return TRUE;
++}
++
++void cookie_store_free( struct stored_cookie *cookies, unsigned int count )
++{
++    unsigned int i;
++
++    for (i = 0; i < count; i++)
++    {
++        free( cookies[i].name );
++        free( cookies[i].value );
++        free( cookies[i].domain );
++        free( cookies[i].path );
++    }
++    free( cookies );
++}
+diff --git a/dlls/windows.web/http_cookie_store.h b/dlls/windows.web/http_cookie_store.h
+new file mode 100644
+index 0000000..d659739
+--- /dev/null
++++ b/dlls/windows.web/http_cookie_store.h
+@@ -0,0 +1,35 @@
++/* The cookie store behind Windows.Web.Http (WinINet's), without WinINet's or WinHTTP's headers
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINDOWS_WEB_HTTP_COOKIE_STORE_H
++#define __WINE_WINDOWS_WEB_HTTP_COOKIE_STORE_H
++
++struct stored_cookie
++{
++    WCHAR *name, *value, *domain, *path;
++    BOOL http_only, secure, has_expiry;
++    UINT64 expiry;  /* FILETIME ticks, as DateTime's UniversalTime */
++};
++
++BOOL cookie_store_set( const WCHAR *host, const struct stored_cookie *cookie );
++BOOL cookie_store_get( const WCHAR *host, const WCHAR *path, BOOL secure,
++                       struct stored_cookie **cookies, unsigned int *count );
++void cookie_store_free( struct stored_cookie *cookies, unsigned int count );
++
++#endif
+diff --git a/dlls/windows.web/tests/web.c b/dlls/windows.web/tests/web.c
+index 87faf72..de5ed07 100644
+--- a/dlls/windows.web/tests/web.c
++++ b/dlls/windows.web/tests/web.c
+@@ -1446,6 +1446,106 @@ static void check_status_line_( int line, IHttpResponseMessage *response, HttpSt
+     ok_( __FILE__, line )( got_version == version, "got version %d.\n", got_version );
+ }
+ 
++/* The filter's cookies live in WinINet's store, as on Windows: WinINet's own
++ * functions see what the cookie manager sets, and a deleted cookie is gone there. */
++static void test_cookie_store(void)
++{
++    static const WCHAR url[] = L"http://sg-cookie-test.example/";
++    BOOL (WINAPI *pInternetGetCookieExW)( const WCHAR *, const WCHAR *, WCHAR *, DWORD *, DWORD, void * );
++    IHttpCookie *persistent = NULL, *session = NULL;
++    IPropertyValueStatics *property_value;
++    IHttpBaseProtocolFilter *filter;
++    IHttpCookieFactory *cookie_factory;
++    IHttpCookieManager *manager;
++    IReference_DateTime *expires;
++    IInspectable *inspectable;
++    WCHAR buffer[512];
++    boolean replaced;
++    HMODULE wininet;
++    DateTime when;
++    FILETIME now;
++    DWORD len;
++    HSTRING str;
++    HRESULT hr;
++    BOOL ret;
++
++    wininet = LoadLibraryW( L"wininet.dll" );
++    pInternetGetCookieExW = wininet ? (void *)GetProcAddress( wininet, "InternetGetCookieExW" ) : NULL;
++    if (!pInternetGetCookieExW)
++    {
++        win_skip( "InternetGetCookieExW not available\n" );
++        return;
++    }
++
++    str = hs( L"Windows.Web.Http.Filters.HttpBaseProtocolFilter" );
++    hr = RoActivateInstance( str, &inspectable );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "RoActivateInstance returned %#lx\n", hr );
++    if (FAILED( hr )) return;
++    IInspectable_QueryInterface( inspectable, &IID_IHttpBaseProtocolFilter, (void **)&filter );
++    IInspectable_Release( inspectable );
++    hr = IHttpBaseProtocolFilter_get_CookieManager( filter, &manager );
++    ok( hr == S_OK, "get_CookieManager returned %#lx\n", hr );
++
++    str = hs( L"Windows.Web.Http.HttpCookie" );
++    hr = RoGetActivationFactory( str, &IID_IHttpCookieFactory, (void **)&cookie_factory );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "RoGetActivationFactory returned %#lx\n", hr );
++
++    /* a cookie with an expiry date, one day from now */
++    hr = IHttpCookieFactory_Create( cookie_factory, hs( L"sgstore1" ), hs( L"sg-cookie-test.example" ), hs( L"/" ), &persistent );
++    ok( hr == S_OK, "Create returned %#lx\n", hr );
++    IHttpCookie_put_Value( persistent, hs( L"v1" ) );
++    str = hs( L"Windows.Foundation.PropertyValue" );
++    hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&property_value );
++    WindowsDeleteString( str );
++    ok( hr == S_OK, "RoGetActivationFactory returned %#lx\n", hr );
++    GetSystemTimeAsFileTime( &now );
++    when.UniversalTime = (((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime) + (UINT64)24 * 3600 * 10000000;
++    IPropertyValueStatics_CreateDateTime( property_value, when, &inspectable );
++    IInspectable_QueryInterface( inspectable, &IID_IReference_DateTime, (void **)&expires );
++    IInspectable_Release( inspectable );
++    hr = IHttpCookie_put_Expires( persistent, expires );
++    ok( hr == S_OK, "put_Expires returned %#lx\n", hr );
++    IReference_DateTime_Release( expires );
++    IPropertyValueStatics_Release( property_value );
++
++    /* and a session cookie */
++    hr = IHttpCookieFactory_Create( cookie_factory, hs( L"sgstore2" ), hs( L"sg-cookie-test.example" ), hs( L"/" ), &session );
++    ok( hr == S_OK, "Create returned %#lx\n", hr );
++    IHttpCookie_put_Value( session, hs( L"v2" ) );
++
++    hr = IHttpCookieManager_SetCookie( manager, persistent, &replaced );
++    ok( hr == S_OK, "SetCookie returned %#lx\n", hr );
++    hr = IHttpCookieManager_SetCookie( manager, session, &replaced );
++    ok( hr == S_OK, "SetCookie returned %#lx\n", hr );
++
++    len = ARRAY_SIZE(buffer);
++    ret = pInternetGetCookieExW( url, NULL, buffer, &len, 0x2000 /* INTERNET_COOKIE_HTTPONLY */, NULL );
++    ok( ret, "InternetGetCookieExW failed, error %lu\n", GetLastError() );
++    if (ret)
++    {
++        ok( wcsstr( buffer, L"sgstore1=v1" ) != NULL, "WinINet doesn't have the cookie with an expiry date: %s\n", debugstr_w(buffer) );
++        ok( wcsstr( buffer, L"sgstore2=v2" ) != NULL, "WinINet doesn't have the session cookie: %s\n", debugstr_w(buffer) );
++    }
++
++    hr = IHttpCookieManager_DeleteCookie( manager, persistent );
++    ok( hr == S_OK, "DeleteCookie returned %#lx\n", hr );
++    hr = IHttpCookieManager_DeleteCookie( manager, session );
++    ok( hr == S_OK, "DeleteCookie returned %#lx\n", hr );
++    len = ARRAY_SIZE(buffer);
++    SetLastError( 0xdeadbeef );
++    ret = pInternetGetCookieExW( url, NULL, buffer, &len, 0x2000, NULL );
++    ok( !ret, "WinINet still has %s\n", ret ? debugstr_w(buffer) : "" );
++    ok( GetLastError() == ERROR_NO_MORE_ITEMS, "got error %lu\n", GetLastError() );
++
++    IHttpCookie_Release( session );
++    IHttpCookie_Release( persistent );
++    IHttpCookieFactory_Release( cookie_factory );
++    IHttpCookieManager_Release( manager );
++    IHttpBaseProtocolFilter_Release( filter );
++}
++
+ static void test_wire(void)
+ {
+     static const char ok_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+@@ -1679,6 +1779,7 @@ START_TEST(web)
+     test_content_length_entry();
+     test_content();
+     test_wire();
++    test_cookie_store();
+ 
+     RoUninitialize();
+ }
