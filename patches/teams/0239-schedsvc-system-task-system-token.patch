@@ -1,0 +1,129 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] schedsvc: SYSTEM's tasks of another program run as SYSTEM.
+
+The scheduler service ran every system-account task with the prefix
+user's token. On Windows a task whose principal is SYSTEM (S-1-5-18,
+SYSTEM, LocalSystem, NT AUTHORITY\SYSTEM), or one registered without a
+principal by the system, runs as SYSTEM; an updater's machine-wide task
+checks that and otherwise takes itself for a per-user install.
+
+Such a task whose program is not one of Wine's own now starts with
+SYSTEM's token and environment block (include/wine/sg_system_token.h, as
+for LocalSystem services). A task for LOCAL SERVICE or NETWORK SERVICE,
+or whose principal is a group, is started as before.
+
+Checked: a task created with /ru SYSTEM reports user S-1-5-18, system
+integrity and SYSTEM's profile; a task whose principal is the Users
+group is not run as SYSTEM.
+---
+diff --git a/dlls/schedsvc/Makefile.in b/dlls/schedsvc/Makefile.in
+index 91ba48e..50d2d21 100644
+--- a/dlls/schedsvc/Makefile.in
++++ b/dlls/schedsvc/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = schedsvc.dll
+-IMPORTS   = rpcrt4 advapi32 ole32 xmllite ntdll
++IMPORTS   = rpcrt4 advapi32 ole32 xmllite userenv ntdll
+ DELAYIMPORTS = user32
+ 
+ SOURCES = \
+diff --git a/dlls/schedsvc/taskrun.c b/dlls/schedsvc/taskrun.c
+index 1c292c0..0bee747 100644
+--- a/dlls/schedsvc/taskrun.c
++++ b/dlls/schedsvc/taskrun.c
+@@ -58,11 +58,13 @@
+ #include "winuser.h"
+ #include "winternl.h"
+ #include "sddl.h"
++#include "userenv.h"
+ #include "objbase.h"
+ #include "xmllite.h"
+ #include "taskschd.h"
+ #include "wine/debug.h"
+ #include "wine/list.h"
++#include "wine/sg_system_token.h"
+ 
+ #include "schedsvc_private.h"
+ 
+@@ -104,6 +106,7 @@ struct run_task
+     WCHAR *path;                    /* "\Folder\Name" */
+     FILETIME written;               /* the file's last write, to see changes */
+     BOOL ours;                      /* a system account's task */
++    BOOL system;                    /* SYSTEM's own (not LOCAL or NETWORK SERVICE's) */
+     BOOL enabled, allow_demand, start_when_available, on_batteries_no;
+     int policy;                     /* TASK_INSTANCES_POLICY */
+     ULONGLONG time_limit;           /* 0 = none */
+@@ -592,6 +595,16 @@ static BOOL text_true(WCHAR *text, BOOL dflt)
+     return ret;
+ }
+ 
++/* SYSTEM itself, by any of its names */
++static BOOL is_local_system(const WCHAR *id)
++{
++    static const WCHAR *const names[] = { L"S-1-5-18", L"SYSTEM", L"LocalSystem", L"NT AUTHORITY\\SYSTEM" };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcsicmp(id, names[i])) return TRUE;
++    return FALSE;
++}
++
+ static BOOL is_system_account(const WCHAR *id)
+ {
+     static const WCHAR *const names[] =
+@@ -775,6 +788,10 @@ static void parse_element(IXmlReader *reader, const WCHAR *name, UINT depth, str
+             {
+                 BOOL ours = is_ours(text, !wcscmp(name, L"GroupId"));
+ 
++                /* SYSTEM's only when its user is SYSTEM (a group runs as its members) */
++                if (!p->user_seen) task->system = !user_mode && !wcscmp(name, L"UserId") && is_local_system(text);
++                else task->system = task->system && !wcscmp(name, L"UserId") && is_local_system(text);
++
+                 if (!p->user_seen) task->ours = ours;
+                 else task->ours = task->ours || ours;
+                 p->user_seen = TRUE;
+@@ -866,6 +883,7 @@ static BOOL read_definition(struct run_task *task, const WCHAR *file)
+ 
+     free_task_definition(task);
+     task->ours = !user_mode;   /* no principal: the registering account -- the system's here */
++    task->system = !user_mode;
+     task->enabled = TRUE;
+     task->allow_demand = TRUE;
+     task->start_when_available = FALSE;
+@@ -947,8 +965,11 @@ static DWORD run_action(struct run_task *task, const struct run_action *action,
+     STARTUPINFOW si = { sizeof(si) };
+     WCHAR *command = expand(action->command), *arguments = NULL, *directory = expand(action->directory), *line;
+     DWORD code = ERROR_FILE_NOT_FOUND, wait;
++    HANDLE system_token = NULL;
++    void *system_env = NULL;
+     ULONGLONG limit;
+     size_t len;
++    BOOL started;
+ 
+     if (!command) goto done;
+     if (action->arguments)
+@@ -967,8 +988,23 @@ static DWORD run_action(struct run_task *task, const struct run_action *action,
+         wcscat(line, arguments);
+     }
+     TRACE("%s: %s\n", debugstr_w(task->path), debugstr_w(line));
+-    if (!CreateProcessW(NULL, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL,
+-                        directory && *directory ? directory : NULL, &si, &pi))
++    /* SYSTEM's task, of another publisher's program: as SYSTEM, as on Windows */
++    if (task->system && !sg_is_wine_builtin(line))
++    {
++        NTSTATUS status;
++        if (!(system_token = sg_create_system_token(&status)))
++            WARN("%s: could not create SYSTEM's token, status %#lx\n", debugstr_w(task->path), status);
++        else CreateEnvironmentBlock(&system_env, system_token, FALSE);
++    }
++    if (system_token)
++        started = CreateProcessAsUserW(system_token, NULL, line, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
++                                       system_env, directory && *directory ? directory : NULL, &si, &pi);
++    else
++        started = CreateProcessW(NULL, line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL,
++                                 directory && *directory ? directory : NULL, &si, &pi);
++    if (system_env) DestroyEnvironmentBlock(system_env);
++    if (system_token) CloseHandle(system_token);
++    if (!started)
+     {
+         code = GetLastError();
+         WARN("%s: could not start %s, error %lu\n", debugstr_w(task->path), debugstr_w(line), code);
