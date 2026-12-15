@@ -1,0 +1,116 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] explorer, winemenubuilder: Remove a shortcut's desktop menu entry when the shortcut is deleted.
+
+On Windows an entry of the Start menu goes as soon as its shortcut is
+deleted from a Start menu folder. winemenubuilder writes a Linux menu
+entry when a shortcut is saved, but removes the entries of shortcuts that
+are gone only at -r, which runs once when the prefix starts. A shortcut
+deleted while the prefix runs (a package update that installs its
+shortcut under a new name, an uninstaller, a person in a folder window)
+left a menu entry that started nothing until the prefix was started
+again from cold.
+
+The desktop process now watches the user's and the common Programs and
+Desktop folders, and once changes there have settled for a second runs
+the new winemenubuilder -m, which does only that cleanup: the entries,
+menu files and Software\Wine\MenuFiles values of shortcuts that no
+longer exist. A prefix with winemenubuilder disabled is not affected.
+
+Tested in a running prefix: of two shortcuts with menu entries, one
+deleted from the Unix side and one with "cmd /c del", both entries,
+their .menu files and their MenuFiles values were gone within 2 seconds;
+StartupApproved and StartupEntries were unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index e951d68..2aa42de 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -4630,6 +4630,60 @@ static DWORD WINAPI startup_watch_thread( void *arg )
+     return 0;
+ }
+ 
++/* Stained Glass OS: a shortcut's entry in the Linux desktop's menu goes with the shortcut, as an
++ * entry of Windows' Start menu goes when its shortcut is deleted.  winemenubuilder writes an entry
++ * when a shortcut is saved and removes those whose shortcut is gone only at -r, once per prefix
++ * start; a shortcut deleted while the prefix runs -- a package update that renames its shortcut,
++ * an uninstaller, a person in a folder window -- left an entry that started nothing.  When the
++ * Start menus or the desktops change, winemenubuilder -m removes the entries of the shortcuts that
++ * are gone.  A prefix without winemenubuilder does nothing here. */
++static DWORD WINAPI menu_watch_thread( void *arg )
++{
++    static const int folders[] = { CSIDL_PROGRAMS, CSIDL_COMMON_PROGRAMS, CSIDL_DESKTOPDIRECTORY,
++                                   CSIDL_COMMON_DESKTOPDIRECTORY };
++    HANDLE events[ARRAY_SIZE(folders)];
++    WCHAR dir[MAX_PATH], cmd[MAX_PATH], line[MAX_PATH + 8];
++    UINT count = 0, i;
++    DWORD ret;
++
++    for (i = 0; i < ARRAY_SIZE(folders); i++)
++    {
++        if (FAILED(SHGetFolderPathW( NULL, folders[i], NULL, SHGFP_TYPE_CURRENT, dir ))) continue;
++        events[count] = FindFirstChangeNotificationW( dir, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME |
++                                                      FILE_NOTIFY_CHANGE_DIR_NAME );
++        if (events[count] != INVALID_HANDLE_VALUE) count++;
++    }
++    if (!count) return 0;
++
++    GetSystemDirectoryW( cmd, MAX_PATH );
++    wcscat( cmd, L"\\winemenubuilder.exe" );
++    swprintf( line, ARRAY_SIZE(line), L"\"%s\" -m", cmd );
++    for (;;)
++    {
++        STARTUPINFOW si = { sizeof(si) };
++        PROCESS_INFORMATION pi;
++        WCHAR args[MAX_PATH + 8];
++
++        ret = WaitForMultipleObjects( count, events, FALSE, INFINITE );
++        if (ret >= WAIT_OBJECT_0 + count) break;
++        /* an installer or an update changes several at once: once they settle */
++        do
++        {
++            for (i = 0; i < count; i++)
++                while (WaitForSingleObject( events[i], 0 ) == WAIT_OBJECT_0) FindNextChangeNotification( events[i] );
++        } while ((ret = WaitForMultipleObjects( count, events, FALSE, 1000 )) < WAIT_OBJECT_0 + count);
++        if (ret != WAIT_TIMEOUT) break;
++        lstrcpyW( args, line );
++        if (CreateProcessW( cmd, args, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi ))
++        {
++            WaitForSingleObject( pi.hProcess, 30000 );
++            CloseHandle( pi.hProcess );
++            CloseHandle( pi.hThread );
++        }
++    }
++    return 0;
++}
++
+ static DWORD WINAPI device_watch_thread( void *arg )
+ {
+     DWORD serials[26] = {0}, mask = GetLogicalDrives(), i;
+@@ -4925,6 +4979,7 @@ void manage_desktop( WCHAR *arg )
+         if (enable_shell && (thread = CreateThread( NULL, 0, unelevated_open_thread, NULL, 0, NULL )))
+             CloseHandle( thread );
+         if ((thread = CreateThread( NULL, 0, startup_watch_thread, NULL, 0, NULL ))) CloseHandle( thread );
++        if ((thread = CreateThread( NULL, 0, menu_watch_thread, NULL, 0, NULL ))) CloseHandle( thread );
+         if ((thread = CreateThread( NULL, 0, background_task_thread, NULL, 0, NULL ))) CloseHandle( thread );
+         SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
+         ClipCursor( NULL );
+diff --git a/programs/winemenubuilder/winemenubuilder.c b/programs/winemenubuilder/winemenubuilder.c
+index 286e779..137cd3c 100644
+--- a/programs/winemenubuilder/winemenubuilder.c
++++ b/programs/winemenubuilder/winemenubuilder.c
+@@ -3541,6 +3541,13 @@ int PASCAL wWinMain (HINSTANCE hInstance, HINSTANCE prev, LPWSTR cmdline, int sh
+             prune_autostart();
+             continue;
+         }
++        /* Stained Glass OS: only the entries whose shortcut is gone (the shell runs it when a
++         * shortcut is removed from a Start menu or the desktop) */
++        if( !wcscmp( token, L"-m" ) )
++        {
++            cleanup_menus();
++            continue;
++        }
+         if( !wcscmp( token, L"-s" ) )
+         {
+             sync_autostart();
