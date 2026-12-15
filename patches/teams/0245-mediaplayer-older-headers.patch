@@ -1,0 +1,65 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media.playback.mediaplayer: Build with FFmpeg 7 and Vulkan headers before 1.4.310.
+
+The Unix library named VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR,
+which Vulkan headers before VK_KHR_internally_synchronized_queues lack
+(Debian trixie has 1.4.309), so it did not build there. Define the
+constant's value when the extension is not in the headers.
+
+Submissions to FFmpeg's Vulkan queue took FFmpeg's queue lock only when
+FF_API_VULKAN_SYNC_QUEUES was set. That macro first appears with FFmpeg 8,
+which deprecates the locks; FFmpeg 7 does not define it, although its
+queues are shared through those locks alone, so there the player's
+submissions raced FFmpeg's decoding threads on the same queue. Lock
+unless the macro says the locks are gone.
+
+Checked: builds without warnings against FFmpeg 8 and Vulkan 1.4.350
+(Fedora 45), where it does what it did, and compiles without warnings
+against FFmpeg 7.1.6 and Vulkan 1.4.309 (Debian trixie).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.c b/dlls/windows.media.playback.mediaplayer/unixlib.c
+index e58ecf2..f0226a9 100644
+--- a/dlls/windows.media.playback.mediaplayer/unixlib.c
++++ b/dlls/windows.media.playback.mediaplayer/unixlib.c
+@@ -53,6 +53,19 @@
+ 
+ #include "wine/debug.h"
+ 
++/* Vulkan headers before VK_KHR_internally_synchronized_queues (1.4.309 and older) */
++#ifndef VK_KHR_internally_synchronized_queues
++#define VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR 0x00000004
++#endif
++
++/* FFmpeg's queue locks: deprecated in FFmpeg 8 (FF_API_VULKAN_SYNC_QUEUES), the
++ * only way to share its queues before that (FFmpeg 7, where the macro does not exist) */
++#if !defined(FF_API_VULKAN_SYNC_QUEUES) || FF_API_VULKAN_SYNC_QUEUES
++#define SG_LOCK_FFMPEG_QUEUE 1
++#else
++#define SG_LOCK_FFMPEG_QUEUE 0
++#endif
++
+ WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
+ 
+ #define PLAYER_MAX_SOURCES 16
+@@ -620,16 +633,16 @@ failed:
+ /* the Vulkan device's queue, which FFmpeg's threads submit to as well */
+ static VkResult queue_submit( const VkSubmitInfo *submit, VkFence fence )
+ {
+-    AVHWDeviceContext *device_context = (AVHWDeviceContext *)vk_device->data;
+     VkResult result;
++#if SG_LOCK_FFMPEG_QUEUE
++    AVHWDeviceContext *device_context = (AVHWDeviceContext *)vk_device->data;
+ 
+-#if FF_API_VULKAN_SYNC_QUEUES
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+     ((AVVulkanDeviceContext *)device_context->hwctx)->lock_queue( device_context, vk_queue_family, 0 );
+ #endif
+     result = p_vkQueueSubmit( vk_queue, 1, submit, fence );
+-#if FF_API_VULKAN_SYNC_QUEUES
++#if SG_LOCK_FFMPEG_QUEUE
+     ((AVVulkanDeviceContext *)device_context->hwctx)->unlock_queue( device_context, vk_queue_family, 0 );
+ #pragma GCC diagnostic pop
+ #endif
