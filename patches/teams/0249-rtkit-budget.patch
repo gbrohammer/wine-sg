@@ -1,0 +1,215 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] server: Keep RealtimeKit for time-critical threads, and ask again after a refusal.
+
+Without RLIMIT_RTPRIO and RLIMIT_NICE, a desktop user's default, the
+host's RealtimeKit grants realtime scheduling and negative nice values.
+It grants each user a few threads at a time and a few requests in 20
+seconds (25 and 25 by default), shared with the sound server, the
+compositor and every other program. The server asked it for every
+thread above normal priority, twice for a time-critical one (a nice
+value, then realtime), and gave up on a thread after one refusal. A
+browser engine's raised GPU and network threads used the user's share
+up; an audio thread started later was refused both, ran at nice 0, and
+its stream broke up whenever every CPU was busy.
+
+Now a thread only above normal priority gets its nice value when
+RLIMIT_NICE allows it and nothing from RealtimeKit. A time-critical
+thread (priority 15 and above) makes one request, for realtime; when
+that is refused it asks for the nice value once and is asked for again
+later, after 1, 2, 4, 8 and 16 seconds and then every 20 (RealtimeKit's
+window), a few threads per round, until it is granted, ends or is no
+longer time-critical. The server's own nice value follows the
+time-critical threads only and is retried the same way.
+
+make test-rtkit: a stand-in RealtimeKit on a private system bus records
+the requests and refuses the first; the above-normal threads ask for
+nothing, a granted time-critical thread makes one request, the refused
+one is granted on the retry. Before: 3 of 7 checks failed.
+---
+diff --git a/server/scheduler.c b/server/scheduler.c
+index 55b964c..45274f9 100644
+--- a/server/scheduler.c
++++ b/server/scheduler.c
+@@ -25,9 +25,7 @@
+  * runs before every normal thread of the system.
+  *
+  * Here each priority becomes a nice value of the thread: below normal raises
+- * it (always allowed), above normal lowers it. Lowering needs RLIMIT_NICE;
+- * without it RealtimeKit, which sound servers use for their own threads, is
+- * asked on the system bus.
++ * it (always allowed), above normal lowers it, which needs RLIMIT_NICE.
+  *
+  * A nice value only gives a larger share of the CPU, not precedence: with every
+  * CPU busy (a build), a thread at nice -15 still waited for a CPU for tens of
+@@ -39,10 +37,22 @@
+  * and ntdll puts it back to normal scheduling (at its nice value), as Windows'
+  * multimedia scheduler lowers a thread that overruns its share.
+  *
++ * Without RLIMIT_RTPRIO and RLIMIT_NICE (a desktop user's default) the host's
++ * RealtimeKit grants realtime scheduling or a lower nice value on the system
++ * bus. It grants each user a few threads at a time and a few requests in 20
++ * seconds, shared with the sound server, the compositor and every other
++ * program: asking for every raised thread (a browser engine's GPU and network
++ * threads) used them up, and the next audio thread was refused and ran at
++ * normal priority. So only time-critical threads are taken to RealtimeKit,
++ * with one request (realtime), a nice value only when realtime is refused, and
++ * a refused thread is asked for again later (backing off up to RealtimeKit's
++ * 20 seconds), a few at a time, until it is granted or no longer
++ * time-critical.
++ *
+  * Every wait and every event such a thread sets is a request to this server,
+  * which on Windows is the kernel, working at the caller's priority. So the
+  * server takes the lowest nice value any thread has been given (never
+- * realtime: it serves every program). */
++ * realtime: it serves every program), asked for again too when refused. */
+ 
+ #include "config.h"
+ 
+@@ -68,6 +78,7 @@
+ #include "winternl.h"
+ 
+ #include "object.h"
++#include "file.h"
+ #include "process.h"
+ #include "thread.h"
+ 
+@@ -298,20 +309,99 @@ static int rtkit_set_nice( const struct thread *thread, int nice )
+ }
+ 
+ /* the server works at the priority of the highest thread it serves */
+-static void raise_server_priority( int nice )
++static int server_nice, server_wanted_nice;
++
++static int set_server_nice( int nice )
+ {
+-    static int server_nice;
+     pid_t pid = getpid();
+ 
+-    if (nice >= server_nice) return;
+     if (!setpriority( PRIO_PROCESS, 0, nice ) || ((errno == EACCES || errno == EPERM) &&
+         rtkit_set_nice_tid( pid, pid, nice )))
++    {
+         server_nice = nice;
+-    else
++        return 1;
++    }
++    if (debug_level) fprintf( stderr, "wineserver: cannot set its own nice %d\n", nice );
++    return 0;
++}
++
++/* time-critical threads RealtimeKit refused, asked for again later */
++#define RETRY_MAX_THREADS 32
++#define RETRY_PER_ROUND 4
++static struct thread *retry_threads[RETRY_MAX_THREADS];
++static unsigned int retry_count;
++static struct timeout_user *retry_timer;
++static unsigned int retry_round;
++
++static void retry_refused( void *private );
++
++static void schedule_retry(void)
++{
++    /* 1, 2, 4, 8, 16 seconds, then RealtimeKit's burst window of 20 */
++    timeout_t delay = retry_round < 5 ? (timeout_t)TICKS_PER_SEC << retry_round : 20 * (timeout_t)TICKS_PER_SEC;
++
++    if (retry_timer) return;
++    retry_timer = add_timeout_user( -delay, retry_refused, NULL );
++}
++
++static void drop_retry( unsigned int i )
++{
++    release_object( retry_threads[i] );
++    retry_threads[i] = retry_threads[--retry_count];
++}
++
++static void queue_retry( struct thread *thread )
++{
++    unsigned int i;
++
++    for (i = 0; i < retry_count; i++) if (retry_threads[i] == thread) return;
++    if (retry_count == RETRY_MAX_THREADS) return;
++    retry_threads[retry_count++] = (struct thread *)grab_object( thread );
++    schedule_retry();
++}
++
++static void retry_refused( void *private )
++{
++    unsigned int i = 0, tried = 0;
++
++    retry_timer = NULL;
++    while (i < retry_count)
+     {
+-        if (debug_level) fprintf( stderr, "wineserver: cannot set its own nice %d\n", nice );
+-        server_nice = nice;  /* not again */
++        struct thread *thread = retry_threads[i];
++
++        if (thread->state == TERMINATED || thread->unix_tid == -1 || thread->unix_realtime ||
++            get_base_priority( thread ) < REALTIME_PRIORITY)
++        {
++            drop_retry( i );
++            continue;
++        }
++        if (tried < RETRY_PER_ROUND)
++        {
++            tried++;
++            if (set_thread_realtime( thread, 1 ))
++            {
++                if (debug_level) fprintf( stderr, "wineserver: realtime scheduling for %04x granted on retry\n", thread->id );
++                thread->unix_realtime = 1;
++                drop_retry( i );
++                continue;
++            }
++        }
++        i++;
++    }
++    if (server_wanted_nice < server_nice) set_server_nice( server_wanted_nice );
++    if (retry_count || server_wanted_nice < server_nice)
++    {
++        retry_round++;
++        schedule_retry();
+     }
++    else retry_round = 0;
++}
++
++static void raise_server_priority( int nice )
++{
++    if (nice >= server_wanted_nice) return;
++    server_wanted_nice = nice;
++    if (!set_server_nice( nice )) schedule_retry();
+ }
+ 
+ /* apply a thread's Windows priority to its host thread */
+@@ -324,21 +414,25 @@ void apply_thread_priority( struct thread *thread )
+     nice = priority_nice[min( priority, 15 )];
+     realtime = priority >= REALTIME_PRIORITY;
+ 
+-    /* the nice value first: a realtime thread that overruns falls back to it */
++    /* the nice value first, within RLIMIT_NICE: a realtime thread that overruns falls back to it */
+     if (nice != thread->unix_nice)
+     {
+-        if (!setpriority( PRIO_PROCESS, thread->unix_tid, nice ) || ((errno == EACCES || errno == EPERM) &&
+-            nice < 0 && rtkit_set_nice( thread, nice )))
+-            thread->unix_nice = nice;
++        if (!setpriority( PRIO_PROCESS, thread->unix_tid, nice )) thread->unix_nice = nice;
+         else if (debug_level)
+             fprintf( stderr, "wineserver: cannot set nice %d for %04x: %s\n", nice, thread->id, strerror( errno ));
+-        raise_server_priority( nice );
+     }
++    if (nice < 0 && realtime) raise_server_priority( nice );
+     if (realtime != thread->unix_realtime)
+     {
+-        if (set_thread_realtime( thread, realtime ))
+-            thread->unix_realtime = realtime;
++        if (set_thread_realtime( thread, realtime )) thread->unix_realtime = realtime;
++        else if (realtime)
++        {
++            if (debug_level) fprintf( stderr, "wineserver: realtime scheduling refused for %04x, asking again later\n", thread->id );
++            /* refused: at least the nice value, and realtime again later */
++            if (nice < thread->unix_nice && rtkit_set_nice( thread, nice )) thread->unix_nice = nice;
++            queue_retry( thread );
++        }
+         else if (debug_level)
+-            fprintf( stderr, "wineserver: cannot %s realtime scheduling for %04x\n", realtime ? "give" : "take", thread->id );
++            fprintf( stderr, "wineserver: cannot take realtime scheduling from %04x\n", thread->id );
+     }
+ }
