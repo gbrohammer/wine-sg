@@ -446,20 +446,20 @@ index f9cd3a0..fd60eca 100644
 +    test_composition();
  }
 diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
-index 1e6515b..24c8810 100644
+index 8dbd760..c28aaee 100644
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
-@@ -1619,6 +1619,9 @@ struct x11drv_window_surface
-     struct x11drv_image  *image;
+@@ -1621,6 +1621,9 @@ struct x11drv_window_surface
      BOOL                  byteswap;
      BOOL                  keep_alpha; /* sheet of glass: the pixels' own alpha is shown */
+     BOOL                  bake;       /* (8804) colour key and constant alpha put into the pixels' alpha */
 +    BOOL                  noredir;    /* WS_EX_NOREDIRECTIONBITMAP: what is painted is not shown */
 +    Pixmap                gdi;        /* its image, under its window's layers with alpha (put_under_layers) */
 +    GC                    gdi_gc;
  };
  
  static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
-@@ -1967,7 +1970,8 @@ static BOOL put_over_backdrop( struct x11drv_window_surface *surface, XImage *xi
+@@ -1969,7 +1972,8 @@ static BOOL put_over_backdrop( struct x11drv_window_surface *surface, XImage *xi
          int wy = rect->top + dirty->top + y;
          for (x = 0; x < width; x++)
          {
@@ -469,7 +469,7 @@ index 1e6515b..24c8810 100644
              int wx = rect->left + dirty->left + x;
              if (wx >= 0 && wy >= 0 && wx < bd->width && wy < bd->height) b = bd->bits[wy * bd->width + wx];
              if (a == 0xff) buf[y * width + x] = p;
-@@ -2121,6 +2125,334 @@ static void dwm_extended_frame( struct x11drv_window_surface *surface, const BIT
+@@ -2226,6 +2230,334 @@ static void dwm_extended_frame( struct x11drv_window_surface *surface, const BIT
  #endif
  }
  
@@ -804,7 +804,7 @@ index 1e6515b..24c8810 100644
  /***********************************************************************
   *           x11drv_surface_flush
   */
-@@ -2133,6 +2465,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -2238,6 +2570,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      XImage *ximage = surface->image->ximage;
      const unsigned char *src = color_bits;
      unsigned char *dst = (unsigned char *)ximage->data;
@@ -813,15 +813,15 @@ index 1e6515b..24c8810 100644
  
      /* Stained Glass OS: a Linux program's window in this one (sg_embed.c) is
       * not painted over */
-@@ -2175,6 +2509,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
-     else dwm_extended_frame( surface, color_info, src, dst, ximage->bytes_per_line, dirty );
+@@ -2283,6 +2617,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
  
-     if (put_over_backdrop( surface, ximage, rect, dirty )) ;
+     if (put_baked_layered( surface, ximage, rect, dirty )) ;
+     else if (put_over_backdrop( surface, ximage, rect, dirty )) ;
 +    else if ((layered = put_under_layers( surface, ximage, rect, dirty, &layers, &full ))) ;
      else if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
          XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
                     dirty->top, rect->left + dirty->left, rect->top + dirty->top,
-@@ -2186,6 +2521,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -2294,6 +2629,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
          OffsetRect( &shown, rect->left, rect->top );
          vulkan_surfaces_reshow( surface->window, &shown );
      }
@@ -830,7 +830,7 @@ index 1e6515b..24c8810 100644
  
      if (shape_changed)
      {
-@@ -2219,6 +2556,7 @@ static void x11drv_surface_destroy( struct window_surface *window_surface )
+@@ -2327,6 +2664,7 @@ static void x11drv_surface_destroy( struct window_surface *window_surface )
      struct x11drv_window_surface *surface = get_x11_surface( window_surface );
  
      TRACE( "freeing %p\n", surface );
@@ -838,10 +838,10 @@ index 1e6515b..24c8810 100644
      if (surface->gc) XFreeGC( gdi_display, surface->gc );
      if (surface->image) x11drv_image_destroy( surface->image );
  }
-@@ -2333,11 +2671,17 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+@@ -2441,11 +2779,17 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
      struct window_surface *previous;
      struct x11drv_win_data *data;
-     BOOL glass = !layered && NtUserGetProp( hwnd, glass_prop );
+     BOOL glass = !layered && NtUserGetProp( hwnd, glass_prop ), bake;
 +    /* Stained Glass OS: a window without a redirection surface shows only what
 +     * DirectComposition and swap chains show in it: what is under it shows
 +     * elsewhere, as through a sheet of glass, and not what it paints */
@@ -858,14 +858,14 @@ index 1e6515b..24c8810 100644
      if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
      {
          Window window = get_x11_surface(previous)->window;
-@@ -2377,6 +2721,7 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+@@ -2486,6 +2830,7 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
      *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
-                                (layered || glass) ? data->use_alpha : FALSE );
+                                (layered || glass || bake) ? data->use_alpha : FALSE );
      if (*surface && glass && data->use_alpha) get_x11_surface( *surface )->keep_alpha = TRUE;
 +    if (*surface && noredir && data->use_alpha) get_x11_surface( *surface )->noredir = TRUE;
+     if (*surface && bake && data->vis.depth == 32) get_x11_surface( *surface )->bake = TRUE;
  
  done:
-     release_win_data( data );
 diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
 index 6926929..fb367c9 100644
 --- a/dlls/winex11.drv/event.c
@@ -1068,7 +1068,7 @@ index bfd81e9..99fa50b 100644
  
  /* REGION (HWND's visible part, relative to RECT's corner; 0: all of RECT)
 diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
-index d95792a..ca6ad67 100644
+index 2f39428..9f5e285 100644
 --- a/dlls/winex11.drv/x11drv.h
 +++ b/dlls/winex11.drv/x11drv.h
 @@ -300,6 +300,26 @@ struct xrender_layer
