@@ -1,0 +1,57 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winedbg: Show no crash dialog for the process that owns the desktop window.
+
+In automatic mode winedbg attaches to the crashed process, which stops
+all of its threads, and then waits for a click on its crash dialog. When
+the crashed process owns the desktop window, every program that talks to
+the desktop or the shell waits for that stopped process too, so the
+session froze until the dialog was answered (and before the previous
+change the dialog itself could not even be created). As for
+winedevice.exe, no dialog is shown for that process: the report is
+written and the process ends, as on Windows a crash of the shell shows
+no dialog. A program's crash still gets its dialog. The desktop window's
+owner is found from the thread GetWindowThreadProcessId reports for it.
+
+make test-crashdesk: after a thread of the desktop's process faults the
+debugger finishes and the process ends, a new process starts and an
+open program still answers; a program's crash still gets the dialog.
+Before: the debugger and the crashed process stayed stopped and new
+processes hung.
+---
+diff --git a/programs/winedbg/crashdlg.c b/programs/winedbg/crashdlg.c
+index f3ea0e7..58e67ac 100644
+--- a/programs/winedbg/crashdlg.c
++++ b/programs/winedbg/crashdlg.c
+@@ -356,6 +356,21 @@ static INT_PTR WINAPI details_dlg_proc( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+     return FALSE;
+ }
+ 
++/* Whether a process owns the desktop window. The thread GetWindowThreadProcessId gives for it is
++ * the desktop's own, whatever process id it is told. */
++static BOOL owns_desktop(DWORD pid)
++{
++    DWORD tid = GetWindowThreadProcessId(GetDesktopWindow(), NULL), owner = 0;
++    HANDLE thread;
++
++    if (tid && (thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid)))
++    {
++        owner = GetProcessIdOfThread(thread);
++        CloseHandle(thread);
++    }
++    return owner && owner == pid;
++}
++
+ int display_crash_dialog(void)
+ {
+     static const INITCOMMONCONTROLSEX init = { sizeof(init), ICC_LINK_CLASS };
+@@ -370,6 +385,10 @@ int display_crash_dialog(void)
+     g_ProgramName = get_program_name(hProcess);
+     CloseHandle(hProcess);
+     if (!wcscmp( g_ProgramName, L"winedevice.exe" )) return TRUE;
++    /* The desktop's process is stopped while the debugger is attached: while a dialog waited
++     * for a click, every program that talks to the desktop or the shell waited too. No dialog:
++     * the report is written and the process ends, as a shell's crash on Windows shows none. */
++    if (owns_desktop( dbg_curr_pid )) return TRUE;
+     InitCommonControlsEx( &init );
+     return DialogBoxW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_CRASH_DLG), NULL, crash_dlg_proc);
+ }
