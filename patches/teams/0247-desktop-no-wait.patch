@@ -1,0 +1,43 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: Do not wait for a desktop window that is already set up.
+
+load_desktop_driver() sent the desktop window WM_NULL and waited for the
+answer before reading the window's display device property, to be sure
+the window had been created. The desktop's process records the graphics
+driver before it creates the window and the window sets the property
+while being created, so once the property is there nothing needs to be
+waited for. The message made every process's first use of the desktop
+depend on the desktop thread answering: while that process was stopped,
+for instance by a debugger attached to it after one of its threads
+crashed, no new process could create a window, register a class or open
+a display DC, the automatic debugger's own crash dialog included. The
+message is now sent only while the property is missing.
+
+make test-crashdesk (with the winedbg change that follows): after a
+thread of the desktop's process faults, a process started afterwards no
+longer hangs.
+---
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+index 4a920dd..7ce509f 100644
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -966,10 +966,15 @@ static BOOL load_desktop_driver( HWND hwnd )
+     user_check_not_lock();
+ 
+     asciiz_to_unicode( driver_load_error, "The explorer process failed to start." );  /* default error */
+-    /* wait for graphics driver to be ready */
+-    send_message( hwnd, WM_NULL, 0, 0 );
+-
+-    guid_atom = HandleToULong( NtUserGetProp( hwnd, prop_nameW ));
++    /* Wait for the desktop window to be created: its process records the graphics driver before
++     * creating it, and the window sets the property while being created. Once the property is
++     * there, nothing is waited for: a desktop process that is busy or stopped (a debugger
++     * attached to it) would otherwise hold up every process that starts on its desktop. */
++    if (!(guid_atom = HandleToULong( NtUserGetProp( hwnd, prop_nameW ))))
++    {
++        send_message( hwnd, WM_NULL, 0, 0 );
++        guid_atom = HandleToULong( NtUserGetProp( hwnd, prop_nameW ));
++    }
+     memcpy( key, guid_key_prefixW, sizeof(guid_key_prefixW) );
+     ptr = key + ARRAYSIZE(guid_key_prefixW);
+     if (NtQueryInformationAtom( guid_atom, AtomBasicInformation, buf, sizeof(buf), NULL ))
