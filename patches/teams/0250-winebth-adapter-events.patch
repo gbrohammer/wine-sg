@@ -1,0 +1,138 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winebth.sys: Queue adapter events without a pending call, and keep a radio's other properties.
+
+The watcher set a pending call's notify only when there was no call
+(`if (!call)`): every event without one -- an adapter property change with
+nothing invalidated, such as the service class changing when a media
+player or endpoint registers with BlueZ, Powered or Discovering -- handed
+libdbus a NULL pending call. libdbus treats that as a fatal check failure
+and aborts; the abort in the driver host's unix call left its thread
+spinning at full CPU, and the radio got no further events. An event with a
+call never got its notify, so invalidated properties were never read back.
+
+Also:
+- the radio's name is read from the adapter's Alias (its Name until an
+  alias is set), which is what BlueZ sends to other devices and what
+  BluetoothGetRadioInfo reports; it was never read, so the name was empty;
+- the interfaces of InterfacesAdded and the invalidated property names are
+  read to the end (has_next skipped the last one), and a non-string
+  invalidated name is skipped instead of asserting;
+- a property change updates only the properties it carries and drops the
+  invalidated ones it could not read back; it replaced the radio's whole
+  property set, so a class change emptied its name and address.
+
+Checked by test/bluez-gate.sh (make test-bluez): a stand-in BlueZ on a
+private system bus announces an adapter, changes its class, invalidates its
+name and adds a second adapter whose Adapter1 is the last interface.
+Without this change 6 of 7 checks fail, among them the libdbus assertion
+and a driver host at 100% CPU; with it all pass.
+---
+diff --git a/dlls/winebth.sys/dbus.c b/dlls/winebth.sys/dbus.c
+index 62217e4..7021420 100644
+--- a/dlls/winebth.sys/dbus.c
++++ b/dlls/winebth.sys/dbus.c
+@@ -344,6 +344,18 @@ static void bluez_radio_prop_from_dict_entry( const char *prop_name, DBusMessage
+         props->powered = powered != 0;
+         *props_mask |= WINEBLUETOOTH_RADIO_PROPERTY_POWERED;
+     }
++    else if (wanted_props_mask & WINEBLUETOOTH_RADIO_PROPERTY_NAME &&
++             (!strcmp( prop_name, "Alias" ) ||
++              (!strcmp( prop_name, "Name" ) && !(*props_mask & WINEBLUETOOTH_RADIO_PROPERTY_NAME))) &&
++             p_dbus_message_iter_get_arg_type( variant ) == DBUS_TYPE_STRING)
++    {
++        /* the radio's local name: the adapter's alias, which BlueZ sends to other devices
++         * (its Name until an alias is set) */
++        const char *name;
++        p_dbus_message_iter_get_basic( variant, &name );
++        snprintf( props->name, sizeof(props->name), "%s", name );
++        *props_mask |= WINEBLUETOOTH_RADIO_PROPERTY_NAME;
++    }
+     else if (wanted_props_mask & WINEBLUETOOTH_RADIO_PROPERTY_VERSION &&
+              !strcmp( prop_name, "Version" ) &&
+              p_dbus_message_iter_get_arg_type( variant ) == DBUS_TYPE_BYTE)
+@@ -452,7 +464,9 @@ static BOOL bluez_event_list_queue_new_event_with_call(
+     event_entry->event_type = event_type;
+     event_entry->event = event;
+     event_entry->pending_call = call;
+-    if (!call)
++    /* Only an event that waits for a call is told when the call completes: libdbus treats a
++     * NULL pending call as a fatal error. */
++    if (call)
+         p_dbus_pending_call_set_notify( call, callback, &event_entry->event, NULL );
+     list_add_tail( event_list, &event_entry->entry );
+ 
+@@ -513,12 +527,17 @@ static UINT16 bluez_dbus_get_invalidated_properties_from_iter(
+ {
+     UINT16 mask = 0;
+ 
+-    while (p_dbus_message_iter_has_next( invalid_prop_iter ))
++    /* every element, the last one too: has_next tells whether one follows the current */
++    while (p_dbus_message_iter_get_arg_type( invalid_prop_iter ) != DBUS_TYPE_INVALID)
+     {
+         const char *prop_name;
+         SIZE_T i;
+ 
+-        assert( p_dbus_message_iter_get_arg_type( invalid_prop_iter ) == DBUS_TYPE_STRING );
++        if (p_dbus_message_iter_get_arg_type( invalid_prop_iter ) != DBUS_TYPE_STRING)
++        {
++            p_dbus_message_iter_next( invalid_prop_iter );
++            continue;
++        }
+         p_dbus_message_iter_get_basic( invalid_prop_iter, &prop_name );
+         for (i = 0; i < len; i++)
+         {
+@@ -551,7 +570,7 @@ static DBusHandlerResult bluez_filter( DBusConnection *conn, DBusMessage *msg, v
+         p_dbus_message_iter_get_basic( &iter, &object_path );
+         p_dbus_message_iter_next( &iter );
+         p_dbus_message_iter_recurse( &iter, &ifaces_iter );
+-        while (p_dbus_message_iter_has_next( &ifaces_iter ))
++        while (p_dbus_message_iter_get_arg_type( &ifaces_iter ) == DBUS_TYPE_DICT_ENTRY)
+         {
+             DBusMessageIter iface_entry;
+             const char *iface_name;
+@@ -657,6 +676,7 @@ static DBusHandlerResult bluez_filter( DBusConnection *conn, DBusMessage *msg, v
+             const char *prop_name;
+             const static struct bluez_object_property_masks radio_prop_masks[] = {
+                 { "Name", WINEBLUETOOTH_RADIO_PROPERTY_NAME },
++                { "Alias", WINEBLUETOOTH_RADIO_PROPERTY_NAME },
+                 { "Address", WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS },
+                 { "Discoverable", WINEBLUETOOTH_RADIO_PROPERTY_DISCOVERABLE },
+                 { "Connectable", WINEBLUETOOTH_RADIO_PROPERTY_CONNECTABLE },
+diff --git a/dlls/winebth.sys/winebth.c b/dlls/winebth.sys/winebth.c
+index fe7126b..817083c 100644
+--- a/dlls/winebth.sys/winebth.c
++++ b/dlls/winebth.sys/winebth.c
+@@ -421,7 +421,7 @@ static void update_bluetooth_radio_properties( struct winebluetooth_watcher_even
+     struct bluetooth_radio *device;
+     winebluetooth_radio_t radio = event.radio;
+     winebluetooth_radio_props_mask_t mask = event.changed_props_mask;
+-    struct winebluetooth_radio_properties props = event.props;
++    const struct winebluetooth_radio_properties *props = &event.props;
+ 
+     EnterCriticalSection( &device_list_cs );
+     LIST_FOR_EACH_ENTRY( device, &device_list, struct bluetooth_radio, entry )
+@@ -429,10 +429,20 @@ static void update_bluetooth_radio_properties( struct winebluetooth_watcher_even
+         if (winebluetooth_radio_equal( radio, device->radio ) && !device->removed)
+         {
+             EnterCriticalSection( &device->props_cs );
+-            device->props_mask = mask;
+-            device->props = props;
+-            bluetooth_radio_set_properties( device->device_obj, device->props_mask,
+-                                            &device->props );
++            /* an event carries what changed: the radio keeps its other properties, and loses
++             * those that were invalidated and could not be read back */
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_DISCOVERABLE) device->props.discoverable = props->discoverable;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_CONNECTABLE) device->props.connectable = props->connectable;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_DISCOVERING) device->props.discovering = props->discovering;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_PAIRABLE) device->props.pairable = props->pairable;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_POWERED) device->props.powered = props->powered;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS) device->props.address = props->address;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_NAME) memcpy( device->props.name, props->name, sizeof(props->name) );
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_CLASS) device->props.class = props->class;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_MANUFACTURER) device->props.manufacturer = props->manufacturer;
++            if (mask & WINEBLUETOOTH_RADIO_PROPERTY_VERSION) device->props.version = props->version;
++            device->props_mask = (device->props_mask & ~event.invalid_props_mask) | mask;
++            bluetooth_radio_set_properties( device->device_obj, mask, &device->props );
+             LeaveCriticalSection( &device->props_cs );
+             break;
+         }
