@@ -1,7 +1,10 @@
 /* layeredbake-probe: an owned WS_EX_LAYERED tool window with SetLayeredWindowAttributes
  * (colour key RGB(254,254,254) + alpha 128, as WinForms' Opacity + TransparencyKey make for
  * ObjectListView's GlassPanelForm), painted all key colour with a red 40x40 square at 20,20.
- * Prints the panel's X window id (its "__wine_x11_whole_window" property) and stays 20 s. */
+ * Prints the panel's X window id (its "__wine_x11_whole_window" property) and stays 20 s.
+ * The owner also has a layered child with the same attributes across its top (as a self-drawn
+ * title bar's input sink): "child" prints its X window id; it is drawn into the owner by the
+ * X server, so it must not be baked. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +36,7 @@ static LRESULT CALLBACK wndproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 int main( void )
 {
     WNDCLASSW wc = {0};
-    HWND owner, panel;
+    HWND owner, panel, child;
     DWORD start = GetTickCount();
     MSG msg;
 
@@ -46,10 +49,14 @@ int main( void )
     panel = CreateWindowExW( WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW, L"layeredbake",
                              L"layeredbake panel", WS_POPUP, 100, 100, 200, 150, owner, 0, 0, 0 );
     SetLayeredWindowAttributes( panel, RGB(254, 254, 254), 128, LWA_COLORKEY | LWA_ALPHA );
+    child = CreateWindowExW( WS_EX_LAYERED | WS_EX_TRANSPARENT, L"layeredbake", L"layeredbake child",
+                             WS_CHILD | WS_VISIBLE, 0, 0, 380, 40, owner, 0, 0, 0 );
+    SetLayeredWindowAttributes( child, RGB(254, 254, 254), 128, LWA_COLORKEY | LWA_ALPHA );
     ShowWindow( panel, SW_SHOWNOACTIVATE );
     UpdateWindow( panel );
     while (GetTickCount() - start < 3000)
         while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+    printf( "child 0x%lx\n", (unsigned long)(ULONG_PTR)GetPropA( child, "__wine_x11_whole_window" ) );
     printf( "panel 0x%lx\n", (unsigned long)(ULONG_PTR)GetPropA( panel, "__wine_x11_whole_window" ) );
     fflush( stdout );
     while (GetTickCount() - start < 20000)
