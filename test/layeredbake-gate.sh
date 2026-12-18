@@ -9,6 +9,9 @@
 # the panel is a 32-bit window, its key-coloured pixels fully transparent, its red
 # square red at half alpha, premultiplied (0x80800000). Without it Xvfb keeps the old
 # way (a 24-bit window, the key cut out by the shape mask).
+# A layered child window (a self-drawn title bar's input sink) is not baked: the X server
+# draws a child into its parent without blending, so a 32-bit child's transparent pixels
+# showed black across the parent's title bar.
 #
 #   WINE=/opt/wine-sg/bin/wine test/layeredbake-gate.sh
 #   WINESERVER=... when it is not beside $WINE (a build tree)
@@ -50,6 +53,11 @@ sleep 2
 W=\$(tr -d "\\r" < "\$2.probe" | sed -n "s/^panel //p")
 xwininfo -id "\$W" > "\$2.info" 2>&1
 xwd -silent -id "\$W" > "\$2.xwd" 2>/dev/null
+C=\$(tr -d "\\r" < "\$2.probe" | sed -n "s/^child //p")
+echo "\$C" > "\$2.child.id"
+# (xwd and xwininfo without a real id wait for a click)
+case "\$C" in 0x0|'') ;; *) xwininfo -id "\$C" > "\$2.child.info" 2>&1
+                           xwd -silent -id "\$C" > "\$2.child.xwd" 2>/dev/null ;; esac
 "$WINESERVER" -k
 EOS
 chmod +x "$T/run.sh"
@@ -90,6 +98,14 @@ if [ -s "$T/m1.xwd" ] && [ "${depth1:-}" = 32 ]; then
         fail "the red square is not premultiplied half-alpha red ($red)"
 else
     fail "no 32-bit picture of the baked panel"
+fi
+# the child is drawn in its parent's surface (no X window of its own), or in a 24-bit one
+cid=$(tr -d '\r' < "$T/m1.child.id" 2>/dev/null)
+cdepth=$(sed -n 's/.*Depth: *//p' "$T/m1.child.info" 2>/dev/null)
+echo "baking: layered child X window ${cid:-?}, depth ${cdepth:-none}"
+if [ -z "$cid" ]; then fail "the probe did not report its layered child"
+elif [ "$cid" = 0x0 ] || [ "${cdepth:-}" = 24 ]; then pass "a layered child window is not baked into a 32-bit X window"
+else fail "the layered child is a ${cdepth:-?}-bit X window of its own: its transparent pixels show black over its parent"
 fi
 [ $RC = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
 exit $RC
