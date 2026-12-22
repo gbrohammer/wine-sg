@@ -1,0 +1,618 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Draw a custom effect's own vertex buffer with its vertex shader.
+
+ID2D1DrawInfo::SetVertexProcessing() was a stub, so a custom effect that
+brings its own triangles could not be created, and a program that did not
+check drew with a null effect and crashed.
+
+CreateVertexBuffer() now makes the input layout, and SetVertexProcessing()
+takes the buffer, the options, the blend description, the range and the
+vertex shader, with the checks Windows makes. The triangles are drawn
+without culling, with Direct2D's clip space and input transforms in b0 and
+the effect's constants in b1; the default blend is source over, "no overlap"
+always blends over, and with a depth buffer the first triangle drawn stays.
+
+Not done: a vertex buffer without a shader, or a shader without a buffer
+(a FIXME).
+
+Checked with make test-d2dvertex; its probe gives the same results on
+Windows 11.
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index bc2475d..0a430b0 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -930,6 +930,13 @@ struct d2d_render_info
+     UINT32 input_desc_count;
+     ID2D1ResourceTexture **textures;
+     UINT32 texture_count;
++    /* SetVertexProcessing() */
++    struct d2d_device *device;
++    struct d2d_vertex_buffer *vertex_buffer;
++    ID3D11VertexShader *vertex_shader;
++    D2D1_VERTEX_OPTIONS vertex_options;
++    D2D1_VERTEX_RANGE vertex_range;
++    D2D1_BLEND_DESCRIPTION vertex_blend;
+ };
+ 
+ struct d2d_transform_node
+@@ -957,6 +964,8 @@ struct d2d_transform_graph
+     ID2D1TransformGraph ID2D1TransformGraph_iface;
+     LONG refcount;
+ 
++    struct d2d_device *device;          /* where its nodes' shaders are loaded */
++
+     struct d2d_transform_node_connection *inputs;
+     unsigned int input_count;
+ 
+@@ -1027,8 +1036,17 @@ struct d2d_vertex_buffer
+     BYTE *data;
+     UINT32 size;
+     unsigned int map_count;
++
++    /* a buffer with a custom layout: what a vertex shader is fed from it */
++    ID3D11Device1 *d3d_device;
++    ID3D11InputLayout *layout;
++    UINT32 stride;
++    ID3D11Buffer *d3d_buffer;           /* the data as last drawn, none when it changed */
+ };
+ 
++struct d2d_vertex_buffer *unsafe_impl_from_ID2D1VertexBuffer(ID2D1VertexBuffer *iface);
++HRESULT d2d_vertex_buffer_get_d3d_buffer(struct d2d_vertex_buffer *buffer, ID3D11Buffer **d3d_buffer);
++
+ enum d2d_command_list_state
+ {
+     D2D_COMMAND_LIST_STATE_INITIAL = 0,
+diff --git a/dlls/d2d1/effect.c b/dlls/d2d1/effect.c
+index f1aba3e..e048c81 100644
+--- a/dlls/d2d1/effect.c
++++ b/dlls/d2d1/effect.c
+@@ -84,6 +84,9 @@ static ULONG STDMETHODCALLTYPE d2d_vertex_buffer_Release(ID2D1VertexBuffer *ifac
+ 
+     if (!refcount)
+     {
++        if (buffer->d3d_buffer) ID3D11Buffer_Release(buffer->d3d_buffer);
++        if (buffer->layout) ID3D11InputLayout_Release(buffer->layout);
++        if (buffer->d3d_device) ID3D11Device1_Release(buffer->d3d_device);
+         free(buffer->data);
+         free(buffer);
+     }
+@@ -125,6 +128,11 @@ static HRESULT STDMETHODCALLTYPE d2d_vertex_buffer_Unmap(ID2D1VertexBuffer *ifac
+ #endif
+     if (buffer->map_count)
+         buffer->map_count--;
++    if (buffer->d3d_buffer)
++    {
++        ID3D11Buffer_Release(buffer->d3d_buffer);
++        buffer->d3d_buffer = NULL;
++    }
+     return S_OK;
+ }
+ 
+@@ -137,9 +145,68 @@ static const ID2D1VertexBufferVtbl d2d_vertex_buffer_vtbl =
+     d2d_vertex_buffer_Unmap,
+ };
+ 
+-static HRESULT d2d_vertex_buffer_create(const D2D1_VERTEX_BUFFER_PROPERTIES *properties, ID2D1VertexBuffer **buffer)
++struct d2d_vertex_buffer *unsafe_impl_from_ID2D1VertexBuffer(ID2D1VertexBuffer *iface)
++{
++    if (!iface)
++        return NULL;
++    assert(iface->lpVtbl == &d2d_vertex_buffer_vtbl);
++    return impl_from_ID2D1VertexBuffer(iface);
++}
++
++HRESULT d2d_vertex_buffer_get_d3d_buffer(struct d2d_vertex_buffer *buffer, ID3D11Buffer **d3d_buffer)
++{
++    D3D11_SUBRESOURCE_DATA data = { buffer->data };
++    D3D11_BUFFER_DESC desc = { 0 };
++    HRESULT hr;
++
++    if (!buffer->d3d_buffer)
++    {
++        desc.ByteWidth = buffer->size;
++        desc.Usage = D3D11_USAGE_DEFAULT;
++        desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
++        if (FAILED(hr = ID3D11Device1_CreateBuffer(buffer->d3d_device, &desc, &data, &buffer->d3d_buffer)))
++            return hr;
++    }
++    ID3D11Buffer_AddRef(*d3d_buffer = buffer->d3d_buffer);
++    return S_OK;
++}
++
++static HRESULT d2d_vertex_buffer_init_layout(struct d2d_vertex_buffer *buffer, ID3D11Device1 *d3d_device,
++        const D2D1_CUSTOM_VERTEX_BUFFER_PROPERTIES *properties)
++{
++    D3D11_INPUT_ELEMENT_DESC *elements;
++    unsigned int i;
++    HRESULT hr;
++
++    if (!(elements = calloc(max(properties->elementCount, 1), sizeof(*elements))))
++        return E_OUTOFMEMORY;
++    for (i = 0; i < properties->elementCount; ++i)
++    {
++        elements[i].SemanticName = properties->inputElements[i].semanticName;
++        elements[i].SemanticIndex = properties->inputElements[i].semanticIndex;
++        elements[i].Format = properties->inputElements[i].format;
++        elements[i].InputSlot = properties->inputElements[i].inputSlot;
++        elements[i].AlignedByteOffset = properties->inputElements[i].alignedByteOffset;
++        elements[i].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
++    }
++    hr = ID3D11Device1_CreateInputLayout(d3d_device, elements, properties->elementCount,
++            properties->shaderBufferWithInputSignature, properties->shaderBufferSize, &buffer->layout);
++    free(elements);
++    if (FAILED(hr))
++    {
++        WARN("Failed to create an input layout, hr %#lx.\n", hr);
++        return hr;
++    }
++    buffer->stride = properties->stride;
++    ID3D11Device1_AddRef(buffer->d3d_device = d3d_device);
++    return S_OK;
++}
++
++static HRESULT d2d_vertex_buffer_create(ID3D11Device1 *d3d_device, const D2D1_VERTEX_BUFFER_PROPERTIES *properties,
++        const D2D1_CUSTOM_VERTEX_BUFFER_PROPERTIES *custom_properties, ID2D1VertexBuffer **buffer)
+ {
+     struct d2d_vertex_buffer *object;
++    HRESULT hr;
+ 
+     if (!(object = calloc(1, sizeof(*object))))
+         return E_OUTOFMEMORY;
+@@ -154,6 +221,11 @@ static HRESULT d2d_vertex_buffer_create(const D2D1_VERTEX_BUFFER_PROPERTIES *pro
+     }
+     if (properties && properties->data)
+         memcpy(object->data, properties->data, object->size);
++    if (custom_properties && FAILED(hr = d2d_vertex_buffer_init_layout(object, d3d_device, custom_properties)))
++    {
++        ID2D1VertexBuffer_Release(&object->ID2D1VertexBuffer_iface);
++        return hr;
++    }
+ 
+     *buffer = &object->ID2D1VertexBuffer_iface;
+ 
+@@ -656,7 +728,7 @@ static struct d2d_transform_node * d2d_transform_graph_get_node(const struct d2d
+     return NULL;
+ }
+ 
+-static HRESULT d2d_transform_node_initialize(struct d2d_transform_node *node);
++static HRESULT d2d_transform_node_initialize(struct d2d_device *device, struct d2d_transform_node *node);
+ 
+ static HRESULT d2d_transform_graph_add_node(struct d2d_transform_graph *graph,
+         ID2D1TransformNode *object)
+@@ -681,7 +753,7 @@ static HRESULT d2d_transform_graph_add_node(struct d2d_transform_graph *graph,
+     /* A transform is given its draw info when it is added to a graph --
+      * effects that rebuild their graph in PrepareForRender set their
+      * shaders then. */
+-    return d2d_transform_node_initialize(node);
++    return d2d_transform_node_initialize(graph->device, node);
+ }
+ 
+ static void d2d_transform_node_disconnect(struct d2d_transform_node *node)
+@@ -967,7 +1039,8 @@ static const ID2D1TransformGraphVtbl d2d_transform_graph_vtbl =
+     d2d_transform_graph_SetPassthroughGraph,
+ };
+ 
+-static HRESULT d2d_transform_graph_create(UINT32 input_count, struct d2d_transform_graph **graph)
++static HRESULT d2d_transform_graph_create(struct d2d_device *device, UINT32 input_count,
++        struct d2d_transform_graph **graph)
+ {
+     struct d2d_transform_graph *object;
+ 
+@@ -975,6 +1048,7 @@ static HRESULT d2d_transform_graph_create(UINT32 input_count, struct d2d_transfo
+         return E_OUTOFMEMORY;
+ 
+     object->ID2D1TransformGraph_iface.lpVtbl = &d2d_transform_graph_vtbl;
++    object->device = device;
+     object->refcount = 1;
+     list_init(&object->nodes);
+ 
+@@ -2248,13 +2322,14 @@ static HRESULT STDMETHODCALLTYPE d2d_effect_context_CreateVertexBuffer(ID2D1Effe
+     struct d2d_device_context *context = effect_context->device_context;
+     HRESULT hr;
+ 
+-    FIXME("iface %p, buffer_properties %p, id %s, custom_buffer_properties %p, buffer %p: custom layouts are ignored.\n",
++    TRACE("iface %p, buffer_properties %p, id %s, custom_buffer_properties %p, buffer %p.\n",
+             iface, buffer_properties, debugstr_guid(id), custom_buffer_properties, buffer);
+ 
+     if (id && d2d_device_get_indexed_object(&context->vertex_buffers, id, (IUnknown **)buffer))
+         return S_OK;
+ 
+-    if (SUCCEEDED(hr = d2d_vertex_buffer_create(buffer_properties, buffer)))
++    if (SUCCEEDED(hr = d2d_vertex_buffer_create(context->d3d_device, buffer_properties,
++            custom_buffer_properties, buffer)))
+     {
+         if (id)
+             hr = d2d_device_add_indexed_object(&context->vertex_buffers, id, (IUnknown *)*buffer);
+@@ -2672,7 +2747,7 @@ static HRESULT d2d_effect_set_input_count(struct d2d_effect *effect, UINT32 coun
+         ID2D1TransformGraph_Release(&effect->graph->ID2D1TransformGraph_iface);
+         effect->graph = NULL;
+ 
+-        if (SUCCEEDED(hr = d2d_transform_graph_create(count, &effect->graph)))
++        if (SUCCEEDED(hr = d2d_transform_graph_create(effect->effect_context->device_context->device, count, &effect->graph)))
+         {
+             if (FAILED(hr = ID2D1EffectImpl_SetGraph(effect->impl, &effect->graph->ID2D1TransformGraph_iface)))
+                 WARN("Failed to set a new transform graph, hr %#lx.\n", hr);
+@@ -3106,6 +3181,10 @@ static ULONG STDMETHODCALLTYPE d2d_draw_info_Release(ID2D1DrawInfo *iface)
+             if (render_info->textures[i])
+                 ID2D1ResourceTexture_Release(render_info->textures[i]);
+         }
++        if (render_info->vertex_buffer)
++            ID2D1VertexBuffer_Release(&render_info->vertex_buffer->ID2D1VertexBuffer_iface);
++        if (render_info->vertex_shader)
++            ID3D11VertexShader_Release(render_info->vertex_shader);
+         free(render_info->textures);
+         free(render_info->input_descs);
+         free(render_info->ps_constants);
+@@ -3259,10 +3338,77 @@ static HRESULT STDMETHODCALLTYPE d2d_draw_info_SetVertexProcessing(ID2D1DrawInfo
+         const D2D1_BLEND_DESCRIPTION *description, const D2D1_VERTEX_RANGE *range,
+         const GUID *shader)
+ {
+-    FIXME("iface %p, buffer %p, options %#x, description %p, range %p, shader %s stub.\n",
++    static const D2D1_BLEND_DESCRIPTION over =
++    {
++        D2D1_BLEND_ONE, D2D1_BLEND_INV_SRC_ALPHA, D2D1_BLEND_OPERATION_ADD,
++        D2D1_BLEND_ONE, D2D1_BLEND_INV_SRC_ALPHA, D2D1_BLEND_OPERATION_ADD, { 1.0f, 1.0f, 1.0f, 1.0f },
++    };
++    static const D2D1_BLEND_DESCRIPTION copy =
++    {
++        D2D1_BLEND_ONE, D2D1_BLEND_ZERO, D2D1_BLEND_OPERATION_ADD,
++        D2D1_BLEND_ONE, D2D1_BLEND_ZERO, D2D1_BLEND_OPERATION_ADD, { 1.0f, 1.0f, 1.0f, 1.0f },
++    };
++    struct d2d_render_info *render_info = impl_from_ID2D1DrawInfo(iface);
++    struct d2d_vertex_buffer *vertex_buffer = unsafe_impl_from_ID2D1VertexBuffer(buffer);
++    D2D1_VERTEX_RANGE vertices = { 0 };
++    ID3D11VertexShader *vertex_shader = NULL;
++    IUnknown *object;
++
++    TRACE("iface %p, buffer %p, options %#x, description %p, range %p, shader %s.\n",
+             iface, buffer, options, description, range, debugstr_guid(shader));
+ 
+-    return E_NOTIMPL;
++    if (options & ~(D2D1_VERTEX_OPTIONS_DO_NOT_CLEAR | D2D1_VERTEX_OPTIONS_USE_DEPTH_BUFFER
++            | D2D1_VERTEX_OPTIONS_ASSUME_NO_OVERLAP))
++        return E_INVALIDARG;
++    if ((options & D2D1_VERTEX_OPTIONS_USE_DEPTH_BUFFER) && (options & D2D1_VERTEX_OPTIONS_ASSUME_NO_OVERLAP))
++        return E_INVALIDARG;
++    /* Only a copy, exactly as Direct2D describes one, may leave the output as it is. */
++    if ((options & D2D1_VERTEX_OPTIONS_DO_NOT_CLEAR)
++            && (!description || memcmp(description, &copy, sizeof(copy))))
++        return E_INVALIDARG;
++
++    if (vertex_buffer)
++    {
++        UINT32 count;
++
++        /* only a buffer with a custom layout is accepted */
++        if (!vertex_buffer->layout || !vertex_buffer->stride)
++            return E_INVALIDARG;
++        count = vertex_buffer->size / vertex_buffer->stride;
++        if (range)
++            vertices = *range;
++        else
++            vertices.vertexCount = count;
++        if (!vertices.vertexCount || vertices.vertexCount % 3 || vertices.startVertex > count
++                || vertices.vertexCount > count - vertices.startVertex)
++            return E_INVALIDARG;
++    }
++
++    if (shader)
++    {
++        if (!d2d_device_get_indexed_object(&render_info->device->shaders, shader, &object))
++            return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++        if (FAILED(IUnknown_QueryInterface(object, &IID_ID3D11VertexShader, (void **)&vertex_shader)))
++            vertex_shader = NULL;
++        IUnknown_Release(object);
++        if (!vertex_shader)
++            return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++    }
++
++    if (vertex_buffer)
++        ID2D1VertexBuffer_AddRef(buffer);
++    if (render_info->vertex_buffer)
++        ID2D1VertexBuffer_Release(&render_info->vertex_buffer->ID2D1VertexBuffer_iface);
++    render_info->vertex_buffer = vertex_buffer;
++    if (render_info->vertex_shader)
++        ID3D11VertexShader_Release(render_info->vertex_shader);
++    render_info->vertex_shader = vertex_shader;
++    render_info->vertex_options = options;
++    render_info->vertex_range = vertices;
++    /* geometry said not to overlap is blended over, whatever the description */
++    render_info->vertex_blend = description && !(options & D2D1_VERTEX_OPTIONS_ASSUME_NO_OVERLAP)
++            ? *description : over;
++    return S_OK;
+ }
+ 
+ /* wine-sg 9204: ID2D1ComputeInfo, the same object as the draw info: what a compute transform says
+@@ -3375,7 +3521,7 @@ static const ID2D1DrawInfoVtbl d2d_draw_info_vtbl =
+     d2d_draw_info_SetVertexProcessing,
+ };
+ 
+-static HRESULT d2d_effect_render_info_create(struct d2d_render_info **obj)
++static HRESULT d2d_effect_render_info_create(struct d2d_device *device, struct d2d_render_info **obj)
+ {
+     struct d2d_render_info *object;
+ 
+@@ -3384,6 +3530,7 @@ static HRESULT d2d_effect_render_info_create(struct d2d_render_info **obj)
+ 
+     object->ID2D1DrawInfo_iface.lpVtbl = &d2d_draw_info_vtbl;
+     object->ID2D1ComputeInfo_iface.lpVtbl = &d2d_compute_info_vtbl;
++    object->device = device;
+     object->refcount = 1;
+ 
+     *obj = object;
+@@ -3414,7 +3561,7 @@ static bool d2d_transform_node_needs_render_info(const struct d2d_transform_node
+     return false;
+ }
+ 
+-static HRESULT d2d_transform_node_initialize(struct d2d_transform_node *node)
++static HRESULT d2d_transform_node_initialize(struct d2d_device *device, struct d2d_transform_node *node)
+ {
+     ID2D1SourceTransform *source_transform;
+     ID2D1ComputeTransform *compute_transform;
+@@ -3425,7 +3572,7 @@ static HRESULT d2d_transform_node_initialize(struct d2d_transform_node *node)
+         return S_OK;
+     if (d2d_transform_node_needs_render_info(node) && !node->render_info)
+     {
+-        if (FAILED(hr = d2d_effect_render_info_create(&node->render_info)))
++        if (FAILED(hr = d2d_effect_render_info_create(device, &node->render_info)))
+             return hr;
+     }
+ 
+@@ -3481,7 +3628,7 @@ static HRESULT d2d_effect_transform_graph_initialize_nodes(struct d2d_transform_
+ 
+     LIST_FOR_EACH_ENTRY(node, &graph->nodes, struct d2d_transform_node, entry)
+     {
+-        if (FAILED(hr = d2d_transform_node_initialize(node)))
++        if (FAILED(hr = d2d_transform_node_initialize(graph->device, node)))
+             return hr;
+     }
+ 
+@@ -3535,7 +3682,7 @@ HRESULT d2d_effect_create(struct d2d_device_context *context, const CLSID *effec
+     d2d_effect_get_value(object, D2D1_PROPERTY_INPUTS, D2D1_PROPERTY_TYPE_ARRAY, (BYTE *)&input_count, sizeof(input_count));
+     d2d_effect_set_input_count(object, input_count);
+ 
+-    if (FAILED(hr = d2d_transform_graph_create(input_count, &object->graph)))
++    if (FAILED(hr = d2d_transform_graph_create(context->device, input_count, &object->graph)))
+     {
+         ID2D1EffectContext2_Release(&effect_context->ID2D1EffectContext2_iface);
+         return hr;
+diff --git a/dlls/d2d1/effect_render.c b/dlls/d2d1/effect_render.c
+index 8261a16..44c18ac 100644
+--- a/dlls/d2d1/effect_render.c
++++ b/dlls/d2d1/effect_render.c
+@@ -873,7 +873,83 @@ struct fx_pass_input
+     D3D11_FILTER filter;
+ };
+ 
+-/* one pass: a quad over the output rectangle */
++static HRESULT fx_create_constant_buffer(struct fx_renderer *r, const void *constants, UINT32 size,
++        ID3D11Buffer **buffer)
++{
++    D3D11_SUBRESOURCE_DATA data = { 0 };
++    D3D11_BUFFER_DESC desc = { 0 };
++    void *padded;
++    HRESULT hr;
++
++    desc.ByteWidth = (size + 15) & ~15u;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++    if (!(padded = calloc(1, desc.ByteWidth)))
++        return E_OUTOFMEMORY;
++    memcpy(padded, constants, size);
++    data.pSysMem = padded;
++    hr = ID3D11Device1_CreateBuffer(r->device, &desc, &data, buffer);
++    free(padded);
++    return hr;
++}
++
++/* how an effect's own triangles are drawn: seen from both sides, blended as it said, and with a
++ * depth buffer when it asked for one (the first drawn stays in front of others at its depth) */
++static HRESULT fx_mesh_states(struct fx_renderer *r, const struct d2d_render_info *info, const D2D1_RECT_L *rect,
++        ID3D11RasterizerState **rs, ID3D11DepthStencilState **ds, ID3D11DepthStencilView **dsv,
++        ID3D11BlendState **blend)
++{
++    const D2D1_BLEND_DESCRIPTION *b = &info->vertex_blend;
++    D3D11_DEPTH_STENCIL_DESC depth_desc = { 0 };
++    D3D11_RASTERIZER_DESC raster_desc = { 0 };
++    D3D11_TEXTURE2D_DESC texture_desc = { 0 };
++    D3D11_BLEND_DESC blend_desc = { 0 };
++    ID3D11Texture2D *texture;
++    HRESULT hr;
++
++    raster_desc.FillMode = D3D11_FILL_SOLID;
++    raster_desc.CullMode = D3D11_CULL_NONE;
++    raster_desc.DepthClipEnable = TRUE;
++    if (FAILED(hr = ID3D11Device1_CreateRasterizerState(r->device, &raster_desc, rs)))
++        return hr;
++
++    /* the blend and blend operation values are Direct3D's */
++    blend_desc.RenderTarget[0].BlendEnable = TRUE;
++    blend_desc.RenderTarget[0].SrcBlend = (D3D11_BLEND)b->sourceBlend;
++    blend_desc.RenderTarget[0].DestBlend = (D3D11_BLEND)b->destinationBlend;
++    blend_desc.RenderTarget[0].BlendOp = (D3D11_BLEND_OP)b->blendOperation;
++    blend_desc.RenderTarget[0].SrcBlendAlpha = (D3D11_BLEND)b->sourceBlendAlpha;
++    blend_desc.RenderTarget[0].DestBlendAlpha = (D3D11_BLEND)b->destinationBlendAlpha;
++    blend_desc.RenderTarget[0].BlendOpAlpha = (D3D11_BLEND_OP)b->blendOperationAlpha;
++    blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
++    if (FAILED(hr = ID3D11Device1_CreateBlendState(r->device, &blend_desc, blend)))
++        return hr;
++
++    depth_desc.DepthEnable = !!(info->vertex_options & D2D1_VERTEX_OPTIONS_USE_DEPTH_BUFFER);
++    depth_desc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
++    depth_desc.DepthFunc = D3D11_COMPARISON_LESS;
++    if (FAILED(hr = ID3D11Device1_CreateDepthStencilState(r->device, &depth_desc, ds)))
++        return hr;
++    if (!depth_desc.DepthEnable)
++        return S_OK;
++
++    texture_desc.Width = rect->right - rect->left;
++    texture_desc.Height = rect->bottom - rect->top;
++    texture_desc.MipLevels = 1;
++    texture_desc.ArraySize = 1;
++    texture_desc.Format = DXGI_FORMAT_D32_FLOAT;
++    texture_desc.SampleDesc.Count = 1;
++    texture_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
++    if (FAILED(hr = ID3D11Device1_CreateTexture2D(r->device, &texture_desc, NULL, &texture)))
++        return hr;
++    hr = ID3D11Device1_CreateDepthStencilView(r->device, (ID3D11Resource *)texture, NULL, dsv);
++    ID3D11Texture2D_Release(texture);
++    if (SUCCEEDED(hr))
++        ID3D11DeviceContext1_ClearDepthStencilView(r->dc, *dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
++    return hr;
++}
++
++/* one pass: a quad over the output rectangle, or the triangles a custom node brings itself */
+ static HRESULT fx_draw(struct fx_renderer *r, ID3D11VertexShader *vs, ID3D11PixelShader *ps,
+         const D2D1_RECT_L *rect, const struct fx_pass_input *inputs, unsigned int input_count,
+         const void *constants, UINT32 constants_size, ID3D11BlendState *blend, BOOL keep, struct fx_texture *out)
+@@ -886,6 +962,13 @@ static HRESULT fx_draw(struct fx_renderer *r, ID3D11VertexShader *vs, ID3D11Pixe
+     ID3D11ShaderResourceView *srvs[16] = { 0 }, *res_srvs[16] = { 0 };
+     ID3D11SamplerState *samplers[16] = { 0 };
+     ID3D11Buffer *vs_cb = NULL, *ps_cb = NULL;
++    const struct d2d_render_info *info = r->resources;
++    const BOOL custom_vs = info && info->vertex_shader;
++    ID3D11Buffer *vs_cb2 = NULL, *vb = NULL;
++    ID3D11RasterizerState *rs = NULL;
++    ID3D11DepthStencilState *ds = NULL;
++    ID3D11DepthStencilView *dsv = NULL;
++    ID3D11BlendState *mesh_blend = NULL;
+     ID3D11RenderTargetView *rtv = NULL;
+     D3D11_SUBRESOURCE_DATA data;
+     D3D11_SAMPLER_DESC sampler_desc;
+@@ -910,6 +993,15 @@ static HRESULT fx_draw(struct fx_renderer *r, ID3D11VertexShader *vs, ID3D11Pixe
+     vs_constants.o[1] = rect->top;
+     vs_constants.o[2] = rect->right - rect->left;
+     vs_constants.o[3] = rect->bottom - rect->top;
++    if (custom_vs)
++    {
++        /* what an effect's own vertex shader is given (ClipSpaceTransforms): scale and offset,
++         * for x then y, from the scene to the output's clip space, then to each input's texels */
++        vs_constants.o[0] = 2.0f / (rect->right - rect->left);
++        vs_constants.o[1] = -1.0f - rect->left * vs_constants.o[0];
++        vs_constants.o[2] = -2.0f / (rect->bottom - rect->top);
++        vs_constants.o[3] = 1.0f - rect->top * vs_constants.o[2];
++    }
+     for (i = 0; i < input_count; ++i)
+     {
+         const struct fx_texture *t = inputs[i].texture;
+@@ -920,6 +1012,13 @@ static HRESULT fx_draw(struct fx_renderer *r, ID3D11VertexShader *vs, ID3D11Pixe
+         vs_constants.i[i][1] = t->rect.top;
+         vs_constants.i[i][2] = 1.0f / (t->rect.right - t->rect.left);
+         vs_constants.i[i][3] = 1.0f / (t->rect.bottom - t->rect.top);
++        if (custom_vs)
++        {
++            vs_constants.i[i][0] = 1.0f / (t->rect.right - t->rect.left);
++            vs_constants.i[i][1] = -t->rect.left * vs_constants.i[i][0];
++            vs_constants.i[i][2] = 1.0f / (t->rect.bottom - t->rect.top);
++            vs_constants.i[i][3] = -t->rect.top * vs_constants.i[i][2];
++        }
+         srvs[i] = t->srv;
+ 
+         memset(&sampler_desc, 0, sizeof(sampler_desc));
+@@ -958,21 +1057,16 @@ static HRESULT fx_draw(struct fx_renderer *r, ID3D11VertexShader *vs, ID3D11Pixe
+     data.SysMemPitch = data.SysMemSlicePitch = 0;
+     if (FAILED(hr = ID3D11Device1_CreateBuffer(r->device, &buffer_desc, &data, &vs_cb)))
+         goto done;
+-    if (constants_size)
++    if (constants_size && FAILED(hr = fx_create_constant_buffer(r, constants, constants_size, &ps_cb)))
++        goto done;
++    if (custom_vs)
+     {
+-        void *padded;
+-
+-        buffer_desc.ByteWidth = (constants_size + 15) & ~15u;
+-        if (!(padded = calloc(1, buffer_desc.ByteWidth)))
+-        {
+-            hr = E_OUTOFMEMORY;
++        if (info->vs_constants_size
++                && FAILED(hr = fx_create_constant_buffer(r, info->vs_constants, info->vs_constants_size, &vs_cb2)))
+             goto done;
+-        }
+-        memcpy(padded, constants, constants_size);
+-        data.pSysMem = padded;
+-        hr = ID3D11Device1_CreateBuffer(r->device, &buffer_desc, &data, &ps_cb);
+-        free(padded);
+-        if (FAILED(hr))
++        if (FAILED(hr = d2d_vertex_buffer_get_d3d_buffer(info->vertex_buffer, &vb)))
++            goto done;
++        if (FAILED(hr = fx_mesh_states(r, info, rect, &rs, &ds, &dsv, &mesh_blend)))
+             goto done;
+     }
+ 
+@@ -990,19 +1084,40 @@ static HRESULT fx_draw(struct fx_renderer *r, ID3D11VertexShader *vs, ID3D11Pixe
+     else
+         ID3D11DeviceContext1_ClearRenderTargetView(r->dc, rtv, transparent);
+ 
+-    ID3D11DeviceContext1_IASetInputLayout(r->dc, NULL);
+-    ID3D11DeviceContext1_IASetPrimitiveTopology(r->dc, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+-    ID3D11DeviceContext1_VSSetShader(r->dc, vs, NULL, 0);
++    ID3D11DeviceContext1_IASetInputLayout(r->dc, custom_vs ? info->vertex_buffer->layout : NULL);
++    ID3D11DeviceContext1_IASetPrimitiveTopology(r->dc, custom_vs ? D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
++            : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
++    if (custom_vs)
++    {
++        UINT offset = 0;
++
++        ID3D11DeviceContext1_IASetVertexBuffers(r->dc, 0, 1, &vb, &info->vertex_buffer->stride, &offset);
++        ID3D11DeviceContext1_VSSetConstantBuffers(r->dc, 1, 1, &vs_cb2);
++    }
++    ID3D11DeviceContext1_VSSetShader(r->dc, custom_vs ? info->vertex_shader : vs, NULL, 0);
+     ID3D11DeviceContext1_VSSetConstantBuffers(r->dc, 0, 1, &vs_cb);
+     ID3D11DeviceContext1_PSSetShader(r->dc, ps, NULL, 0);
+     ID3D11DeviceContext1_PSSetConstantBuffers(r->dc, 0, 1, &ps_cb);
+     ID3D11DeviceContext1_PSSetShaderResources(r->dc, 0, 16, srvs);
+     ID3D11DeviceContext1_PSSetSamplers(r->dc, 0, 16, samplers);
+     ID3D11DeviceContext1_RSSetViewports(r->dc, 1, &vp);
+-    ID3D11DeviceContext1_RSSetState(r->dc, NULL);
+-    ID3D11DeviceContext1_OMSetBlendState(r->dc, blend, NULL, D3D11_DEFAULT_SAMPLE_MASK);
+-    ID3D11DeviceContext1_OMSetRenderTargets(r->dc, 1, &rtv, NULL);
+-    ID3D11DeviceContext1_Draw(r->dc, 4, 0);
++    ID3D11DeviceContext1_RSSetState(r->dc, rs);
++    if (custom_vs)
++    {
++        ID3D11DeviceContext1_OMSetBlendState(r->dc, mesh_blend, info->vertex_blend.blendFactor,
++                D3D11_DEFAULT_SAMPLE_MASK);
++        ID3D11DeviceContext1_OMSetDepthStencilState(r->dc, ds, 0);
++        ID3D11DeviceContext1_OMSetRenderTargets(r->dc, 1, &rtv, dsv);
++        ID3D11DeviceContext1_Draw(r->dc, info->vertex_range.vertexCount, info->vertex_range.startVertex);
++        ID3D11DeviceContext1_OMSetDepthStencilState(r->dc, NULL, 0);
++        ID3D11DeviceContext1_RSSetState(r->dc, NULL);
++    }
++    else
++    {
++        ID3D11DeviceContext1_OMSetBlendState(r->dc, blend, NULL, D3D11_DEFAULT_SAMPLE_MASK);
++        ID3D11DeviceContext1_OMSetRenderTargets(r->dc, 1, &rtv, NULL);
++        ID3D11DeviceContext1_Draw(r->dc, 4, 0);
++    }
+ 
+     /* let go of the inputs and the output */
+     memset(srvs, 0, sizeof(srvs));
+@@ -1017,6 +1132,12 @@ done:
+         if (res_srvs[i]) ID3D11ShaderResourceView_Release(res_srvs[i]);
+     if (vs_cb) ID3D11Buffer_Release(vs_cb);
+     if (ps_cb) ID3D11Buffer_Release(ps_cb);
++    if (vs_cb2) ID3D11Buffer_Release(vs_cb2);
++    if (vb) ID3D11Buffer_Release(vb);
++    if (rs) ID3D11RasterizerState_Release(rs);
++    if (ds) ID3D11DepthStencilState_Release(ds);
++    if (dsv) ID3D11DepthStencilView_Release(dsv);
++    if (mesh_blend) ID3D11BlendState_Release(mesh_blend);
+     if (rtv) ID3D11RenderTargetView_Release(rtv);
+     if (FAILED(hr) && !keep)
+         fx_texture_release(out);
+@@ -2334,6 +2455,14 @@ static HRESULT fx_render_node(struct fx_renderer *r, struct d2d_effect *effect,
+             FIXME("Draw transform %p has no pixel shader.\n", node->object);
+             goto done;
+         }
++        if (!info->vertex_buffer != !info->vertex_shader)
++        {
++            /* Direct2D fails to draw its own mesh with a custom shader (its layout is not known) */
++            FIXME("Draw transform %p has only a vertex %s.\n", node->object, info->vertex_buffer ? "buffer" : "shader");
++            if (info->vertex_shader)
++                hr = E_INVALIDARG;
++            goto done;
++        }
+         if (FAILED(hr = fx_get_shaders(r, &info->pixel_shader, &ps, &vs)))
+             goto done;
+         for (i = 0; i < min(n, 16); ++i)
