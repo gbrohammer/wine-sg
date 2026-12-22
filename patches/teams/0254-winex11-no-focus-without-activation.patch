@@ -1,0 +1,140 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] winex11.drv: Ask for no focus for a window shown without activation.
+
+A program can show a window without activating it (SW_SHOWNOACTIVATE,
+SW_SHOWNA, SWP_NOACTIVATE), as notifications do. The window manager was not
+told, focused the new window as any other, and the keyboard went from the
+program the user was typing in to the notification.
+
+Such a window now has a _NET_WM_USER_TIME of 0 when it is mapped, which is
+how EWMH asks for no focus. It takes the process's user time again when it
+gets the focus, or when it is next shown to be activated.
+
+Checked with make test-noactivate, and under KWin: a framed or topmost
+window shown in these ways leaves the focus where it was, and a click still
+focuses it.
+---
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index 789f372..18b4178 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -745,7 +745,10 @@ static void set_input_focus( struct x11drv_win_data *data )
+     if (data->embedder)
+         xembed_request_focus( data->display, data->embedder, timestamp );
+     else if (!sg_embed_focus( data ))   /* a Linux program's window in it has it */
++    {
++        window_set_user_time( data, TRUE );
+         XSetInputFocus( data->display, data->whole_window, RevertToParent, timestamp );
++    }
+ 
+ }
+ 
+@@ -1011,6 +1014,16 @@ static BOOL X11DRV_FocusIn( HWND hwnd, XEvent *xev )
+ 
+     xim_set_focus( hwnd, TRUE );
+ 
++    {
++        struct x11drv_win_data *data;
++
++        if ((data = get_win_data( hwnd )))
++        {
++            window_set_user_time( data, TRUE );
++            release_win_data( data );
++        }
++    }
++
+     if (use_take_focus) return TRUE;
+ 
+     if (!can_activate_window(hwnd))
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index b16fa45..83ebd68 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1356,6 +1356,38 @@ void update_user_time( Time time )
+     XUnlockDisplay( gdi_display );
+ }
+ 
++/***********************************************************************
++ *     window_set_user_time
++ *
++ * A program can show a window without activating it (SW_SHOWNOACTIVATE, SW_SHOWNA,
++ * SWP_NOACTIVATE). A window manager focuses a new window unless its user time is 0
++ * (EWMH), so such a window says so when it is mapped. It takes the process's user
++ * time again when it is shown to be activated, or when it gets the focus.
++ */
++void window_set_user_time( struct x11drv_win_data *data, BOOL activate )
++{
++    static const unsigned long zero;
++
++    if (!data->whole_window || data->no_user_time == !activate) return;
++    TRACE( "window %p/%lx activate %u\n", data->hwnd, data->whole_window, activate );
++
++    if (activate)
++    {
++        XDeleteProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_USER_TIME) );
++        if (user_time_window)
++            XChangeProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_USER_TIME_WINDOW),
++                             XA_WINDOW, 32, PropModeReplace, (unsigned char *)&user_time_window, 1 );
++    }
++    else
++    {
++        XDeleteProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_USER_TIME_WINDOW) );
++        XChangeProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_USER_TIME),
++                         XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&zero, 1 );
++    }
++    data->no_user_time = !activate;
++}
++
++
+ static void update_desktop_fullscreen( Display *display )
+ {
+     XEvent xev;
+@@ -1836,6 +1868,8 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state )
+                                       data->rects.visible.right - data->rects.visible.left,
+                                       data->rects.visible.bottom - data->rects.visible.top );
+             }
++            if (data->managed)
++                window_set_user_time( data, !data->no_activate || data->hwnd == NtUserGetForegroundWindow() );
+             XMapWindow( data->display, data->whole_window );
+         }
+         break;
+@@ -2715,6 +2749,7 @@ static void create_whole_window( struct x11drv_win_data *data )
+ 
+     x11drv_xinput2_enable( data->display, data->whole_window );
+     set_initial_wm_hints( data->display, data->whole_window );
++    data->no_user_time = 0;
+     set_wm_hints( data );
+ 
+     XSaveContext( data->display, data->whole_window, winContext, (char *)data->hwnd );
+@@ -3826,6 +3861,10 @@ void X11DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     }
+     sg_set_frame_prop( data, new_style );
+ 
++    /* how it is shown, for when it is mapped (a layered window is later) */
++    if (((new_style & ~old_style) & WS_VISIBLE) || ((old_style & ~new_style) & WS_MINIMIZE))
++        data->no_activate = !!(swp_flags & SWP_NOACTIVATE);
++
+     if (old_style & WS_VISIBLE)
+     {
+         if (((swp_flags & SWP_HIDEWINDOW || cloaked) && !(new_style & WS_VISIBLE)) ||
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 4b9ae8e..d696833 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -799,6 +799,8 @@ struct x11drv_win_data
+     UINT        use_alpha : 1;  /* does window use an alpha channel? */
+     UINT        glass : 1;      /* frame extended over the whole client area (DWM sheet of glass) */
+     UINT        skip_taskbar : 1; /* does window should be deleted from taskbar */
++    UINT        no_activate : 1; /* shown without being activated: the window manager is told not to focus it */
++    UINT        no_user_time : 1; /* its own _NET_WM_USER_TIME is 0, for that */
+     UINT        add_taskbar : 1; /* does window should be added to taskbar regardless of style */
+     UINT        net_wm_fullscreen_monitors_set : 1; /* is _NET_WM_FULLSCREEN_MONITORS set */
+     UINT        is_fullscreen : 1; /* is the window visible rect fullscreen */
+@@ -859,6 +861,7 @@ extern void net_supported_init( struct x11drv_thread_data *data );
+ 
+ extern Window init_clip_window(void);
+ extern void update_user_time( Time time );
++extern void window_set_user_time( struct x11drv_win_data *data, BOOL activate );
+ extern UINT get_window_net_wm_state( Display *display, Window window );
+ extern void make_window_embedded( struct x11drv_win_data *data );
+ extern Window create_client_window( HWND hwnd, const XVisualInfo *visual, Colormap colormap );
