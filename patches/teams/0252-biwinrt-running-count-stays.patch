@@ -1,0 +1,72 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] biwinrt: a running background task's count stays where it is
+
+The broker kept its per-task running counts in an array that it grew with realloc, while a
+running task's thread held a pointer to its count. When two tasks came due in the same check,
+the second one's entry could move the array, and the first one's thread then lowered a count in
+freed memory. That task counted as running for good and never ran again, and whatever had been
+given the memory was changed: in a dump, the pointer to a DLL record in combase's list of an
+apartment's loaded DLLs was one too low, and the next in-process class lookup crashed the
+desktop's process.
+
+Each count now has an allocation of its own, and an idle one is used again for a new task.
+
+Checked with test/bgbroker-gate.sh: of four tasks due together, one ran again when due again
+before this change, and all four do now.
+---
+diff --git a/dlls/biwinrt/broker.c b/dlls/biwinrt/broker.c
+index 7390366..6ce80ee 100644
+--- a/dlls/biwinrt/broker.c
++++ b/dlls/biwinrt/broker.c
+@@ -24,6 +24,7 @@
+ #include "winuser.h"
+ 
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bgtask);
+ 
+@@ -494,26 +495,33 @@ static DWORD WINAPI task_run_thread( void *arg )
+ 
+ /* ---- the broker ---- */
+ 
++/* A running task's thread holds a pointer to its count: an entry stays where it is. */
+ struct running_task
+ {
++    struct list entry;
+     GUID id;
+     LONG running;
+ };
+ 
+-static struct running_task *running_tasks;
+-static UINT32 running_count;
++static struct list running_tasks = LIST_INIT( running_tasks );
+ 
+ static LONG *running_flag( const GUID *id )
+ {
+-    struct running_task *grown;
+-    UINT32 i;
++    struct running_task *task, *idle = NULL;
+ 
+-    for (i = 0; i < running_count; i++) if (IsEqualGUID( &running_tasks[i].id, id )) return &running_tasks[i].running;
+-    if (!(grown = realloc( running_tasks, (running_count + 1) * sizeof(*grown) ))) return NULL;
+-    running_tasks = grown;
+-    running_tasks[running_count].id = *id;
+-    running_tasks[running_count].running = 0;
+-    return &running_tasks[running_count++].running;
++    LIST_FOR_EACH_ENTRY( task, &running_tasks, struct running_task, entry )
++    {
++        if (IsEqualGUID( &task->id, id )) return &task->running;
++        if (!task->running) idle = task;
++    }
++    /* only this thread raises a count, and a task's thread is done with the entry once it is zero */
++    if (!idle)
++    {
++        if (!(idle = calloc( 1, sizeof(*idle) ))) return NULL;
++        list_add_tail( &running_tasks, &idle->entry );
++    }
++    idle->id = *id;
++    return &idle->running;
+ }
+ 
+ static ULONGLONG filetime_value( const FILETIME *time )
