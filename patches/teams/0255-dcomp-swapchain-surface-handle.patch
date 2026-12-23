@@ -1,0 +1,348 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Show a swap chain's frames through a surface handle, and compose trees with several contents.
+
+A swap chain made for composition has a composition surface handle on Windows; a compositor makes a
+surface from it (CreateSurfaceFromHandle) and shows the frames with the source size and the matrix
+of the swap chain. The handle's data now carries the scale and offset of each frame, and
+__wine_dcomp_present_surface_handle_placed() lets the swap chain set them with its texture. A scaled
+frame is sampled linearly unless the visual asks for nearest neighbour, which was wrongly the
+default of a new visual (it inherits).
+
+A tree shown in a shared visual was only composed into one picture when it held another
+compositor's target. Otherwise each content got a swap chain of its own, and since a window shows
+one of them, a panel under a program's controls stayed black. A tree with several contents or with
+a surface handle's picture is composed too.
+
+Measuring a surface for the input sink's bounds made a swap chain for it each time, which the
+composition then dropped. The surface is asked for its size instead.
+
+Checked with make test-swaphandle (same output on Windows 11) and the other dcomp gates.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/dcomp/dcomp.spec b/dlls/dcomp/dcomp.spec
+index 5edba33..685bed9 100644
+--- a/dlls/dcomp/dcomp.spec
++++ b/dlls/dcomp/dcomp.spec
+@@ -19,6 +19,7 @@
+ @ stdcall DCompositionCreateSurfaceHandle(long ptr ptr)
+ @ cdecl __wine_dcomp_present_surface_handle(ptr ptr long long long long)
+ @ cdecl __wine_dcomp_present_surface_handle_texture(ptr long ptr long long long)
++@ cdecl __wine_dcomp_present_surface_handle_placed(ptr long ptr long long long ptr)
+ @ cdecl __wine_dcomp_surface_handle_shown(ptr)
+ @ cdecl __wine_dcomp_keep_surface_handle(ptr long)
+ @ stub DeserializeEffectDescription
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index 3604668..a49272c 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -60,10 +60,12 @@ ID3D11Multithread *dc_lock_device_context(ID3D11DeviceContext *context);
+ void dc_unlock_device_context(ID3D11Multithread *multithread);
+ IUnknown *dc_surface_get_presenter(IUnknown *content);
+ BOOL dc_is_surface(IUnknown *content);
++BOOL dc_surface_get_size(IUnknown *content, UINT *width, UINT *height);
+ void dc_surface_hide_presenter(IUnknown *content);
+ ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device, UINT *width, UINT *height,
+         BOOL *opaque);
+ BOOL dc_surface_has_source(IUnknown *content);
++BOOL dc_surface_get_placement(IUnknown *content, D2D_MATRIX_3X2_F *matrix);
+ void dc_surface_mark_shown(IUnknown *content);
+ LONG dc_surface_generation(IUnknown *content);
+ ID3D11Texture2D *dc_surface_move_to_device(IUnknown *content, ID3D11Device *device);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 0e2e989..79a2c16 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -377,15 +377,16 @@ static void visual_local_matrix(const struct composition_visual *visual, LONGLON
+     }
+ }
+ 
+-/* the size of a visual's content, when it is a swap chain or a surface drawn through one */
++/* the size of a visual's content, when it is a swap chain or a surface */
+ static BOOL content_size(IUnknown *content, UINT *width, UINT *height)
+ {
+-    IUnknown *presenter = dc_surface_get_presenter(content);
+     DXGI_SWAP_CHAIN_DESC1 desc;
+     IDXGISwapChain1 *chain;
+     BOOL ret = FALSE;
+ 
+-    if (SUCCEEDED(IUnknown_QueryInterface(presenter ? presenter : content, &IID_IDXGISwapChain1, (void **)&chain)))
++    /* measuring a surface makes no swap chain for it: its target may be drawing it */
++    if (dc_surface_get_size(content, width, height)) return TRUE;
++    if (SUCCEEDED(IUnknown_QueryInterface(content, &IID_IDXGISwapChain1, (void **)&chain)))
+     {
+         if ((ret = SUCCEEDED(IDXGISwapChain1_GetDesc1(chain, &desc))))
+         {
+@@ -394,7 +395,6 @@ static BOOL content_size(IUnknown *content, UINT *width, UINT *height)
+         }
+         IDXGISwapChain1_Release(chain);
+     }
+-    if (presenter) IUnknown_Release(presenter);
+     return ret;
+ }
+ 
+@@ -416,11 +416,14 @@ static BOOL visual_shows_something(const struct composition_visual *visual, cons
+         else
+         {
+             const float xs[4] = {0, width, 0, width}, ys[4] = {0, 0, height, height};
++            D2D_MATRIX_3X2_F placement, placed = *matrix;
+ 
++            if (dc_surface_get_placement(visual->content, &placement))
++                dc_matrix_multiply(&placement, matrix, &placed);
+             for (i = 0; i < 4; ++i)
+             {
+-                float x = xs[i] * matrix->m11 + ys[i] * matrix->m21 + matrix->dx;
+-                float y = xs[i] * matrix->m12 + ys[i] * matrix->m22 + matrix->dy;
++                float x = xs[i] * placed.m11 + ys[i] * placed.m21 + placed.dx;
++                float y = xs[i] * placed.m12 + ys[i] * placed.m22 + placed.dy;
+ 
+                 bounds->left = min(bounds->left, (LONG)floorf(x));
+                 bounds->top = min(bounds->top, (LONG)floorf(y));
+@@ -1299,6 +1302,7 @@ static void commit_visual(HWND window, struct composition_visual *visual, const
+         LONGLONG now, struct shared_watch *watch);
+ static BOOL tree_has_shared_target(const struct composition_visual *visual, struct shared_watch *watch,
+         unsigned int depth);
++static BOOL tree_has_layers(const struct composition_visual *visual, unsigned int *count, unsigned int depth);
+ static BOOL compose_target(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
+         LONGLONG now, struct shared_watch *watch);
+ 
+@@ -1406,14 +1410,16 @@ static DWORD WINAPI shared_watch_thread(void *arg)
+         TRACE("watch of %s: window %p, root %p.\n", debugstr_w(watch->state->wake_name), window, root);
+         if (window && IsWindow(window))
+         {
++            unsigned int contents = 0;
+             BOOL composed = FALSE;
+ 
+             QueryPerformanceCounter(&now);
+             /* A tree that shows a Windows.UI.Composition target of this process is put together with
+              * it into one picture, as the desktop window manager does: a window shows one composition
+-             * swap chain here. */
++             * swap chain here. So is one with several contents, or with a surface handle's picture. */
+             EnterCriticalSection(&device->cs);
+-            if (watch->target && watch->target->root == root && tree_has_shared_target(root, watch, 0))
++            if (watch->target && watch->target->root == root
++                    && (tree_has_shared_target(root, watch, 0) || tree_has_layers(root, &contents, 0)))
+                 composed = compose_target(watch->target, window, &matrix, now.QuadPart, watch);
+             else if (watch->target && watch->target->composer)
+             {
+@@ -1594,7 +1600,7 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+         BOOL linear, struct shared_watch *watch)
+ {
+     float radius_x[4], radius_y[4];
+-    D2D_MATRIX_3X2_F matrix;
++    D2D_MATRIX_3X2_F matrix, placement;
+     D2D_RECT_F rect, bounds;
+     struct dc_layer *layer;
+     unsigned int i;
+@@ -1652,6 +1658,14 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+             layer->rounded = rounded;
+             layer->opacity = opacity;
+             layer->linear = linear;
++            if (dc_surface_get_placement(visual->content, &placement))
++            {
++                dc_matrix_multiply(&placement, &matrix, &layer->matrix);
++                /* a swap chain's scaled frame is smooth unless the visual says otherwise */
++                if ((placement._11 != 1.0f || placement._22 != 1.0f)
++                        && visual->interpolation != DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
++                    layer->linear = TRUE;
++            }
+             ++list->count;
+         }
+         /* the surface is shown in the tree's picture, not by a swap chain of its own */
+@@ -1689,6 +1703,19 @@ static BOOL tree_has_shared_target(const struct composition_visual *visual, stru
+     return FALSE;
+ }
+ 
++/* Does the tree show more than one swap chain of its window can: several contents, or a surface
++ * handle's picture, which has a place of its own? */
++static BOOL tree_has_layers(const struct composition_visual *visual, unsigned int *count, unsigned int depth)
++{
++    unsigned int i;
++
++    if (depth > 256 || !visual->visible) return FALSE;
++    if (visual->content && (++*count > 1 || dc_surface_has_source(visual->content))) return TRUE;
++    for (i = 0; i < visual->child_count; ++i)
++        if (tree_has_layers(visual->children[i], count, depth + 1)) return TRUE;
++    return FALSE;
++}
++
+ /* The trees of the Windows.UI.Composition targets in the list, drawn with the device of its surfaces
+  * in the window's coordinates; those that draw nothing leave the list. */
+ static void draw_shared_layers(HWND window, struct layer_list *list, ID3D11Device *fallback)
+@@ -2069,6 +2096,7 @@ static HRESULT STDMETHODCALLTYPE device_CreateVisual(IDCompositionDevice *iface,
+     visual->IDCompositionVisual2_iface.lpVtbl = &composition_visual_vtbl.visual2;
+     visual->depth_mode = DCOMPOSITION_DEPTH_MODE_INHERIT;
+     visual->opacity = 1.0f;
++    visual->interpolation = DCOMPOSITION_BITMAP_INTERPOLATION_MODE_INHERIT;
+     visual->visible = TRUE;
+     visual->refcount = 1;
+     visual->device = impl_from_IDCompositionDevice(iface);
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 0a7a216..8b039f2 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -113,11 +113,14 @@ struct composition_surface
+     } source_textures[DC_SURFACE_HANDLE_TEXTURES];
+     struct list source_entry;
+     LONG generation;        /* changes when what it holds changes */
++    float placement[4];     /* scale and offset of a surface handle's picture, all 0 for none */
+ };
+ 
+ static const IDCompositionVirtualSurfaceVtbl virtual_surface_vtbl;
+ static void surface_release_source_textures(struct composition_surface *surface);
+ static void redraw_handle_surfaces(HANDLE handle, LONG64 id);
++HRESULT CDECL __wine_dcomp_present_surface_handle_placed(HANDLE handle, UINT index, HANDLE texture,
++        UINT width, UINT height, BOOL opaque, const float *placement);
+ 
+ /* the surfaces of this process made from surface handles */
+ static struct list handle_surfaces = LIST_INIT(handle_surfaces);
+@@ -758,6 +761,20 @@ void dc_surface_hide_presenter(IUnknown *content)
+     if (chain) IDXGISwapChain1_Release(chain);
+ }
+ 
++/* The size of a surface's picture; FALSE if the content is not a surface. */
++BOOL dc_surface_get_size(IUnknown *content, UINT *width, UINT *height)
++{
++    struct composition_surface *surface = unsafe_impl_from_surface(content);
++
++    if (!surface) return FALSE;
++    surface_update_from_source(surface);
++    EnterCriticalSection(&surface->cs);
++    *width = surface->width;
++    *height = surface->height;
++    LeaveCriticalSection(&surface->cs);
++    return *width && *height;
++}
++
+ BOOL dc_is_surface(IUnknown *content)
+ {
+     return !!unsafe_impl_from_surface(content);
+@@ -809,6 +826,8 @@ struct dc_surface_handle_data
+     LONG slot_texture[2];   /* version 4: 1 + the shared texture that holds a slot's picture
+                              * instead of the slot (__wine_dcomp_present_surface_handle_texture) */
+     UINT64 textures[DC_SURFACE_HANDLE_TEXTURES]; /* version 4: their NT handles, in the process of the id */
++    float placement[2][4];  /* version 5: horizontal and vertical scale and offset of a slot's picture
++                             * in the surface, all 0 for none (__wine_dcomp_present_surface_handle_placed) */
+ };
+ 
+ static LONG next_handle_id;
+@@ -912,7 +931,7 @@ HRESULT WINAPI DCompositionCreateSurfaceHandle(DWORD access, SECURITY_ATTRIBUTES
+         return HRESULT_FROM_WIN32(err);
+     }
+     data->magic = DC_SURFACE_HANDLE_MAGIC;
+-    data->version = 4;
++    data->version = 5;
+     data->id = ((LONG64)GetCurrentProcessId() << 32) | (ULONG)InterlockedIncrement(&next_handle_id);
+     UnmapViewOfFile(data);
+     *handle = section;
+@@ -944,6 +963,7 @@ HRESULT CDECL __wine_dcomp_present_surface_handle(HANDLE handle, const void *bit
+     for (y = 0; y < height; ++y)
+         memcpy(slot + y * width * 4, (const BYTE *)bits + y * pitch, width * 4);
+     if (data->version >= 4) data->slot_texture[(data->serial + 1) & 1] = 0;
++    if (data->version >= 5) memset(data->placement[(data->serial + 1) & 1], 0, sizeof(data->placement[0]));
+     data->width = width;
+     data->height = height;
+     data->opaque = opaque;
+@@ -959,6 +979,14 @@ HRESULT CDECL __wine_dcomp_present_surface_handle(HANDLE handle, const void *bit
+  * pictures go through __wine_dcomp_present_surface_handle. */
+ HRESULT CDECL __wine_dcomp_present_surface_handle_texture(HANDLE handle, UINT index, HANDLE texture,
+         UINT width, UINT height, BOOL opaque)
++{
++    return __wine_dcomp_present_surface_handle_placed(handle, index, texture, width, height, opaque, NULL);
++}
++
++/* The same for a swap chain's frame: PLACEMENT (or NULL) is the horizontal and vertical scale, then the
++ * offset, it is shown with. The texture may have any format a composition swap chain has. */
++HRESULT CDECL __wine_dcomp_present_surface_handle_placed(HANDLE handle, UINT index, HANDLE texture,
++        UINT width, UINT height, BOOL opaque, const float *placement)
+ {
+     struct dc_surface_handle_data *data;
+     BOOL kept;
+@@ -968,7 +996,7 @@ HRESULT CDECL __wine_dcomp_present_surface_handle_texture(HANDLE handle, UINT in
+     TRACE("handle %p, index %u, texture %p, %ux%u, opaque %d.\n", handle, index, texture, width, height, opaque);
+ 
+     if (!texture || index >= DC_SURFACE_HANDLE_TEXTURES || !width || !height
+-            || width > DC_SURFACE_HANDLE_MAX || height > DC_SURFACE_HANDLE_MAX)
++            || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+         return E_INVALIDARG;
+     if (!(data = get_handle_header(handle, &kept)))
+         return E_INVALIDARG;
+@@ -980,6 +1008,11 @@ HRESULT CDECL __wine_dcomp_present_surface_handle_texture(HANDLE handle, UINT in
+     slot = (data->serial + 1) & 1;
+     data->textures[index] = (UINT_PTR)texture;
+     data->slot_texture[slot] = index + 1;
++    if (data->version >= 5)
++    {
++        if (placement) memcpy(data->placement[slot], placement, sizeof(data->placement[slot]));
++        else memset(data->placement[slot], 0, sizeof(data->placement[slot]));
++    }
+     data->width = width;
+     data->height = height;
+     data->opaque = opaque;
+@@ -1074,21 +1107,32 @@ static void surface_update_from_source(struct composition_surface *surface)
+     height = data->height;
+     if (serial != surface->source_serial && width && height && surface->state == SURFACE_IDLE)
+     {
+-        if ((width != surface->width || height != surface->height)
++        ID3D11Texture2D *shared = NULL;
++        LONG index = data->version >= 4 ? data->slot_texture[serial & 1] - 1 : -1;
++        DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM, old_format = surface->format;
++        D3D11_TEXTURE2D_DESC desc;
++
++        if (index >= 0 && index < DC_SURFACE_HANDLE_TEXTURES && (DWORD)(data->id >> 32) == GetCurrentProcessId()
++                && (shared = surface_open_source_texture(surface, index, data->textures[index])))
++        {
++            ID3D11Texture2D_GetDesc(shared, &desc);
++            format = desc.Format;
++        }
++        if (index >= 0 && !shared) format = old_format;     /* nothing to copy, the last picture stays */
++        surface->format = format;
++        if ((width != surface->width || height != surface->height || format != old_format)
+                 && SUCCEEDED(surface_create_texture(surface, width, height, &texture)))
+         {
+             ID3D11Texture2D_Release(surface->texture);
+             surface->texture = texture;
+             surface->width = width;
+             surface->height = height;
++            old_format = format;
+         }
+-        if (width == surface->width && height == surface->height)
++        surface->format = old_format;   /* that of the texture */
++        if (width == surface->width && height == surface->height && format == surface->format)
+         {
+-            ID3D11Texture2D *shared = NULL;
+-            LONG index = data->version >= 4 ? data->slot_texture[serial & 1] - 1 : -1;
+-
+-            if (index >= 0 && index < DC_SURFACE_HANDLE_TEXTURES && (DWORD)(data->id >> 32) == GetCurrentProcessId())
+-                shared = surface_open_source_texture(surface, index, data->textures[index]);
++            if (data->version >= 5) memcpy(surface->placement, data->placement[serial & 1], sizeof(surface->placement));
+             surface->alpha_mode = data->opaque ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
+             box.left = box.top = box.front = 0;
+             box.right = width;
+@@ -1337,6 +1381,26 @@ HRESULT WINAPI DCompositionCreateTargetForHandle(HANDLE handle, IUnknown **out)
+     return S_OK;
+ }
+ 
++/* Where a surface's picture is in the surface: a swap chain's frame has a scale and an offset
++ * (IDXGISwapChain2::SetMatrixTransform). FALSE if it has none. */
++BOOL dc_surface_get_placement(IUnknown *content, D2D_MATRIX_3X2_F *matrix)
++{
++    struct composition_surface *surface = unsafe_impl_from_surface(content);
++    float placement[4];
++
++    if (!surface || !surface->source) return FALSE;
++    EnterCriticalSection(&surface->cs);
++    memcpy(placement, surface->placement, sizeof(placement));
++    LeaveCriticalSection(&surface->cs);
++    if (!placement[0] || !placement[1]) return FALSE;
++    memset(matrix, 0, sizeof(*matrix));
++    matrix->_11 = placement[0];
++    matrix->_22 = placement[1];
++    matrix->_31 = placement[2];
++    matrix->_32 = placement[3];
++    return TRUE;
++}
++
+ BOOL dc_surface_has_source(IUnknown *content)
+ {
+     struct composition_surface *surface = unsafe_impl_from_surface(content);
