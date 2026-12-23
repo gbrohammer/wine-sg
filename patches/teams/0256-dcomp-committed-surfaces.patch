@@ -1,0 +1,247 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Show in a composed tree what its surfaces held at the last Commit.
+
+On Windows, what a program draws in a surface shows at the Commit after EndDraw. A tree put together
+into one picture read the surfaces' own textures, so when it was drawn again between commits, for a
+new frame of a surface handle or a swap chain in it, a surface the program was drawing showed half
+done: an area already cleared and not yet drawn flashed.
+
+A surface that is composed now keeps a second texture with its content as of the last Commit of its
+visual's device, brought up to date with only the part drawn since. A surface that is being drawn at
+Commit keeps what it showed. Surfaces shown by a swap chain of their own are not changed.
+
+Checked with make test-swaphandle (same output on Windows 11) and the other dcomp gates.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index a49272c..e6f3d90 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -68,6 +68,7 @@ BOOL dc_surface_has_source(IUnknown *content);
+ BOOL dc_surface_get_placement(IUnknown *content, D2D_MATRIX_3X2_F *matrix);
+ void dc_surface_mark_shown(IUnknown *content);
+ LONG dc_surface_generation(IUnknown *content);
++void dc_surface_commit(IUnknown *content);
+ ID3D11Texture2D *dc_surface_move_to_device(IUnknown *content, ID3D11Device *device);
+ 
+ BOOL dc_clip_rect(IDCompositionClip *clip, LONGLONG now, D2D_RECT_F *rect);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 79a2c16..b035011 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1950,6 +1950,17 @@ static void device_redraw(struct composition_device *device)
+     LeaveCriticalSection(&device->cs);
+ }
+ 
++/* The surfaces of the tree show what they hold now. */
++static void commit_surfaces(const struct composition_visual *visual, unsigned int depth)
++{
++    unsigned int i;
++
++    if (depth > 256) return;
++    if (visual->content) dc_surface_commit(visual->content);
++    for (i = 0; i < visual->child_count; ++i)
++        commit_surfaces(visual->children[i], depth + 1);
++}
++
+ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+ {
+     struct composition_device *device = impl_from_IDCompositionDevice(iface);
+@@ -1966,6 +1977,8 @@ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+      * Commit returns, so the batch is confirmed at once. */
+     device->confirmed_batch = device->current_batch ? device->current_batch + 1 : 2;
+     device->current_batch = device->confirmed_batch + 1;
++    for (target = device->targets; target; target = target->next)
++        if (target->root) commit_surfaces(target->root, 0);
+     for (target = device->targets; target; target = target->next)
+     {
+         if (target->watch)
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 8b039f2..4b4a6ee 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -113,6 +113,12 @@ struct composition_surface
+     } source_textures[DC_SURFACE_HANDLE_TEXTURES];
+     struct list source_entry;
+     LONG generation;        /* changes when what it holds changes */
++    /* What a target draws of a surface it puts together with others: the content as of the last
++     * Commit. What is drawn in the surface since shows at the next one. */
++    ID3D11Texture2D *committed;
++    UINT committed_width, committed_height;
++    LONG committed_generation;
++    RECT uncommitted;       /* where TEXTURE may differ from COMMITTED */
+     float placement[4];     /* scale and offset of a surface handle's picture, all 0 for none */
+ };
+ 
+@@ -197,6 +203,13 @@ static HRESULT WINAPI surface_QueryInterface(IDCompositionVirtualSurface *iface,
+     return E_NOINTERFACE;
+ }
+ 
++static void surface_add_uncommitted(struct composition_surface *surface, const RECT *rect)
++{
++    RECT whole = {0, 0, surface->width, surface->height};
++
++    UnionRect(&surface->uncommitted, &surface->uncommitted, rect ? rect : &whole);
++}
++
+ static ULONG WINAPI surface_AddRef(IDCompositionVirtualSurface *iface)
+ {
+     struct composition_surface *surface = impl_from_IDCompositionVirtualSurface(iface);
+@@ -226,6 +239,7 @@ static ULONG WINAPI surface_Release(IDCompositionVirtualSurface *iface)
+         }
+         if (surface->chain) IDXGISwapChain1_Release(surface->chain);
+         if (surface->texture) ID3D11Texture2D_Release(surface->texture);
++        if (surface->committed) ID3D11Texture2D_Release(surface->committed);
+         if (surface->context) ID3D11DeviceContext_Release(surface->context);
+         if (surface->device) ID3D11Device_Release(surface->device);
+         if (surface->dxgi_device) IDXGIDevice_Release(surface->dxgi_device);
+@@ -272,6 +286,7 @@ static HRESULT WINAPI surface_BeginDraw(IDCompositionVirtualSurface *iface, cons
+             offset->x = rect->left;
+             offset->y = rect->top;
+         }
++        surface_add_uncommitted(surface, rect);
+         surface->state = SURFACE_DRAWING;
+     }
+     LeaveCriticalSection(&surface->cs);
+@@ -380,6 +395,8 @@ static HRESULT WINAPI surface_Scroll(IDCompositionVirtualSurface *iface, const R
+         ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)surface->texture, 0,
+                 dst.left, dst.top, 0, (ID3D11Resource *)copy, 0, &box);
+         ID3D11Texture2D_Release(copy);
++        surface_add_uncommitted(surface, &dst);
++        surface->generation++;
+         surface->dirty = TRUE;
+     }
+     LeaveCriticalSection(&surface->cs);
+@@ -420,6 +437,7 @@ static HRESULT surface_resize(struct composition_surface *surface, UINT width, U
+         surface->texture = texture;
+         surface->width = width;
+         surface->height = height;
++        surface_add_uncommitted(surface, NULL);
+         surface->dirty = TRUE;
+     }
+     LeaveCriticalSection(&surface->cs);
+@@ -586,6 +604,8 @@ static HRESULT WINAPI partner_CopySurface(struct surface_partner *iface, IUnknow
+     box.back = 1;
+     ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)surface->texture, 0, x, y, 0,
+             (ID3D11Resource *)src->texture, 0, &box);
++    SetRect(&rect, x, y, x + box.right - box.left, y + box.bottom - box.top);
++    surface_add_uncommitted(surface, &rect);
+     surface->dirty = TRUE;
+     surface->valid = TRUE;
+     surface->generation++;
+@@ -689,6 +709,12 @@ IUnknown *dc_surface_get_presenter(IUnknown *content)
+ 
+     surface_update_from_source(surface);
+     EnterCriticalSection(&surface->cs);
++    /* the swap chain keeps what it shows */
++    if (surface->committed)
++    {
++        ID3D11Texture2D_Release(surface->committed);
++        surface->committed = NULL;
++    }
+     if (surface->chain && (surface->chain_width != surface->width || surface->chain_height != surface->height))
+     {
+         IDXGISwapChain1_Release(surface->chain);
+@@ -761,6 +787,59 @@ void dc_surface_hide_presenter(IUnknown *content)
+     if (chain) IDXGISwapChain1_Release(chain);
+ }
+ 
++/* Brings the picture targets draw up to date with what the surface holds. A surface being drawn keeps
++ * the one it has. */
++static void surface_commit(struct composition_surface *surface)
++{
++    RECT whole = {0, 0, surface->width, surface->height}, rect;
++    ID3D11Multithread *multithread;
++    D3D11_BOX box;
++
++    if (surface->state != SURFACE_IDLE || !surface->texture) return;
++    if (surface->committed && (surface->committed_width != surface->width || surface->committed_height != surface->height))
++    {
++        ID3D11Texture2D_Release(surface->committed);
++        surface->committed = NULL;
++    }
++    if (!surface->committed)
++    {
++        if (FAILED(surface_create_texture(surface, surface->width, surface->height, &surface->committed)))
++        {
++            surface->committed = NULL;
++            return;
++        }
++        surface->committed_width = surface->width;
++        surface->committed_height = surface->height;
++        surface->uncommitted = whole;
++    }
++    if (IntersectRect(&rect, &surface->uncommitted, &whole))
++    {
++        box.left = rect.left;
++        box.top = rect.top;
++        box.front = 0;
++        box.right = rect.right;
++        box.bottom = rect.bottom;
++        box.back = 1;
++        multithread = dc_lock_device_context(surface->context);
++        ID3D11DeviceContext_CopySubresourceRegion(surface->context, (ID3D11Resource *)surface->committed, 0,
++                rect.left, rect.top, 0, (ID3D11Resource *)surface->texture, 0, &box);
++        if (multithread) dc_unlock_device_context(multithread);
++    }
++    SetRectEmpty(&surface->uncommitted);
++    surface->committed_generation = surface->generation;
++}
++
++/* The device of a visual that shows the content was committed. */
++void dc_surface_commit(IUnknown *content)
++{
++    struct composition_surface *surface = unsafe_impl_from_surface(content);
++
++    if (!surface || !surface->committed) return;    /* no target draws it */
++    EnterCriticalSection(&surface->cs);
++    surface_commit(surface);
++    LeaveCriticalSection(&surface->cs);
++}
++
+ /* The size of a surface's picture; FALSE if the content is not a surface. */
+ BOOL dc_surface_get_size(IUnknown *content, UINT *width, UINT *height)
+ {
+@@ -780,8 +859,8 @@ BOOL dc_is_surface(IUnknown *content)
+     return !!unsafe_impl_from_surface(content);
+ }
+ 
+-/* The texture of a surface, as last drawn, with its device (both referenced); NULL if the content
+- * is not a surface. */
++/* The texture of a surface, as last committed, with its device (both referenced); NULL if the content
++ * is not a surface, or has nothing to show yet. */
+ ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device, UINT *width, UINT *height,
+         BOOL *opaque)
+ {
+@@ -792,10 +871,17 @@ ID3D11Texture2D *dc_surface_get_texture(IUnknown *content, ID3D11Device **device
+         return NULL;
+     surface_update_from_source(surface);
+     EnterCriticalSection(&surface->cs);
+-    ID3D11Texture2D_AddRef(ret = surface->texture);
++    /* a surface handle's pictures are whole when they come, and show without a Commit */
++    if (!surface->source && !surface->committed) surface_commit(surface);
++    if (!surface->source && !surface->committed)
++    {
++        LeaveCriticalSection(&surface->cs);
++        return NULL;
++    }
++    ID3D11Texture2D_AddRef(ret = surface->source ? surface->texture : surface->committed);
+     ID3D11Device_AddRef(*device = surface->device);
+-    *width = surface->width;
+-    *height = surface->height;
++    *width = surface->source ? surface->width : surface->committed_width;
++    *height = surface->source ? surface->height : surface->committed_height;
+     *opaque = surface->alpha_mode == DXGI_ALPHA_MODE_IGNORE;
+     LeaveCriticalSection(&surface->cs);
+     return ret;
+@@ -1452,7 +1538,8 @@ LONG dc_surface_generation(IUnknown *content)
+ {
+     struct composition_surface *surface = unsafe_impl_from_surface(content);
+ 
+-    return surface ? (surface->generation << 1) | 1 : 0;   /* never 0 for a surface */
++    /* never 0 for a surface */
++    return surface ? ((surface->committed ? surface->committed_generation : surface->generation) << 1) | 1 : 0;
+ }
+ 
+ /* A surface made from a surface handle was drawn where it can be seen. */
