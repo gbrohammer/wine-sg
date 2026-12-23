@@ -1,0 +1,105 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u: Draw a thin line around a window that draws its own title bar.
+
+A window with a caption style whose client area takes the caption's place (WM_NCCALCSIZE) gets no
+window manager decorations and keeps its other edges, sizable or not. They were painted as a raised
+3D edge, a white line at the left and the bottom with light system colours.
+
+Windows shows the desktop there but for a thin line, 0x757575 at 40%, the same for active and
+inactive windows and in light and dark mode. The edges are not transparent here, so they get the
+background of the window's or the programs' light or dark mode with that line around it.
+
+Checked with make test-ownframe; the colours were measured on Windows 11.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index 86c97dd..1e5311b 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -2492,12 +2492,61 @@ BOOL WINAPI NtUserDrawCaptionTemp( HWND hwnd, HDC hdc, const RECT *rect, HFONT f
+     return FALSE;
+ }
+ 
++/* Does the window draw its own title bar: a frame with a caption, whose client area (WM_NCCALCSIZE)
++ * took the caption's place and left the other edges? The same rule as in get_visible_rect(), which
++ * gives such a window no window manager decorations. */
++static BOOL draws_own_caption( HWND hwnd, DWORD style, DWORD ex_style )
++{
++    UINT dpi = get_dpi_for_window( hwnd );
++    RECT window, client, with = {0}, without = {0};
++
++    if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_CHILD)) return FALSE;
++    if (!get_window_rect_rel( hwnd, COORDS_SCREEN, &window, dpi ) || !get_client_rect_rel( hwnd, COORDS_SCREEN, &client, dpi ))
++        return FALSE;
++    if (!NtUserAdjustWindowRect( &with, style, FALSE, ex_style, dpi ) ||
++        !NtUserAdjustWindowRect( &without, style & ~WS_CAPTION, FALSE, ex_style, dpi )) return FALSE;
++    return client.top - window.top <= max( -with.top - (int)NtUserGetSystemMetricsForDpi( SM_CYCAPTION, dpi ), -without.top );
++}
++
++/* The programs' mode, for a window that did not say whether its frame is dark */
++static BOOL apps_use_dark_mode(void)
++{
++    char buffer[offsetof( KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(DWORD)] )];
++    KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
++    BOOL dark = FALSE;
++    HKEY key;
++
++    if (!(key = reg_open_hkcu_key( "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize" ))) return FALSE;
++    if (query_reg_ascii_value( key, "AppsUseLightTheme", value, sizeof(buffer) ) == sizeof(DWORD) && value->Type == REG_DWORD)
++        dark = !*(DWORD *)value->Data;
++    NtClose( key );
++    return dark;
++}
++
++/* The edges of a window that draws its own title bar, for sizing or not. Windows shows the desktop there, but for
++ * a thin line of a grey (0x757575 at 40%) that is the same for active and inactive windows. The edges
++ * are not transparent here: they get the background of the light or dark mode, with that line around. */
++static void paint_own_caption_edges( HWND hwnd, HDC hdc, const RECT *rect )
++{
++    BOOL dark = caption_is_dark( hwnd ) || apps_use_dark_mode();
++    int width = max( 1, muldiv( 1, get_dpi_for_window( hwnd ), 96 ));
++    HBRUSH line = NtGdiCreateSolidBrush( dark ? RGB(0x42,0x42,0x42) : RGB(0xc1,0xc1,0xc1), NULL );
++    HBRUSH edge = NtGdiCreateSolidBrush( dark ? RGB(0x20,0x20,0x20) : RGB(0xf3,0xf3,0xf3), NULL );
++    RECT inside = *rect;
++
++    fill_rect( hdc, rect, line );
++    InflateRect( &inside, -width, -width );
++    fill_rect( hdc, &inside, edge );
++    NtGdiDeleteObjectApp( line );
++    NtGdiDeleteObjectApp( edge );
++}
++
+ /* Paint the non-client area for windows */
+ static void nc_paint( HWND hwnd, HRGN clip )
+ {
+     HDC hdc;
+     RECT rfuzz, rect, clip_rect;
+-    BOOL active;
++    BOOL active, own_caption;
+     WND *win;
+     DWORD style, ex_style;
+     WORD flags;
+@@ -2540,7 +2589,12 @@ static void nc_paint( HWND hwnd, HRGN clip )
+ 
+     NtGdiSelectPen( hdc, get_sys_color_pen( COLOR_WINDOWFRAME ));
+ 
+-    if ((era = sg_frame_style_for( hwnd, style, ex_style, active )))
++    if ((own_caption = draws_own_caption( hwnd, style, ex_style )))
++    {
++        paint_own_caption_edges( hwnd, hdc, &rect );
++        era = NULL;
++    }
++    else if ((era = sg_frame_style_for( hwnd, style, ex_style, active )))
+         sg_frame_paint( hwnd, hdc, &rect, style, ex_style, active, era, &clip_rect );
+     else
+     {
+@@ -2552,7 +2606,7 @@ static void nc_paint( HWND hwnd, HRGN clip )
+     draw_nc_frame( hwnd, hdc, &rect, active, style, ex_style );
+     }
+ 
+-    if (!era && (style & WS_CAPTION) == WS_CAPTION)
++    if (!era && !own_caption && (style & WS_CAPTION) == WS_CAPTION)
+     {
+         RECT r = rect;
+         if (ex_style & WS_EX_TOOLWINDOW)
