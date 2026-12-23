@@ -28,6 +28,26 @@ static void look(const char *w)
     for (int i = 0; i < 20; i++) { int p = 5 + i * 10; d[i] = name(GetPixel(dc, 300 + p, 300 + p)); a[i] = name(GetPixel(dc, 300 + p, 305)); l[i] = name(GetPixel(dc, 305, 300 + p)); }
     ReleaseDC(NULL, dc); printf("%-34s top %s  left %s  diagonal %s\n", w, a, l, d);
 }
+static IDCompositionSurface *surf;
+static void fill(const RECT *r, float red, float green, float blue)
+{
+    ID3D11Texture2D *t; ID3D11RenderTargetView *v; POINT o; float c[4] = { red, green, blue, 1 }; HRESULT hr;
+    if (FAILED(hr = surf->BeginDraw(r, __uuidof(ID3D11Texture2D), (void **)&t, &o))) { printf("BeginDraw %#lx\n", hr); return; }
+    D3D11_RECT b = { o.x, o.y, o.x + (r ? r->right - r->left : 100), o.y + (r ? r->bottom - r->top : 100) };
+    device->CreateRenderTargetView(t, NULL, &v); ctx->ClearView(v, c, &b, 1); ctx->Flush(); v->Release(); t->Release();
+}
+// what is drawn in a surface shows at Commit, also when the tree is drawn again for a new frame of another content
+static void uncommitted(IDCompositionDesktopDevice *dc, IDCompositionVisual2 *root, IDXGISwapChain1 *c, IUnknown *s)
+{
+    IDCompositionVisual2 *below, *above; RECT part = { 0, 0, 50, 100 };
+    dc->CreateVisual(&below); dc->CreateVisual(&above); root->AddVisual(below, TRUE, NULL); root->AddVisual(above, TRUE, below);
+    dc->CreateSurface(100, 100, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surf);
+    printf("== a surface over the handle's\n"); below->SetContent(s); above->SetContent(surf);
+    fill(NULL, 0, 1, 0); surf->EndDraw(); dc->Commit(); present(c, 90); look("green, committed");
+    fill(NULL, 0, 0, 1); present(c, 90); look("blue, being drawn"); surf->EndDraw(); present(c, 90); look("blue, drawn"); dc->Commit(); look("blue, committed");
+    fill(&part, 1, 0, 0); surf->EndDraw(); present(c, 90); look("left half red, drawn"); dc->Commit(); look("left half red, committed");
+    fill(NULL, 0, 1, 0); dc->Commit(); present(c, 90); look("green, committed while drawn"); surf->EndDraw(); present(c, 90); look("green, drawn"); dc->Commit(); look("green, committed after");
+}
 int main(int argc, char **argv)
 {
     IDXGIDevice *dxgi; IDXGIAdapter *ad; DXGI_SWAP_CHAIN_DESC1 d = {}; HRESULT hr; WNDCLASSA wc = {}; ID3D11DeviceContext *c0;
@@ -62,6 +82,7 @@ int main(int argc, char **argv)
         m._11 = m._22 = 1; m._31 = m._32 = 0; c2->SetMatrixTransform(&m);
         printf("resize %#lx\n", c->ResizeBuffers(2, 180, 180, DXGI_FORMAT_UNKNOWN, 0)); look("resized to 180, not presented"); present(c, 90); look("180x180");
         v->SetContent(NULL); dc->Commit();
+        if (!direct) { uncommitted(dc, v, c, s); v->RemoveAllVisuals(); dc->Commit(); }
     }
     printf("done\n"); return 0;
 }
