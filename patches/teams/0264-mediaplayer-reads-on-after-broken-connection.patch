@@ -1,0 +1,272 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media.playback.mediaplayer: Read on where a connection broke.
+
+When a connection for an HLS segment breaks, FFmpeg's reader goes on with the next segment, whose bytes
+land where the rest of the broken one belongs, and may then end as at the end of the stream. The player
+kept what it had got as the whole video: it looped before the end, or with damaged pictures, for as
+long as it was open. The reader now watches the connections, and compares each gap and the end with the
+stream's duration; it reads again from the last good packet. If the server cannot be reached, what is
+there loops, and each round tries to go on. Kept packets also serve a seek before all of them are there.
+
+Checked with test-videoloop, with a local server that breaks connections once, twice, or refuses for
+five seconds: every round reaches the end, without damaged pictures; before, rounds ended at 2.0 to
+2.3 of 6 seconds. bgplayer and mfplay pass.
+---
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+index 98d7370..f7d2120 100644
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -879,7 +879,7 @@ static DWORD CALLBACK media_player_thread( void *arg )
+     BYTE *buffer = NULL;
+     UINT32 buffer_size = 0;
+     BOOL playing = FALSE, preroll;
+-    UINT32 needed;
++    UINT32 needed, frames = 0;
+ 
+     RoInitialize( RO_INIT_MULTITHREADED );
+     SetThreadDescription( GetCurrentThread(), L"wine_mediaplayer_worker" );
+@@ -1120,6 +1120,10 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             EnterCriticalSection( &impl->cs );
+             looping = impl->looping;
+             LeaveCriticalSection( &impl->cs );
++            TRACE( "%p: end of the video, last frame at %I64d of %I64d, looping %d\n", impl, impl->position, impl->duration, looping );
++            /* nothing could be read: not again at once */
++            if (looping && !frames) WaitForSingleObject( impl->wake, 1000 );
++            frames = 0;
+             if (looping && !PLAYER_CALL( seek, &params ))
+             {
+                 clock_start = now_100ns();
+@@ -1140,6 +1144,7 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             continue;
+         }
+ 
++        frames++;
+         /* wait for the frame's time, or for a change */
+         if (!preroll)
+         {
+diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.c b/dlls/windows.media.playback.mediaplayer/unixlib.c
+index 3fd6118..e88375d 100644
+--- a/dlls/windows.media.playback.mediaplayer/unixlib.c
++++ b/dlls/windows.media.playback.mediaplayer/unixlib.c
+@@ -123,6 +123,17 @@ struct player
+     size_t cache_pos;   /* the next packet to decode, if below cache_count */
+     BOOL cache_valid;   /* packets read are added: it holds every packet from the start so far */
+     BOOL cache_complete; /* and up to the end */
++    /* where the source was read to, in the stream's time base: a connection that breaks may look like
++     * the end of the stream, or like a gap in it */
++    INT64 last_dts;     /* of the last packet, AV_NOPTS_VALUE before the first */
++    INT64 last_end;     /* the latest end of a packet's picture so far */
++    BOOL has_gaps;      /* the stream itself has gaps */
++    /* the source's open connections, to see one that broke: FFmpeg's HLS reader tells nobody, and puts the
++     * next segment's bytes where the rest of this one belongs */
++    AVIOContext *connections[8];
++    BOOL broken;        /* one did since the last packet */
++    int (*io_open)( AVFormatContext *, AVIOContext **, const char *, int, AVDictionary ** );
++    int (*io_close)( AVFormatContext *, AVIOContext * );
+ };
+ 
+ #define CACHE_LIMIT (64 << 20)
+@@ -182,22 +193,143 @@ full:
+     player->cache_valid = FALSE;
+ }
+ 
+-/* the stream's next packet from the source, kept if it can be; AVERROR_EOF at its end */
++/* whether a connection broke since the last call */
++static BOOL check_connections( struct player *player )
++{
++    BOOL broken = player->broken;
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(player->connections); i++)
++    {
++        if (!player->connections[i] || !player->connections[i]->error) continue;
++        player->connections[i]->error = 0;  /* it may be used for the next request */
++        broken = TRUE;
++    }
++    player->broken = FALSE;
++    return broken;
++}
++
++static int open_connection( AVFormatContext *format, AVIOContext **io, const char *url, int flags, AVDictionary **options )
++{
++    struct player *player = format->opaque;
++    int ret = player->io_open( format, io, url, flags, options );
++    UINT i;
++
++    if (ret < 0) return ret;
++    for (i = 0; i < ARRAY_SIZE(player->connections); i++)
++    {
++        if (player->connections[i]) continue;
++        player->connections[i] = *io;
++        break;
++    }
++    return ret;
++}
++
++static int close_connection( AVFormatContext *format, AVIOContext *io )
++{
++    struct player *player = format->opaque;
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(player->connections); i++)
++    {
++        if (player->connections[i] != io) continue;
++        if (io && io->error) player->broken = TRUE;
++        player->connections[i] = NULL;
++    }
++    return player->io_close( format, io );
++}
++
++/* whether pictures are missing between the last packet and PACKET, or the stream's end (NULL) */
++static BOOL is_packet_missing( struct player *player, const AVPacket *packet )
++{
++    AVRational base = player->format->streams[player->stream]->time_base;
++    INT64 limit = av_rescale_q( AV_TIME_BASE / 2, AV_TIME_BASE_Q, base ), time;
++
++    if (player->last_dts == AV_NOPTS_VALUE) return FALSE;
++    if (packet)
++    {
++        if (packet->flags & AV_PKT_FLAG_CORRUPT) return TRUE;
++        return !player->has_gaps && packet->dts != AV_NOPTS_VALUE && packet->dts - player->last_end > limit;
++    }
++    if (player->format->duration <= 0) return FALSE;
++    time = player->format->duration;
++    if (player->format->start_time != AV_NOPTS_VALUE) time += player->format->start_time;
++    return av_rescale_q( time, AV_TIME_BASE_Q, base ) - player->last_end > limit;
++}
++
++/* The stream's next packet from the source, kept if it can be; AVERROR_EOF at its end. FFmpeg's HLS
++ * reader goes on with the next segment, or ends, when a connection breaks: the source is then read
++ * again from the last packet. If that fails, too, this is the end for now, and the next call tries again. */
+ static int read_packet( struct player *player )
+ {
+-    int ret;
++    AVPacket *packet = player->packet;
++    BOOL resumed = FALSE, seen = FALSE, missing, broken;
++    INT64 time;
++    int ret, tries = 0;
+ 
+     for (;;)
+     {
+-        if ((ret = av_read_frame( player->format, player->packet )) < 0)
++        ret = av_read_frame( player->format, packet );
++        broken = check_connections( player );
++        if (broken)
+         {
+-            if (ret == AVERROR_EOF && player->cache_valid) player->cache_complete = TRUE;
+-            return ret;
++            /* what comes from here on may be anything */
++            if (player->abort && *player->abort) return ret < 0 ? ret : AVERROR_EXIT;
++            missing = TRUE;
+         }
+-        if (player->packet->stream_index == player->stream) break;
+-        av_packet_unref( player->packet );
++        else if (ret >= 0)
++        {
++            if (packet->stream_index != player->stream)
++            {
++                av_packet_unref( packet );
++                continue;
++            }
++            if (resumed && packet->dts != AV_NOPTS_VALUE && packet->dts <= player->last_dts)
++            {
++                if (packet->dts == player->last_dts && !(packet->flags & AV_PKT_FLAG_CORRUPT)) seen = TRUE;
++                av_packet_unref( packet );
++                continue;
++            }
++            missing = is_packet_missing( player, packet );
++        }
++        else
++        {
++            if (player->abort && *player->abort) return ret;
++            missing = player->last_dts != AV_NOPTS_VALUE && (ret != AVERROR_EOF || is_packet_missing( player, NULL ));
++        }
++        /* the same after the last packet was read once more: the stream is like that */
++        if (!missing || (seen && !broken)) break;
++        if (ret >= 0) av_packet_unref( packet );
++        TRACE( "player %p: the source broke off at %lld, result %d\n", player, (long long)player->last_dts, ret );
++        if (tries++ == 3) return AVERROR_EOF;
++        if (player->last_dts != AV_NOPTS_VALUE)
++            time = av_rescale_q( player->last_dts, player->format->streams[player->stream]->time_base,
++                                 AV_TIME_BASE_Q ) - AV_TIME_BASE / 10;
++        else
++            time = player->format->start_time != AV_NOPTS_VALUE ? player->format->start_time : 0;
++        ret = avformat_seek_file( player->format, -1, INT64_MIN, time, INT64_MAX, AVSEEK_FLAG_ANY );
++        if (ret < 0)
++        {
++            WARN( "seek error %d\n", ret );
++            return AVERROR_EOF;
++        }
++        resumed = TRUE;
++        seen = FALSE;
++    }
++    if (ret < 0)
++    {
++        if (ret == AVERROR_EOF && player->cache_valid) player->cache_complete = TRUE;
++        return ret;
++    }
++    if (missing && !(packet->flags & AV_PKT_FLAG_CORRUPT)) player->has_gaps = TRUE;
++    if (packet->dts != AV_NOPTS_VALUE)
++    {
++        INT64 end = (packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts) + packet->duration;
++
++        if (player->last_dts == AV_NOPTS_VALUE || end > player->last_end) player->last_end = end;
++        player->last_dts = packet->dts;
+     }
+-    cache_add( player, player->packet );
++    cache_add( player, packet );
+     return 0;
+ }
+ 
+@@ -322,6 +454,11 @@ static NTSTATUS player_open( void *args )
+     if (!(player->format = avformat_alloc_context())) goto failed;
+     player->format->interrupt_callback.callback = interrupt_callback;
+     player->format->interrupt_callback.opaque = player;
++    player->format->opaque = player;
++    player->io_open = player->format->io_open;
++    player->io_close = player->format->io_close2;
++    player->format->io_open = open_connection;
++    player->format->io_close2 = close_connection;
+ 
+     /* FFmpeg's HLS reader, on a seekable HTTP connection, ends a playlist whose segments are byte
+      * ranges of one fragmented MP4 file after the first segment */
+@@ -368,6 +505,7 @@ static NTSTATUS player_open( void *args )
+             || !(player->hw_frame = av_frame_alloc())) goto failed;
+ 
+     player->cache_valid = player->stream >= 0;
++    player->last_dts = AV_NOPTS_VALUE;
+     params->handle = (UINT_PTR)player;
+     return STATUS_SUCCESS;
+ 
+@@ -1212,16 +1350,19 @@ static NTSTATUS player_seek( void *args )
+ {
+     struct player_seek_params *params = args;
+     struct player *player = (struct player *)(UINT_PTR)params->handle;
+-    INT64 time = av_rescale_q( params->time, (AVRational){1, 10000000}, AV_TIME_BASE_Q );
++    INT64 time = av_rescale_q( params->time, (AVRational){1, 10000000}, AV_TIME_BASE_Q ), target = 0;
+     int ret;
+ 
+     wine_thread = TRUE;
+ 
+     if (player->format->start_time != AV_NOPTS_VALUE) time += player->format->start_time;
+-    if (player->cache_complete && player->cache_count)
++    if (player->stream >= 0)
++        target = av_rescale_q( time, AV_TIME_BASE_Q, player->format->streams[player->stream]->time_base );
++    /* kept packets that are all there is so far do as well, for a time they reach */
++    if (player->cache_count && (player->cache_complete || (player->cache_valid && player->last_dts != AV_NOPTS_VALUE
++                                                           && target <= player->last_dts)))
+     {
+-        AVStream *stream = player->format->streams[player->stream];
+-        INT64 target = av_rescale_q( time, AV_TIME_BASE_Q, stream->time_base ), ts;
++        INT64 ts;
+         size_t i;
+ 
+         /* from the last key frame at or before the time */
+@@ -1242,6 +1383,7 @@ static NTSTATUS player_seek( void *args )
+             WARN( "seek error %d\n", ret );
+             return STATUS_UNSUCCESSFUL;
+         }
++        player->last_dts = AV_NOPTS_VALUE;
+         /* read again from the start, the stream is kept again */
+         player->cache_valid = !params->time && player->stream >= 0;
+     }
