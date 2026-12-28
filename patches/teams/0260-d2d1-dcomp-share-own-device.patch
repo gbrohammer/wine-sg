@@ -1,0 +1,244 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1, dcomp: share one Direct3D device for what is on none of the program's
+
+Direct2D made a Direct3D device for each factory whose program drew to a WIC
+bitmap or a DC, and DirectComposition made one for each surface of a surface
+handle and for the targets of a program that gave no device. Each device has
+some 28 threads and tens of MB, and takes about 50 ms to make; a program with
+a factory per control, or that shows a video in each item of a list, made
+many. The devices of surface handles were thrown away as soon as the surface
+moved to the device of the window that shows it.
+
+Each of the two modules now has one such device for the process, with
+multithread protection on: Direct2D's drawing holds the device's lock and
+puts the context's state back. A surface that the program draws to itself
+keeps a device of its own, as the program may use its context.
+
+make test-owndevice: eight factories' WIC targets and eight surface handles
+no longer add threads with each (226 threads before, 30 now), and the targets
+keep their own pictures when eight threads draw at once.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+index 3adca18..6dc9312 100644
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -424,11 +424,18 @@ static HRESULT STDMETHODCALLTYPE d2d_factory_CreateDrawingStateBlock(ID2D1Factor
+     return S_OK;
+ }
+ 
+-static HRESULT d2d_factory_get_device(struct d2d_factory *factory, ID3D10Device1 **device)
+-{
+-    /* The device the render targets that are not on a program's device draw
+-     * with: at the highest feature level there is, as effects' shaders may need
+-     * it (Windows draws these with WARP, which has 11_1). Wine's
++static SRWLOCK d2d_shared_device_lock = SRWLOCK_INIT;
++static ID3D10Device1 *d2d_shared_device;
++
++/* The device the render targets that are not on a program's device draw with,
++ * one for all factories of the process: a program may make a factory per
++ * thread or control, and a device is large. Direct2D draws under the device's
++ * lock and puts the context's state back. The device stays for good, and so
++ * does this module. */
++static HRESULT d2d_get_shared_device(ID3D10Device1 **device)
++{
++    /* At the highest feature level there is, as effects' shaders may need it
++     * (Windows draws these with WARP, which has 11_1). Wine's
+      * D3D10CreateDevice1() takes any feature level. */
+     static const D3D_FEATURE_LEVEL levels[] =
+     {
+@@ -437,15 +444,45 @@ static HRESULT d2d_factory_get_device(struct d2d_factory *factory, ID3D10Device1
+         D3D_FEATURE_LEVEL_10_1,
+         D3D_FEATURE_LEVEL_10_0,
+     };
++    ID3D10Multithread *multithread;
+     HRESULT hr = S_OK;
++    HMODULE module;
+     unsigned int i;
+ 
+-    for (i = 0; !factory->device && i < ARRAY_SIZE(levels); ++i)
++    AcquireSRWLockExclusive(&d2d_shared_device_lock);
++    if (d2d_shared_device && FAILED(ID3D10Device1_GetDeviceRemovedReason(d2d_shared_device)))
++    {
++        ID3D10Device1_Release(d2d_shared_device);
++        d2d_shared_device = NULL;
++    }
++    for (i = 0; !d2d_shared_device && i < ARRAY_SIZE(levels); ++i)
+     {
+         if (FAILED(hr = D3D10CreateDevice1(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, D3D10_CREATE_DEVICE_BGRA_SUPPORT,
+-                (D3D10_FEATURE_LEVEL1)levels[i], D3D10_1_SDK_VERSION, &factory->device)))
++                (D3D10_FEATURE_LEVEL1)levels[i], D3D10_1_SDK_VERSION, &d2d_shared_device)))
++        {
+             WARN("Failed to create a device at feature level %#x, hr %#lx.\n", levels[i], hr);
++            d2d_shared_device = NULL;
++            continue;
++        }
++        if (SUCCEEDED(ID3D10Device1_QueryInterface(d2d_shared_device, &IID_ID3D10Multithread, (void **)&multithread)))
++        {
++            ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
++            ID3D10Multithread_Release(multithread);
++        }
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++                (const WCHAR *)d2d_get_shared_device, &module);
+     }
++    if ((*device = d2d_shared_device)) ID3D10Device1_AddRef(*device);
++    ReleaseSRWLockExclusive(&d2d_shared_device_lock);
++    return hr;
++}
++
++static HRESULT d2d_factory_get_device(struct d2d_factory *factory, ID3D10Device1 **device)
++{
++    HRESULT hr = S_OK;
++
++    if (!factory->device)
++        hr = d2d_get_shared_device(&factory->device);
+ 
+     *device = factory->device;
+     return hr;
+diff --git a/dlls/dcomp/composition.c b/dlls/dcomp/composition.c
+index 195e776..649d3ae 100644
+--- a/dlls/dcomp/composition.c
++++ b/dlls/dcomp/composition.c
+@@ -3545,7 +3545,6 @@ static void draw_visual( ID2D1DeviceContext *ctx, struct visual *v, const D2D1_M
+ 
+ static HRESULT compositor_render_device( struct compositor *compositor, ID2D1Device **device )
+ {
+-    static const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+     ID2D1Factory1 *factory;
+     ID3D11Device *d3d;
+     IDXGIDevice *dxgi;
+@@ -3557,9 +3556,7 @@ static HRESULT compositor_render_device( struct compositor *compositor, ID2D1Dev
+         return S_OK;
+     }
+     /* a program that gave none: a device of our own */
+-    if (FAILED(hr = D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+-            levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION, &d3d, NULL, NULL )))
+-        return hr;
++    if (FAILED(hr = dc_get_own_device( &d3d ))) return hr;
+     hr = ID3D11Device_QueryInterface( d3d, &IID_IDXGIDevice, (void **)&dxgi );
+     ID3D11Device_Release( d3d );
+     if (FAILED(hr)) return hr;
+diff --git a/dlls/dcomp/composition_private.h b/dlls/dcomp/composition_private.h
+index eb7d9ec..9b8ec10 100644
+--- a/dlls/dcomp/composition_private.h
++++ b/dlls/dcomp/composition_private.h
+@@ -124,6 +124,7 @@ void shared_visual_release_target( HANDLE claimed );
+ void *shared_visual_map_state( HANDLE handle );
+ ID3D11Multithread *dc_lock_device_context( ID3D11DeviceContext *context );
+ void dc_unlock_device_context( ID3D11Multithread *multithread );
++HRESULT dc_get_own_device( ID3D11Device **device );
+ void shared_visual_unmap_state( void *state );
+ const WCHAR *shared_visual_state_name( const void *state );
+ void shared_visual_wake_host( const void *state );
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index e6f3d90..bf48494 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -58,6 +58,7 @@ typedef interface ID3D11Multithread ID3D11Multithread;
+ #endif
+ ID3D11Multithread *dc_lock_device_context(ID3D11DeviceContext *context);
+ void dc_unlock_device_context(ID3D11Multithread *multithread);
++HRESULT dc_get_own_device(ID3D11Device **device);
+ IUnknown *dc_surface_get_presenter(IUnknown *content);
+ BOOL dc_is_surface(IUnknown *content);
+ BOOL dc_surface_get_size(IUnknown *content, UINT *width, UINT *height);
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index 4b4a6ee..f771c13 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -37,7 +37,7 @@
+ #include "winbase.h"
+ #include "winternl.h"
+ #include "objidl.h"
+-#include "d3d11_1.h"
++#include "d3d11_4.h"
+ #include "dxgi1_2.h"
+ #include "dcomp.h"
+ #include "wine/debug.h"
+@@ -631,6 +631,65 @@ static const struct surface_partner_vtbl surface_partner_vtbl =
+     partner_CopySurface,
+ };
+ 
++static SRWLOCK own_device_lock = SRWLOCK_INIT;
++static ID3D11Device *own_device;
++
++/* The process' one device for what only this module draws: targets of a program that gave no device, and
++ * surfaces that show a handle's or a window's picture until they move to the device of the target that
++ * shows them. Its drawing is done under the device's lock, with the context's state put back. A surface
++ * the program draws to does not use it: the program may use its immediate context from any thread. The
++ * device stays for good, and so does this module. */
++HRESULT dc_get_own_device(ID3D11Device **device)
++{
++    static const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
++    ID3D11Multithread *multithread;
++    HRESULT hr = S_OK;
++    HMODULE module;
++
++    AcquireSRWLockExclusive(&own_device_lock);
++    if (own_device && FAILED(ID3D11Device_GetDeviceRemovedReason(own_device)))
++    {
++        ID3D11Device_Release(own_device);
++        own_device = NULL;
++    }
++    if (!own_device && SUCCEEDED(hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
++            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION, &own_device, NULL, NULL)))
++    {
++        if (SUCCEEDED(ID3D11Device_QueryInterface(own_device, &IID_ID3D11Multithread, (void **)&multithread)))
++        {
++            ID3D11Multithread_SetMultithreadProtected(multithread, TRUE);
++            ID3D11Multithread_Release(multithread);
++        }
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
++                (const WCHAR *)dc_get_own_device, &module);
++    }
++    if (SUCCEEDED(hr)) ID3D11Device_AddRef(*device = own_device);
++    else own_device = NULL;
++    ReleaseSRWLockExclusive(&own_device_lock);
++    return hr;
++}
++
++/* A surface that only this module draws to. */
++static HRESULT create_picture_surface(IDXGIDevice *dxgi_device, UINT width, UINT height, void **out)
++{
++    IDXGIDevice *own = NULL;
++    ID3D11Device *device;
++    HRESULT hr;
++
++    if (!dxgi_device)
++    {
++        if (FAILED(hr = dc_get_own_device(&device))) return hr;
++        hr = ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&own);
++        ID3D11Device_Release(device);
++        if (FAILED(hr)) return hr;
++        dxgi_device = own;
++    }
++    hr = dc_create_surface(dxgi_device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
++            DXGI_ALPHA_MODE_PREMULTIPLIED, FALSE, out);
++    if (own) IDXGIDevice_Release(own);
++    return hr;
++}
++
+ HRESULT dc_create_surface(IDXGIDevice *dxgi_device, UINT width, UINT height, DXGI_FORMAT format,
+         DXGI_ALPHA_MODE alpha_mode, BOOL is_virtual, void **out)
+ {
+@@ -1271,8 +1330,7 @@ HRESULT dc_create_surface_from_handle(IDXGIDevice *dxgi_device, void *device, HA
+     height = data->height ? data->height : 1;
+     id = data->version >= 3 ? data->id : 0;
+     UnmapViewOfFile(data);
+-    if (FAILED(hr = dc_create_surface(dxgi_device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
+-            DXGI_ALPHA_MODE_PREMULTIPLIED, FALSE, out)))
++    if (FAILED(hr = create_picture_surface(dxgi_device, width, height, out)))
+         return hr;
+     impl = unsafe_impl_from_surface(*out);
+     if (DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &impl->source, 0, FALSE,
+@@ -1307,8 +1365,7 @@ HRESULT dc_create_surface_from_hwnd(IDXGIDevice *dxgi_device, HWND window, void
+ #endif
+     if (!IsWindow(window) || !GetClientRect(window, &rect))
+         return E_INVALIDARG;
+-    if (FAILED(hr = dc_create_surface(dxgi_device, max(rect.right, 1), max(rect.bottom, 1),
+-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, FALSE, (void **)&surface)))
++    if (FAILED(hr = create_picture_surface(dxgi_device, max(rect.right, 1), max(rect.bottom, 1), (void **)&surface)))
+         return hr;
+ 
+     if (rect.right > 0 && rect.bottom > 0 && SUCCEEDED(IDCompositionSurface_BeginDraw(surface, NULL,
