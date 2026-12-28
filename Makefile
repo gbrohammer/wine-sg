@@ -8211,3 +8211,7 @@ test-fontweights:
 # The edges of a window that draws its own title bar are a thin grey line, not a raised 3D edge (teams/0258)
 test-ownframe:
 	WINE=$(PREFIX)/bin/wine test/ownframe-gate.sh
+
+# Direct2D targets and compositions without a device of the program share one (teams/0260)
+test-owndevice:
+	WINE=$(PREFIX)/bin/wine test/owndevice-gate.sh
