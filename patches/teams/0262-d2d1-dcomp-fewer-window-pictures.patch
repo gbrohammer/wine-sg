@@ -1,0 +1,361 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1, dcomp: Compose windows with fewer pictures of their size.
+
+A window with several contents was composed on dcomp's own device even if all contents came from the
+program's: the composition now runs on the program's device where there is one. A backdrop drawn into
+a target opened from a shared visual handle was read back to memory and uploaded again; it is now
+drawn into a texture shared between the two devices, with the old way kept where that fails. d2d1
+makes a bitmap of the target's size for each layer: a device context keeps the last one and uses it
+for the next layer of the same size.
+
+Checked with owndevice, swaphandle, dcompsurface, dcomp3d, dcompalpha, dcompobj, dcompwait, d2dlayer,
+d2dtarget, d2dvb, d2dfx, d2dvertex, d2dsharedview, d2dsvg, d2dtxt and colorglyph.
+---
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 0a430b0..d7cb212 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -260,6 +260,7 @@ struct d2d_device_context
+ 
+     struct d2d_layer_entry *layers;     /* pushed layers, innermost last */
+     size_t layers_size, layer_count;
++    struct d2d_bitmap *spare_layer;     /* the last popped layer's bitmap, for the next one */
+ };
+ 
+ HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *surface, IUnknown *outer_unknown,
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index f6fede5..113b060 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -750,6 +750,8 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
+ 
+         d2d_clip_stack_cleanup(&context->clip_stack);
+         free(context->layers);
++        if (context->spare_layer)
++            ID2D1Bitmap1_Release(&context->spare_layer->ID2D1Bitmap1_iface);
+         IDWriteRenderingParams_Release(context->default_text_rendering_params);
+         if (context->text_rendering_params)
+             IDWriteRenderingParams_Release(context->text_rendering_params);
+@@ -2604,7 +2606,20 @@ static void d2d_device_context_push_layer(struct d2d_device_context *context,
+     desc.dpiX = context->desc.dpiX;
+     desc.dpiY = context->desc.dpiY;
+     desc.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
+-    if (FAILED(hr = d2d_bitmap_create(context, context->pixel_size, NULL, 0, &desc, &bitmap)))
++    /* The bitmap of a popped layer is used again: it is as large as the target, and programs push
++     * layers with every frame. */
++    if ((bitmap = context->spare_layer))
++    {
++        context->spare_layer = NULL;
++        if (bitmap->pixel_size.width != context->pixel_size.width || bitmap->pixel_size.height != context->pixel_size.height
++                || bitmap->format.format != desc.pixelFormat.format || bitmap->dpi_x != desc.dpiX
++                || bitmap->dpi_y != desc.dpiY)
++        {
++            ID2D1Bitmap1_Release(&bitmap->ID2D1Bitmap1_iface);
++            bitmap = NULL;
++        }
++    }
++    if (!bitmap && FAILED(hr = d2d_bitmap_create(context, context->pixel_size, NULL, 0, &desc, &bitmap)))
+     {
+         WARN("Failed to create a layer bitmap, hr %#lx.\n", hr);
+         d2d_device_context_set_error(context, hr);
+@@ -2782,7 +2797,11 @@ done:
+         context->pixel_size = other_size;
+     }
+     ID2D1Bitmap1_Release(&entry->target->ID2D1Bitmap1_iface);
+-    ID2D1Bitmap1_Release(&entry->bitmap->ID2D1Bitmap1_iface);
++    /* kept for the next layer, unless the program has it (GetTarget) */
++    if (!context->spare_layer && entry->bitmap->refcount == 1)
++        context->spare_layer = entry->bitmap;
++    else
++        ID2D1Bitmap1_Release(&entry->bitmap->ID2D1Bitmap1_iface);
+     if (entry->params.geometricMask)
+         ID2D1Geometry_Release(entry->params.geometricMask);
+     if (entry->params.opacityBrush)
+diff --git a/dlls/dcomp/composition.c b/dlls/dcomp/composition.c
+index 649d3ae..af7cc33 100644
+--- a/dlls/dcomp/composition.c
++++ b/dlls/dcomp/composition.c
+@@ -3805,16 +3805,9 @@ BOOL composition_has_shared_target( const WCHAR *name )
+     return ret;
+ }
+ 
+-/* the target's tree, drawn with its compositor's device and read back */
+-static HRESULT shared_target_draw( struct desktop_target *target, UINT width, UINT height,
+-        const D2D1_MATRIX_3X2_F *matrix, D2D1_MAPPED_RECT *map )
++/* the drawing context of a shared target, on its compositor's device */
++static HRESULT shared_target_prepare( struct desktop_target *target )
+ {
+-    static const D2D1_MATRIX_3X2_F identity = {{{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }}};
+-    static const D2D1_COLOR_F clear = { 0.0f, 0.0f, 0.0f, 0.0f };
+-    D2D1_POINT_2U origin = { 0, 0 };
+-    struct swapchain_place places[16];
+-    D2D1_BITMAP_PROPERTIES1 props;
+-    unsigned int count = 0, i;
+     ID2D1Device *device;
+     HRESULT hr;
+ 
+@@ -3830,9 +3823,148 @@ static HRESULT shared_target_draw( struct desktop_target *target, UINT width, UI
+         ID2D1Device_AddRef( target->d2d_device = device );
+     }
+     ID2D1Device_Release( device );
+-    if (!target->context && FAILED(hr = ID2D1Device_CreateDeviceContext( target->d2d_device,
+-            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &target->context )))
++    if (target->context) return S_OK;
++    return ID2D1Device_CreateDeviceContext( target->d2d_device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &target->context );
++}
++
++/* draws the target's tree to a bitmap */
++static HRESULT shared_target_render( struct desktop_target *target, ID2D1Bitmap1 *bitmap, UINT width, UINT height,
++        const D2D1_MATRIX_3X2_F *matrix )
++{
++    static const D2D1_MATRIX_3X2_F identity = {{{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }}};
++    static const D2D1_COLOR_F clear = { 0.0f, 0.0f, 0.0f, 0.0f };
++    struct swapchain_place places[16];
++    unsigned int count = 0, i;
++    HRESULT hr;
++
++    ID2D1DeviceContext_SetTarget( target->context, (ID2D1Image *)bitmap );
++    ID2D1DeviceContext_BeginDraw( target->context );
++    ID2D1DeviceContext_Clear( target->context, &clear );
++    draw_root_parent_size.X = width - matrix->dx;
++    draw_root_parent_size.Y = height - matrix->dy;
++    if (target->backdrop)
++    {
++        struct brush *backdrop = unsafe_brush( target->backdrop );
++        if (backdrop) draw_brush( target->context, draw_root_parent_size, backdrop, 1.0f, matrix,
++                                  places, ARRAY_SIZE(places), &count, 0 );
++    }
++    if (target->root)
++        draw_visual( target->context, target->root, matrix, 1.0f, 0, places, ARRAY_SIZE(places), &count );
++    draw_root_parent_size.X = draw_root_parent_size.Y = 0.0f;
++    ID2D1DeviceContext_SetTransform( target->context, &identity );
++    hr = ID2D1DeviceContext_EndDraw( target->context, NULL, NULL );
++    ID2D1DeviceContext_SetTarget( target->context, NULL );
++    /* swap chains in it are not in the picture (a window shows one) */
++    for (i = 0; i < count; ++i)
++    {
++        FIXME( "Swap chain in a shared target's tree not shown.\n" );
++        IWineDXGICompositionSwapChain_Release( places[i].swapchain );
++    }
++    return hr;
++}
++
++/* The commands of a device's immediate context are done: another device may use what they drew. */
++static void wait_device_idle( ID3D11Device *device )
++{
++    D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
++    ID3D11DeviceContext *context;
++    ID3D11Query *query;
++    BOOL done;
++
++    if (FAILED(ID3D11Device_CreateQuery( device, &desc, &query ))) return;
++    ID3D11Device_GetImmediateContext( device, &context );
++    ID3D11DeviceContext_End( context, (ID3D11Asynchronous *)query );
++    while (ID3D11DeviceContext_GetData( context, (ID3D11Asynchronous *)query, &done, sizeof(done), 0 ) == S_FALSE)
++        Sleep( 0 );
++    ID3D11DeviceContext_Release( context );
++    ID3D11Query_Release( query );
++}
++
++/* The target's tree, drawn with its compositor's device to a texture that DEVICE has too: it stays on
++ * the GPU. Fails where textures can't be shared. */
++static HRESULT shared_target_draw_texture( struct desktop_target *target, ID3D11Device *device, UINT width, UINT height,
++        const D2D1_MATRIX_3X2_F *matrix, ID3D11Texture2D **texture )
++{
++    D3D11_TEXTURE2D_DESC desc = { 0 };
++    D2D1_BITMAP_PROPERTIES1 props;
++    ID3D11Device *own = NULL;
++    IDXGIResource1 *resource;
++    ID3D11Texture2D *drawn;
++    ID2D1Bitmap1 *bitmap;
++    ID3D11Device1 *device1;
++    ID2D1Device2 *device2;
++    IDXGISurface *surface;
++    IDXGIDevice *dxgi;
++    HANDLE handle;
++    HRESULT hr;
++
++    if (FAILED(hr = shared_target_prepare( target ))) return hr;
++    if (FAILED(hr = ID2D1Device_QueryInterface( target->d2d_device, &IID_ID2D1Device2, (void **)&device2 ))) return hr;
++    hr = ID2D1Device2_GetDxgiDevice( device2, &dxgi );
++    ID2D1Device2_Release( device2 );
++    if (FAILED(hr)) return hr;
++    hr = IDXGIDevice_QueryInterface( dxgi, &IID_ID3D11Device, (void **)&own );
++    IDXGIDevice_Release( dxgi );
++    if (FAILED(hr)) return hr;
++
++    desc.Width = width;
++    desc.Height = height;
++    desc.MipLevels = desc.ArraySize = 1;
++    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.SampleDesc.Count = 1;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++    if (own != device) desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++    if (FAILED(hr = ID3D11Device_CreateTexture2D( own, &desc, NULL, &drawn )))
++    {
++        ID3D11Device_Release( own );
+         return hr;
++    }
++    if (SUCCEEDED(hr = ID3D11Texture2D_QueryInterface( drawn, &IID_IDXGISurface, (void **)&surface )))
++    {
++        memset( &props, 0, sizeof(props) );
++        props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++        props.dpiX = props.dpiY = 96.0f;
++        props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
++        if (SUCCEEDED(hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface( target->context, surface, &props, &bitmap )))
++        {
++            hr = shared_target_render( target, bitmap, width, height, matrix );
++            ID2D1Bitmap1_Release( bitmap );
++        }
++        IDXGISurface_Release( surface );
++    }
++    if (SUCCEEDED(hr) && own == device)
++        ID3D11Texture2D_AddRef( *texture = drawn );
++    else if (SUCCEEDED(hr) && SUCCEEDED(hr = ID3D11Texture2D_QueryInterface( drawn, &IID_IDXGIResource1, (void **)&resource )))
++    {
++        hr = IDXGIResource1_CreateSharedHandle( resource, NULL, DXGI_SHARED_RESOURCE_READ, NULL, &handle );
++        IDXGIResource1_Release( resource );
++        if (SUCCEEDED(hr))
++        {
++            wait_device_idle( own );
++            if (SUCCEEDED(hr = ID3D11Device_QueryInterface( device, &IID_ID3D11Device1, (void **)&device1 )))
++            {
++                hr = ID3D11Device1_OpenSharedResource1( device1, handle, &IID_ID3D11Texture2D, (void **)texture );
++                ID3D11Device1_Release( device1 );
++            }
++            CloseHandle( handle );
++        }
++    }
++    ID3D11Texture2D_Release( drawn );
++    ID3D11Device_Release( own );
++    return hr;
++}
++
++/* the target's tree, drawn with its compositor's device and read back */
++static HRESULT shared_target_draw( struct desktop_target *target, UINT width, UINT height,
++        const D2D1_MATRIX_3X2_F *matrix, D2D1_MAPPED_RECT *map )
++{
++    D2D1_POINT_2U origin = { 0, 0 };
++    D2D1_BITMAP_PROPERTIES1 props;
++    HRESULT hr;
++
++    if (FAILED(hr = shared_target_prepare( target ))) return hr;
+     if (target->bitmap && (width != target->width || height != target->height))
+     {
+         ID2D1Bitmap1_Release( target->bitmap );
+@@ -3861,29 +3993,7 @@ static HRESULT shared_target_draw( struct desktop_target *target, UINT width, UI
+         target->height = height;
+     }
+ 
+-    ID2D1DeviceContext_SetTarget( target->context, (ID2D1Image *)target->bitmap );
+-    ID2D1DeviceContext_BeginDraw( target->context );
+-    ID2D1DeviceContext_Clear( target->context, &clear );
+-    draw_root_parent_size.X = width - matrix->dx;
+-    draw_root_parent_size.Y = height - matrix->dy;
+-    if (target->backdrop)
+-    {
+-        struct brush *backdrop = unsafe_brush( target->backdrop );
+-        if (backdrop) draw_brush( target->context, draw_root_parent_size, backdrop, 1.0f, matrix,
+-                                  places, ARRAY_SIZE(places), &count, 0 );
+-    }
+-    if (target->root)
+-        draw_visual( target->context, target->root, matrix, 1.0f, 0, places, ARRAY_SIZE(places), &count );
+-    draw_root_parent_size.X = draw_root_parent_size.Y = 0.0f;
+-    ID2D1DeviceContext_SetTransform( target->context, &identity );
+-    hr = ID2D1DeviceContext_EndDraw( target->context, NULL, NULL );
+-    ID2D1DeviceContext_SetTarget( target->context, NULL );
+-    /* swap chains in it are not in the picture (a window shows one) */
+-    for (i = 0; i < count; ++i)
+-    {
+-        FIXME( "Swap chain in a shared target's tree not shown.\n" );
+-        IWineDXGICompositionSwapChain_Release( places[i].swapchain );
+-    }
++    hr = shared_target_render( target, target->bitmap, width, height, matrix );
+     if (FAILED(hr)) return hr;
+     if (FAILED(hr = ID2D1Bitmap1_CopyFromBitmap( target->readback, &origin, (ID2D1Bitmap *)target->bitmap, NULL )))
+         return hr;
+@@ -3926,20 +4036,24 @@ HRESULT composition_draw_shared_target( const WCHAR *name, ID3D11Device *device,
+         hr = S_OK;
+     }
+     else if (!target->root && !target->backdrop) hr = S_FALSE;
+-    else if (SUCCEEDED(hr = shared_target_draw( target, width, height, matrix, &map )))
++    else
+     {
+-        desc.Width = width;
+-        desc.Height = height;
+-        desc.MipLevels = desc.ArraySize = 1;
+-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+-        desc.SampleDesc.Count = 1;
+-        desc.Usage = D3D11_USAGE_IMMUTABLE;
+-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+-        data.pSysMem = map.bits;
+-        data.SysMemPitch = map.pitch;
+-        data.SysMemSlicePitch = 0;
+-        hr = ID3D11Device_CreateTexture2D( device, &desc, &data, texture );
+-        ID2D1Bitmap1_Unmap( target->readback );
++        if (FAILED(hr = shared_target_draw_texture( target, device, width, height, matrix, texture ))
++                && SUCCEEDED(hr = shared_target_draw( target, width, height, matrix, &map )))
++        {
++            desc.Width = width;
++            desc.Height = height;
++            desc.MipLevels = desc.ArraySize = 1;
++            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++            desc.SampleDesc.Count = 1;
++            desc.Usage = D3D11_USAGE_IMMUTABLE;
++            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++            data.pSysMem = map.bits;
++            data.SysMemPitch = map.pitch;
++            data.SysMemSlicePitch = 0;
++            hr = ID3D11Device_CreateTexture2D( device, &desc, &data, texture );
++            ID2D1Bitmap1_Unmap( target->readback );
++        }
+         if (SUCCEEDED(hr))
+         {
+             if (target->layer_texture) ID3D11Texture2D_Release( target->layer_texture );
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index b035011..515f4b0 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1716,16 +1716,28 @@ static BOOL tree_has_layers(const struct composition_visual *visual, unsigned in
+     return FALSE;
+ }
+ 
++/* The program's device in the list: that of a surface it draws to. Surfaces made from surface handles
++ * are on a device of ours until they move to the program's. */
++static ID3D11Device *layer_list_device(const struct layer_list *list)
++{
++    unsigned int i;
++
++    for (i = 0; i < list->count; ++i)
++        if (list->layers[i].device && list->layers[i].content && !dc_surface_has_source(list->layers[i].content))
++            return list->layers[i].device;
++    return NULL;
++}
++
+ /* The trees of the Windows.UI.Composition targets in the list, drawn with the device of its surfaces
+  * in the window's coordinates; those that draw nothing leave the list. */
+ static void draw_shared_layers(HWND window, struct layer_list *list, ID3D11Device *fallback)
+ {
+-    ID3D11Device *device = fallback;
++    ID3D11Device *device = layer_list_device(list);
+     unsigned int i, j;
+     RECT rect;
+ 
+-    for (i = 0; i < list->count; ++i)
+-        if (list->layers[i].device) { device = list->layers[i].device; break; }
++    for (i = 0; i < list->count && !device; ++i) device = list->layers[i].device;
++    if (!device) device = fallback;
+     GetClientRect(window, &rect);
+     for (i = j = 0; i < list->count; ++i)
+     {
+@@ -1758,7 +1770,7 @@ static void draw_shared_layers(HWND window, struct layer_list *list, ID3D11Devic
+  * of the other surfaces of the tree. */
+ static void move_handle_layers(struct layer_list *list)
+ {
+-    ID3D11Device *device = NULL;
++    ID3D11Device *device = layer_list_device(list);
+     ID3D11Texture2D *texture;
+     unsigned int i;
+ 
