@@ -1,0 +1,428 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media.playback.mediaplayer, dcomp: Free the decoder of a video that shows nothing new.
+
+A looping video out of sight stopped decoding but kept its decoder, the decoder's surfaces, the
+scaler's surfaces and three shared textures, about 10 MB of graphics memory for a small video. When all
+its packets are in memory, a player that is out of sight, or paused for two seconds, now frees them all
+but the texture with the frame it shows. In sight again, it decodes from the key frame before that
+frame, without showing the frames in between. dcomp's surfaces had the textures open as well: a new
+call lets go of one in the surfaces made from the handle.
+
+Checked with eighteen looping videos on a page, scrolled in and out of sight: they go on where they
+stopped, and the process takes 120 MB less graphics memory; bgplayer, mfplay and swaphandle pass.
+---
+diff --git a/dlls/dcomp/dcomp.spec b/dlls/dcomp/dcomp.spec
+index 685bed9..b83d187 100644
+--- a/dlls/dcomp/dcomp.spec
++++ b/dlls/dcomp/dcomp.spec
+@@ -21,6 +21,7 @@
+ @ cdecl __wine_dcomp_present_surface_handle_texture(ptr long ptr long long long)
+ @ cdecl __wine_dcomp_present_surface_handle_placed(ptr long ptr long long long ptr)
+ @ cdecl __wine_dcomp_surface_handle_shown(ptr)
++@ cdecl __wine_dcomp_release_surface_handle_texture(ptr long)
+ @ cdecl __wine_dcomp_keep_surface_handle(ptr long)
+ @ stub DeserializeEffectDescription
+ @ stdcall -private DllCanUnloadNow()
+diff --git a/dlls/dcomp/surface.c b/dlls/dcomp/surface.c
+index f771c13..b770ee5 100644
+--- a/dlls/dcomp/surface.c
++++ b/dlls/dcomp/surface.c
+@@ -1187,6 +1187,39 @@ static void redraw_handle_surfaces(HANDLE handle, LONG64 id)
+     for (i = 0; i < count; ++i) dc_device_redraw_later(devices[i]);
+ }
+ 
++/* The producer closes the texture it presented with INDEX: the surfaces of this process that opened it let
++ * go of it, too. They have a copy of the last picture; the next present with INDEX may give a new texture. */
++void CDECL __wine_dcomp_release_surface_handle_texture(HANDLE handle, UINT index)
++{
++    struct dc_surface_handle_data *data;
++    struct composition_surface *surface;
++    LONG64 id = 0;
++    BOOL kept;
++
++    TRACE("handle %p, index %u.\n", handle, index);
++
++    if (index >= DC_SURFACE_HANDLE_TEXTURES || !(data = get_handle_header(handle, &kept))) return;
++    if (data->magic == DC_SURFACE_HANDLE_MAGIC && data->version >= 4)
++    {
++        id = data->id;
++        data->textures[index] = 0;
++    }
++    release_handle_header(data, kept);
++    if (!id) return;
++
++    EnterCriticalSection(&handle_surfaces_cs);
++    LIST_FOR_EACH_ENTRY(surface, &handle_surfaces, struct composition_surface, source_entry)
++    {
++        if (surface->source_id != id) continue;
++        EnterCriticalSection(&surface->cs);
++        if (surface->source_textures[index].texture) ID3D11Texture2D_Release(surface->source_textures[index].texture);
++        surface->source_textures[index].texture = NULL;
++        surface->source_textures[index].handle = 0;
++        LeaveCriticalSection(&surface->cs);
++    }
++    LeaveCriticalSection(&handle_surfaces_cs);
++}
++
+ static void surface_release_source_textures(struct composition_surface *surface)
+ {
+     unsigned int i;
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+index e2d5538..98d7370 100644
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -629,6 +629,7 @@ static void update_texture( ID3D11Texture2D *texture, const D3D11_BOX *box, cons
+ static HRESULT (CDECL *present_surface_handle)( HANDLE handle, const void *bits, UINT pitch,
+                                                  UINT width, UINT height, BOOL opaque );
+ static ULONGLONG (CDECL *surface_handle_shown)( HANDLE handle );
++static void (CDECL *release_surface_handle_texture)( HANDLE handle, UINT index );
+ static HRESULT (CDECL *present_surface_handle_texture)( HANDLE handle, UINT index, HANDLE texture,
+                                                          UINT width, UINT height, BOOL opaque );
+ static INIT_ONCE present_once = INIT_ONCE_STATIC_INIT;
+@@ -639,6 +640,7 @@ static BOOL WINAPI load_present_surface_handle( INIT_ONCE *once, void *param, vo
+     if (module) present_surface_handle = (void *)GetProcAddress( module, "__wine_dcomp_present_surface_handle" );
+     if (module) surface_handle_shown = (void *)GetProcAddress( module, "__wine_dcomp_surface_handle_shown" );
+     if (module) keep_surface_handle = (void *)GetProcAddress( module, "__wine_dcomp_keep_surface_handle" );
++    if (module) release_surface_handle_texture = (void *)GetProcAddress( module, "__wine_dcomp_release_surface_handle_texture" );
+     if (module) present_surface_handle_texture = (void *)GetProcAddress( module, "__wine_dcomp_present_surface_handle_texture" );
+     if (!present_surface_handle) WARN( "no way to show the video in a surface handle\n" );
+     return TRUE;
+@@ -750,9 +752,10 @@ static BOOL prepare_targets( struct media_player *impl, UINT64 player, UINT widt
+     D3D11_TEXTURE2D_DESC desc = {0};
+     ID3D11Texture2D *textures[PLAYER_MAX_TARGETS] = {0};
+     HANDLE handles[PLAYER_MAX_TARGETS] = {0};
++    BOOL resized = FALSE, missing = FALSE;
+     ID3D11Device *device;
+     NTSTATUS status;
+-    HRESULT hr;
++    HRESULT hr = S_OK;
+     UINT i;
+ 
+     if (impl->targets_off) return FALSE;
+@@ -760,7 +763,9 @@ static BOOL prepare_targets( struct media_player *impl, UINT64 player, UINT widt
+     InitOnceExecuteOnce( &present_once, load_present_surface_handle, NULL, NULL );
+     if (!present_surface_handle_texture || !(device = get_d3d_device())) goto off;
+ 
+-    if (impl->targets_width != width || impl->targets_height != height)
++    if (impl->targets_width != width || impl->targets_height != height) resized = TRUE;
++    for (i = 0; i < PLAYER_MAX_TARGETS; i++) if (!impl->targets[i].texture) missing = TRUE;
++    if (resized || missing)
+     {
+         desc.Width = width;
+         desc.Height = height;
+@@ -776,6 +781,7 @@ static BOOL prepare_targets( struct media_player *impl, UINT64 player, UINT widt
+         {
+             IDXGIResource1 *resource;
+ 
++            if (!resized && impl->targets[i].texture) continue;
+             if (FAILED(hr = ID3D11Device_CreateTexture2D( device, &desc, NULL, &textures[i] ))) break;
+             if (FAILED(hr = ID3D11Texture2D_QueryInterface( textures[i], &IID_IDXGIResource1, (void **)&resource ))) break;
+             hr = IDXGIResource1_CreateSharedHandle( resource, NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+@@ -785,6 +791,7 @@ static BOOL prepare_targets( struct media_player *impl, UINT64 player, UINT widt
+         }
+         for (i = 0; i < PLAYER_MAX_TARGETS; i++)
+         {
++            if (!resized && impl->targets[i].texture) continue;
+             if (impl->targets[i].texture) ID3D11Texture2D_Release( impl->targets[i].texture );
+             if (impl->targets[i].handle) CloseHandle( impl->targets[i].handle );
+             impl->targets[i].texture = textures[i];
+@@ -837,6 +844,29 @@ off:
+     return FALSE;
+ }
+ 
++/* Frees what decoding needs while nothing new is shown: the decoder with its surfaces, and all shared
++ * textures but that of the current frame. FALSE if the source can't be decoded again from memory. */
++static BOOL rest_player( struct media_player *impl, UINT64 player )
++{
++    struct player_rest_params params = { .handle = player };
++    UINT i;
++
++    if (PLAYER_CALL( rest, &params )) return FALSE;
++    TRACE( "%p: decoder freed\n", impl );
++    impl->targets_player = 0;
++    for (i = 0; i < PLAYER_MAX_TARGETS; i++)
++    {
++        if (i + 1 == impl->frame_target || !impl->targets[i].texture) continue;
++        /* the surfaces showing the video have the textures open too, by their handles */
++        if (impl->video_handle && release_surface_handle_texture) release_surface_handle_texture( impl->video_handle, i );
++        ID3D11Texture2D_Release( impl->targets[i].texture );
++        CloseHandle( impl->targets[i].handle );
++        impl->targets[i].texture = NULL;
++        impl->targets[i].handle = NULL;
++    }
++    return TRUE;
++}
++
+ static DWORD CALLBACK media_player_thread( void *arg )
+ {
+     struct media_player *impl = arg;
+@@ -844,7 +874,7 @@ static DWORD CALLBACK media_player_thread( void *arg )
+     UINT64 clock_start = 0;
+     ULONGLONG shown_since = 0, shown_check = 0, tick;
+     INT64 skip_until = -1;
+-    BOOL hidden = FALSE, prefetched = FALSE;
++    BOOL hidden = FALSE, prefetched = FALSE, rested = FALSE, rest_tried = FALSE;
+     UINT64 handle;
+     BYTE *buffer = NULL;
+     UINT32 buffer_size = 0;
+@@ -879,7 +909,8 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             impl->abort = 0;
+             LeaveCriticalSection( &impl->cs );
+             open_source( impl, url );
+-            playing = FALSE;
++            playing = rested = rest_tried = prefetched = hidden = FALSE;
++            skip_until = -1;
+             continue;
+         }
+         if (impl->requested != MediaPlaybackState_None)
+@@ -902,7 +933,8 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             prefetched = FALSE;
+             LeaveCriticalSection( &impl->cs );
+             PLAYER_CALL( seek, &params );
+-            playing = FALSE;
++            playing = rested = rest_tried = FALSE;
++            skip_until = -1;
+             raise_session_event( impl, SESSION_SEEK_COMPLETED );
+             raise_player_event( impl, EVENT_SEEK_COMPLETED, NULL );
+             continue;
+@@ -917,9 +949,16 @@ static DWORD CALLBACK media_player_thread( void *arg )
+         }
+         if (!impl->handle || !impl->has_video || (impl->state != MediaPlaybackState_Playing && !preroll))
+         {
++            BOOL idle = impl->handle && impl->has_video && !rest_tried;
++
+             playing = FALSE;
++            handle = impl->handle;
+             LeaveCriticalSection( &impl->cs );
+-            WaitForSingleObject( impl->wake, INFINITE );
++            if (WaitForSingleObject( impl->wake, idle ? 2000 : INFINITE ) == WAIT_TIMEOUT)
++            {
++                rest_tried = TRUE;
++                rested = rest_player( impl, handle );
++            }
+             continue;
+         }
+         /* Shown only in a surface handle, a video out of sight is not decoded, until it is drawn in
+@@ -952,6 +991,7 @@ static DWORD CALLBACK media_player_thread( void *arg )
+                             shown_since = tick;
+                             LeaveCriticalSection( &impl->cs );
+                             PLAYER_CALL( seek, &params );
++                            rested = rest_tried = FALSE;
+                             continue;
+                         }
+                         else
+@@ -971,6 +1011,11 @@ static DWORD CALLBACK media_player_thread( void *arg )
+                     struct player_prefetch_params params = { .handle = handle, .count = 64 };
+                     if (PLAYER_CALL( prefetch, &params )) prefetched = TRUE;
+                 }
++                if (prefetched && !rest_tried && handle)
++                {
++                    rest_tried = TRUE;
++                    rested = rest_player( impl, handle );
++                }
+                 WaitForSingleObject( impl->wake, prefetched ? 100 : 10 );
+                 continue;
+             }
+@@ -979,6 +1024,7 @@ static DWORD CALLBACK media_player_thread( void *arg )
+                 TRACE( "%p: in sight again\n", impl );
+                 hidden = FALSE;
+                 prefetched = FALSE;
++                rest_tried = rested;
+                 shown_since = tick;
+                 if (impl->has_audio && playing && impl->handle)
+                 {
+@@ -987,10 +1033,23 @@ static DWORD CALLBACK media_player_thread( void *arg )
+ 
+                     LeaveCriticalSection( &impl->cs );
+                     if (!PLAYER_CALL( seek, &params )) skip_until = params.time;
++                    rested = rest_tried = FALSE;
+                     continue;
+                 }
+             }
+         }
++        if (rested)
++        {
++            /* a new decoder starts at a key frame: from the one before the frame shown last, unseen */
++            struct player_seek_params params = { .handle = impl->handle, .time = impl->position };
++
++            LeaveCriticalSection( &impl->cs );
++            TRACE( "%p: decoding again\n", impl );
++            if (!PLAYER_CALL( seek, &params )) skip_until = params.time;
++            playing = rested = FALSE;
++            continue;
++        }
++        rest_tried = FALSE;
+         if (preroll) playing = FALSE;
+         else if (!playing)
+         {
+diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.c b/dlls/windows.media.playback.mediaplayer/unixlib.c
+index f0226a9..3fd6118 100644
+--- a/dlls/windows.media.playback.mediaplayer/unixlib.c
++++ b/dlls/windows.media.playback.mediaplayer/unixlib.c
+@@ -73,7 +73,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
+ struct player
+ {
+     AVFormatContext *format;
+-    AVCodecContext *codec;
++    const AVCodec *decoder;
++    AVCodecContext *codec;      /* NULL while the player rests (player_rest) */
+     AVPacket *packet;
+     AVFrame *frame;
+     AVFrame *hw_frame;          /* a frame decoded by the GPU, before it is copied into frame */
+@@ -272,13 +273,45 @@ static INT64 to_100ns( INT64 value, AVRational base )
+     return av_rescale_q( value, base, (AVRational){1, 10000000} );
+ }
+ 
++/* a decoder for the player's stream, on the GPU if it can */
++static int open_decoder( struct player *player )
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    AVStream *stream = player->format->streams[player->stream];
++    const AVCodecHWConfig *config;
++    int i, ret;
++
++    if (!(player->codec = avcodec_alloc_context3( player->decoder ))) return AVERROR(ENOMEM);
++    if ((ret = avcodec_parameters_to_context( player->codec, stream->codecpar )) < 0) goto failed;
++    player->codec->pkt_timebase = stream->time_base;
++    /* playback needs real time only: one thread decodes up to 720p many times faster than that,
++     * and FFmpeg's default of a thread per CPU doubles the work on small videos */
++    player->codec->thread_count = (INT64)player->codec->width * player->codec->height <= 1280 * 720 ? 1 : 4;
++
++    pthread_once( &once, create_hw_device );
++    for (i = 0; hw_device && (config = avcodec_get_hw_config( player->decoder, i )); i++)
++    {
++        if (config->device_type != AV_HWDEVICE_TYPE_VAAPI
++                || !(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
++        player->codec->hw_device_ctx = av_buffer_ref( hw_device );
++        player->codec->get_format = get_format;
++        break;
++    }
++    if ((ret = avcodec_open2( player->codec, player->decoder, NULL )) < 0) goto failed;
++    return 0;
++
++failed:
++    WARN( "failed to open decoder %s, error %d\n", player->decoder->name, ret );
++    avcodec_free_context( &player->codec );
++    return ret;
++}
++
+ static NTSTATUS player_open( void *args )
+ {
+     struct player_open_params *params = args;
+     const AVCodec *decoder = NULL;
+     AVDictionary *options = NULL;
+     struct player *player;
+-    AVStream *stream;
+     int ret, i;
+ 
+     wine_thread = TRUE;
+@@ -312,32 +345,8 @@ static NTSTATUS player_open( void *args )
+ 
+     if ((player->stream = av_find_best_stream( player->format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0 )) >= 0)
+     {
+-        stream = player->format->streams[player->stream];
+-        if (!(player->codec = avcodec_alloc_context3( decoder ))) goto failed;
+-        if (avcodec_parameters_to_context( player->codec, stream->codecpar ) < 0) goto failed;
+-        player->codec->pkt_timebase = stream->time_base;
+-        /* playback needs real time only: one thread decodes up to 720p many times faster than that,
+-         * and FFmpeg's default of a thread per CPU doubles the work on small videos */
+-        player->codec->thread_count = (INT64)player->codec->width * player->codec->height <= 1280 * 720 ? 1 : 4;
+-        {
+-            static pthread_once_t once = PTHREAD_ONCE_INIT;
+-            const AVCodecHWConfig *config;
+-
+-            pthread_once( &once, create_hw_device );
+-            for (i = 0; hw_device && (config = avcodec_get_hw_config( decoder, i )); i++)
+-            {
+-                if (config->device_type != AV_HWDEVICE_TYPE_VAAPI
+-                        || !(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) continue;
+-                player->codec->hw_device_ctx = av_buffer_ref( hw_device );
+-                player->codec->get_format = get_format;
+-                break;
+-            }
+-        }
+-        if ((ret = avcodec_open2( player->codec, decoder, NULL )) < 0)
+-        {
+-            WARN( "failed to open decoder %s, error %d\n", decoder->name, ret );
+-            goto failed;
+-        }
++        player->decoder = decoder;
++        if (open_decoder( player ) < 0) goto failed;
+         /* only the chosen stream is read */
+         for (i = 0; i < player->format->nb_streams; i++)
+             if (i != player->stream) player->format->streams[i]->discard = AVDISCARD_ALL;
+@@ -372,6 +381,7 @@ static int receive_frame( struct player *player )
+ {
+     int ret;
+ 
++    if (!player->codec && (ret = open_decoder( player )) < 0) return ret;
+     for (;;)
+     {
+         if ((ret = avcodec_receive_frame( player->codec, player->frame )) != AVERROR(EAGAIN)) return ret;
+@@ -1240,6 +1250,24 @@ static NTSTATUS player_seek( void *args )
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS player_rest( void *args )
++{
++    struct player_rest_params *params = args;
++    struct player *player = (struct player *)(UINT_PTR)params->handle;
++
++    wine_thread = TRUE;
++
++    /* going on means decoding from a key frame again, which needs the packets */
++    if (player->stream < 0 || !player->cache_complete || !player->cache_count) return STATUS_NOT_SUPPORTED;
++    graph_free( player );
++    av_buffer_unref( &player->graph_frames );
++    av_frame_free( &player->converted );
++    targets_free( player );
++    avcodec_free_context( &player->codec );
++    player->draining = FALSE;
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS player_close( void *args )
+ {
+     struct player_close_params *params = args;
+@@ -1258,6 +1286,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     player_close,
+     player_prefetch,
+     player_set_target,
++    player_rest,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_player_funcs_count);
+@@ -1278,6 +1307,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     wow64_player_unsupported,
+     wow64_player_unsupported,
+     wow64_player_unsupported,
++    wow64_player_unsupported,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_player_funcs_count);
+diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.h b/dlls/windows.media.playback.mediaplayer/unixlib.h
+index bda0da1..32e89c4 100644
+--- a/dlls/windows.media.playback.mediaplayer/unixlib.h
++++ b/dlls/windows.media.playback.mediaplayer/unixlib.h
+@@ -86,6 +86,13 @@ struct player_close_params
+     UINT64 handle;
+ };
+ 
++/* Frees the decoder, its surfaces and the targets of a player that shows nothing new for a while. Only
++ * once all its packets are kept, STATUS_NOT_SUPPORTED before that; after it, seek before reading on. */
++struct player_rest_params
++{
++    UINT64 handle;
++};
++
+ enum player_funcs
+ {
+     unix_player_init,
+@@ -95,6 +102,7 @@ enum player_funcs
+     unix_player_close,
+     unix_player_prefetch,
+     unix_player_set_target,
++    unix_player_rest,
+     unix_player_funcs_count,
+ };
+ 
