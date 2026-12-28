@@ -1,0 +1,109 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] mmdevapi, winepulse.drv: end the timer thread of an idle render stream
+
+Programs keep the streams they have stopped, for example for their session
+control: a player that makes one stream per track keeps them all. Since 0228
+the timer thread of such a stream waited on the driver's condition. That
+condition is signalled with every period of every stream that plays, so each
+idle stream still woke about 260 times a second, and its time-critical thread
+kept its realtime priority. RealtimeKit grants a user 25 realtime threads in
+all, so after some twenty tracks the stream that played got none, and sound
+broke up when other programs loaded the CPUs.
+
+The thread of a stopped render stream now ends after its 40 periods, and Start
+makes a new one, which asks for realtime priority again. What a program sees
+stays as it was.
+
+make test-audioidle: 12 streams have 12 threads while they play and none 1.5 s
+after they stopped, all play again, also when started just as they go idle.
+With a player and every CPU busy with a build, the playing stream's thread was
+realtime after nine tracks, and the sink's monitor had no gap in 49 s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/mmdevapi/client.c b/dlls/mmdevapi/client.c
+index 760568c..ffa1f63 100644
+--- a/dlls/mmdevapi/client.c
++++ b/dlls/mmdevapi/client.c
+@@ -1016,8 +1016,14 @@ static HRESULT WINAPI client_Start(IAudioClient3 *iface)
+     }
+ 
+     params.stream = This->stream;
++    params.timer_ended = FALSE;
+     wine_unix_call(start, &params);
+ 
++    if (params.timer_ended && This->timer_thread) {
++        /* not waited for: it is past its last use of the stream, and ending it may need the loader lock */
++        CloseHandle(This->timer_thread);
++        This->timer_thread = NULL;
++    }
+     if (SUCCEEDED(params.result) && !This->timer_thread) {
+         if ((This->timer_thread = CreateThread(NULL, 0, timer_loop_func, This, 0, NULL)))
+             SetThreadPriority(This->timer_thread, THREAD_PRIORITY_TIME_CRITICAL);
+diff --git a/dlls/mmdevapi/unixlib.h b/dlls/mmdevapi/unixlib.h
+index adf3de0..fd51a28 100644
+--- a/dlls/mmdevapi/unixlib.h
++++ b/dlls/mmdevapi/unixlib.h
+@@ -81,6 +81,7 @@ struct start_params
+ {
+     stream_handle stream;
+     HRESULT result;
++    BOOL timer_ended; /* the stream was idle and its timer thread has ended: it needs a new one */
+ };
+ 
+ struct stop_params
+diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
+index c1d719c..16621e3 100644
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -82,6 +82,7 @@ struct pulse_stream
+     BOOL please_quit, just_started, just_underran;
+     pa_usec_t mmdev_period_usec;
+     UINT32 stopped_periods;
++    BOOL timer_ended;
+ 
+     INT64 clock_lastpos, clock_written;
+ 
+@@ -2125,7 +2126,6 @@ static NTSTATUS pulse_release_stream(void *args)
+     if(params->timer_thread) {
+         pulse_lock();
+         stream->please_quit = TRUE;
+-        pulse_broadcast();  /* a stopped render stream's timer may be waiting for a start */
+         pulse_unlock();
+         NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
+         NtClose(params->timer_thread);
+@@ -2481,17 +2481,14 @@ static NTSTATUS pulse_timer_loop(void *args)
+ 
+         /* Windows signals a stopped render stream for about 40 periods more, then the stream
+          * is idle until it is started again: its program may keep it (with its session
+-         * control) for good, and it must cost nothing then. */
++         * control) for good, and it must cost nothing then. A waiting thread would be woken
++         * with every period of the other streams, and would keep its realtime priority, of
++         * which RealtimeKit grants a user only a few. So the thread ends; Start makes a new one. */
+         if (stream->dataflow == eRender && !stream->started && stream->stopped_periods >= 40)
+         {
+-            while (!stream->started && !stream->please_quit)
+-                pulse_cond_wait();
+-            if (stream->please_quit)
+-            {
+-                pulse_unlock();
+-                break;
+-            }
+-            pa_stream_get_time(stream->stream, &last_time);
++            stream->timer_ended = TRUE;
++            pulse_unlock();
++            break;
+         }
+         if (stream->started) stream->stopped_periods = 0;
+         else stream->stopped_periods++;
+@@ -2617,7 +2614,9 @@ static NTSTATUS pulse_start(void *args)
+     {
+         stream->started = TRUE;
+         stream->just_started = TRUE;
+-        pulse_broadcast();  /* wakes the timer of a stream that was idle */
++        stream->stopped_periods = 0;
++        params->timer_ended = stream->timer_ended;
++        stream->timer_ended = FALSE;
+     }
+     pulse_unlock();
+     return STATUS_SUCCESS;
