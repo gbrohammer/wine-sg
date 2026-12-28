@@ -7747,6 +7747,10 @@ test-chevrons:
 test-audioexit:
 	WINE=$(PREFIX)/bin/wine test/audioexit-gate.sh
 
+# streams a program stopped and kept cost no thread, and play again (teams/0259)
+test-audioidle:
+	WINE=$(PREFIX)/bin/wine test/audioidle-gate.sh
+
 # the endpoints are the sound server's devices, the default its default; devices come and go (9714)
 test-endpoints:
 	WINE=$(PREFIX)/bin/wine test/endpoints-gate.sh
