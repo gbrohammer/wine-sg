@@ -1,0 +1,121 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Don't write to a new thread's whole stack.
+
+A thread starts with a zeroed stack under its initial context: signal_start_thread wrote zeros to the
+960 KB below it. All but the pages the thread's start had used were zero already, and the writes made
+every thread of every process take almost a megabyte of memory for as long as it lived (on Windows a
+thread takes the pages it used). The unused part is now given back with MEM_RESET, which leaves pages
+that read as zeros, and only the few pages above it are written.
+
+Checked with test-stackmem (64 and 32 bits): 64 waiting threads take 43 KB each instead of 1003 KB,
+and an unused stack still reads as zeros; stacklimit, stackgrow, wowstack, xstack, alpc, dllcache,
+fastthreadpool and threadclass pass. A process with 236 threads takes 200 MB less.
+---
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 4c9b972..1c2ebcc 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4695,6 +4695,28 @@ static void release_address_space(void)
+ #endif
+ }
+ 
++/******************************************************************
++ *		reset_thread_stack
++ *
++ * A thread starts with a cleared stack under its initial context. Most of it was never used: writing
++ * zeros there would make every thread take almost a megabyte of memory. Those pages are given back,
++ * they read as zeros again when used. Returns where they end: the caller clears the stack from there
++ * up to the context itself, as this function runs on it.
++ */
++void *reset_thread_stack( CONTEXT *context )
++{
++    char *start = (char *)((ULONG_PTR)context & ~0xfff) - 0xf0000;
++    void *base = start;
++    SIZE_T size;
++    char *end = (char *)((ULONG_PTR)&size & ~0xfff) - 0x2000;  /* room for the call */
++
++    if (end <= start) return start;
++    size = end - start;
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &base, 0, &size, MEM_RESET, PAGE_READWRITE )) return start;
++    return end;
++}
++
++
+ /******************************************************************
+  *		loader_init
+  *
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 3800bcd..649b3e7 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -90,6 +90,7 @@ extern void set_native_thread_name( DWORD tid, const char *name );
+ 
+ /* init routines */
+ extern void loader_init( CONTEXT *context, void **entry );
++extern void *reset_thread_stack( CONTEXT *context );
+ extern void version_init(void);
+ extern void debug_init(void);
+ extern void actctx_init(void);
+diff --git a/dlls/ntdll/signal_i386.c b/dlls/ntdll/signal_i386.c
+index dd7c339..943eec4 100644
+--- a/dlls/ntdll/signal_i386.c
++++ b/dlls/ntdll/signal_i386.c
+@@ -533,14 +533,14 @@ void call_thread_func( PRTL_THREAD_START_ROUTINE entry, void *arg )
+ /***********************************************************************
+  *           signal_start_thread
+  */
+-extern void CDECL DECLSPEC_NORETURN signal_start_thread( CONTEXT *ctx );
++extern void CDECL DECLSPEC_NORETURN signal_start_thread( CONTEXT *ctx, void *limit );
+ __ASM_GLOBAL_FUNC( signal_start_thread,
+                    "movl 4(%esp),%esi\n\t"   /* context */
+-                   "leal -12(%esi),%edi\n\t"
+-                   /* clear the thread stack */
+-                   "andl $~0xfff,%edi\n\t"   /* round down to page size */
+-                   "movl $0xf0000,%ecx\n\t"
+-                   "subl %ecx,%edi\n\t"
++                   "movl 8(%esp),%edi\n\t"   /* limit */
++                   "leal -12(%esi),%ecx\n\t"
++                   /* clear the thread stack, down to the limit */
++                   "andl $~0xfff,%ecx\n\t"   /* round down to page size */
++                   "subl %edi,%ecx\n\t"
+                    "movl %edi,%esp\n\t"
+                    "xorl %eax,%eax\n\t"
+                    "shrl $2,%ecx\n\t"
+@@ -558,7 +558,7 @@ void WINAPI LdrInitializeThunk( CONTEXT *context, ULONG_PTR unk2, ULONG_PTR unk3
+ {
+     loader_init( context, (void **)&context->Eax );
+     TRACE_(relay)( "\1Starting thread proc %p (arg=%p)\n", (void *)context->Eax, (void *)context->Ebx );
+-    signal_start_thread( context );
++    signal_start_thread( context, reset_thread_stack( context ));
+ }
+ 
+ 
+diff --git a/dlls/ntdll/signal_x86_64.c b/dlls/ntdll/signal_x86_64.c
+index 7320aea..d771e14 100644
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -995,12 +995,12 @@ void WINAPI RtlUserThreadStart( PRTL_THREAD_START_ROUTINE entry, void *arg )
+ /***********************************************************************
+  *           signal_start_thread
+  */
+-extern void CDECL DECLSPEC_NORETURN signal_start_thread( CONTEXT *ctx );
++extern void CDECL DECLSPEC_NORETURN signal_start_thread( CONTEXT *ctx, void *limit );
+ __ASM_GLOBAL_FUNC( signal_start_thread,
+                    "movq %rcx,%rbx\n\t"        /* context */
+-                   /* clear the thread stack */
++                   /* clear the thread stack, down to the limit */
+                    "andq $~0xfff,%rcx\n\t"     /* round down to page size */
+-                   "leaq -0xf0000(%rcx),%rdi\n\t"
++                   "movq %rdx,%rdi\n\t"
+                    "movq %rdi,%rsp\n\t"
+                    "subq %rdi,%rcx\n\t"
+                    "xorl %eax,%eax\n\t"
+@@ -1020,7 +1020,7 @@ void WINAPI LdrInitializeThunk( CONTEXT *context, ULONG_PTR unk2, ULONG_PTR unk3
+ {
+     loader_init( context, (void **)&context->Rcx );
+     TRACE_(relay)( "\1Starting thread proc %p (arg=%p)\n", (void *)context->Rcx, (void *)context->Rdx );
+-    signal_start_thread( context );
++    signal_start_thread( context, reset_thread_stack( context ));
+ }
+ 
+ 
