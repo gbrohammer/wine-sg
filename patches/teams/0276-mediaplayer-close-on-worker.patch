@@ -1,0 +1,118 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] windows.media.playback.mediaplayer: Close the decoder only on the worker thread.
+
+Taking a player's source away closed the decoder on the caller's thread,
+while the worker thread, which uses it without the lock, could be reading a
+frame: it went on in freed memory. The worker thread closes it now. A source
+taken away while it is being opened is no longer kept, and the result of a
+read from a source that is gone is dropped.
+
+Checked with make test-videoclose and make test-videoloop.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+index da3d5449..0ebed85b 100644
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -230,6 +230,7 @@ struct media_player
+     } targets[PLAYER_MAX_TARGETS];
+     UINT targets_width, targets_height;
+     UINT64 targets_player;  /* the Unix player that has them */
++    UINT64 closing;         /* the Unix player of a source taken away, for the worker thread to close */
+     UINT next_target;
+     UINT frame_target;      /* 1 + the target the current frame is in, 0 when it is in frame */
+     BOOL targets_off;
+@@ -240,15 +241,23 @@ static inline struct media_player *impl_from_IMediaPlayer( IMediaPlayer *iface )
+     return CONTAINING_RECORD( iface, struct media_player, IMediaPlayer_iface );
+ }
+ 
++/* Closes a Unix player. Only the worker thread uses them, without the lock, so only it may close them
++ * while it runs. */
++static void close_player( struct media_player *impl, UINT64 handle )
++{
++    struct player_close_params params = { .handle = handle };
++
++    if (!handle) return;
++    if (impl->targets_player == handle) impl->targets_player = 0;
++    PLAYER_CALL( close, &params );
++}
++
+ static void media_player_destroy( struct media_player *impl )
+ {
+     UINT i;
+ 
+-    if (impl->handle)
+-    {
+-        struct player_close_params params = { .handle = impl->handle };
+-        PLAYER_CALL( close, &params );
+-    }
++    close_player( impl, impl->closing );
++    close_player( impl, impl->handle );
+     for (i = 0; i < PLAYER_EVENT_COUNT; i++) event_clear( &impl->events[i] );
+     for (i = 0; i < SESSION_EVENT_COUNT; i++) event_clear( &impl->session_events[i] );
+     if (impl->source) IMediaPlaybackSource_Release( impl->source );
+@@ -526,9 +535,9 @@ static void open_source( struct media_player *impl, char *url )
+     free( url );
+ 
+     EnterCriticalSection( &impl->cs );
+-    if (impl->quit || impl->url)
++    if (impl->quit || impl->url || impl->abort)
+     {
+-        /* closed, or another source was set meanwhile */
++        /* closed, or the source was changed or taken away meanwhile */
+         LeaveCriticalSection( &impl->cs );
+         if (!status)
+         {
+@@ -896,15 +905,19 @@ static DWORD CALLBACK media_player_thread( void *arg )
+             LeaveCriticalSection( &impl->cs );
+             break;
+         }
++        if ((handle = impl->closing))
++        {
++            impl->closing = 0;
++            LeaveCriticalSection( &impl->cs );
++            close_player( impl, handle );
++            playing = rested = rest_tried = prefetched = hidden = FALSE;
++            continue;
++        }
+         if ((url = impl->url))
+         {
+             impl->url = NULL;
+-            if (impl->handle)
+-            {
+-                struct player_close_params close = { .handle = impl->handle };
+-                PLAYER_CALL( close, &close );
+-                impl->handle = 0;
+-            }
++            close_player( impl, impl->handle );
++            impl->handle = 0;
+             impl->has_frame = FALSE;
+             impl->abort = 0;
+             LeaveCriticalSection( &impl->cs );
+@@ -1089,6 +1102,14 @@ static DWORD CALLBACK media_player_thread( void *arg )
+         read.buffer = buffer;
+         read.size = buffer ? buffer_size : 0;
+         status = PLAYER_CALL( read, &read );
++        EnterCriticalSection( &impl->cs );
++        if (impl->handle != read.handle)
++        {
++            /* the source was taken away meanwhile */
++            LeaveCriticalSection( &impl->cs );
++            continue;
++        }
++        LeaveCriticalSection( &impl->cs );
+         if (!status || status == STATUS_BUFFER_TOO_SMALL)
+         {
+             BOOL changed;
+@@ -1594,8 +1615,8 @@ static HRESULT media_player_set_source( struct media_player *impl, IMediaPlaybac
+     impl->abort = 1; /* stops opening the previous source */
+     if (!url && impl->handle)
+     {
+-        struct player_close_params close = { .handle = impl->handle };
+-        PLAYER_CALL( close, &close );
++        /* the worker thread may be reading a frame */
++        impl->closing = impl->handle;
+         impl->handle = 0;
+         impl->has_frame = FALSE;
+     }
