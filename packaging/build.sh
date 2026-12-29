@@ -7,7 +7,7 @@
 #   wine-sg_VERSION-1_amd64.deb             Ubuntu (apt install ./...)
 #   wine-sg-VERSION-1.DISTRO.x86_64.rpm     Fedora (dnf install ./...)
 #
-# Usage: VERSION=10.0.1 packaging/build.sh   (after packaging/build-deps.sh, as root)
+# Usage: VERSION=12.0.0 packaging/build.sh   (after packaging/build-deps.sh, as root)
 # Nothing goes to /usr but three links in /usr/bin and the package's own files; the prefix
 # is ~/.local/share/wine-sg/prefix, so a distribution's Wine and ~/.wine are untouched.
 set -euo pipefail
@@ -183,7 +183,7 @@ Section: otherosfs
 Priority: optional
 Homepage: https://github.com/gbrohammer/wine-sg
 Description: Wine with fixes for Microsoft Teams and other modern Windows apps
- wine-sg (Wine 10 with the Stained Glass OS series and further fixes), DXVK and
+ wine-sg (Wine 12 with the Stained Glass OS series and further fixes), DXVK and
  a Microsoft account sign-in helper, installed under /opt/wine-sg. It uses its
  own prefix (~/.local/share/wine-sg/prefix) and never touches another Wine.
  .
@@ -226,7 +226,7 @@ SPEC
 %global __provides_exclude_from ^/opt/wine-sg/.*$
 
 %description
-wine-sg (Wine 10 with the Stained Glass OS series and further fixes), DXVK and
+wine-sg (Wine 12 with the Stained Glass OS series and further fixes), DXVK and
 a Microsoft account sign-in helper, installed under /opt/wine-sg. It uses its
 own prefix (~/.local/share/wine-sg/prefix) and never touches another Wine.
 

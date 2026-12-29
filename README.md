@@ -135,7 +135,7 @@ a crash inside Wine.
 
 ## A patch series, not a fork
 
-There is no copy of Wine's history here. The build fetches the Wine 10.0
+There is no copy of Wine's history here. The build fetches the Wine 12.0-rc2
 release tarball named in `wine-version`, checks its SHA-256, and applies the
 patches in `patches/` in the order `patches/series` gives:
 
