@@ -1,0 +1,160 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Do not touch a socket's async after it was queued.
+
+recv_socket queues the async in the server. From then on another thread may
+complete and free it, but sock_recv still stored the control message options
+from the reply in it: a write to freed memory, which corrupted the heap of
+programs that receive on several threads. sock_send read the ICMP identifier
+from its async after the request in the same way.
+
+Ask for the options before the request, only when there is a control buffer,
+and take the ICMP identifier before it too.
+
+Checked with make test-recvrace: the heap checker reports the write in every
+run without this change, and none in over 400,000 receives per run with it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index c73ae2b5..29791eda 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1073,6 +1073,17 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+         }
+     }
+ 
++    /* before the request is queued: from then on another thread may complete and free the async */
++    if (async->control)
++    {
++        SERVER_START_REQ( get_socket_recv_options )
++        {
++            req->handle = wine_server_obj_handle( handle );
++            if (!wine_server_call( req )) async->ctrlrecv_options = reply->options;
++        }
++        SERVER_END_REQ;
++    }
++
+     SERVER_START_REQ( recv_socket )
+     {
+         req->force_async = force_async;
+@@ -1082,7 +1093,6 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+         wait_handle = wine_server_ptr_handle( reply->wait );
+         options     = reply->options;
+         nonblocking = reply->nonblocking;
+-        async->ctrlrecv_options = reply->ctrlrecv_options;
+     }
+     SERVER_END_REQ;
+ 
+@@ -1364,23 +1374,28 @@ static BOOL async_send_proc( void *user, ULONG_PTR *info, unsigned int *status )
+     return TRUE;
+ }
+ 
+-static void sock_save_icmp_id( struct async_send_ioctl *async )
++/* the identifier and sequence number of an ICMP echo request to be sent */
++static BOOL sock_get_icmp_id( const struct async_send_ioctl *async, unsigned short *id, unsigned short *seq )
+ {
+-    unsigned short id, seq;
+-    struct icmp_hdr *h;
++    const struct icmp_hdr *h;
+ 
+     if (async->count != 1 || async->iov[0].iov_len < sizeof(*h))
+     {
+         FIXME( "ICMP over DGRAM fixup is not supported for count %u, len %zu.\n", async->count, async->iov[0].iov_len );
+-        return;
++        return FALSE;
+     }
+ 
+     h = async->iov[0].iov_base;
+-    id = h->un.echo.id;
+-    seq = h->un.echo.sequence;
++    *id = h->un.echo.id;
++    *seq = h->un.echo.sequence;
++    return TRUE;
++}
++
++static void sock_save_icmp_id( HANDLE handle, unsigned short id, unsigned short seq )
++{
+     SERVER_START_REQ( socket_send_icmp_id )
+     {
+-        req->handle = wine_server_obj_handle( async->handle );
++        req->handle = wine_server_obj_handle( handle );
+         req->icmp_id = id;
+         req->icmp_seq = seq;
+         if (wine_server_call( req ))
+@@ -1394,9 +1409,14 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+ {
+     HANDLE wait_handle;
+     BOOL nonblocking;
++    unsigned short icmp_id, icmp_seq;
+     unsigned int status;
++    BOOL icmp;
+     ULONG options;
+ 
++    /* once the request is queued, another thread may complete and free the async */
++    icmp = is_icmp_over_dgram( fd ) && sock_get_icmp_id( async, &icmp_id, &icmp_seq );
++
+     SERVER_START_REQ( send_socket )
+     {
+         req->flags = server_flags;
+@@ -1411,8 +1431,7 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+     /* the server currently will never succeed immediately */
+     assert(status == STATUS_ALERTED || status == STATUS_PENDING || NT_ERROR(status));
+ 
+-    if (!NT_ERROR(status) && is_icmp_over_dgram( fd ))
+-        sock_save_icmp_id( async );
++    if (!NT_ERROR(status) && icmp) sock_save_icmp_id( handle, icmp_id, icmp_seq );
+ 
+     if (status == STATUS_ALERTED)
+     {
+diff --git a/server/protocol.def b/server/protocol.def
+index 77dc9ab5..4109c2d2 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1896,7 +1896,6 @@ enum server_fd_type
+     obj_handle_t wait;          /* handle to wait on for blocking recv */
+     unsigned int options;       /* device open options */
+     int          nonblocking;   /* is socket non-blocking? */
+-    unsigned int ctrlrecv_options; /* SERVER_SOCKET_RECV_* flags */
+ @END
+ 
+ #define SERVER_SOCKET_RECV_TOS       0x00000001
+@@ -4856,3 +4855,11 @@ struct fd_desc
+ @REPLY
+     VARARG(name,unicode_str);   /* the file's NT name */
+ @END
++
++
++/* Get the control messages a socket's receives are to report */
++@REQ(get_socket_recv_options)
++    obj_handle_t handle;        /* socket handle */
++@REPLY
++    unsigned int options;       /* SERVER_SOCKET_RECV_* flags */
++@END
+diff --git a/server/sock.c b/server/sock.c
+index b4951d78..ef558418 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -4459,6 +4459,15 @@ struct object *create_socket_device( struct object *root, struct unicode_str nam
+     return create_named_object( &params );
+ }
+ 
++DECL_HANDLER(get_socket_recv_options)
++{
++    struct sock *sock = (struct sock *)get_handle_obj( current->process, req->handle, 0, &sock_ops );
++
++    if (!sock) return;
++    reply->options = sock->ctrlrecv_options;
++    release_object( sock );
++}
++
+ DECL_HANDLER(recv_socket)
+ {
+     struct sock *sock = (struct sock *)get_handle_obj( current->process, req->async.handle, 0, &sock_ops );
+@@ -4531,7 +4540,6 @@ DECL_HANDLER(recv_socket)
+         reply->wait = async_handoff( async, NULL, 0 );
+         reply->options = get_fd_options( fd );
+         reply->nonblocking = sock->nonblocking;
+-        reply->ctrlrecv_options = sock->ctrlrecv_options;
+         release_object( async );
+     }
+     release_object( sock );
