@@ -1,0 +1,99 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] combase: Do not return from a call before it is over.
+
+The caller of a method in another apartment waits for an event. If the wait
+ended early, because something signalled or closed the event by a handle value
+it no longer owned, the caller returned while the method was running, and the
+other thread went on with the message on the caller's stack: it crashed after
+the method. The end of a call is now recorded, and a caller whose wait ended
+before that reports it and goes on waiting.
+
+Checked with make test-callwait.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/combase/rpc.c b/dlls/combase/rpc.c
+index 548e9a04..0fffbf80 100644
+--- a/dlls/combase/rpc.c
++++ b/dlls/combase/rpc.c
+@@ -110,6 +110,7 @@ struct dispatch_params
+     BOOL               bypass_rpcrt; /* bypass RPC runtime? */
+     RPC_STATUS         status; /* status (out) */
+     HRESULT            hr; /* hresult (out) */
++    LONG               finished; /* the call is over: nothing uses this structure any more, nor the message */
+ };
+ 
+ struct message_state
+@@ -1413,6 +1414,30 @@ static HRESULT WINAPI ServerRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+ }
+ 
+ /* this thread runs an outgoing RPC */
++/* The caller may be gone as soon as the call is marked as finished. */
++static void finish_call(struct dispatch_params *params)
++{
++    HANDLE handle = params->handle;
++
++    WriteRelease(&params->finished, TRUE);
++    if (handle) SetEvent(handle);
++}
++
++/* The wait for a call ended, but the call did not: something else signalled or closed the event, by a
++ * handle value it no longer owns. The message is on the caller's stack and still in use, so go on
++ * waiting. The event is given up, it is signalled once more. */
++static void wait_for_unfinished_call(struct message_state *state, HRESULT hr, DWORD error)
++{
++    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    DWORD index;
++
++    ERR("the wait for method %lu of %s ended before the call did: %#lx, error %lu, event %p\n",
++        state->channel_hook_info.iMethod, debugstr_guid(&state->params.iid), hr, error, state->params.handle);
++    while (!ReadAcquire(&state->params.finished))
++        if (!event || FAILED(CoWaitForMultipleHandles(0, 10, 1, &event, &index))) Sleep(1);
++    state->params.handle = event;
++}
++
+ static DWORD WINAPI rpc_sendreceive_thread(LPVOID param)
+ {
+     struct dispatch_params *data = param;
+@@ -1423,7 +1448,7 @@ static DWORD WINAPI rpc_sendreceive_thread(LPVOID param)
+ 
+     TRACE("completed with status %#lx\n", data->status);
+ 
+-    SetEvent(data->handle);
++    finish_call(data);
+ 
+     return 0;
+ }
+@@ -1597,6 +1622,7 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+     start_tick = GetTickCount();
+     for (;;)
+     {
++        message_state->params.finished = FALSE;
+         if (message_state->params.bypass_rpcrt)
+         {
+             TRACE("Calling apartment thread %#lx...\n", message_state->target_tid);
+@@ -1639,6 +1665,15 @@ static HRESULT WINAPI ClientRpcChannelBuffer_SendReceive(LPRPCCHANNELBUFFER ifac
+                 hr = CoWaitForMultipleHandles(0, INFINITE, 1, &message_state->params.handle, &index);
+                 tlsdata->pending_call_count_client--;
+             }
++            if (!ReadAcquire(&message_state->params.finished))
++            {
++                DWORD error = GetLastError();
++
++                tlsdata->pending_call_count_client++;
++                wait_for_unfinished_call(message_state, hr, error);
++                tlsdata->pending_call_count_client--;
++                hr = S_OK;
++            }
+         }
+ 
+         /* A call that the callee's message filter rejected (it did not run) is offered to the caller's own
+@@ -2192,7 +2227,7 @@ exit_reset_state:
+ 
+ exit:
+     free(message_state);
+-    if (params->handle) SetEvent(params->handle);
++    finish_call(params);
+ }
+ 
+ static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg)
