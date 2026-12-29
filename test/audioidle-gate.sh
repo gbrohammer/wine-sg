@@ -93,7 +93,9 @@ C="$WINEPREFIX/drive_c"
 # the host threads of the probe, which hold the sound threads whichever side of Wine runs them
 host_threads() {
     for d in /proc/[0-9]*; do
-        case "$(cat "$d/comm" 2>/dev/null)" in audioidle-prob*) ;; *) continue ;; esac
+        # no program per process: with many of them the count would take longer than a stage
+        name=; { read -r name < "$d/comm"; } 2>/dev/null
+        case "$name" in audioidle-prob*) ;; *) continue ;; esac
         tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$WINEPREFIX" && { ls "$d/task" | wc -l; return; }
     done
 }
