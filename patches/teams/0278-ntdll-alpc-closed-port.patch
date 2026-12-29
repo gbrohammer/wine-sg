@@ -1,0 +1,198 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] ntdll: Do not signal a closed ALPC port by its old handle value.
+
+Nothing is told when a port's handle is closed. A message for such a port
+signalled whatever object had got the handle's value since, and calls on that
+object's handle were taken for calls on the port. A port now has a handle of
+its own to its event, and the program's is compared with it: a port whose
+handle was closed is disconnected, and other objects are refused with
+STATUS_OBJECT_TYPE_MISMATCH.
+
+Checked with make test-alpc.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/ntdll/alpc_ports.c b/dlls/ntdll/alpc_ports.c
+index 2283e9f9..453a06fe 100644
+--- a/dlls/ntdll/alpc_ports.c
++++ b/dlls/ntdll/alpc_ports.c
+@@ -98,7 +98,9 @@ struct alpc_msg
+ struct alpc_port
+ {
+     struct list entry;
+-    HANDLE handle;
++    HANDLE handle;                    /* the program's, which it may close at any time; 0 once that is known */
++    HANDLE event;                     /* the same event, by a handle of our own */
++    unsigned int waiting;             /* receivers waiting for the event */
+     enum port_kind kind;
+     WCHAR *name;                      /* a connection port's */
+     struct list queue;                /* messages waiting to be received here */
+@@ -143,15 +145,43 @@ static RTL_CRITICAL_SECTION_DEBUG alpc_cs_debug =
+ };
+ static RTL_CRITICAL_SECTION alpc_cs = { &alpc_cs_debug, -1, 0, 0, 0, 0 };
+ 
++static void disconnect_port( struct alpc_port *port );
++
++/* A port is closed with its handle, which nothing here is told about. The handle's value may since be
++ * that of another object, which must neither be taken for the port nor be signalled in its place. */
++static BOOL port_is_open( struct alpc_port *port )
++{
++    if (!port->handle) return FALSE;
++    if (!NtCompareObjects( port->handle, port->event )) return TRUE;
++    TRACE( "port %p was closed\n", port->handle );
++    port->handle = 0;
++    disconnect_port( port );
++    if (!port->waiting)
++    {
++        NtClose( port->event );
++        port->event = 0;
++    }
++    return FALSE;
++}
++
+ static struct alpc_port *find_port( HANDLE handle )
+ {
+     struct alpc_port *port;
+ 
+     LIST_FOR_EACH_ENTRY( port, &ports, struct alpc_port, entry )
+-        if (port->handle == handle) return port;
++        if (handle && port->handle == handle) return port_is_open( port ) ? port : NULL;
+     return NULL;
+ }
+ 
++/* what a call on a handle that is no port returns */
++static NTSTATUS no_port_status( HANDLE handle )
++{
++    OBJECT_BASIC_INFORMATION info;
++
++    return NtQueryObject( handle, ObjectBasicInformation, &info, sizeof(info), NULL ) ? STATUS_INVALID_HANDLE
++                                                                                      : STATUS_OBJECT_TYPE_MISMATCH;
++}
++
+ static struct alpc_port *find_named_port( const UNICODE_STRING *name )
+ {
+     struct alpc_port *port;
+@@ -159,7 +189,7 @@ static struct alpc_port *find_named_port( const UNICODE_STRING *name )
+     LIST_FOR_EACH_ENTRY( port, &ports, struct alpc_port, entry )
+         if (port->kind == PORT_CONNECTION && !port->closed && port->name &&
+             wcslen( port->name ) * sizeof(WCHAR) == name->Length &&
+-            !wcsnicmp( port->name, name->Buffer, name->Length / sizeof(WCHAR) ))
++            !wcsnicmp( port->name, name->Buffer, name->Length / sizeof(WCHAR) ) && port_is_open( port ))
+             return port;
+     return NULL;
+ }
+@@ -209,20 +239,20 @@ static void disconnect_port( struct alpc_port *port )
+ 
+ static struct alpc_port *new_port( enum port_kind kind )
+ {
+-    struct alpc_port *port, *old;
++    struct alpc_port *port;
+ 
+     if (!(port = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*port) ))) return NULL;
+-    if (NtCreateEvent( &port->handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))
++    if (NtCreateEvent( &port->event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))
+     {
+         RtlFreeHeap( GetProcessHeap(), 0, port );
+         return NULL;
+     }
+-    /* a port whose handle value comes again was closed: it is gone for its other side, and no
+-     * longer found by that handle */
+-    if ((old = find_port( port->handle )))
++    if (NtDuplicateObject( NtCurrentProcess(), port->event, NtCurrentProcess(), &port->handle, 0, 0,
++                           DUPLICATE_SAME_ACCESS ))
+     {
+-        disconnect_port( old );
+-        old->handle = 0;
++        NtClose( port->event );
++        RtlFreeHeap( GetProcessHeap(), 0, port );
++        return NULL;
+     }
+     port->kind = kind;
+     list_init( &port->queue );
+@@ -248,7 +278,7 @@ static struct alpc_msg *new_msg( USHORT type, struct alpc_port *sender, const vo
+ static void post_msg( struct alpc_port *port, struct alpc_msg *msg )
+ {
+     list_add_tail( &port->queue, &msg->entry );
+-    if (port->handle) NtSetEvent( port->handle, NULL );
++    if (port->event) NtSetEvent( port->event, NULL );
+ }
+ 
+ static struct alpc_wait *new_wait( ULONG id, struct alpc_port *client )
+@@ -420,6 +450,9 @@ NTSTATUS WINAPI NtAlpcConnectPort( HANDLE *handle, UNICODE_STRING *name, OBJECT_
+     {
+         RtlEnterCriticalSection( &alpc_cs );
+         client->closed = TRUE;
++        NtClose( client->handle );
++        NtClose( client->event );
++        client->handle = client->event = 0;
+         RtlLeaveCriticalSection( &alpc_cs );
+     }
+     if (reply) RtlFreeHeap( GetProcessHeap(), 0, reply );
+@@ -489,7 +522,7 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, DWORD flags, ALPC_PORT
+     if (!(port = find_port( handle )))
+     {
+         RtlLeaveCriticalSection( &alpc_cs );
+-        return STATUS_INVALID_HANDLE;
++        return no_port_status( handle );
+     }
+ 
+     if (send)
+@@ -517,7 +550,7 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, DWORD flags, ALPC_PORT
+             /* the reply to a request (or its release: a reply without data), queued on the port
+              * the request was sent from; a request is answered once */
+             if (pending->answered) status = STATUS_ACCESS_DENIED;
+-            else if (pending->from->closed) status = STATUS_PORT_DISCONNECTED;
++            else if (pending->from->closed || !port_is_open( pending->from )) status = STATUS_PORT_DISCONNECTED;
+             else if (!(msg = new_msg( LPC_REPLY, port, send + 1, send->data_length ))) status = STATUS_NO_MEMORY;
+             else
+             {
+@@ -539,7 +572,7 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, DWORD flags, ALPC_PORT
+             else if (port->kind == PORT_CLIENT) target = port->server;
+             else if (port->kind == PORT_SERVER) target = port->peer;
+             else target = port;
+-            if (!status && target->closed) status = STATUS_PORT_DISCONNECTED;
++            if (!status && (target->closed || !port_is_open( target ))) status = STATUS_PORT_DISCONNECTED;
+ #ifndef SG_MUTANT_ALPC_REQUESTS_ALLOWED
+             if (!status && port->kind == PORT_SERVER && !(target->flags & ALPC_PORFLG_ALLOW_LPC_REQUESTS))
+                 status = STATUS_LPC_REQUESTS_NOT_ALLOWED;
+@@ -607,15 +640,28 @@ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE handle, DWORD flags, ALPC_PORT
+                 list_remove( &msg->entry );
+                 RtlFreeHeap( GetProcessHeap(), 0, msg );
+             }
+-            if (list_empty( &port->queue )) NtResetEvent( port->handle, NULL );
++            if (list_empty( &port->queue ) && port->event) NtResetEvent( port->event, NULL );
+             RtlLeaveCriticalSection( &alpc_cs );
+             return status;
+         }
+-        NtResetEvent( port->handle, NULL );
++        if (!port->event)
++        {
++            RtlLeaveCriticalSection( &alpc_cs );
++            return STATUS_INVALID_HANDLE;
++        }
++        NtResetEvent( port->event, NULL );
++        if (!(port->flags & ALPC_PORFLG_WAITABLE_PORT)) port->waiting++;
+         RtlLeaveCriticalSection( &alpc_cs );
+         /* a waitable port is waited for through its handle: a receive that finds nothing fails */
+         if (port->flags & ALPC_PORFLG_WAITABLE_PORT) return STATUS_UNSUCCESSFUL;
+-        status = NtWaitForSingleObject( port->handle, (flags & 0x200000) != 0, timeout );
++        status = NtWaitForSingleObject( port->event, (flags & 0x200000) != 0, timeout );
++        RtlEnterCriticalSection( &alpc_cs );
++        if (!--port->waiting && !port->handle)
++        {
++            NtClose( port->event );
++            port->event = 0;
++        }
++        RtlLeaveCriticalSection( &alpc_cs );
+         if (status) return status;   /* STATUS_TIMEOUT, STATUS_USER_APC, ... */
+     }
+ }
+@@ -633,7 +679,7 @@ NTSTATUS WINAPI NtAlpcDisconnectPort( HANDLE handle, ULONG flags )
+     if (!(port = find_port( handle )))
+     {
+         RtlLeaveCriticalSection( &alpc_cs );
+-        return STATUS_INVALID_HANDLE;
++        return no_port_status( handle );
+     }
+     disconnect_port( port );
+     RtlLeaveCriticalSection( &alpc_cs );

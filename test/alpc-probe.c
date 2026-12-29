@@ -48,6 +48,7 @@ static disconnect_fn pDisconnect;
 static init_attr_fn pInitAttr;
 static get_attr_fn pGetAttr;
 static HANDLE server_port;
+static HANDLE server_comm;          /* the server's side of the last connection */
 static UNICODE_STRING port_name;
 static char server_log[4096];
 static LONG done;
@@ -130,6 +131,7 @@ static DWORD WINAPI server(void *arg)
             init_port_attributes(&port_attrs, 0);
             status = pAccept(&comm, server_port, 0, NULL, &port_attrs, (void *)0xc0ffee, &m.h, NULL, TRUE);
             LOG("srv_accept_%s=0x%08lx\n", m.data, status);
+            server_comm = comm;
             break;
         }
         case 1: /* request */
@@ -297,6 +299,33 @@ int main(void)
     receive(client, "client_recv6", NULL, FALSE);
     printf("close_plain=0x%08lx\n", NtClose(client));
     Sleep(400);
+
+    /* a client port is closed without a disconnect, and an event gets its handle value: what the server
+     * still sends to that client does not signal the event, and the event is no port */
+    {
+        static HANDLE events[20000];
+        HANDLE closed;
+        int i, reused = 0;
+
+        init_port_attributes(&port_attrs, 0x60000);
+        set_data(&m, "late");
+        size = sizeof(m);
+        timeout.QuadPart = -30000000;
+        status = pConnect(&client, &port_name, NULL, &port_attrs, SYNC, NULL, &m.h, &size, NULL, NULL, &timeout);
+        printf("connect_late=0x%08lx\n", status);
+        Sleep(200);
+        closed = client;
+        NtClose(client);
+        for (i = 0; i < 20000 && !reused; i++)
+            if ((events[i] = CreateEventW(NULL, FALSE, FALSE, NULL)) == closed) reused = 1;
+        printf("late_reused=%d\n", reused);
+        set_data(&m, "late");
+        printf("late_datagram=0x%08lx\n", pSwr(server_comm, RELEASE, &m.h, NULL, NULL, NULL, NULL, NULL));
+        if (reused) printf("late_event_signaled=%d\n", WaitForSingleObject(closed, 0) == WAIT_OBJECT_0);
+        set_data(&m, "late");
+        if (reused) printf("late_send_on_event=0x%08lx\n", pSwr(closed, RELEASE, &m.h, NULL, NULL, NULL, NULL, NULL));
+        while (i--) CloseHandle(events[i]);
+    }
 
     InterlockedExchange(&done, 1);
     WaitForSingleObject(thread, 5000);

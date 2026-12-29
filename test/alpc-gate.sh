@@ -65,5 +65,10 @@ chk '^srv_plain_request=0xc0000707$' "and no request"
 chk '^client_recv6=0x00000102$' "a port that is not waitable waits for a message (here: until the timeout)"
 chk '^srv_recv_empty=0xc0000001$' "a waitable port's receive does not wait: STATUS_UNSUCCESSFUL"
 chk '^connect_missing=0xc0000034$' "a port that does not exist: STATUS_OBJECT_NAME_NOT_FOUND"
+if printf '%s\n' "$out" | grep -q '^late_reused=1$'; then
+    chk '^late_datagram=0xc0000037$' "a message to a client whose port handle was closed: STATUS_PORT_DISCONNECTED"
+    chk '^late_event_signaled=0$' "which does not signal the event that has the handle's value now"
+    chk '^late_send_on_event=0xc0000024$' "and that event is no port: STATUS_OBJECT_TYPE_MISMATCH"
+else echo "FAIL  no event got the closed port's handle value"; RC=1; fi
 [ $RC = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
 exit $RC
