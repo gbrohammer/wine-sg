@@ -1,0 +1,59 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] secur32: Accept a client certificate whose key does not match.
+
+Windows' AcquireCredentialsHandle does not compare a certificate with the key in its container: the peer
+rejects the handshake, and the client can then ask for a new certificate. GnuTLS refused the credentials.
+A certificate whose key context holds a dead handle now falls back to its key provider information.
+---
+diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
+index 690198c..b54b8b3 100644
+--- a/dlls/secur32/schannel.c
++++ b/dlls/secur32/schannel.c
+@@ -691,7 +691,7 @@ static WCHAR *get_key_container_path(const CERT_CONTEXT *ctx)
+     if (CertGetCertificateContextProperty(ctx, CERT_KEY_CONTEXT_PROP_ID, &keyctx, &size))
+     {
+         char *str;
+-        if (!CryptGetProvParam(keyctx.hCryptProv, PP_CONTAINER, NULL, &size, 0)) return NULL;
++        if (!CryptGetProvParam(keyctx.hCryptProv, PP_CONTAINER, NULL, &size, 0)) goto named;
+         if (!(str = malloc(size))) return NULL;
+         if (!CryptGetProvParam(keyctx.hCryptProv, PP_CONTAINER, (BYTE *)str, &size, 0)) return NULL;
+ 
+@@ -705,7 +705,8 @@ static WCHAR *get_key_container_path(const CERT_CONTEXT *ctx)
+         MultiByteToWideChar(CP_ACP, 0, str, -1, ret + wcslen(ret), len);
+         free(str);
+     }
+-    else if (CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, NULL, &prov_size))
++named:
++    if (!ret && CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, NULL, &prov_size))
+     {
+         if (!(prov = malloc(prov_size))) return NULL;
+         if (!CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, prov, &prov_size))
+diff --git a/dlls/secur32/schannel_gnutls.c b/dlls/secur32/schannel_gnutls.c
+index 1df43f0..3c9721f 100644
+--- a/dlls/secur32/schannel_gnutls.c
++++ b/dlls/secur32/schannel_gnutls.c
+@@ -88,6 +88,7 @@ MAKE_FUNCPTR(gnutls_alert_send);
+ MAKE_FUNCPTR(gnutls_certificate_allocate_credentials);
+ MAKE_FUNCPTR(gnutls_certificate_free_credentials);
+ MAKE_FUNCPTR(gnutls_certificate_get_peers);
++MAKE_FUNCPTR(gnutls_certificate_set_flags);
+ MAKE_FUNCPTR(gnutls_certificate_set_x509_key);
+ MAKE_FUNCPTR(gnutls_cipher_get);
+ MAKE_FUNCPTR(gnutls_cipher_get_key_size);
+@@ -1597,6 +1598,8 @@ static NTSTATUS schan_allocate_certificate_credentials( void *args )
+         return STATUS_INTERNAL_ERROR;
+     }
+ 
++    /* as on Windows, whether the key belongs to the certificate is for the peer to find out */
++    pgnutls_certificate_set_flags(creds, GNUTLS_CERTIFICATE_SKIP_KEY_CERT_MATCH);
+     ret = pgnutls_certificate_set_x509_key(creds, &crt, 1, key);
+     pgnutls_x509_privkey_deinit(key);
+     pgnutls_x509_crt_deinit(crt);
+@@ -1657,6 +1660,7 @@ static NTSTATUS process_attach( void *args )
+     LOAD_FUNCPTR(gnutls_certificate_allocate_credentials)
+     LOAD_FUNCPTR(gnutls_certificate_free_credentials)
+     LOAD_FUNCPTR(gnutls_certificate_get_peers)
++    LOAD_FUNCPTR(gnutls_certificate_set_flags)
+     LOAD_FUNCPTR(gnutls_certificate_set_x509_key)
+     LOAD_FUNCPTR(gnutls_cipher_get)
+     LOAD_FUNCPTR(gnutls_cipher_get_key_size)

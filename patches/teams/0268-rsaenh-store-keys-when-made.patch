@@ -1,0 +1,157 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] rsaenh: Store a container's key when it is made.
+
+A key generated in a named container was written to the registry only when the last handle was closed. Until
+then other handles, other processes and schannel did not find it, and closing an older handle wrote its
+keys back, which revived a deleted container or replaced a newer key. Windows stores a key when it is
+generated or imported and when its permissions change, and writes nothing on close.
+
+test-keystore: 10 lines differed from Windows 11 before, none now.
+---
+diff --git a/dlls/rsaenh/rsaenh.c b/dlls/rsaenh/rsaenh.c
+index 9f71909..589ce9d 100644
+--- a/dlls/rsaenh/rsaenh.c
++++ b/dlls/rsaenh/rsaenh.c
+@@ -1288,58 +1288,30 @@ static BOOL delete_container_key(LPCSTR pszContainerName, DWORD dwFlags)
+ }
+ 
+ /******************************************************************************
+- * store_key_container_keys [Internal]
++ * store_container_key [Internal]
+  *
+- * Stores key container's keys in a persistent location.
++ * Stores one of a key container's key pairs, with its permissions, in a persistent location.
++ * As on Windows this happens when the key changes, so that other handles, other processes and
++ * schannel find it while the container is open; closing a handle writes nothing, which would
++ * bring back a container deleted or a key replaced meanwhile.
+  *
+  * PARAMS
+- *  pKeyContainer [I] Pointer to the key container whose keys are to be saved
++ *  pKeyContainer [I] Pointer to the key container whose key is to be saved
++ *  dwKeySpec     [I] AT_KEYEXCHANGE or AT_SIGNATURE
+  */
+-static void store_key_container_keys(KEYCONTAINER *pKeyContainer)
++static void store_container_key(KEYCONTAINER *pKeyContainer, DWORD dwKeySpec)
+ {
++    HCRYPTKEY key = dwKeySpec == AT_SIGNATURE ? pKeyContainer->hSignatureKeyPair : pKeyContainer->hKeyExchangeKeyPair;
+     HKEY hKey;
+-    DWORD dwFlags;
+ 
+     /* On WinXP, persistent keys are stored in a file located at:
+      * $AppData$\\Microsoft\\Crypto\\RSA\\$SID$\\some_hex_string
+      */
+-
+-    if (pKeyContainer->dwFlags & CRYPT_MACHINE_KEYSET)
+-        dwFlags = CRYPTPROTECT_LOCAL_MACHINE;
+-    else
+-        dwFlags = 0;
+-
+-    if (create_container_key(pKeyContainer, KEY_WRITE, &hKey))
+-    {
+-        store_key_pair(pKeyContainer->hKeyExchangeKeyPair, hKey,
+-                       AT_KEYEXCHANGE, dwFlags);
+-        store_key_pair(pKeyContainer->hSignatureKeyPair, hKey,
+-                       AT_SIGNATURE, dwFlags);
+-        RegCloseKey(hKey);
+-    }
+-}
+-
+-/******************************************************************************
+- * store_key_container_permissions [Internal]
+- *
+- * Stores key container's key permissions in a persistent location.
+- *
+- * PARAMS
+- *  pKeyContainer [I] Pointer to the key container whose key permissions are to
+- *                    be saved
+- */
+-static void store_key_container_permissions(KEYCONTAINER *pKeyContainer)
+-{
+-    HKEY hKey;
+-
+-    if (create_container_key(pKeyContainer, KEY_WRITE, &hKey))
+-    {
+-        store_key_permissions(pKeyContainer->hKeyExchangeKeyPair, hKey,
+-                       AT_KEYEXCHANGE);
+-        store_key_permissions(pKeyContainer->hSignatureKeyPair, hKey,
+-                       AT_SIGNATURE);
+-        RegCloseKey(hKey);
+-    }
++    if (pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT) return;
++    if (!create_container_key(pKeyContainer, KEY_WRITE, &hKey)) return;
++    store_key_pair(key, hKey, dwKeySpec, pKeyContainer->dwFlags & CRYPT_MACHINE_KEYSET ? CRYPTPROTECT_LOCAL_MACHINE : 0);
++    store_key_permissions(key, hKey, dwKeySpec);
++    RegCloseKey(hKey);
+ }
+ 
+ /******************************************************************************
+@@ -1370,14 +1342,7 @@ static void destroy_key_container(OBJECTHDR *pObjectHdr)
+ {
+     KEYCONTAINER *pKeyContainer = (KEYCONTAINER*)pObjectHdr;
+ 
+-    if (!(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT))
+-    {
+-        store_key_container_keys(pKeyContainer);
+-        store_key_container_permissions(pKeyContainer);
+-        release_key_container_keys(pKeyContainer);
+-    }
+-    else
+-        release_key_container_keys(pKeyContainer);
++    release_key_container_keys(pKeyContainer);
+     free( pKeyContainer );
+ }
+ 
+@@ -3124,8 +3089,7 @@ static void release_and_install_key(HCRYPTPROV hProv, HCRYPTKEY src,
+ 
+         if ((pKeyContainer = get_key_container(hProv)))
+         {
+-            store_key_container_keys(pKeyContainer);
+-            store_key_container_permissions(pKeyContainer);
++            store_container_key(pKeyContainer, dest == &pKeyContainer->hSignatureKeyPair ? AT_SIGNATURE : AT_KEYEXCHANGE);
+         }
+     }
+ }
+@@ -3605,7 +3569,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
+                 setup_key(pCryptKey);
+                 release_and_install_key(hProv, *phKey,
+                                         &pKeyContainer->hSignatureKeyPair,
+-                                        FALSE);
++                                        TRUE);
+             }
+             break;
+ 
+@@ -3617,7 +3581,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
+                 setup_key(pCryptKey);
+                 release_and_install_key(hProv, *phKey,
+                                         &pKeyContainer->hKeyExchangeKeyPair,
+-                                        FALSE);
++                                        TRUE);
+             }
+             break;
+             
+@@ -3810,7 +3774,8 @@ BOOL WINAPI RSAENH_CPGetHashParam(HCRYPTPROV hProv, HCRYPTHASH hHash, DWORD dwPa
+ BOOL WINAPI RSAENH_CPSetKeyParam(HCRYPTPROV hProv, HCRYPTKEY hKey, DWORD dwParam, BYTE *pbData,
+                                  DWORD dwFlags)
+ {
+-    CRYPTKEY *pCryptKey;
++    CRYPTKEY *pCryptKey, *pair;
++    KEYCONTAINER *pKeyContainer;
+ 
+     TRACE("(hProv=%08Ix, hKey=%08Ix, dwParam=%08lx, pbData=%p, dwFlags=%08lx)\n", hProv, hKey,
+           dwParam, pbData, dwFlags);
+@@ -3874,6 +3839,15 @@ BOOL WINAPI RSAENH_CPSetKeyParam(HCRYPTPROV hProv, HCRYPTKEY hKey, DWORD dwParam
+                 perms |= CRYPT_EXPORT;
+             }
+             pCryptKey->dwPermissions = perms;
++            if ((pKeyContainer = get_key_container(hProv)))
++            {
++                if (lookup_handle(&handle_table, pKeyContainer->hKeyExchangeKeyPair, RSAENH_MAGIC_KEY,
++                                  (OBJECTHDR**)&pair) && pair == pCryptKey)
++                    store_container_key(pKeyContainer, AT_KEYEXCHANGE);
++                if (lookup_handle(&handle_table, pKeyContainer->hSignatureKeyPair, RSAENH_MAGIC_KEY,
++                                  (OBJECTHDR**)&pair) && pair == pCryptKey)
++                    store_container_key(pKeyContainer, AT_SIGNATURE);
++            }
+             return TRUE;
+         }
+ 
