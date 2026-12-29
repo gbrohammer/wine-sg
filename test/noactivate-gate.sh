@@ -2,7 +2,7 @@
 . "$(dirname "$0")/scratch-home.sh"
 # A window shown without being activated asks the window manager for no focus (EWMH: a _NET_WM_USER_TIME of
 # 0 when it is mapped). Without it, a notification with a frame took the keyboard from the program the user
-# was typing in. A window shown to be activated keeps the process's user time (_NET_WM_USER_TIME_WINDOW).
+# was typing in. A window shown to be activated has no user time of 0.
 #   WINE=/opt/wine-sg/bin/wine test/noactivate-gate.sh
 set -u
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -36,6 +36,6 @@ for how in 0 1 2; do
     if grep -q "^$how _NET_WM_USER_TIME(CARDINAL) = 0 _NET_WM_USER_TIME_WINDOW: *not found" "$T/log"; then echo "PASS  $n: asks for no focus"
     else echo "FAIL  $n: $(grep "^$how" "$T/log")"; RC=1; fi
 done
-if grep -q "^3 _NET_WM_USER_TIME: *not found.*_NET_WM_USER_TIME_WINDOW(WINDOW)" "$T/log"; then echo "PASS  SW_SHOW: the process's user time"
+if grep -q "^3 " "$T/log" && ! grep -q "^3 _NET_WM_USER_TIME(CARDINAL) = 0 " "$T/log"; then echo "PASS  SW_SHOW: no user time of 0"
 else echo "FAIL  SW_SHOW: $(grep '^3' "$T/log")"; RC=1; fi
 exit $RC

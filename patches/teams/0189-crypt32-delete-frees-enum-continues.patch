@@ -1,42 +1,18 @@
 From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
-Subject: [PATCH] crypt32: Free the context in CertDeleteCertificateFromStore and go on enumerating from deleted certificates.
+Subject: [PATCH] crypt32: Keep the linked CRL or CTL while a collection store deletes it.
 
-On Windows CertDeleteCertificateFromStore always frees the context it is
-given, as Wine's CertDeleteCRLFromStore and CertDeleteCTLFromStore
-already did; Wine's kept the reference, so every deletion leaked one and
-a store closed with CERT_CLOSE_STORE_CHECK_FLAG reported contexts still
-pending.
+A collection store passed its linked context to the store that has it, whose
+delete frees the reference it is given: the collection's own reference went
+with it. It now takes one for the call, as it does for certificates.
 
-An enumeration may go on from a certificate deleted meanwhile (the
-usual way: duplicate the context, delete, then enumerate from the
-duplicate). Windows continues with the next certificate in every store
-type, skipping others deleted while referenced, and releases the
-deleted one. Wine's memory store unlinked the deleted context and
-reinitialised its list entry, so the next enumeration returned the same
-certificate again, forever: a program deleting the certificates it
-finds looped with ever more references and memory.
-
-A memory store context deleted while still referenced now stays in the
-store's list, hidden from enumerations, and leaves it with its last
-reference. A collection store keeps its own reference to the linked
-context it deletes, and rootstore and cryptui no longer free a context
-after deleting it. Tested against Windows 11 with the new store tests;
-two older tests that freed a context after deleting it are corrected.
+New store tests: an enumeration goes on from a certificate deleted meanwhile,
+with the next one, in memory and collection stores, as on Windows 11.
 ---
 diff --git a/dlls/crypt32/collectionstore.c b/dlls/crypt32/collectionstore.c
-index fe6a8bf..e4d4503 100644
+index 3c092ff..5e706cf 100644
 --- a/dlls/crypt32/collectionstore.c
 +++ b/dlls/crypt32/collectionstore.c
-@@ -270,6 +270,8 @@ static BOOL Collection_deleteCert(WINECRYPT_CERTSTORE *store, context_t *context
-     TRACE("(%p, %p)\n", store, cert);
- 
-     linked = (cert_t*)context->linked;
-+    /* the deletion frees the context it is given: the link keeps its own reference */
-+    Context_AddRef(&linked->base);
-     return CertDeleteCertificateFromStore(&linked->ctx);
- }
- 
-@@ -338,6 +340,8 @@ static BOOL Collection_deleteCRL(WINECRYPT_CERTSTORE *store, context_t *context)
+@@ -338,6 +338,8 @@ static BOOL Collection_deleteCRL(WINECRYPT_CERTSTORE *store, context_t *context)
      TRACE("(%p, %p)\n", store, crl);
  
      linked = (crl_t*)context->linked;
@@ -45,7 +21,7 @@ index fe6a8bf..e4d4503 100644
      return CertDeleteCRLFromStore(&linked->ctx);
  }
  
-@@ -406,6 +410,8 @@ static BOOL Collection_deleteCTL(WINECRYPT_CERTSTORE *store, context_t *context)
+@@ -406,6 +408,8 @@ static BOOL Collection_deleteCTL(WINECRYPT_CERTSTORE *store, context_t *context)
      TRACE("(%p, %p)\n", store, ctl);
  
      linked = (ctl_t*)context->linked;
@@ -54,201 +30,11 @@ index fe6a8bf..e4d4503 100644
      return CertDeleteCTLFromStore(&linked->ctx);
  }
  
-diff --git a/dlls/crypt32/context.c b/dlls/crypt32/context.c
-index 4a16d42..3ef2d00 100644
---- a/dlls/crypt32/context.c
-+++ b/dlls/crypt32/context.c
-@@ -43,6 +43,7 @@ context_t *Context_CreateDataContext(size_t contextSize, const context_vtbl_t *v
-     context->vtbl = vtbl;
-     context->ref = 1;
-     context->linked = NULL;
-+    context->deleted = FALSE;
- 
-     store->vtbl->addref(store);
-     context->store = store;
-@@ -64,6 +65,7 @@ context_t *Context_CreateLinkContext(unsigned int contextSize, context_t *linked
-     memcpy(context_ptr(context), context_ptr(linked), contextSize);
-     context->vtbl = linked->vtbl;
-     context->ref = 1;
-+    context->deleted = FALSE;
-     context->linked = linked;
-     context->properties = linked->properties;
-     Context_AddRef(linked);
-diff --git a/dlls/crypt32/crypt32_private.h b/dlls/crypt32/crypt32_private.h
-index 558bd25..0d106a7 100644
---- a/dlls/crypt32/crypt32_private.h
-+++ b/dlls/crypt32/crypt32_private.h
-@@ -259,6 +259,9 @@ struct _context_t {
-         struct list entry;
-         void *ptr;
-     } u;
-+    /* deleted from its memory store while still referenced: it stays in the
-+     * store's list, unseen, so that an enumeration can go on from it */
-+    BOOL deleted;
- };
- 
- static inline context_t *context_from_ptr(const void *ptr)
-diff --git a/dlls/crypt32/rootstore.c b/dlls/crypt32/rootstore.c
-index cd71968..fedfe07 100644
---- a/dlls/crypt32/rootstore.c
-+++ b/dlls/crypt32/rootstore.c
-@@ -613,7 +613,6 @@ static void add_ms_root_certs(HCERTSTORE to, HCERTSTORE cached)
-         if ((existing = CertFindCertificateInStore(cached, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL)))
-         {
-             CertDeleteCertificateFromStore(existing);
--            CertFreeCertificateContext(existing);
-         }
-         CertFreeCertificateContext(cert);
-     }
-diff --git a/dlls/crypt32/store.c b/dlls/crypt32/store.c
-index e124aef..7afd47b 100644
---- a/dlls/crypt32/store.c
-+++ b/dlls/crypt32/store.c
-@@ -178,37 +178,40 @@ static context_t *MemStore_enumContext(WINE_MEMSTORE *store, struct list *list,
-     context_t *ret;
- 
-     EnterCriticalSection(&store->cs);
--    if (prev) {
--        next = list_next(list, &prev->u.entry);
--        Context_Release(prev);
--    }else {
--        next = list_next(list, list);
--    }
-+    /* as on Windows, an enumeration goes on from a context deleted from the
-+     * store meanwhile; contexts deleted while referenced are not returned */
-+    next = list_next(list, prev ? &prev->u.entry : list);
-+    while (next && LIST_ENTRY(next, context_t, u.entry)->deleted)
-+        next = list_next(list, next);
-+    ret = next ? LIST_ENTRY(next, context_t, u.entry) : NULL;
-+    if (ret) Context_AddRef(ret);
-+    if (prev) Context_Release(prev);
-     LeaveCriticalSection(&store->cs);
- 
--    if (!next) {
-+    if (!ret)
-         SetLastError(CRYPT_E_NOT_FOUND);
--        return NULL;
--    }
--
--    ret = LIST_ENTRY(next, context_t, u.entry);
--    Context_AddRef(ret);
-     return ret;
- }
- 
- static BOOL MemStore_deleteContext(WINE_MEMSTORE *store, context_t *context)
- {
--    BOOL in_list = FALSE;
-+    BOOL free_it = FALSE;
- 
-     EnterCriticalSection(&store->cs);
--    if (!list_empty(&context->u.entry)) {
--        list_remove(&context->u.entry);
--        list_init(&context->u.entry);
--        in_list = TRUE;
-+    if (!list_empty(&context->u.entry) && !context->deleted) {
-+        if (context->ref) {
-+            /* still referenced: an enumeration may go on from it; it leaves
-+             * the list when its last reference is released */
-+            context->deleted = TRUE;
-+        }else {
-+            list_remove(&context->u.entry);
-+            list_init(&context->u.entry);
-+            free_it = TRUE;
-+        }
-     }
-     LeaveCriticalSection(&store->cs);
- 
--    if(in_list && !context->ref)
-+    if (free_it)
-         Context_Free(context);
-     return TRUE;
- }
-@@ -227,6 +230,16 @@ static void free_contexts(struct list *list)
- 
- static void MemStore_releaseContext(WINECRYPT_CERTSTORE *store, context_t *context)
- {
-+    WINE_MEMSTORE *ms = (WINE_MEMSTORE *)store;
-+
-+    /* a context deleted while it was referenced leaves the list now */
-+    if (context->deleted)
-+    {
-+        EnterCriticalSection(&ms->cs);
-+        list_remove(&context->u.entry);
-+        list_init(&context->u.entry);
-+        LeaveCriticalSection(&ms->cs);
-+    }
-     /* Free the context only if it's not in a list. Otherwise it may be reused later. */
-     if(list_empty(&context->u.entry))
-         Context_Free(context);
-@@ -1423,6 +1436,7 @@ PCCERT_CONTEXT WINAPI CertEnumCertificatesInStore(HCERTSTORE hCertStore, PCCERT_
- BOOL WINAPI CertDeleteCertificateFromStore(PCCERT_CONTEXT pCertContext)
- {
-     WINECRYPT_CERTSTORE *hcs;
-+    BOOL ret;
- 
-     TRACE("(%p)\n", pCertContext);
- 
-@@ -1434,7 +1448,10 @@ BOOL WINAPI CertDeleteCertificateFromStore(PCCERT_CONTEXT pCertContext)
-     if (hcs->dwMagic != WINE_CRYPTCERTSTORE_MAGIC)
-         return FALSE;
- 
--    return hcs->vtbl->certs.delete(hcs, &cert_from_ptr(pCertContext)->base);
-+    /* as on Windows, the context is freed, even when the deletion fails */
-+    ret = hcs->vtbl->certs.delete(hcs, &cert_from_ptr(pCertContext)->base);
-+    CertFreeCertificateContext(pCertContext);
-+    return ret;
- }
- 
- BOOL WINAPI CertAddCRLContextToStore(HCERTSTORE hCertStore,
-diff --git a/dlls/crypt32/tests/cert.c b/dlls/crypt32/tests/cert.c
-index db2ce7f..7d59e09 100644
---- a/dlls/crypt32/tests/cert.c
-+++ b/dlls/crypt32/tests/cert.c
-@@ -4682,7 +4682,6 @@ static void testKeyProvInfo(void)
-     ret = CertDeleteCertificateFromStore(cert);
-     ok(ret, "CertDeleteCertificateFromStore error %#lx\n", GetLastError());
- 
--    CertFreeCertificateContext(cert);
-     CertCloseStore(store, 0);
- }
- 
 diff --git a/dlls/crypt32/tests/store.c b/dlls/crypt32/tests/store.c
-index 289e57d..2aaf86b 100644
+index 9f05d33..97b1182 100644
 --- a/dlls/crypt32/tests/store.c
 +++ b/dlls/crypt32/tests/store.c
-@@ -447,7 +447,6 @@ static void testRegStoreSavedCerts(void)
-         ok (ret, "Failed to delete certificate from store at %ld, %lx\n", i, GetLastError());
- 
-         CertFreeCertificateContext(cert1);
--        CertFreeCertificateContext(cert2);
-         CertCloseStore(store, 0);
- 
-         res = RegOpenKeyExW(reg_store_saved_certs[i].key, key_name, 0, KEY_ALL_ACCESS, &key);
-@@ -2756,11 +2755,9 @@ static void testEmptyStore(void)
- 
-     test_store_is_empty(cert->hCertStore);
- 
-+    /* the deletion frees the context */
-     res = CertDeleteCertificateFromStore(cert3);
-     ok(res, "CertDeleteCertificateContextFromStore failed\n");
--    ok(cert3->hCertStore == cert->hCertStore, "Unexpected hCertStore\n");
--
--    CertFreeCertificateContext(cert3);
- 
-     store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
-     ok(store != NULL, "CertOpenStore failed\n");
-@@ -2772,10 +2769,8 @@ static void testEmptyStore(void)
- 
-     res = CertDeleteCertificateFromStore(cert3);
-     ok(res, "CertDeleteCertificateContextFromStore failed\n");
--    ok(cert3->hCertStore == store, "Unexpected hCertStore\n");
- 
-     CertCloseStore(store, 0);
--    CertFreeCertificateContext(cert3);
- 
-     res = CertCloseStore(cert->hCertStore, CERT_CLOSE_STORE_CHECK_FLAG);
-     ok(!res && GetLastError() == E_UNEXPECTED, "CertCloseStore returned: %x(%lx)\n", res, GetLastError());
-@@ -3388,6 +3383,88 @@ static void test_archived_certs(void)
+@@ -3929,6 +3929,88 @@ static void test_archived_certs(void)
      CertCloseStore(store, 0);
  }
  
@@ -337,7 +123,7 @@ index 289e57d..2aaf86b 100644
  START_TEST(store)
  {
      /* various combinations of CertOpenStore */
-@@ -3417,6 +3494,7 @@ START_TEST(store)
+@@ -3958,6 +4040,7 @@ START_TEST(store)
  
      testEmptyStore();
      test_archived_certs();
@@ -345,17 +131,3 @@ index 289e57d..2aaf86b 100644
  
      test_I_UpdateStore();
      test_PFXImportCertStore();
-diff --git a/dlls/cryptui/main.c b/dlls/cryptui/main.c
-index 320e230..639e8da 100644
---- a/dlls/cryptui/main.c
-+++ b/dlls/cryptui/main.c
-@@ -987,7 +987,8 @@ static void cert_mgr_do_remove(HWND hwnd)
-                     PCCERT_CONTEXT cert = cert_mgr_index_to_cert(hwnd,
-                      selection);
- 
--                    CertDeleteCertificateFromStore(cert);
-+                    /* the deletion frees the context it is given; the list keeps its own */
-+                    CertDeleteCertificateFromStore(CertDuplicateCertificateContext(cert));
-                 }
-             } while (selection >= 0);
-             cert_mgr_clear_cert_selection(hwnd);

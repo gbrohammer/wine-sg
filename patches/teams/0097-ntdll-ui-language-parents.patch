@@ -19,17 +19,26 @@ The new kernel32 locale test passes on Windows 11 and on Wine; the old
 todo_wine on the size answer for no format flag now passes.
 ---
 diff --git a/dlls/kernel32/tests/locale.c b/dlls/kernel32/tests/locale.c
-index 207e2de..f399f44 100644
+index ec1cc52..429fc01 100644
 --- a/dlls/kernel32/tests/locale.c
 +++ b/dlls/kernel32/tests/locale.c
-@@ -6873,12 +6873,125 @@ static void test_GetThreadPreferredUILanguages(void)
-     ok(!ret, "Expected GetThreadPreferredUILanguages to fail\n");
-     ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+@@ -6920,6 +6920,14 @@ static void test_GetThreadPreferredUILanguages(void)
         "Expected error ERROR_INSUFFICIENT_BUFFER, got %ld\n", GetLastError());
--    todo_wine
-     ok(size == size_id || size == size_id - 1 /* before win10 1809 */, "expected %lu, got %lu\n", size_id, size);
+     ok(size == size_id, "expected %lu, got %lu\n", size_id, size);
  
-     HeapFree(GetProcessHeap(), 0, buf);
++    size = size_id - 2;
++    SetLastError(0xdeadbeef);
++    ret = pGetThreadPreferredUILanguages(0, &count, buf, &size);
++    ok(!ret, "Expected GetThreadPreferredUILanguages to fail\n");
++    ok(GetLastError() == ERROR_INSUFFICIENT_BUFFER,
++       "Expected error ERROR_INSUFFICIENT_BUFFER, got %ld\n", GetLastError());
++    ok(size == size_id || size == size_id - 1 /* before win10 1809 */, "expected %lu, got %lu\n", size_id, size);
++
+     lang = pGetThreadUILanguage();
+     count = 0xdeadbeef;
+     ret = pSetThreadPreferredUILanguages( MUI_LANGUAGE_NAME, L"fr-BE\0en-US\0fr-BE\0en-GB\0", &count );
+@@ -6977,6 +6985,120 @@ static void test_GetThreadPreferredUILanguages(void)
+     ok( pGetThreadUILanguage() == lang, "wrong ui language %x / %x\n", pGetThreadUILanguage(), lang );
  }
  
 +/* builds what the merged thread list should hold: the given lists, the user's (or else the
@@ -149,8 +158,8 @@ index 207e2de..f399f44 100644
  static void test_GetUserPreferredUILanguages(void)
  {
      BOOL ret;
-@@ -8728,6 +8841,7 @@ START_TEST(locale)
-   test_invariant();
+@@ -8847,6 +8969,7 @@ START_TEST(locale)
+   test_EnumSystemGeoID();
    test_GetSystemPreferredUILanguages();
    test_GetThreadPreferredUILanguages();
 +  test_thread_ui_languages_merge();
@@ -158,101 +167,35 @@ index 207e2de..f399f44 100644
    test_FindNLSStringEx();
    test_FindStringOrdinal();
 diff --git a/dlls/ntdll/locale.c b/dlls/ntdll/locale.c
-index 81ac157..6c42bea 100644
+index 8278d2f..6234ae2 100644
 --- a/dlls/ntdll/locale.c
 +++ b/dlls/ntdll/locale.c
-@@ -402,8 +402,28 @@ static NTSTATUS put_languages( DWORD flags, const LANGID *list, ULONG count, ULO
-     return STATUS_SUCCESS;
+@@ -445,7 +445,8 @@ NTSTATUS WINAPI RtlGetProcessPreferredUILanguages( DWORD flags, ULONG *count, WC
+     if (!check_ui_language_flags( flags, 0 )) return STATUS_INVALID_PARAMETER;
+ 
+     RtlAcquireSRWLockShared( &locale_srwlock );
+-    status = get_ui_languages( process_ui_languages, flags, count, buffer, size );
++    /* without process languages: two nulls, and the count is left as it was */
++    status = get_ui_languages( process_ui_languages, flags, process_ui_languages ? count : NULL, buffer, size );
+     RtlReleaseSRWLockShared( &locale_srwlock );
+     return status;
  }
- 
--/* the neutral languages after each specific one, as the resource loader
-- * falls back (MUI_MERGE_SYSTEM_FALLBACK) */
-+/* a language's parents, nearest first (zh-TW: zh-Hant, zh), as the resource loader falls back */
-+static ULONG add_parents( LANGID *list, ULONG count, ULONG max, LANGID lang )
-+{
-+    const NLS_LOCALE_LCID_INDEX *entry = find_lcid_entry( locale_table, MAKELCID( lang, SORT_DEFAULT ) );
-+    const NLS_LOCALE_LCNAME_INDEX *name_entry;
-+    unsigned int depth;
-+
-+    if (!entry) return count;
-+    for (depth = 0; depth < 8; depth++)
-+    {
-+        const WCHAR *parent = locale_strings + get_locale_data( locale_table, entry->idx )->sparent;
-+        LCID lcid;
-+
-+        if (!*parent || !(name_entry = find_lcname_entry( locale_table, parent + 1 ))) break;
-+        lcid = get_locale_data( locale_table, name_entry->idx )->unique_lcid;
-+        count = add_language( list, count, max, LANGIDFROMLCID( lcid ) );
-+        if (!(entry = find_lcid_entry( locale_table, lcid ))) break;
-+    }
-+    return count;
-+}
-+
-+/* every language followed by its parents (MUI_MERGE_SYSTEM_FALLBACK) */
- static ULONG add_fallbacks( LANGID *list, ULONG count, ULONG max )
- {
-     LANGID merged[MAX_MERGED_LANGS];
-@@ -412,7 +432,7 @@ static ULONG add_fallbacks( LANGID *list, ULONG count, ULONG max )
-     for (i = 0; i < count; i++)
+@@ -483,14 +484,15 @@ NTSTATUS WINAPI RtlGetThreadPreferredUILanguages( DWORD flags, ULONG *count, WCH
      {
-         n = add_language( merged, n, ARRAY_SIZE(merged), list[i] );
--        if (SUBLANGID( list[i] )) n = add_language( merged, n, ARRAY_SIZE(merged), MAKELANGID( PRIMARYLANGID( list[i] ), SUBLANG_NEUTRAL ));
-+        n = add_parents( merged, n, ARRAY_SIZE(merged), list[i] );
-     }
-     n = min( n, max );
-     memcpy( list, merged, n * sizeof(*list) );
-@@ -469,6 +489,12 @@ NTSTATUS WINAPI RtlGetProcessPreferredUILanguages( DWORD flags, ULONG *count, WC
-     if (flags & ~(MUI_LANGUAGE_NAME | MUI_LANGUAGE_ID)) return STATUS_INVALID_PARAMETER;
-     if (check_format_flags( flags ) || !count || !size || (*size && !buffer)) return STATUS_INVALID_PARAMETER;
-     n = get_process_languages( list, ARRAY_SIZE(list) );
-+    if (!n)
-+    {
-+        /* no process languages: two nulls, and the count is left as it was */
-+        ULONG unused;
-+        return put_languages( flags, list, 0, &unused, buffer, size );
-+    }
-     return put_languages( flags, list, n, count, buffer, size );
- }
- 
-@@ -512,28 +538,26 @@ NTSTATUS WINAPI RtlGetThreadPreferredUILanguages( DWORD flags, ULONG *count, WCH
- #else
-     if (flags & MUI_THREAD_LANGUAGES)
-         n = get_thread_languages( list, ARRAY_SIZE(list) );   /* may be none */
--    else if (flags & MUI_MERGE_USER_FALLBACK)
-+    else
-     {
--        /* thread, process, user (or else system) languages, then the system's */
--        LANGID more[MAX_MERGED_LANGS];
--        ULONG i, m;
-+        /* the thread's, the process's, the user's (or else the system's) and the system's languages;
-+         * with or without MUI_MERGE_USER_FALLBACK, the parents of the user's and the system's languages
-+         * after them, and with MUI_MERGE_SYSTEM_FALLBACK every language's parents after it */
-+        LANGID more[MAX_MERGED_LANGS], user[MAX_MERGED_LANGS];
-+        ULONG i, m, u;
- 
-         n = get_thread_languages( list, ARRAY_SIZE(list) );
-         m = get_process_languages( more, ARRAY_SIZE(more) );
-         for (i = 0; i < m; i++) n = add_language( list, n, ARRAY_SIZE(list), more[i] );
--        if (!(m = get_user_languages( more, ARRAY_SIZE(more) ))) m = get_system_languages( more, ARRAY_SIZE(more) );
--        for (i = 0; i < m; i++) n = add_language( list, n, ARRAY_SIZE(list), more[i] );
-+        if (!(u = get_user_languages( user, ARRAY_SIZE(user) ))) u = get_system_languages( user, ARRAY_SIZE(user) );
-         m = get_system_languages( more, ARRAY_SIZE(more) );
--        for (i = 0; i < m; i++) n = add_language( list, n, ARRAY_SIZE(list), more[i] );
-+        for (i = 0; i < m; i++) u = add_language( user, u, ARRAY_SIZE(user), more[i] );
-+        for (i = 0; i < u; i++) n = add_language( list, n, ARRAY_SIZE(list), user[i] );
-         if (flags & MUI_MERGE_SYSTEM_FALLBACK) n = add_fallbacks( list, n, ARRAY_SIZE(list) );
--    }
--    else
--    {
--        /* the first list that is set: the thread's, the process's, the user's, the system's */
--        if (!(n = get_thread_languages( list, ARRAY_SIZE(list) )) &&
--            !(n = get_process_languages( list, ARRAY_SIZE(list) )) &&
--            !(n = get_user_languages( list, ARRAY_SIZE(list) )))
--            n = get_system_languages( list, ARRAY_SIZE(list) );
-+        else
-+        {
-+            for (i = 0; i < u; i++) n = add_parents( list, n, ARRAY_SIZE(list), user[i] );
-+        }
-     }
+     case 0:  /* MUI_MERGE_USER_FALLBACK is the default */
+     case MUI_MERGE_USER_FALLBACK:
+-        /* the neutral languages come only with MUI_MERGE_SYSTEM_FALLBACK, which is not used alone */
++        /* the thread's, the process's, the user's and the system's languages, then the parents of the
++         * user's and the system's; with MUI_MERGE_SYSTEM_FALLBACK every language's parents follow it */
+         RtlAcquireSRWLockShared( &locale_srwlock );
+         append_ui_languages( merged, &len, thread_ui_languages );
+         append_ui_languages( merged, &len, process_ui_languages );
+         append_ui_languages( merged, &len, user_ui_languages ? user_ui_languages : user_ui_languages_default );
+-#ifndef SG_MUTANT_MERGE_USER_NEUTRAL
+         append_ui_languages( merged, &len, system_ui_languages_default );
+-#else
++#ifndef SG_MUTANT_MERGE_USER_NEUTRAL
++        append_ui_languages_with_neutral( merged, &len, user_ui_languages ? user_ui_languages : user_ui_languages_default );
+         append_ui_languages_with_neutral( merged, &len, system_ui_languages_default );
  #endif
-     return put_languages( flags, list, n, count, buffer, size );
+         RtlReleaseSRWLockShared( &locale_srwlock );

@@ -23,22 +23,22 @@ its ancestors, and their descendants -- that carry it. The probe gives
 Windows' results in all 12 cases with DXVK and with wined3d.
 ---
 diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
-index 5cbc855..f88add8 100644
+index 2b7ad5b..88079b9 100644
 --- a/dlls/dxgi/dxgi_private.h
 +++ b/dlls/dxgi/dxgi_private.h
-@@ -252,6 +252,7 @@ struct d3d11_swapchain
-     IWineDXGIFactory *factory;
+@@ -255,6 +255,7 @@ struct d3d11_swapchain
  
+     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc;
      IDXGIOutput *target;
 +    HWND flip_window;   /* marked as showing a flip-model swap chain */
      LONG present_count;
      LONG in_set_fullscreen_state;
      struct dxgi_swapchain_state state;
 diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
-index e70c8e6..79b603d 100644
+index 00354aa..8df8e0f 100644
 --- a/dlls/dxgi/swapchain.c
 +++ b/dlls/dxgi/swapchain.c
-@@ -224,6 +224,25 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_AddRef(IDXGISwapChain4 *iface)
+@@ -246,6 +246,25 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_AddRef(IDXGISwapChain4 *iface)
      return refcount;
  }
  
@@ -64,7 +64,7 @@ index e70c8e6..79b603d 100644
  static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
  {
      struct d3d11_swapchain *swapchain = d3d11_swapchain_from_IDXGISwapChain4(iface);
-@@ -239,6 +258,7 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
+@@ -261,6 +280,7 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
              WARN("Releasing fullscreen swapchain.\n");
              IDXGIOutput_Release(swapchain->target);
          }
@@ -72,7 +72,7 @@ index e70c8e6..79b603d 100644
          IWineDXGIFactory_Release(swapchain->factory);
          wined3d_swapchain_decref(swapchain->wined3d_swapchain);
          IWineDXGIDevice_Release(device);
-@@ -1147,6 +1167,8 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
+@@ -1199,6 +1219,8 @@ HRESULT d3d11_swapchain_init(struct d3d11_swapchain *swapchain, struct dxgi_devi
          }
  
      }
@@ -81,7 +81,7 @@ index e70c8e6..79b603d 100644
      wined3d_mutex_unlock();
  
      return S_OK;
-@@ -2193,6 +2215,7 @@ static ULONG STDMETHODCALLTYPE d3d12_swapchain_Release(IDXGISwapChain4 *iface)
+@@ -2241,6 +2263,7 @@ static ULONG STDMETHODCALLTYPE d3d12_swapchain_Release(IDXGISwapChain4 *iface)
  
      if (!refcount)
      {
@@ -89,7 +89,7 @@ index e70c8e6..79b603d 100644
          d3d12_swapchain_destroy(swapchain);
          free(swapchain);
      }
-@@ -3544,6 +3567,8 @@ HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *qu
+@@ -3595,6 +3618,8 @@ HRESULT d3d12_swapchain_create(IWineDXGIFactory *factory, ID3D12CommandQueue *qu
  
      TRACE("Created swapchain %p.\n", object);
  
@@ -99,11 +99,19 @@ index e70c8e6..79b603d 100644
  
      return S_OK;
 diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
-index ecb02d5..8af1953 100644
+index 7043585..3249f20 100644
 --- a/dlls/winex11.drv/init.c
 +++ b/dlls/winex11.drv/init.c
-@@ -256,6 +256,48 @@ HRGN get_dc_monitor_region( HWND hwnd, HDC hdc )
-     return 0;
+@@ -796,6 +796,7 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+     /* if window is exclusive fullscreen, ignore the window region clipping rules */
+     if (hwnd == toplevel && NtUserGetPresentRect( toplevel, &rect, -1 /* raw dpi */ )) region = 0;
+     else region = get_dc_monitor_region( hwnd, hdc );
++    if (region) exclude_flip_layers_above( hwnd, region );
+ 
+     rect_src = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     TRACE( "hwnd %p %s to toplevel %p %s region %p\n", hwnd, wine_dbgstr_rect(&rect_src),
+@@ -1122,6 +1123,48 @@ failed:
+     return NULL;
  }
  
 +/* Stained Glass OS: on Windows a flip-model swap chain (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL or
@@ -151,36 +159,12 @@ index ecb02d5..8af1953 100644
  /**********************************************************************
   *           ExtEscape  (X11DRV.@)
   */
-diff --git a/dlls/winex11.drv/opengl.c b/dlls/winex11.drv/opengl.c
-index 4f7fcae..10acac5 100644
---- a/dlls/winex11.drv/opengl.c
-+++ b/dlls/winex11.drv/opengl.c
-@@ -1967,6 +1967,7 @@ static void present_gl_drawable( HWND hwnd, HDC hdc, struct gl_drawable *gl, BOO
-     if (!drawable) return;
-     window = get_dc_drawable( hdc, &rect );
-     region = get_dc_monitor_region( hwnd, hdc );
-+    if (region) exclude_flip_layers_above( hwnd, region );
- 
-     if (gl_finish) pglFinish();
-     if (flush) XFlush( gdi_display );
-diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
-index 47ef903..061313c 100644
---- a/dlls/winex11.drv/vulkan.c
-+++ b/dlls/winex11.drv/vulkan.c
-@@ -679,6 +679,7 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
-     if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) return;
-     window = X11DRV_get_whole_window( toplevel );
-     region = get_dc_monitor_region( hwnd, hdc );
-+    if (region) exclude_flip_layers_above( hwnd, region );
- 
-     NtUserGetClientRect( hwnd, &rect_dst, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ) );
-     NtUserMapWindowPoints( hwnd, toplevel, (POINT *)&rect_dst, 2, NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ) );
 diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
-index bfe8c81..dbec46a 100644
+index bac2033..8241035 100644
 --- a/dlls/winex11.drv/x11drv.h
 +++ b/dlls/winex11.drv/x11drv.h
-@@ -443,6 +443,7 @@ extern void drop_window_backdrop( Window window );
- extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int mode );
+@@ -491,6 +491,7 @@ extern void set_dc_drawable( HDC hdc, Drawable drawable, const RECT *rect, int m
+ extern void set_dc_drawable_visual( HDC hdc, Drawable drawable, const RECT *rect, int mode, const XVisualInfo *visual );
  extern Drawable get_dc_drawable( HDC hdc, RECT *rect );
  extern HRGN get_dc_monitor_region( HWND hwnd, HDC hdc );
 +extern void exclude_flip_layers_above( HWND hwnd, HRGN region );

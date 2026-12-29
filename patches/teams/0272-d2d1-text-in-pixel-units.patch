@@ -1,0 +1,121 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] d2d1: Draw text at its size in pixel units on a target with another DPI.
+
+With D2D1_UNIT_MODE_PIXELS a bitmap brush ignores its bitmap's DPI. A glyph
+run is drawn through a brush over a bitmap that has the target's DPI, three
+times that horizontally for ClearType, so such text came out three times too
+wide, and larger on a target above 96 DPI. The brush now scales the bitmap
+back.
+
+New test test_unit_mode_text; it passes on Windows 11.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 143e54e..5ecfe3b 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -2293,6 +2293,12 @@ static void d2d_device_context_draw_glyph_run_bitmap(struct d2d_device_context *
+     brush_desc.transform._12 = 0.0f;
+     brush_desc.transform._21 = 0.0f;
+     brush_desc.transform._22 = 1.0f;
++    if (context->drawing_state.unitMode == D2D1_UNIT_MODE_PIXELS)
++    {
++        /* Bitmap brushes ignore the bitmap's DPI then, and the bitmap still has to fill the run's rectangle. */
++        brush_desc.transform._11 = 96.0f / bitmap_desc.dpiX;
++        brush_desc.transform._22 = 96.0f / bitmap_desc.dpiY;
++    }
+     brush_desc.transform._31 = run_rect.left;
+     brush_desc.transform._32 = run_rect.top;
+     if (FAILED(hr = d2d_device_context_CreateBitmapBrush(&context->ID2D1DeviceContext6_iface,
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index ca987c3..56797d3 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -11469,6 +11469,78 @@ static void test_unit_mode(BOOL d3d11)
+     release_test_context(&ctx);
+ }
+ 
++/* At 96 DPI the unit modes are the same, for the glyphs' bitmaps too. */
++static void test_unit_mode_text(BOOL d3d11)
++{
++    static const D2D1_TEXT_ANTIALIAS_MODE modes[] =
++    {
++        D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
++        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
++        D2D1_TEXT_ANTIALIAS_MODE_ALIASED,
++    };
++    unsigned int i, x, y, drawn, different;
++    IDWriteTextFormat *text_format;
++    struct resource_readback rb[2];
++    IDWriteFactory *dwrite_factory;
++    ID2D1SolidColorBrush *brush;
++    struct d2d1_test_context ctx;
++    ID2D1DeviceContext *context;
++    D2D1_COLOR_F color;
++    D2D1_RECT_F rect;
++    HRESULT hr;
++
++    if (!init_test_context(&ctx, d3d11))
++        return;
++    context = ctx.context;
++
++    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&dwrite_factory);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = IDWriteFactory_CreateTextFormat(dwrite_factory, L"Tahoma", NULL, DWRITE_FONT_WEIGHT_REGULAR,
++            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f, L"", &text_format);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
++    hr = ID2D1DeviceContext_CreateSolidColorBrush(context, &color, NULL, &brush);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID2D1DeviceContext_SetDpi(context, 96.0f, 96.0f);
++
++    for (i = 0; i < ARRAY_SIZE(modes); ++i)
++    {
++        winetest_push_context("Antialias mode %u", modes[i]);
++        ID2D1DeviceContext_SetTextAntialiasMode(context, modes[i]);
++        for (x = 0; x < 2; ++x)
++        {
++            ID2D1DeviceContext_SetUnitMode(context, x ? D2D1_UNIT_MODE_PIXELS : D2D1_UNIT_MODE_DIPS);
++            ID2D1DeviceContext_BeginDraw(context);
++            set_color(&color, 0.0f, 0.0f, 0.0f, 1.0f);
++            ID2D1DeviceContext_Clear(context, &color);
++            set_rect(&rect, 10.0f, 10.0f, 200.0f, 60.0f);
++            ID2D1DeviceContext_DrawText(context, L"Text", 4, text_format, &rect, (ID2D1Brush *)brush,
++                    D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
++            hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
++            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++            get_surface_readback(&ctx, &rb[x]);
++        }
++        for (drawn = different = y = 0; y < 60; ++y)
++        {
++            for (x = 0; x < 200; ++x)
++            {
++                if (get_readback_colour(&rb[0], x, y) & 0xffffff) ++drawn;
++                if (get_readback_colour(&rb[0], x, y) != get_readback_colour(&rb[1], x, y)) ++different;
++            }
++        }
++        ok(drawn, "Nothing was drawn.\n");
++        ok(!different, "%u of %u pixels are different.\n", different, drawn);
++        release_resource_readback(&rb[0]);
++        release_resource_readback(&rb[1]);
++        winetest_pop_context();
++    }
++
++    ID2D1SolidColorBrush_Release(brush);
++    IDWriteTextFormat_Release(text_format);
++    IDWriteFactory_Release(dwrite_factory);
++    release_test_context(&ctx);
++}
++
+ static void test_wic_bitmap_format(BOOL d3d11)
+ {
+     IWICImagingFactory *wic_factory;
+@@ -21252,6 +21324,7 @@ START_TEST(d2d1)
+     queue_d3d10_test(test_max_bitmap_size);
+     queue_test(test_dpi);
+     queue_test(test_unit_mode);
++    queue_test(test_unit_mode_text);
+     queue_test(test_wic_bitmap_format);
+     queue_d3d10_test(test_math);
+     queue_d3d10_test(test_colour_space);

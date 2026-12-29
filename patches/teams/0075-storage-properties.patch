@@ -23,10 +23,10 @@ QEMU disk: type 0, trim 1, trim exists) using a storage probe.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
 diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
-index 3f8de65..3c9b0ed 100644
+index 8bd7ed2..9833dc1 100644
 --- a/dlls/mountmgr.sys/device.c
 +++ b/dlls/mountmgr.sys/device.c
-@@ -2660,10 +2660,23 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
+@@ -2686,10 +2686,23 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
          return STATUS_INVALID_PARAMETER;
      }
  
@@ -52,7 +52,7 @@ index 3f8de65..3c9b0ed 100644
      }
  
      switch (query->PropertyId)
-@@ -2696,7 +2709,8 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
+@@ -2722,7 +2735,8 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
              descriptor = irp->AssociatedIrp.SystemBuffer;
              descriptor->Version = sizeof(STORAGE_DEVICE_DESCRIPTOR);
              descriptor->Size = len;
@@ -62,42 +62,52 @@ index 3f8de65..3c9b0ed 100644
              descriptor->DeviceTypeModifier = 0;
              descriptor->RemovableMedia = FALSE;
              descriptor->CommandQueueing = FALSE;
-@@ -2802,6 +2816,30 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
-         break;
-     }
- 
-+    case StorageDeviceTrimProperty:
-+    {
-+        DEVICE_TRIM_DESCRIPTOR *d = irp->AssociatedIrp.SystemBuffer;
+@@ -2830,28 +2844,27 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
+     case StorageDeviceTrimProperty:
+     {
+         DEVICE_TRIM_DESCRIPTOR *d = irp->AssociatedIrp.SystemBuffer;
 +        struct disk_info info;
-+
-+        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(STORAGE_DESCRIPTOR_HEADER))
-+            status = STATUS_INVALID_PARAMETER;
+ 
+         if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(STORAGE_DESCRIPTOR_HEADER))
+             status = STATUS_INVALID_PARAMETER;
 +        else if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*d))
 +        {
 +            d->Version = d->Size = sizeof(*d);
 +            irp->IoStatus.Information = sizeof(STORAGE_DESCRIPTOR_HEADER);
 +            status = STATUS_SUCCESS;
 +        }
-+        else
-+        {
+         else
+         {
+-            if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(*d))
+-            {
+-                d->Version = d->Size = sizeof(*d);
+-                irp->IoStatus.Information = sizeof(STORAGE_DESCRIPTOR_HEADER);
+-            }
+-            else
+-            {
+-                FIXME( "Returning TRUE for StorageDeviceTrimProperty.\n" );
+-                d->Version = d->Size = sizeof(*d);
+-                d->TrimEnabled = TRUE;
+-                irp->IoStatus.Information = sizeof(*d);
+-            }
 +            memset( d, 0, sizeof(*d) );
 +            d->Version = d->Size = sizeof(*d);
 +            /* the host disk takes discards */
 +            d->TrimEnabled = get_disk_info( device, &info ) && info.trim;
 +            irp->IoStatus.Information = sizeof(*d);
-+            status = STATUS_SUCCESS;
-+        }
-+        break;
-+    }
+             status = STATUS_SUCCESS;
+         }
+         break;
+     }
+-
      case StorageAccessAlignmentProperty:
      {
          STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR *d = irp->AssociatedIrp.SystemBuffer;
 diff --git a/dlls/mountmgr.sys/unixlib.c b/dlls/mountmgr.sys/unixlib.c
-index aff642e..4c625e5 100644
+index 02a6f17..95ee498 100644
 --- a/dlls/mountmgr.sys/unixlib.c
 +++ b/dlls/mountmgr.sys/unixlib.c
-@@ -635,6 +635,50 @@ static BOOL follow_slaves( char *disk_dir, size_t size )
+@@ -714,6 +714,50 @@ static BOOL follow_slaves( char *disk_dir, size_t size )
  }
  
  /* a GUID as udev writes it: 8-4-4-4-12 hex digits */
@@ -148,7 +158,7 @@ index aff642e..4c625e5 100644
  static void parse_guid( const char *str, GUID *guid )
  {
      unsigned int d[11];
-@@ -671,10 +715,18 @@ static NTSTATUS get_disk_info( void *args )
+@@ -750,10 +794,18 @@ static NTSTATUS get_disk_info( void *args )
          char *path = params->unix_mount[0] == '/' ? strdup( params->unix_mount )
                                                    : get_dosdevices_path( params->unix_mount );
          int ret = path ? stat( path, &st ) : -1;
@@ -170,7 +180,7 @@ index aff642e..4c625e5 100644
      }
      else return STATUS_NO_SUCH_DEVICE;
  
-@@ -706,6 +758,7 @@ static NTSTATUS get_disk_info( void *args )
+@@ -785,6 +837,7 @@ static NTSTATUS get_disk_info( void *args )
          !read_sys_string( disk, "serial", info->serial, sizeof(info->serial) ))
          info->serial[0] = 0;
      info->rotational = read_sys_ulonglong( disk, "queue/rotational" ) != 0;
@@ -179,7 +189,7 @@ index aff642e..4c625e5 100644
      if (!read_sys_string( disk, "device/vendor", info->vendor, sizeof(info->vendor) )) info->vendor[0] = 0;
      if (!read_sys_string( disk, "device/model", info->model, sizeof(info->model) ) &&
 diff --git a/dlls/mountmgr.sys/unixlib.h b/dlls/mountmgr.sys/unixlib.h
-index 363a9cd..950f1de 100644
+index 7538a69..b680520 100644
 --- a/dlls/mountmgr.sys/unixlib.h
 +++ b/dlls/mountmgr.sys/unixlib.h
 @@ -85,6 +85,7 @@ struct disk_info
@@ -190,20 +200,3 @@ index 363a9cd..950f1de 100644
      BOOL      removable;
      BOOL      gpt;
      BOOL      is_partition;
-diff --git a/include/ntddstor.h b/include/ntddstor.h
-index bdf7422..78987de 100644
---- a/include/ntddstor.h
-+++ b/include/ntddstor.h
-@@ -266,6 +266,12 @@ typedef struct _DEVICE_SEEK_PENALTY_DESCRIPTOR {
-     BOOLEAN                     IncursSeekPenalty;
- } DEVICE_SEEK_PENALTY_DESCRIPTOR, *PDEVICE_SEEK_PENALTY_DESCRIPTOR;
- 
-+typedef struct _DEVICE_TRIM_DESCRIPTOR {
-+    DWORD Version;
-+    DWORD Size;
-+    BOOLEAN TrimEnabled;
-+} DEVICE_TRIM_DESCRIPTOR, *PDEVICE_TRIM_DESCRIPTOR;
-+
- typedef struct _STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR {
-     DWORD                       Version;
-     DWORD                       Size;

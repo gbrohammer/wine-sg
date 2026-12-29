@@ -35,26 +35,48 @@ left for a separate change. A probe of every selector and operation gives
 the same 73 lines on both.
 ---
 diff --git a/dlls/windows.devices.bluetooth/Makefile.in b/dlls/windows.devices.bluetooth/Makefile.in
-index 754f312..d3b0a74 100644
+index a3823f4..fe9e43c 100644
 --- a/dlls/windows.devices.bluetooth/Makefile.in
 +++ b/dlls/windows.devices.bluetooth/Makefile.in
-@@ -3,7 +3,9 @@ IMPORTS = combase setupapi
- 
- SOURCES = \
+@@ -7,7 +7,9 @@ SOURCES = \
+ 	async_private.idl \
  	bluetoothadapter.c \
+ 	bluetoothdevice.c \
 +	bluetoothledevice.c \
  	classes.idl \
- 	radios.idl \
+ 	gatt.c \
  	main.c \
--	radio.c
-+	radio.c \
+-	vector.c
++	vector.c \
 +	weakref.c
+diff --git a/dlls/windows.devices.bluetooth/async.c b/dlls/windows.devices.bluetooth/async.c
+index 2d9246c..098ebbf 100644
+--- a/dlls/windows.devices.bluetooth/async.c
++++ b/dlls/windows.devices.bluetooth/async.c
+@@ -438,9 +438,14 @@ static HRESULT WINAPI async_inspectable_GetIids( IAsyncOperation_IInspectable *i
+ 
+ static HRESULT WINAPI async_inspectable_GetRuntimeClassName( IAsyncOperation_IInspectable *iface, HSTRING *class_name )
+ {
+-    return WindowsCreateString( L"Windows.Foundation.IAsyncOperation`1<IInspectable>",
+-                                ARRAY_SIZE(L"Windows.Foundation.IAsyncOperation`1<IInspectable>"),
+-                                class_name );
++    struct async_inspectable *impl = impl_from_IAsyncOperation_IInspectable( iface );
++    const WCHAR *name = L"Windows.Foundation.IAsyncOperation`1<IInspectable>";
++
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++
++    if (IsEqualGUID( impl->iid, &IID_IAsyncOperation_BluetoothLEDevice ))
++        name = L"Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothLEDevice>";
++    return WindowsCreateString( name, wcslen( name ), class_name );
+ }
+ 
+ static HRESULT WINAPI async_inspectable_GetTrustLevel( IAsyncOperation_IInspectable *iface, TrustLevel *trust_level )
 diff --git a/dlls/windows.devices.bluetooth/bluetoothledevice.c b/dlls/windows.devices.bluetooth/bluetoothledevice.c
 new file mode 100644
-index 0000000..9ae3c76
+index 0000000..e826802
 --- /dev/null
 +++ b/dlls/windows.devices.bluetooth/bluetoothledevice.c
-@@ -0,0 +1,763 @@
+@@ -0,0 +1,774 @@
 +/*
 + * WinRT Windows.Devices.Bluetooth BluetoothLEDevice statics and BluetoothLEAppearance
 + *
@@ -645,12 +667,23 @@ index 0000000..9ae3c76
 +
 +DEFINE_IINSPECTABLE( device_statics, IBluetoothLEDeviceStatics, struct device_statics, IActivationFactory_iface )
 +
-+/* No Bluetooth LE device is enumerated yet, so every lookup completes with no device, as Windows
-+ * answers for an address or id it does not know. */
++static HRESULT find_device_async( UINT64 address, IAsyncOperation_BluetoothLEDevice **operation )
++{
++    IBluetoothLEDeviceStatics *statics;
++    HRESULT hr;
++
++    if (FAILED(hr = IActivationFactory_QueryInterface( bluetoothledevice_statics_factory, &IID_IBluetoothLEDeviceStatics,
++                                                       (void **)&statics ))) return hr;
++    hr = IBluetoothLEDeviceStatics_FromBluetoothAddressAsync( statics, address, operation );
++    IBluetoothLEDeviceStatics_Release( statics );
++    return hr;
++}
++
++/* a lookup by id completes with no device, as Windows answers for an id it does not know */
 +static HRESULT WINAPI device_statics_FromIdAsync( IBluetoothLEDeviceStatics *iface, HSTRING id,
 +                                                  IAsyncOperation_BluetoothLEDevice **operation )
 +{
-+    FIXME( "iface %p, id %s, operation %p: no LE devices enumerated.\n", iface, debugstr_hstring( id ), operation );
++    FIXME( "iface %p, id %s, operation %p: not looked up.\n", iface, debugstr_hstring( id ), operation );
 +
 +    if (!operation) return E_POINTER;
 +    *operation = NULL;
@@ -661,10 +694,10 @@ index 0000000..9ae3c76
 +static HRESULT WINAPI device_statics_FromBluetoothAddressAsync( IBluetoothLEDeviceStatics *iface, UINT64 address,
 +                                                                IAsyncOperation_BluetoothLEDevice **operation )
 +{
-+    FIXME( "iface %p, address %#I64x, operation %p: no LE devices enumerated.\n", iface, address, operation );
++    TRACE( "iface %p, address %#I64x, operation %p.\n", iface, address, operation );
 +
 +    if (!operation) return E_POINTER;
-+    return async_BluetoothLEDevice_create_completed( NULL, operation );
++    return find_device_async( address, operation );
 +}
 +
 +static HRESULT WINAPI device_statics_GetDeviceSelector( IBluetoothLEDeviceStatics *iface, HSTRING *selector )
@@ -791,10 +824,10 @@ index 0000000..9ae3c76
 +static HRESULT WINAPI device_statics2_FromBluetoothAddressWithBluetoothAddressTypeAsync( IBluetoothLEDeviceStatics2 *iface,
 +        UINT64 address, BluetoothAddressType type, IAsyncOperation_BluetoothLEDevice **operation )
 +{
-+    FIXME( "iface %p, address %#I64x, type %d, operation %p: no LE devices enumerated.\n", iface, address, type, operation );
++    TRACE( "iface %p, address %#I64x, type %d, operation %p.\n", iface, address, type, operation );
 +
 +    if (!operation) return E_POINTER;
-+    return async_BluetoothLEDevice_create_completed( NULL, operation );
++    return find_device_async( address, operation );
 +}
 +
 +static const IBluetoothLEDeviceStatics2Vtbl device_statics2_vtbl =
@@ -818,39 +851,58 @@ index 0000000..9ae3c76
 +};
 +
 +IActivationFactory *bluetoothledevice_factory = &device_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.devices.bluetooth/classes.idl b/dlls/windows.devices.bluetooth/classes.idl
+index 8571163..42e7324 100644
+--- a/dlls/windows.devices.bluetooth/classes.idl
++++ b/dlls/windows.devices.bluetooth/classes.idl
+@@ -37,6 +37,7 @@ import "windows.devices.bluetooth.advertisement.idl";
+ namespace Windows.Devices.Bluetooth {
+     runtimeclass BluetoothAdapter;
+     runtimeclass BluetoothDevice;
++    runtimeclass BluetoothLEAppearance;
+     runtimeclass BluetoothLEDevice;
+ }
+ namespace Windows.Devices.Bluetooth.Advertisement {
 diff --git a/dlls/windows.devices.bluetooth/main.c b/dlls/windows.devices.bluetooth/main.c
-index 68e3a5a..fa16a96 100644
+index 4bfbcd1..14bbf75 100644
 --- a/dlls/windows.devices.bluetooth/main.c
 +++ b/dlls/windows.devices.bluetooth/main.c
-@@ -45,6 +45,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
-     if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothAdapter ))
-         IActivationFactory_QueryInterface( bluetoothadapter_factory, &IID_IActivationFactory, (void **)factory );
- 
-+    else if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothLEDevice ))
+@@ -43,7 +43,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothDevice ))
+         IActivationFactory_QueryInterface( bluetoothdevice_statics_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothLEDevice ))
+-        IActivationFactory_QueryInterface( bluetoothledevice_statics_factory, &IID_IActivationFactory, (void **)factory );
 +        IActivationFactory_QueryInterface( bluetoothledevice_factory, &IID_IActivationFactory, (void **)factory );
-+
-+    else if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothLEAppearance ))
++    if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_BluetoothLEAppearance ))
 +        IActivationFactory_QueryInterface( bluetoothleappearance_factory, &IID_IActivationFactory, (void **)factory );
-+
-     else if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Radios_Radio ))
-         IActivationFactory_QueryInterface( radio_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Devices_Bluetooth_Advertisement_BluetoothLEAdvertisementWatcher))
+         IActivationFactory_QueryInterface( advertisement_watcher_factory, &IID_IActivationFactory, (void **)factory );
  
 diff --git a/dlls/windows.devices.bluetooth/private.h b/dlls/windows.devices.bluetooth/private.h
-index 07ee703..b06f8c7 100644
+index b0d8677..ed651a5 100644
 --- a/dlls/windows.devices.bluetooth/private.h
 +++ b/dlls/windows.devices.bluetooth/private.h
-@@ -35,10 +35,28 @@
- #define WIDL_using_Windows_Devices_Radios
- #define WIDL_using_Windows_Devices_Bluetooth
- #include "windows.devices.bluetooth.h"
+@@ -49,11 +49,15 @@
+ #define WIDL_using_Windows_Devices_Bluetooth_Advertisement
+ #include "windows.devices.bluetooth.advertisement.h"
+ 
 +#include "weakreference.h"
++
+ #include "async_private.h"
  
  extern IActivationFactory *bluetoothadapter_factory;
- extern IActivationFactory *radio_factory;
- extern HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation );
+ extern IActivationFactory *bluetoothdevice_statics_factory;
+-extern IActivationFactory *bluetoothledevice_statics_factory;
++extern IActivationFactory *bluetoothledevice_statics_factory;  /* finds devices, for bluetoothledevice_factory */
 +extern IActivationFactory *bluetoothledevice_factory;
 +extern IActivationFactory *bluetoothleappearance_factory;
-+
+ extern IActivationFactory *advertisement_watcher_factory;
+ 
+ HRESULT async_operation_inspectable_create( const GUID *iid, IUnknown *invoker, IUnknown *param,
+@@ -68,6 +72,21 @@ struct vector_iids
+ };
+ HRESULT vector_create( const struct vector_iids *iids, void **out );
+ 
 +/* weakref.c: IWeakReferenceSource for an object */
 +struct weak_ref
 +{
@@ -865,23 +917,24 @@ index 07ee703..b06f8c7 100644
 +ULONG weak_ref_strong_addref( struct weak_ref *weak );
 +ULONG weak_ref_strong_release( struct weak_ref *weak );
 +void weak_ref_drop( struct weak_ref *weak );
++
+ HRESULT gatt_service_create( const BTH_LE_GATT_SERVICE *svc, IGattDeviceService **service );
  
  #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
-     static inline impl_type *impl_from( iface_type *iface )                                        \
 diff --git a/dlls/windows.devices.bluetooth/tests/bluetooth.c b/dlls/windows.devices.bluetooth/tests/bluetooth.c
-index 350d1c1..96600f8 100644
+index fdf780e..e0a2d92 100644
 --- a/dlls/windows.devices.bluetooth/tests/bluetooth.c
 +++ b/dlls/windows.devices.bluetooth/tests/bluetooth.c
-@@ -32,6 +32,7 @@
- #define WIDL_using_Windows_Devices_Radios
- #define WIDL_using_Windows_Devices_Bluetooth
+@@ -46,6 +46,7 @@
+ #include "windows.devices.bluetooth.advertisement.h"
+ #include "windows.devices.bluetooth.rfcomm.h"
  #include "windows.devices.bluetooth.h"
 +#include "weakreference.h"
  
  #include "wine/test.h"
  
-@@ -47,6 +48,18 @@ static void check_interface_( unsigned int line, void *obj, const IID *iid )
-     IUnknown_Release( unk );
+@@ -361,6 +362,18 @@ static void check_bluetoothadapter_async( int line, IAsyncOperation_BluetoothAda
+     }
  }
  
 +/* Windows completes these operations asynchronously */
@@ -899,7 +952,7 @@ index 350d1c1..96600f8 100644
  static void test_BluetoothAdapterStatics(void)
  {
      static const WCHAR *default_res = L"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" "
-@@ -151,6 +164,7 @@ static void test_Radio(void)
+@@ -1142,6 +1155,7 @@ static void test_Radio(void)
      ok( hr == E_POINTER, "got hr %#lx.\n", hr );
      hr = IRadioStatics_RequestAccessAsync( statics, &access_op );
      ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -907,39 +960,39 @@ index 350d1c1..96600f8 100644
      hr = IAsyncOperation_RadioAccessStatus_QueryInterface( access_op, &IID_IAsyncInfo, (void **)&info );
      ok( hr == S_OK, "got hr %#lx.\n", hr );
      hr = IAsyncInfo_get_Status( info, &status );
-@@ -168,6 +182,7 @@ static void test_Radio(void)
- 
+@@ -1160,6 +1174,7 @@ static void test_Radio(void)
      hr = IRadioStatics_GetRadiosAsync( statics, &views_op );
      ok( hr == S_OK, "got hr %#lx.\n", hr );
+     await_inspectable( __LINE__, views_op, &IID_IAsyncOperationCompletedHandler_IVectorView_Radio );
 +    wait_async( views_op );
      hr = IAsyncOperation_IVectorView_Radio_GetResults( views_op, &radios );
      ok( hr == S_OK, "got hr %#lx.\n", hr );
      IAsyncOperation_IVectorView_Radio_Release( views_op );
-@@ -216,6 +231,7 @@ static void test_Radio(void)
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
+@@ -1208,6 +1223,7 @@ static void test_Radio(void)
      hr = IRadioStatics_FromIdAsync( statics, bogus, &radio_op );
      ok( hr == S_OK, "got hr %#lx.\n", hr );
+     await_inspectable( __LINE__, radio_op, &IID_IAsyncOperationCompletedHandler_Radio );
 +    wait_async( radio_op );
      radio = (IRadio *)0xdeadbeef;
      hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
      ok( hr == S_OK && !radio, "got hr %#lx, radio %p.\n", hr, radio );
-@@ -236,6 +252,7 @@ static void test_Radio(void)
+@@ -1230,6 +1246,7 @@ static void test_Radio(void)
      ok( hr == S_OK, "got hr %#lx.\n", hr );
-     hr = IBluetoothAdapterStatics_GetDefaultAsync( adapter_statics, &adapter_op );
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     await_bluetoothadapter( __LINE__, adapter_op );
+     adapter = NULL;
 +    wait_async( adapter_op );
      hr = IAsyncOperation_BluetoothAdapter_GetResults( adapter_op, &adapter );
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     ok( hr == S_OK || hr == HRESULT_FROM_WIN32( ERROR_NO_MORE_ITEMS ), "got hr %#lx.\n", hr );
      if (adapter)
-@@ -257,6 +274,7 @@ static void test_Radio(void)
-         IBluetoothAdapter3_Release( adapter3 );
+@@ -1252,6 +1269,7 @@ static void test_Radio(void)
          hr = IBluetoothAdapter_GetRadioAsync( adapter, &radio_op );
          ok( hr == S_OK, "got hr %#lx.\n", hr );
+         await_inspectable( __LINE__, radio_op, &IID_IAsyncOperationCompletedHandler_Radio );
 +        wait_async( radio_op );
          hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
          ok( hr == S_OK && radio, "got hr %#lx, radio %p.\n", hr, radio );
          if (radio) IRadio_Release( radio );
-@@ -272,6 +290,197 @@ static void test_Radio(void)
+@@ -1267,6 +1285,197 @@ static void test_Radio(void)
      IActivationFactory_Release( adapter_factory );
  }
  
@@ -1042,7 +1095,7 @@ index 350d1c1..96600f8 100644
 +    IBluetoothLEAppearanceStatics_Release( statics );
 +}
 +
-+static void test_BluetoothLEDeviceStatics(void)
++static void test_BluetoothLEDevice_selectors(void)
 +{
 +    IBluetoothLEAppearanceStatics *appearance_statics;
 +    IAsyncOperation_BluetoothLEDevice *op;
@@ -1137,12 +1190,12 @@ index 350d1c1..96600f8 100644
  START_TEST(bluetooth)
  {
      HRESULT hr;
-@@ -280,6 +489,8 @@ START_TEST(bluetooth)
-     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
- 
-     test_BluetoothAdapterStatics();
+@@ -1278,6 +1487,8 @@ START_TEST(bluetooth)
+     test_BluetoothDeviceStatics();
+     test_BluetoothLEDeviceStatics();
+     test_BluetoothLEAdvertisementWatcher();
 +    test_BluetoothLEAppearance();
-+    test_BluetoothLEDeviceStatics();
++    test_BluetoothLEDevice_selectors();
      test_Radio();
  
      RoUninitialize();
@@ -1312,62 +1365,30 @@ index 0000000..b5d03cc
 +    IWeakReference_Release( &weak->IWeakReference_iface );
 +}
 diff --git a/include/windows.devices.bluetooth.idl b/include/windows.devices.bluetooth.idl
-index 60464c7..1b78be3 100644
+index 780e99c..5376f0a 100644
 --- a/include/windows.devices.bluetooth.idl
 +++ b/include/windows.devices.bluetooth.idl
-@@ -33,18 +33,47 @@ import "windows.devices.radios.idl";
- import "windows.storage.streams.idl";
- 
- namespace Windows.Devices.Bluetooth {
-+    typedef enum BluetoothAddressType BluetoothAddressType;
-+    typedef enum BluetoothConnectionStatus BluetoothConnectionStatus;
-+
-     interface IBluetoothAdapter;
-     interface IBluetoothAdapter2;
-     interface IBluetoothAdapter3;
-     interface IBluetoothAdapterStatics;
- 
+@@ -56,6 +56,8 @@ namespace Windows.Devices.Bluetooth {
+     interface IBluetoothDeviceStatics2;
+     interface IBluetoothDeviceId;
+     interface IBluetoothDeviceIdStatics;
 +    interface IBluetoothLEAppearance;
 +    interface IBluetoothLEAppearanceStatics;
-+    interface IBluetoothLEDevice;
-+    interface IBluetoothLEDeviceStatics;
-+    interface IBluetoothLEDeviceStatics2;
-+
-     runtimeclass BluetoothAdapter;
+     interface IBluetoothLEDevice;
+     interface IBluetoothLEDevice2;
+     interface IBluetoothLEDevice3;
+@@ -70,6 +72,7 @@ namespace Windows.Devices.Bluetooth {
+     runtimeclass BluetoothClassOfDevice;
+     runtimeclass BluetoothDevice;
+     runtimeclass BluetoothDeviceId;
 +    runtimeclass BluetoothLEAppearance;
-+    runtimeclass BluetoothLEDevice;
+     runtimeclass BluetoothLEDevice;
+     runtimeclass BluetoothSignalStrengthFilter;
  
-     declare {
-         interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Bluetooth.BluetoothAdapter *>;
-         interface Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothAdapter *>;
-+        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *>;
-+        interface Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothLEDevice *>;
-+        interface Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *>;
+@@ -450,6 +453,29 @@ namespace Windows.Devices.Bluetooth {
+         [default] interface Windows.Devices.Bluetooth.IBluetoothDeviceId;
      }
  
-+    [contract(Windows.Foundation.UniversalApiContract, 5.0)]
-+    enum BluetoothAddressType
-+    {
-+        Public      = 0,
-+        Random      = 1,
-+        Unspecified = 2,
-+    };
-+
-+    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
-+    enum BluetoothConnectionStatus
-+    {
-+        Disconnected = 0,
-+        Connected    = 1,
-+    };
-+
-     [
-         contract(Windows.Foundation.UniversalApiContract, 4.0),
-         exclusiveto(Windows.Devices.Bluetooth.BluetoothAdapter),
-@@ -108,4 +137,102 @@ namespace Windows.Devices.Bluetooth {
-         [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.Devices.Bluetooth.IBluetoothAdapter2;
-         [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.Devices.Bluetooth.IBluetoothAdapter3;
-     }
-+
 +    [
 +        contract(Windows.Foundation.UniversalApiContract, 5.0),
 +        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEAppearance),
@@ -1391,41 +1412,13 @@ index 60464c7..1b78be3 100644
 +        HRESULT FromParts([in] UINT16 category, [in] UINT16 subcategory, [out, retval] Windows.Devices.Bluetooth.BluetoothLEAppearance **appearance);
 +    }
 +
-+    [
-+        contract(Windows.Foundation.UniversalApiContract, 1.0),
-+        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEDevice),
-+        uuid(b5ee2f7b-4ad8-4642-ac48-80a0b500e887)
-+    ]
-+    interface IBluetoothLEDevice : IInspectable
-+    {
-+        [propget] HRESULT DeviceId([out, retval] HSTRING *value);
-+        [propget] HRESULT Name([out, retval] HSTRING *value);
-+        /* IVectorView<GenericAttributeProfile.GattDeviceService *>, not declared yet */
-+        [propget] HRESULT GattServices([out, retval] IInspectable **value);
-+        [propget] HRESULT ConnectionStatus([out, retval] Windows.Devices.Bluetooth.BluetoothConnectionStatus *value);
-+        [propget] HRESULT BluetoothAddress([out, retval] UINT64 *value);
-+        /* GenericAttributeProfile.GattDeviceService, not declared yet */
-+        HRESULT GetGattService([in] GUID service_uuid, [out, retval] IInspectable **service);
-+        [eventadd] HRESULT NameChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
-+        [eventremove] HRESULT NameChanged([in] EventRegistrationToken token);
-+        [eventadd] HRESULT GattServicesChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
-+        [eventremove] HRESULT GattServicesChanged([in] EventRegistrationToken token);
-+        [eventadd] HRESULT ConnectionStatusChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Bluetooth.BluetoothLEDevice *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
-+        [eventremove] HRESULT ConnectionStatusChanged([in] EventRegistrationToken token);
-+    }
-+
-+    [
-+        contract(Windows.Foundation.UniversalApiContract, 1.0),
-+        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEDevice),
-+        uuid(c8cf1a19-f0b6-4bf0-8689-41303de2d9f4)
-+    ]
-+    interface IBluetoothLEDeviceStatics : IInspectable
-+    {
-+        [overload("FromIdAsync")] HRESULT FromIdAsync([in] HSTRING device_id, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothLEDevice *> **operation);
-+        [overload("FromBluetoothAddressAsync")] HRESULT FromBluetoothAddressAsync([in] UINT64 address, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Bluetooth.BluetoothLEDevice *> **operation);
-+        HRESULT GetDeviceSelector([out, retval] HSTRING *selector);
-+    }
-+
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.Devices.Bluetooth.BluetoothLEDevice),
+@@ -490,11 +516,38 @@ namespace Windows.Devices.Bluetooth {
+         HRESULT GetDeviceSelector([out, retval] HSTRING *result);
+     }
+ 
 +    [
 +        contract(Windows.Foundation.UniversalApiContract, 5.0),
 +        exclusiveto(Windows.Devices.Bluetooth.BluetoothLEDevice),
@@ -1453,16 +1446,12 @@ index 60464c7..1b78be3 100644
 +        [default] interface Windows.Devices.Bluetooth.IBluetoothLEAppearance;
 +    }
 +
-+    [
-+        contract(Windows.Foundation.UniversalApiContract, 1.0),
-+        marshaling_behavior(agile),
-+        static(Windows.Devices.Bluetooth.IBluetoothLEDeviceStatics, Windows.Foundation.UniversalApiContract, 1.0),
+     [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         marshaling_behavior(agile),
+         static(Windows.Devices.Bluetooth.IBluetoothLEDeviceStatics, Windows.Foundation.UniversalApiContract, 1.0),
+-        /* static(Windows.Devices.Bluetooth.IBluetoothLEDeviceStatics2, Windows.Foundation.UniversalApiContract, 2.0), */
 +        static(Windows.Devices.Bluetooth.IBluetoothLEDeviceStatics2, Windows.Foundation.UniversalApiContract, 5.0),
-+        threading(both)
-+    ]
-+    runtimeclass BluetoothLEDevice
-+    {
-+        [default] interface Windows.Devices.Bluetooth.IBluetoothLEDevice;
-+        interface Windows.Foundation.IClosable;
-+    }
- }
+         threading(both)
+     ]
+     runtimeclass BluetoothLEDevice

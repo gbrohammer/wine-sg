@@ -1,6 +1,6 @@
 /* audioidle-probe: streams that a program stopped and kept cost no thread, and play again.
  *
- * Prints: "threads BASE PLAYING IDLE", "again N" (of the streams started again after they went
+ * Prints: "stage base|playing|idle" (a second each, for counting threads), "again N" (of the streams started again after they went
  * idle, how many signal their event and move on), "edge N BAD" (stop and start again around the
  * time a stream goes idle; BAD of N had no events afterwards).
  *
@@ -11,16 +11,11 @@
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
-#include <tlhelp32.h>
 #include <stdio.h>
 #define COUNT 12
 static IAudioClient *ac[COUNT]; static IAudioRenderClient *rc[COUNT]; static IAudioClock *clk[COUNT]; static HANDLE ev[COUNT];
-static int threads(void)
-{
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); THREADENTRY32 e = { sizeof(e) }; int n = 0; BOOL ok;
-    for (ok = Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e)) n += e.th32OwnerProcessID == GetCurrentProcessId();
-    CloseHandle(snap); return n;
-}
+/* The gate counts the process's host threads meanwhile: Wine runs the streams' timers on either side. */
+static void stage(const char *name) { printf("stage %s\n", name); fflush(stdout); Sleep(1000); }
 static int events(int i, DWORD ms)
 {
     DWORD end = GetTickCount() + ms; int n = 0; UINT32 size, pad; BYTE *data;
@@ -34,7 +29,7 @@ static int events(int i, DWORD ms)
 }
 int main(void)
 {
-    IMMDeviceEnumerator *mmde; IMMDevice *dev; WAVEFORMATEX *fmt; int i, base, playing, idle, good = 0, bad = 0; UINT64 p0, p1;
+    IMMDeviceEnumerator *mmde; IMMDevice *dev; WAVEFORMATEX *fmt; int i, good = 0, bad = 0; UINT64 p0, p1;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator, (void **)&mmde);
     if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(mmde, eRender, eConsole, &dev))) { printf("no device\n"); return 1; }
@@ -45,12 +40,11 @@ int main(void)
         IAudioClient_SetEventHandle(ac[i], ev[i] = CreateEventW(NULL, FALSE, FALSE, NULL));
         IAudioClient_GetService(ac[i], &IID_IAudioRenderClient, (void **)&rc[i]); IAudioClient_GetService(ac[i], &IID_IAudioClock, (void **)&clk[i]);
     }
-    Sleep(300); base = threads();
+    Sleep(300); stage("base");
     for (i = 0; i < COUNT; i++) IAudioClient_Start(ac[i]);
-    Sleep(300); playing = threads();
+    Sleep(300); stage("playing");
     for (i = 0; i < COUNT; i++) IAudioClient_Stop(ac[i]);
-    Sleep(1500); idle = threads();
-    printf("threads %d %d %d\n", base, playing, idle);
+    Sleep(1500); stage("idle");
     for (i = 0; i < COUNT; i++) {
         int n; ResetEvent(ev[i]); IAudioClock_GetPosition(clk[i], &p0, NULL);
         if (IAudioClient_Start(ac[i]) != S_OK) continue;

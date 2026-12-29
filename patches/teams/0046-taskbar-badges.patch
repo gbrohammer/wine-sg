@@ -23,7 +23,7 @@ the desktop's taskbar shows them.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
 diff --git a/dlls/explorerframe/Makefile.in b/dlls/explorerframe/Makefile.in
-index aad44eb..ea697a0 100644
+index ea11c7f..b465a02 100644
 --- a/dlls/explorerframe/Makefile.in
 +++ b/dlls/explorerframe/Makefile.in
 @@ -1,5 +1,5 @@
@@ -31,8 +31,8 @@ index aad44eb..ea697a0 100644
 -IMPORTS   = uuid ole32 comctl32 shell32 user32 gdi32 uxtheme
 +IMPORTS   = uuid ole32 comctl32 shell32 user32 gdi32 uxtheme win32u
  
- SOURCES = \
- 	explorerframe.idl \
+ VER_PRODUCTVERSION  = 6,1,7601,16666
+ VER_OLESELFREGISTER = 1
 diff --git a/dlls/explorerframe/taskbarlist.c b/dlls/explorerframe/taskbarlist.c
 index b8420fc..9309860 100644
 --- a/dlls/explorerframe/taskbarlist.c
@@ -55,10 +55,10 @@ index b8420fc..9309860 100644
  }
  
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index 436fa20..e4c95b6 100644
+index ae60b57..20b5ec3 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
-@@ -6718,6 +6718,39 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
+@@ -7346,6 +7346,63 @@ ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code )
      }
  }
  
@@ -68,6 +68,30 @@ index 436fa20..e4c95b6 100644
 +    {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','o','v','e','r','l','a','y',0},
 +    {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','b','a','d','g','e',0},
 +};
++
++/* give the window's icons to the display driver again, which draws the overlays over them */
++static void update_window_icons( HWND hwnd )
++{
++    ICONINFO ii, ii_small;
++    HICON icon, icon_small;
++    WND *win;
++
++    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return;
++    icon = win->hIcon;
++    icon_small = win->hIconSmall2 ? win->hIconSmall2 : win->hIconSmall;
++    release_win_ptr( win );
++
++    if (!(icon = get_window_icon_info( hwnd, ICON_BIG, icon, &ii ))) return;
++    icon_small = get_window_icon_info( hwnd, ICON_SMALL, icon_small, &ii_small );
++    user_driver->pSetWindowIcons( hwnd, icon, &ii, icon_small, &ii_small );
++    if (icon_small)
++    {
++        NtGdiDeleteObjectApp( ii_small.hbmColor );
++        NtGdiDeleteObjectApp( ii_small.hbmMask );
++    }
++    NtGdiDeleteObjectApp( ii.hbmColor );
++    NtGdiDeleteObjectApp( ii.hbmMask );
++}
 +
 +static BOOL set_taskbar_overlay( HWND hwnd, const struct set_taskbar_overlay_params *params )
 +{
@@ -91,34 +115,35 @@ index 436fa20..e4c95b6 100644
 +    if (old) NtUserDestroyCursor( old, 0 );
 +
 +    TRACE( "hwnd %p, kind %u, icon %p\n", hwnd, params->kind, copy );
-+    user_driver->pSetWindowIcon( hwnd, ICON_BIG, (HICON)send_message( hwnd, WM_GETICON, ICON_BIG, 0 ) );
++    update_window_icons( hwnd );
 +    return TRUE;
 +}
 +
  /*****************************************************************************
   *           NtUserCallHwndParam (win32u.@)
   */
-@@ -6848,6 +6881,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
-         return set_raw_window_pos( hwnd, params->rect, params->flags, params->internal );
+@@ -7485,6 +7542,9 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
+         return set_window_long_internal( hwnd, params->offset, params->size, params->value, FALSE, TRUE );
      }
  
 +    case NtUserCallHwndParam_SetTaskbarOverlay:
 +        return set_taskbar_overlay( hwnd, (const struct set_taskbar_overlay_params *)param );
 +
-     /* temporary exports */
-     case NtUserSetWindowStyle:
-         {
+     default:
+         FIXME( "invalid code %u\n", code );
+         return 0;
 diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
-index f49ce0c..36ad696 100644
+index 933867d..c19c0e0 100644
 --- a/dlls/windows.ui/Makefile.in
 +++ b/dlls/windows.ui/Makefile.in
-@@ -1,9 +1,10 @@
+@@ -1,10 +1,11 @@
  MODULE  = windows.ui.dll
 -IMPORTS = combase advapi32 user32 gdi32 oleaut32 uuid
 +IMPORTS = combase advapi32 user32 gdi32 oleaut32 uuid win32u
  DELAYIMPORTS = shell32 shlwapi version windowscodecs
  
  SOURCES = \
+ 	accessibilitysettings.c \
  	accessibility.c \
 +	badge.c \
  	classes.idl \
@@ -1167,10 +1192,10 @@ index 0000000..27f1c23
 +
 +IActivationFactory *badge_manager_factory = &manager_statics.IActivationFactory_iface;
 diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
-index 09aa795..3054323 100644
+index ac9496e..d26a778 100644
 --- a/dlls/windows.ui/main.c
 +++ b/dlls/windows.ui/main.c
-@@ -108,6 +108,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+@@ -111,6 +111,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
      if (!wcscmp( buffer, RuntimeClass_Windows_UI_Notifications_ScheduledToastNotification ))
          IActivationFactory_QueryInterface( scheduled_toast_factory, &IID_IActivationFactory, (void **)factory );
  
@@ -1184,10 +1209,10 @@ index 09aa795..3054323 100644
      return CLASS_E_CLASSNOTAVAILABLE;
  }
 diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
-index 4413707..2f2229f 100644
+index f98a67c..04561a3 100644
 --- a/dlls/windows.ui/private.h
 +++ b/dlls/windows.ui/private.h
-@@ -60,6 +60,8 @@ extern IActivationFactory *xml_load_settings_factory;
+@@ -63,6 +63,8 @@ extern IActivationFactory *xml_load_settings_factory;
  extern IActivationFactory *toast_manager_factory;
  extern IActivationFactory *toast_notification_factory;
  extern IActivationFactory *scheduled_toast_factory;
@@ -1197,10 +1222,10 @@ index 4413707..2f2229f 100644
  HRESULT xml_document_create( IXmlDocument **out );
  IXMLDOMDocument *xml_document_dom( IXmlDocument *iface );
 diff --git a/dlls/windows.ui/uisettings.c b/dlls/windows.ui/uisettings.c
-index a10dafd..594ccd6 100644
+index 9cd6f62..00837e0 100644
 --- a/dlls/windows.ui/uisettings.c
 +++ b/dlls/windows.ui/uisettings.c
-@@ -970,7 +970,8 @@ static DWORD get_app_theme(void)
+@@ -837,7 +837,8 @@ static DWORD get_app_theme(void)
  
  static DWORD initialize_accent_palette( HKEY hkey, DWORD offset )
  {
@@ -1210,7 +1235,7 @@ index a10dafd..594ccd6 100644
      DWORD len = sizeof(palette);
  
      RegSetValueExW( hkey, L"AccentPalette", 0, REG_BINARY, (const BYTE *)&palette, len );
-@@ -987,7 +988,7 @@ static void dword_to_color( DWORD color, Color *out )
+@@ -854,7 +855,7 @@ static void dword_to_color( DWORD color, Color *out )
  
  static void get_accent_palette_color( DWORD offset, Color *out )
  {
@@ -1220,12 +1245,12 @@ index a10dafd..594ccd6 100644
      HKEY hkey;
  
 diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
-index 0a133d8..5cef44b 100644
+index fd7a815..b691f6f 100644
 --- a/dlls/winex11.drv/window.c
 +++ b/dlls/winex11.drv/window.c
-@@ -770,6 +770,88 @@ static HICON get_icon_info( HICON icon, ICONINFO *ii )
-     return icon && NtUserGetIconInfo( icon, ii, NULL, NULL, NULL, 0 ) ? icon : NULL;
+@@ -881,11 +881,92 @@ failed:
  }
+ 
  
 +/***********************************************************************
 + *              draw_icon_overlay
@@ -1234,17 +1259,12 @@ index 0a133d8..5cef44b 100644
 + * at the bottom right, the application's badge (a disc, or a pill for a long number)
 + * at the top right, as the Windows 11 taskbar shows them over the program's button.
 + */
-+static void draw_icon_overlay( HDC hdc, HICON overlay, BOOL badge, unsigned long *bits, unsigned int size )
++static void draw_icon_overlay( HDC hdc, const ICONINFO *ii, BOOL badge, unsigned long *bits, unsigned int size )
 +{
 +    unsigned int pos = 0, ov_size, ow, oh;
 +    unsigned long *ov;
-+    ICONINFO ii;
 +
-+    if (!overlay || !get_icon_info( overlay, &ii )) return;
-+    ov = ii.hbmColor ? get_bitmap_argb( hdc, ii.hbmColor, ii.hbmMask, &ov_size ) : NULL;
-+    if (ii.hbmColor) NtGdiDeleteObjectApp( ii.hbmColor );
-+    NtGdiDeleteObjectApp( ii.hbmMask );
-+    if (!ov) return;
++    if (!ii->hbmColor || !(ov = get_bitmap_argb( hdc, ii->hbmColor, ii->hbmMask, &ov_size ))) return;
 +    ow = ov[0];
 +    oh = ov[1];
 +
@@ -1300,40 +1320,85 @@ index 0a133d8..5cef44b 100644
 +    free( ov );
 +}
 +
-+static void draw_taskbar_overlay( HWND hwnd, HDC hdc, unsigned long *bits, unsigned int size )
++/* the overlay and the badge that win32u keeps as window properties; not under the window data lock */
++static void get_taskbar_overlays( HWND hwnd, ICONINFO overlays[2] )
 +{
 +    static const WCHAR overlay_prop[] = {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','o','v','e','r','l','a','y',0};
 +    static const WCHAR badge_prop[] = {'_','_','w','i','n','e','_','t','a','s','k','b','a','r','_','b','a','d','g','e',0};
++    HICON icons[2] = { NtUserGetProp( hwnd, overlay_prop ), NtUserGetProp( hwnd, badge_prop ) };
++    unsigned int i;
 +
-+    draw_icon_overlay( hdc, NtUserGetProp( hwnd, overlay_prop ), FALSE, bits, size );
-+    draw_icon_overlay( hdc, NtUserGetProp( hwnd, badge_prop ), TRUE, bits, size );
++    for (i = 0; i < 2; i++)
++        if (!icons[i] || !NtUserGetIconInfo( icons[i], &overlays[i], NULL, NULL, NULL, 0 ))
++            memset( &overlays[i], 0, sizeof(overlays[i]) );
 +}
 +
  /***********************************************************************
-  *              fetch_icon_data
+  *              set_window_icon_data
   */
-@@ -828,6 +910,7 @@ static void fetch_icon_data( HWND hwnd, HICON icon_big, HICON icon_small )
-         NtGdiDeleteObjectApp( ii_small.hbmMask );
+ static void set_window_icon_data( struct x11drv_win_data *data, HICON icon, const ICONINFO *ii,
+-                                  HICON icon_small, const ICONINFO *ii_small )
++                                  HICON icon_small, const ICONINFO *ii_small, const ICONINFO overlays[2] )
+ {
+     HDC hDC;
+     unsigned int size;
+@@ -911,6 +992,11 @@ static void set_window_icon_data( struct x11drv_win_data *data, HICON icon, cons
+         }
+         free( bits_small );
      }
++    if (bits)
++    {
++        draw_icon_overlay( hDC, &overlays[0], FALSE, bits, size );
++        draw_icon_overlay( hDC, &overlays[1], TRUE, bits, size );
++    }
+     if (!create_icon_pixmaps( hDC, ii, &icon_pixmap, &mask_pixmap )) icon_pixmap = mask_pixmap = 0;
+     NtGdiDeleteObjectApp( hDC );
  
-+    if (bits) draw_taskbar_overlay( hwnd, hDC, bits, size );
-     if (!create_icon_pixmaps( hDC, &ii, &icon_pixmap, &mask_pixmap )) icon_pixmap = mask_pixmap = 0;
+@@ -4217,15 +4303,25 @@ done:
+ void X11DRV_SetWindowIcons( HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small )
+ {
+     struct x11drv_win_data *data;
++    ICONINFO overlays[2];
++    unsigned int i;
  
-     NtGdiDeleteObjectApp( ii.hbmColor );
+     TRACE( "hwnd %p, icon %p, ii %p, icon_small %p, ii_small %p\n", hwnd, icon, ii, icon_small, ii_small );
+ 
+-    if (!(data = get_win_data( hwnd ))) return;
+-    set_window_icon_data( data, icon, ii, icon_small, ii_small );
+-    set_wm_hints( data );
++    get_taskbar_overlays( hwnd, overlays );
++    if ((data = get_win_data( hwnd )))
++    {
++        set_window_icon_data( data, icon, ii, icon_small, ii_small, overlays );
++        set_wm_hints( data );
+ 
+-    XFlush( data->display );
+-    release_win_data( data );
++        XFlush( data->display );
++        release_win_data( data );
++    }
++    for (i = 0; i < ARRAY_SIZE(overlays); i++)
++    {
++        if (overlays[i].hbmColor) NtGdiDeleteObjectApp( overlays[i].hbmColor );
++        if (overlays[i].hbmMask) NtGdiDeleteObjectApp( overlays[i].hbmMask );
++    }
+ }
+ 
+ 
 diff --git a/include/ntuser.h b/include/ntuser.h
-index b352054..abfa727 100644
+index 21af02b..5ec9a63 100644
 --- a/include/ntuser.h
 +++ b/include/ntuser.h
-@@ -1655,6 +1655,7 @@ enum
-     NtUserCallHwndParam_GetWinMonitorDpi,
-     NtUserCallHwndParam_SetRawWindowPos,
+@@ -1619,6 +1619,7 @@ enum
      NtUserCallHwndParam_SetWindowCloak,
+     NtUserCallHwndParam_GetPrivateData,
+     NtUserCallHwndParam_SetPrivateData,
 +    NtUserCallHwndParam_SetTaskbarOverlay,
-     /* temporary exports */
-     NtUserSetWindowStyle,
  };
-@@ -1913,6 +1914,26 @@ static inline BOOL NtUserSetRawWindowPos( HWND hwnd, RECT rect, UINT flags, BOOL
-     return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_SetRawWindowPos );
+ 
+ /* DWM_CLOAKED_* bits of a window (cloaked windows stay visible to the program
+@@ -1895,6 +1896,26 @@ static inline LONG_PTR NtUserSetPrivateData( HWND hwnd, UINT offset, UINT size,
+     return NtUserCallHwndParam( hwnd, (UINT_PTR)&params, NtUserCallHwndParam_SetPrivateData );
  }
  
 +/* the icon drawn over a window's taskbar icon: ITaskbarList3::SetOverlayIcon's,

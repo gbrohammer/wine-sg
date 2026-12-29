@@ -15,12 +15,12 @@ routine cleared there so a cancel cannot complete them as well, and
 completed after it is released.
 ---
 diff --git a/dlls/nsiproxy.sys/device.c b/dlls/nsiproxy.sys/device.c
-index 9e31b86..3af92ff 100644
+index 11e0241..da2ea3d 100644
 --- a/dlls/nsiproxy.sys/device.c
 +++ b/dlls/nsiproxy.sys/device.c
-@@ -211,6 +211,22 @@ static inline icmp_handle irp_set_icmp_handle( IRP *irp, icmp_handle handle )
-                                                    ULongToPtr( handle ) ) );
- }
+@@ -222,6 +222,22 @@ static struct icmp_data *irp_set_icmp_data( IRP *irp, struct icmp_data *data )
+ 
+ DECLARE_CRITICAL_SECTION( icmp_echo_completion_cs );
  
 +/* Completing an IRP takes ntoskrnl's completion lock, which ntoskrnl holds while it calls our cancel
 + * routines, and they take nsiproxy_cs: so IRPs are completed only after nsiproxy_cs is released.
@@ -40,68 +40,8 @@ index 9e31b86..3af92ff 100644
 +
  static void WINAPI icmp_echo_cancel( DEVICE_OBJECT *device, IRP *irp )
  {
-     struct icmp_cancel_listen_params params;
-@@ -433,14 +449,15 @@ static DWORD WINAPI listen_thread_proc( void *arg )
-         irp->IoStatus.Information = params.reply_len;
-     else
-         irp->IoStatus.Information = 0;
--    IoCompleteRequest( irp, IO_NO_INCREMENT );
-+    IoSetCancelRoutine( irp, NULL );
- 
-     LeaveCriticalSection( &nsiproxy_cs );
- 
-+    IoCompleteRequest( irp, IO_NO_INCREMENT );
-     return 0;
- }
- 
--static void handle_queued_send_echo( IRP *irp )
-+static void handle_queued_send_echo( IRP *irp, LIST_ENTRY *done )
- {
-     struct nsiproxy_icmp_echo *in = (struct nsiproxy_icmp_echo *)irp->AssociatedIrp.SystemBuffer;
-     struct icmp_send_echo_params params;
-@@ -466,7 +483,8 @@ static void handle_queued_send_echo( IRP *irp )
-         irp->IoStatus.Status = status;
-         if (status == STATUS_SUCCESS)
-             irp->IoStatus.Information = params.reply_len;
--        IoCompleteRequest( irp, IO_NO_INCREMENT );
-+        IoSetCancelRoutine( irp, NULL );
-+        InsertTailList( done, &irp->Tail.Overlay.ListEntry );
-     }
-     else
-     {
-@@ -477,11 +495,12 @@ static void handle_queued_send_echo( IRP *irp )
- 
- static DWORD WINAPI request_thread_proc( void *arg )
- {
--    LIST_ENTRY *entry;
-+    LIST_ENTRY *entry, done;
- 
-     while (WaitForSingleObject( request_event, INFINITE ) == WAIT_OBJECT_0)
-     {
-         TRACE( "request_event triggered\n" );
-+        InitializeListHead( &done );
-         EnterCriticalSection( &nsiproxy_cs );
-         while ((entry = RemoveHeadList( &request_queue )) != &request_queue )
-         {
-@@ -491,13 +510,15 @@ static DWORD WINAPI request_thread_proc( void *arg )
-             {
-                 irp->IoStatus.Status = STATUS_CANCELLED;
-                 TRACE( "already cancelled\n" );
--                IoCompleteRequest( irp, IO_NO_INCREMENT );
-+                IoSetCancelRoutine( irp, NULL );
-+                InsertTailList( &done, &irp->Tail.Overlay.ListEntry );
-                 continue;
-             }
- 
--            handle_queued_send_echo( irp );
-+            handle_queued_send_echo( irp, &done );
-         }
-         LeaveCriticalSection( &nsiproxy_cs );
-+        complete_irps( &done );
-     }
-     return 0;
- }
-@@ -505,13 +526,14 @@ static DWORD WINAPI request_thread_proc( void *arg )
+     struct icmp_data *data;
+@@ -484,7 +500,7 @@ static int add_device( DRIVER_OBJECT *driver )
  static DWORD WINAPI notification_thread_proc( void *arg )
  {
      struct nsi_get_notification_params params;
@@ -109,7 +49,8 @@ index 9e31b86..3af92ff 100644
 +    LIST_ENTRY *entry, *next, done;
      NTSTATUS status;
  
-     while (!(status = nsiproxy_call( nsi_get_notification, &params )))
+     SetThreadDescription( GetCurrentThread(), L"wine_nsi_notification" );
+@@ -493,6 +509,7 @@ static DWORD WINAPI notification_thread_proc( void *arg )
      {
          /* Stained Glass OS: an address, route or interface changed: the TCP/IP keys follow */
          tcpip_registry_changed( &params.module, params.table );
@@ -117,7 +58,7 @@ index 9e31b86..3af92ff 100644
          EnterCriticalSection( &nsiproxy_cs );
          for (entry = notification_queue.Flink; entry != &notification_queue; entry = next)
          {
-@@ -528,14 +550,16 @@ static DWORD WINAPI notification_thread_proc( void *arg )
+@@ -509,14 +526,16 @@ static DWORD WINAPI notification_thread_proc( void *arg )
              if (!NmrIsEqualNpiModuleId( &data->module, &params.module ) || data->table != params.table)
                  continue;
  

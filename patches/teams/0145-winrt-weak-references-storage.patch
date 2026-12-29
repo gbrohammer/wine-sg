@@ -31,26 +31,27 @@ index 5f05649..99d781d 100644
 +	vector.c \
 +	weakref.c
 diff --git a/dlls/windows.networking.connectivity/network_information.c b/dlls/windows.networking.connectivity/network_information.c
-index 9c3b18d..f3e8df0 100644
+index c88195e..2f36bb4 100644
 --- a/dlls/windows.networking.connectivity/network_information.c
 +++ b/dlls/windows.networking.connectivity/network_information.c
 @@ -532,6 +532,7 @@ struct connection_profile
  {
      IConnectionProfile IConnectionProfile_iface;
-     IConnectionProfile2 IConnectionProfile2_iface;   /* wine-sg 8299 */
+     IConnectionProfile2 IConnectionProfile2_iface;
 +    struct connectivity_weak_source weak_source;
      LONG ref;
  
      INetworkListManager *network_list_manager;
-@@ -898,6 +899,7 @@ static HRESULT WINAPI connection_profile_QueryInterface( IConnectionProfile *ifa
+@@ -899,6 +900,8 @@ static HRESULT WINAPI connection_profile_QueryInterface( IConnectionProfile *ifa
          return S_OK;
      }
  #endif
 +    if (connectivity_weak_query( &impl->weak_source, iid, out )) return S_OK;
- 
++
      FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
      *out = NULL;
-@@ -921,6 +923,7 @@ static ULONG WINAPI connection_profile_Release( IConnectionProfile *iface )
+     return E_NOINTERFACE;
+@@ -921,6 +924,7 @@ static ULONG WINAPI connection_profile_Release( IConnectionProfile *iface )
  
      if (!ref)
      {
@@ -58,7 +59,7 @@ index 9c3b18d..f3e8df0 100644
          INetworkListManager_Release( impl->network_list_manager );
          free( impl );
      }
-@@ -1366,6 +1369,7 @@ static HRESULT new_profile( INetworkListManager *manager, const GUID *network_id
+@@ -1405,6 +1409,7 @@ static HRESULT new_profile( INetworkListManager *manager, const GUID *network_id
      impl->IConnectionProfile_iface.lpVtbl = &connection_profile_vtbl;
      impl->IConnectionProfile2_iface.lpVtbl = &connection_profile2_vtbl;
      impl->ref = 1;
@@ -93,7 +94,7 @@ index 7f83f34..78fd26f 100644
 +
  #endif
 diff --git a/dlls/windows.networking.connectivity/tests/connectivity.c b/dlls/windows.networking.connectivity/tests/connectivity.c
-index bade803..c7fc336 100644
+index 844285d..1684dd6 100644
 --- a/dlls/windows.networking.connectivity/tests/connectivity.c
 +++ b/dlls/windows.networking.connectivity/tests/connectivity.c
 @@ -35,6 +35,7 @@
@@ -104,7 +105,7 @@ index bade803..c7fc336 100644
  
  #include "wine/test.h"
  
-@@ -212,6 +213,26 @@ static void test_profile( IConnectionProfile *profile )
+@@ -275,6 +276,26 @@ static void test_profile( IConnectionProfile *profile )
      HRESULT hr;
      FILETIME ft;
  
@@ -131,7 +132,7 @@ index bade803..c7fc336 100644
      hr = IConnectionProfile_get_ProfileName( profile, &name );
      ok( hr == S_OK, "got hr %#lx.\n", hr );
      ok( WindowsGetStringLen( name ) > 0, "got an empty profile name.\n" );
-@@ -358,8 +379,6 @@ static void test_lists_and_events(void)
+@@ -421,8 +442,6 @@ static void test_lists_and_events(void)
          return;
      }
  
@@ -777,20 +778,95 @@ index 0000000..6c400a4
 +    if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
 +}
 diff --git a/dlls/windows.storage/Makefile.in b/dlls/windows.storage/Makefile.in
-index 92e8264..253f631 100644
+index 0a6a0bf..171e4de 100644
 --- a/dlls/windows.storage/Makefile.in
 +++ b/dlls/windows.storage/Makefile.in
-@@ -17,4 +17,5 @@ SOURCES = \
+@@ -16,4 +16,5 @@ SOURCES = \
+ 	provider.idl \
  	reader.c \
- 	stream.c \
- 	wrapstream.c \
--	writer.c
-+	writer.c \
-+	weakref.c
+ 	streams.c \
++	weakref.c \
+ 	wrapstream.c
 diff --git a/dlls/windows.storage/async.c b/dlls/windows.storage/async.c
-index 9d6f395..d5785d1 100644
+index b66b809..91cdbe9 100644
 --- a/dlls/windows.storage/async.c
 +++ b/dlls/windows.storage/async.c
+@@ -395,6 +395,7 @@ static HRESULT WINAPI impl_type##_QueryInterface( iface_type *iface, REFIID iid,
+         return S_OK;                                                                                                \
+     }                                                                                                               \
+                                                                                                                     \
++    if (storage_weak_query( &impl->weak_source, iid, out )) return S_OK;                                            \
+     return IAsyncInfoImpl_QueryInterface( impl->IAsyncInfoImpl_inner, iid, out );                                   \
+ }                                                                                                                   \
+ static ULONG WINAPI impl_type##_AddRef( iface_type *iface )                                                         \
+@@ -412,6 +413,7 @@ static ULONG WINAPI impl_type##_Release( iface_type *iface )
+                                                                                                                     \
+     if (!ref)                                                                                                       \
+     {                                                                                                               \
++        storage_weak_detach( &impl->weak_source );                                                                  \
+         /* guard against re-entry if inner releases an outer iface */                                               \
+         InterlockedIncrement( &impl->ref );                                                                         \
+         IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );                                                       \
+@@ -502,6 +504,7 @@ HRESULT creation_fn( IUnknown *invoker, IUnknown *param,
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;                                                 \
+     impl->iface_type##_iface.lpVtbl = &impl_type##_vtbl;                                                            \
+     impl->ref = 1;                                                                                                  \
++    storage_weak_init( &impl->weak_source, (IInspectable *)&impl->iface_type##_iface, &impl->ref );                 \
+                                                                                                                     \
+     if (FAILED(hr = async_info_create( invoker, param, callback,                                                    \
+             (IInspectable *)&impl->iface_type##_iface, &impl->IAsyncInfoImpl_inner ))                               \
+@@ -521,6 +524,7 @@ struct async_buffer_uint32
+ {
+     IAsyncOperationWithProgress_IBuffer_UINT32 IAsyncOperationWithProgress_IBuffer_UINT32_iface;
+     IAsyncInfoImpl *IAsyncInfoImpl_inner;
++    struct storage_weak_source weak_source;
+     LONG ref;
+ };
+ 
+@@ -533,6 +537,7 @@ struct async_uint32_uint32
+ {
+     IAsyncOperationWithProgress_UINT32_UINT32 IAsyncOperationWithProgress_UINT32_UINT32_iface;
+     IAsyncInfoImpl *IAsyncInfoImpl_inner;
++    struct storage_weak_source weak_source;
+     LONG ref;
+ };
+ 
+@@ -547,6 +552,7 @@ struct async_bool
+ {
+     IAsyncOperation_boolean IAsyncOperation_boolean_iface;
+     IAsyncInfoImpl *IAsyncInfoImpl_inner;
++    struct storage_weak_source weak_source;
+     LONG ref;
+ };
+ 
+@@ -570,6 +576,7 @@ static HRESULT WINAPI async_bool_QueryInterface( IAsyncOperation_boolean *iface,
+         return S_OK;
+     }
+ 
++    if (storage_weak_query( &impl->weak_source, iid, out )) return S_OK;
+     return IAsyncInfoImpl_QueryInterface( impl->IAsyncInfoImpl_inner, iid, out );
+ }
+ 
+@@ -589,6 +596,7 @@ static ULONG WINAPI async_bool_Release( IAsyncOperation_boolean *iface )
+ 
+     if (!ref)
+     {
++        storage_weak_detach( &impl->weak_source );
+         /* guard against re-entry if inner releases an outer iface */
+         InterlockedIncrement( &impl->ref );
+         IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );
+@@ -674,6 +682,7 @@ HRESULT async_operation_boolean_create( IUnknown *invoker, IUnknown *param, asyn
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->IAsyncOperation_boolean_iface.lpVtbl = &async_bool_vtbl;
+     impl->ref = 1;
++    storage_weak_init( &impl->weak_source, (IInspectable *)&impl->IAsyncOperation_boolean_iface, &impl->ref );
+ 
+     if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->IAsyncOperation_boolean_iface, &impl->IAsyncInfoImpl_inner )) ||
+         FAILED(hr = IAsyncInfoImpl_Start( impl->IAsyncInfoImpl_inner )))
+diff --git a/dlls/windows.storage/completed.c b/dlls/windows.storage/completed.c
+index 1427089..3796ba5 100644
+--- a/dlls/windows.storage/completed.c
++++ b/dlls/windows.storage/completed.c
 @@ -35,6 +35,7 @@ struct async
  {
      IInspectable op_iface;         /* the kind's IAsyncOperation[WithProgress] */
@@ -824,7 +900,7 @@ index 9d6f395..d5785d1 100644
      impl->hr = hr;
      *out = impl;
 diff --git a/dlls/windows.storage/item.c b/dlls/windows.storage/item.c
-index 8636812..595534e 100644
+index 47f379d..68419dc 100644
 --- a/dlls/windows.storage/item.c
 +++ b/dlls/windows.storage/item.c
 @@ -45,6 +45,7 @@ struct item
@@ -860,12 +936,12 @@ index 8636812..595534e 100644
      return S_OK;
  }
 diff --git a/dlls/windows.storage/private.h b/dlls/windows.storage/private.h
-index 7391e84..5bc3f4a 100644
+index 308924e..c5904b0 100644
 --- a/dlls/windows.storage/private.h
 +++ b/dlls/windows.storage/private.h
-@@ -146,4 +146,21 @@ HRESULT async_read_create( IBuffer *result, HRESULT hr, IAsyncOperationWithProgr
- #define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
-     DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+@@ -188,4 +188,21 @@ HRESULT file_stream_create( HANDLE file, BOOL can_write, const WCHAR *content_ty
+         return object;                                                                             \
+     }
  
 +#include "weakreference.h"
 +

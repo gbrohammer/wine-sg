@@ -31,13 +31,51 @@ which has more of the API) and with a WinUI media player element showing
 HLS videos: 30 frames a second, loops without a gap, the player threads'
 CPU use down from about 150% to 8% for a page of videos.
 ---
+diff --git a/dlls/win32u/d3dkmt.c b/dlls/win32u/d3dkmt.c
+index a15972b..65e8f82 100644
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -3033,6 +3033,33 @@ failed:
+     return 0;
+ }
+ 
++/* A file descriptor of the memory behind a shared resource, and its size, for a Unix library that
++ * imports it into an API of its own; -1 when it has none. The caller closes it. */
++int d3dkmt_open_shared_fd( HANDLE shared, UINT64 *size )
++{
++    D3DKMT_HANDLE local, mutex = 0, sync = 0;
++    struct d3dkmt_resource *resource;
++    struct fd_desc desc = {0};
++    off_t end;
++    int fd = -1;
++
++    TRACE( "shared %p\n", shared );
++
++    *size = 0;
++    local = d3dkmt_open_resource( 0, shared, &desc, &mutex, &sync );
++    if (!(resource = get_d3dkmt_resource( local ))) return -1;
++    if (desc.type == FD_OPAQUE && wine_server_handle_to_fd( resource->obj.handle, GENERIC_ALL, &fd, NULL )) fd = -1;
++    if (fd >= 0)
++    {
++        if ((end = lseek( fd, 0, SEEK_END )) > 0) *size = end;
++        lseek( fd, 0, SEEK_SET );
++    }
++    if (sync) d3dkmt_destroy_sync( sync );
++    if (mutex) d3dkmt_destroy_mutex( mutex );
++    d3dkmt_destroy_resource( local );
++    return fd;
++}
++
+ /* destroy a locally opened D3DKMT resource */
+ NTSTATUS d3dkmt_destroy_resource( D3DKMT_HANDLE local )
+ {
 diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
-index bc33e4b..257912b 100644
+index fa2bbd9..66f9f23 100644
 --- a/dlls/windows.media.playback.mediaplayer/Makefile.in
 +++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
 @@ -2,7 +2,7 @@ MODULE  = windows.media.playback.mediaplayer.dll
- UNIXLIB = windows.media.playback.mediaplayer.so
  IMPORTS = combase user32 shlwapi d3d11 dcomp
+ UNIXLIB = windows.media.playback.mediaplayer.so
  UNIX_CFLAGS = $(FFMPEG_CFLAGS)
 -UNIX_LIBS = $(FFMPEG_LIBS) -lswscale
 +UNIX_LIBS = $(FFMPEG_LIBS) -lswscale -lavfilter -lwin32u
@@ -45,7 +83,7 @@ index bc33e4b..257912b 100644
  SOURCES = \
  	classes.idl \
 diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
-index da94e45..2e072d6 100644
+index 4360291..fb086c2 100644
 --- a/dlls/windows.media.playback.mediaplayer/main.c
 +++ b/dlls/windows.media.playback.mediaplayer/main.c
 @@ -21,6 +21,9 @@
@@ -408,7 +446,7 @@ index da94e45..2e072d6 100644
              impl->frame = buffer;
              impl->frame_width = read.out_width;
              impl->frame_height = read.out_height;
-@@ -1778,6 +2023,12 @@ static BOOL WINAPI create_d3d_device( INIT_ONCE *once, void *param, void **conte
+@@ -1771,6 +2016,12 @@ static BOOL WINAPI create_d3d_device( INIT_ONCE *once, void *param, void **conte
      return TRUE;
  }
  
@@ -422,7 +460,7 @@ index da94e45..2e072d6 100644
  {
      struct media_player *impl = impl_from_IMediaPlayer4( iface );
 diff --git a/dlls/windows.media.playback.mediaplayer/unixlib.c b/dlls/windows.media.playback.mediaplayer/unixlib.c
-index 0437c1d..e69a5d8 100644
+index 0437c1d..4c53ac6 100644
 --- a/dlls/windows.media.playback.mediaplayer/unixlib.c
 +++ b/dlls/windows.media.playback.mediaplayer/unixlib.c
 @@ -29,11 +29,20 @@
@@ -719,7 +757,7 @@ index 0437c1d..e69a5d8 100644
 +static PFN_vkGetPhysicalDeviceMemoryProperties p_vkGetPhysicalDeviceMemoryProperties;
 +
 +/* win32u.so: the file descriptor of a shared resource's Vulkan memory */
-+extern int __wine_kmt_vk_open_fd( UINT local, UINT global, HANDLE nt_handle, UINT64 *size );
++extern int d3dkmt_open_shared_fd( HANDLE shared, UINT64 *size );
 +
 +static void create_vk_device(void)
 +{
@@ -861,7 +899,7 @@ index 0437c1d..e69a5d8 100644
 +    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 +    if (p_vkCreateImage( device, &info, NULL, &target->image )) goto failed;
 +
-+    if ((fd = __wine_kmt_vk_open_fd( 0, 0, (HANDLE)(UINT_PTR)params->texture, &size )) < 0)
++    if ((fd = d3dkmt_open_shared_fd( (HANDLE)(UINT_PTR)params->texture, &size )) < 0)
 +    {
 +        WARN( "no file descriptor for texture %#llx\n", (unsigned long long)params->texture );
 +        goto failed;
@@ -1364,4 +1402,16 @@ index 87369c2..bda0da1 100644
 +    unix_player_set_target,
      unix_player_funcs_count,
  };
+ 
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 6c705dc..19d0deb 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -256,6 +256,7 @@ static inline void push_dc_driver( PHYSDEV *dev, PHYSDEV physdev, const struct g
+ }
+ 
+ W32KAPI D3DKMT_HANDLE d3dkmt_create_resource( int fd, struct fd_desc fd_desc, D3DKMT_HANDLE *global );
++W32KAPI int d3dkmt_open_shared_fd( HANDLE shared, UINT64 *size );
+ 
+ /* support for client surfaces */
  

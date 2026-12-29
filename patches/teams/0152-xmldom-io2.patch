@@ -20,51 +20,89 @@ Windows' msxml6 does (the existing todo_wine test now passes).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
-diff --git a/dlls/msxml3/domdoc.c b/dlls/msxml3/domdoc.c
-index 8f24ee5..1b7bb9b 100644
---- a/dlls/msxml3/domdoc.c
-+++ b/dlls/msxml3/domdoc.c
-@@ -1673,6 +1673,20 @@ static HRESULT WINAPI domdoc_get_xml(
-     if(!buf)
-         return E_OUTOFMEMORY;
+diff --git a/dlls/msxml3/msxml_private.h b/dlls/msxml3/msxml_private.h
+index 216c17c..5eef925 100644
+--- a/dlls/msxml3/msxml_private.h
++++ b/dlls/msxml3/msxml_private.h
+@@ -99,8 +99,10 @@ enum error_codes
+     E_SAX_BADXMLCASE = 0xc00ce576,
+     E_SAX_INVALID_STANDALONE = 0xc00ce579,
+     E_SAX_INVALID_VERSION = 0xc00ce57f,
++    E_DOM_DTD_PROHIBITED = 0xc00ce584,
+     E_DOM_MAX_ELEMENT_DEPTH = 0xc00ce586,
  
-+    if (This->properties->preserving && This->properties->version == MSXML6)
-+    {
-+        xmlNodePtr child;
-+
-+        /* as Windows: an MSXML 6 document that keeps its whitespace is written as
-+         * it is, with no indentation or line breaks between its top-level nodes */
-+        for (child = get_doc(This)->children; child; child = child->next)
-+            xmlNodeDump(buf, get_doc(This), child, 0, 0);
-+        *p = xmlBufferLength(buf) ? EnsureCorrectEOL(bstr_from_xmlChar(xmlBufferContent(buf)))
-+                                  : SysAllocStringLen(NULL, 0);
-+        xmlBufferFree(buf);
-+        return *p ? S_OK : E_OUTOFMEMORY;
-+    }
-+
-     options = XML_SAVE_NO_DECL;
- #ifndef SG_MUTANT_DOM_NOFORMAT
-     if (!This->no_format)
++    E_SAX_DTD_PROHIBITED = 0xc00cee4e,
+     E_SAX_MAX_ELEMENT_DEPTH = 0xc00cee92,
+ };
+ 
 diff --git a/dlls/msxml3/node.c b/dlls/msxml3/node.c
-index cbf2041..d83dc31 100644
+index 556638a..a0404d7 100644
 --- a/dlls/msxml3/node.c
 +++ b/dlls/msxml3/node.c
-@@ -1089,7 +1089,9 @@ HRESULT node_get_xml(xmlnode *This, BOOL ensure_eol, BSTR *ret)
-         This->node->nsDef = scope_ns;
+@@ -2357,7 +2357,10 @@ HRESULT node_get_xml(struct domnode *node, BSTR *ret)
+         LIST_FOR_EACH_ENTRY(n, &node->children, struct domnode, entry)
+         {
+             node_dump(n, &context);
+-            node_dump_append(&context, L"\r\n", 2);
++            /* an MSXML 6 document that keeps its whitespace is written as it is,
++             * without line breaks between its top-level nodes */
++            if (node->properties->version != MSXML6 || node->properties->preserving != VARIANT_TRUE)
++                node_dump_append(&context, L"\r\n", 2);
+         }
      }
+     else
+@@ -4341,6 +4344,13 @@ static ULONG WINAPI parse_error_handler_Release(ISAXErrorHandler *iface)
+     return 1;
+ }
  
--    size = xmlNodeDump(xml_buf, This->node->doc, This->node, 0, 1);
-+    /* an MSXML 6 document that keeps its whitespace is written as it is */
-+    size = xmlNodeDump(xml_buf, This->node->doc, This->node, 0,
-+                       xmldoc_version(This->node->doc) != MSXML6 || !is_preserving_whitespace(This->node));
++/* a document's code for a prohibited DTD depends on its version */
++static HRESULT parse_context_error(const struct parse_context *c, HRESULT code)
++{
++    if (code != E_SAX_DTD_PROHIBITED) return code;
++    return c->version < MSXML6 ? E_SAX_INVALIDATROOTLEVEL : E_DOM_DTD_PROHIBITED;
++}
++
+ /* the first fatal error of a load: its code, position and message (IXMLDOMParseError) */
+ static HRESULT WINAPI parse_error_handler_fatalError(ISAXErrorHandler *iface, ISAXLocator *locator,
+         const WCHAR *message, HRESULT code)
+@@ -4357,7 +4367,7 @@ static HRESULT WINAPI parse_error_handler_fatalError(ISAXErrorHandler *iface, IS
+         ISAXLocator_getLineNumber(locator, &line);
+         ISAXLocator_getColumnNumber(locator, &column);
+     }
+-    info->code = code;
++    info->code = parse_context_error(c, code);
+     info->line = line;
+     info->linepos = column;
+     info->reason = message && *message ? SysAllocString(message) : NULL;
+@@ -5053,6 +5063,7 @@ HRESULT parse_stream_err(ISequentialStream *stream, bool utf16, const struct dom
+         V_UNKNOWN(&v) = (IUnknown *)stream;
+         hr = ISAXXMLReader_parse(context.reader, v);
+     }
++    hr = parse_context_error(&context, hr);
  
-     if (scope_ns)
+     if (hr == S_OK)
      {
+diff --git a/dlls/msxml3/saxreader.c b/dlls/msxml3/saxreader.c
+index 47148d5..548e689 100644
+--- a/dlls/msxml3/saxreader.c
++++ b/dlls/msxml3/saxreader.c
+@@ -6489,7 +6489,10 @@ static void saxreader_parse_doctype(struct saxlocator *locator)
+     BSTR name, sysid, pubid;
+ 
+     if (locator->saxreader->features & ProhibitDTD)
+-        return saxreader_set_error(locator, E_SAX_INVALIDATROOTLEVEL);
++        /* a document's reader is always version 3: the document picks its own code */
++        return saxreader_set_error(locator, locator->saxreader->version < MSXML6
++                && !saxreader_has_handler(locator, SAXExtensionHandler)
++                ? E_SAX_INVALIDATROOTLEVEL : E_SAX_DTD_PROHIBITED);
+ 
+     if (!(locator->dtd = saxreader_new_dtd(locator)))
+         return;
 diff --git a/dlls/msxml3/tests/domdoc.c b/dlls/msxml3/tests/domdoc.c
-index 96182c1..e06ba4f 100644
+index 80bf311..87cb8a0 100644
 --- a/dlls/msxml3/tests/domdoc.c
 +++ b/dlls/msxml3/tests/domdoc.c
-@@ -13038,9 +13038,16 @@ static void test_newline_normalization(void)
+@@ -13960,9 +13960,16 @@ static void test_newline_normalization(void)
          if (IsEqualGUID(table->clsid, &CLSID_DOMDocument60))
          {
              /* DOMDocument60 does the newline normalization but does not insert line breaks around the root node */
@@ -83,7 +121,7 @@ index 96182c1..e06ba4f 100644
          else
          {
 diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
-index c84f99a..e20c289 100644
+index 04561a3..445cdf5 100644
 --- a/dlls/windows.ui/private.h
 +++ b/dlls/windows.ui/private.h
 @@ -22,6 +22,8 @@

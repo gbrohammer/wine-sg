@@ -13,10 +13,10 @@ each context a reference to it. A test checks the client case; it
 passes on Windows 11 and on Wine.
 ---
 diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
-index e0e5e2e..fff8cac 100644
+index 18f08b8..2697486 100644
 --- a/dlls/secur32/schannel.c
 +++ b/dlls/secur32/schannel.c
-@@ -63,6 +63,7 @@ struct schan_context
+@@ -65,6 +65,7 @@ struct schan_context
      schan_session session;
      ULONG req_ctx_attr;
      const CERT_CONTEXT *cert;
@@ -24,23 +24,24 @@ index e0e5e2e..fff8cac 100644
      SIZE_T header_size;
      enum control_token control_token;
      unsigned int alert_type;
-@@ -825,6 +826,7 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
+@@ -939,6 +940,7 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
      creds->credential_use = fCredentialUse;
      creds->enabled_protocols = enabled_protocols;
      creds->sg_cred_flags = schanCred ? get_cred_flags(schanCred) : 0;
 +    creds->local_cert = NULL;
  
-     if (cert && !(key_blob = get_key_blob(cert, &key_size))) goto fail;
-     params.c = creds;
-@@ -842,6 +844,7 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
- 
-     handle = schan_alloc_handle(creds, SCHAN_HANDLE_CRED);
-     if (handle == SCHAN_INVALID_HANDLE) goto fail;
+     if (cert && !(key_blob = get_key_blob(cert, &key_size))
+              && !(key_blob = get_key_blob_ncrypt(cert, &key_size))) goto fail;
+@@ -961,6 +963,8 @@ static SECURITY_STATUS acquire_credentials_handle(ULONG fCredentialUse,
+         GNUTLS_CALL( free_certificate_credentials, &free_params );
+         goto fail;
+     }
 +    if (cert) creds->local_cert = CertDuplicateCertificateContext(cert);
++
  
      phCredential->dwLower = handle;
      phCredential->dwUpper = 0;
-@@ -909,6 +912,7 @@ static SECURITY_STATUS SEC_ENTRY schan_FreeCredentialsHandle(
+@@ -1028,6 +1032,7 @@ static SECURITY_STATUS SEC_ENTRY schan_FreeCredentialsHandle(
          GNUTLS_CALL( free_certificate_credentials, &params );
      }
      drop_cached_sessions(creds);
@@ -48,7 +49,7 @@ index e0e5e2e..fff8cac 100644
      free(creds);
      return SEC_E_OK;
  }
-@@ -1101,6 +1105,7 @@ static SECURITY_STATUS establish_context(
+@@ -1231,6 +1236,7 @@ static SECURITY_STATUS establish_context(
          ctx->client = !bIsServer;
          ctx->cred = cred;
          ctx->cred_handle = phCredential->dwLower;
@@ -56,7 +57,7 @@ index e0e5e2e..fff8cac 100644
  
          if (cred->enabled_protocols & SP_PROT_DTLS1_X)
              ctx->header_size = HEADER_SIZE_DTLS;
-@@ -1516,6 +1521,15 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
+@@ -1705,6 +1711,15 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesW(
          *cert = CertDuplicateCertificateContext(ctx->cert);
          return SEC_E_OK;
      }
@@ -72,7 +73,7 @@ index e0e5e2e..fff8cac 100644
      case SECPKG_ATTR_CONNECTION_INFO:
      {
          SecPkgContext_ConnectionInfo *info = buffer;
-@@ -1637,6 +1651,7 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesA(
+@@ -1807,6 +1822,7 @@ static SECURITY_STATUS SEC_ENTRY schan_QueryContextAttributesA(
      }
      case SECPKG_ATTR_STREAM_SIZES:
      case SECPKG_ATTR_REMOTE_CERT_CONTEXT:
@@ -80,7 +81,7 @@ index e0e5e2e..fff8cac 100644
      case SECPKG_ATTR_CONNECTION_INFO:
      case SECPKG_ATTR_ENDPOINT_BINDINGS:
      case SECPKG_ATTR_UNIQUE_BINDINGS:
-@@ -1899,6 +1914,7 @@ static SECURITY_STATUS SEC_ENTRY schan_DeleteSecurityContext(PCtxtHandle context
+@@ -2067,6 +2083,7 @@ static SECURITY_STATUS SEC_ENTRY schan_DeleteSecurityContext(PCtxtHandle context
      if (!ctx) return SEC_E_INVALID_HANDLE;
  
      if (ctx->cert) CertFreeCertificateContext(ctx->cert);
@@ -89,10 +90,10 @@ index e0e5e2e..fff8cac 100644
      params.session = ctx->session;
      GNUTLS_CALL( dispose_session, &params );
 diff --git a/dlls/secur32/secur32_priv.h b/dlls/secur32/secur32_priv.h
-index bb32f2b..fd137e5 100644
+index defbe83..050ae65 100644
 --- a/dlls/secur32/secur32_priv.h
 +++ b/dlls/secur32/secur32_priv.h
-@@ -89,6 +89,7 @@ typedef struct schan_credentials
+@@ -88,6 +88,7 @@ typedef struct schan_credentials
      DWORD enabled_protocols;
      UINT64 credentials;
      DWORD sg_cred_flags;  /* Stained Glass OS: SCHANNEL_CRED/SCH_CREDENTIALS dwFlags (validation, revocation) */
@@ -101,10 +102,10 @@ index bb32f2b..fd137e5 100644
  
  struct session_params
 diff --git a/dlls/secur32/tests/schannel.c b/dlls/secur32/tests/schannel.c
-index e464fdb..8966f28 100644
+index 63080c2..7468e2a 100644
 --- a/dlls/secur32/tests/schannel.c
 +++ b/dlls/secur32/tests/schannel.c
-@@ -1195,6 +1195,14 @@ static void test_communication(void)
+@@ -1194,6 +1194,14 @@ static void test_communication(void)
      status = QueryCredentialsAttributesA(&cred_handle, SECPKG_CRED_ATTR_NAMES, &names);
      ok(status == SEC_E_NO_CREDENTIALS, "expected SEC_E_NO_CREDENTIALS, got %08lx\n", status);
  

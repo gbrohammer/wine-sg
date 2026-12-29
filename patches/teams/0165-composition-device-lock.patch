@@ -23,7 +23,7 @@ Direct2D's state bound.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
 diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
-index 0c2dcdc..8b2d38a 100644
+index c67207c..2f147fa 100644
 --- a/dlls/d2d1/d2d1_private.h
 +++ b/dlls/d2d1/d2d1_private.h
 @@ -30,6 +30,7 @@
@@ -32,121 +32,49 @@ index 0c2dcdc..8b2d38a 100644
  #include "d2d1_3.h"
 +#include "d3d11_4.h"
  #include "d2d1effectauthor_1.h"
- #include "d3d11_1.h"
+ #include "d3d11_4.h"
  #ifdef D2D1_INIT_GUID
-@@ -1253,6 +1254,32 @@ static inline const char *debug_d2d_ellipse(const D2D1_ELLIPSE *ellipse)
-             ellipse->point.x, ellipse->point.y, ellipse->radiusX, ellipse->radiusY);
- }
- 
-+
-+/* Direct2D swaps its own state into the immediate context and back around its drawing. With
-+ * multithread protection on, the device's other users (other threads, a composition) use the
-+ * context under the device lock, so the whole sequence is done under it. */
-+static inline ID3D11Multithread *d2d_lock_d3d_context(ID3D11DeviceContext1 *context)
-+{
-+    ID3D11Multithread *multithread;
-+
-+    if (FAILED(ID3D11DeviceContext1_QueryInterface(context, &IID_ID3D11Multithread, (void **)&multithread)))
-+        return NULL;
-+    if (!ID3D11Multithread_GetMultithreadProtected(multithread))
-+    {
-+        ID3D11Multithread_Release(multithread);
-+        return NULL;
-+    }
-+    ID3D11Multithread_Enter(multithread);
-+    return multithread;
-+}
-+
-+static inline void d2d_unlock_d3d_context(ID3D11Multithread *multithread)
-+{
-+    if (!multithread) return;
-+    ID3D11Multithread_Leave(multithread);
-+    ID3D11Multithread_Release(multithread);
-+}
-+
- #endif /* __WINE_D2D1_PRIVATE_H */
- 
- HRESULT d2d_ink_style_create(ID2D1Factory *factory, const D2D1_INK_STYLE_PROPERTIES *desc, ID2D1InkStyle **out);
 diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
-index 2846bf6..f640e38 100644
+index 060b5b4..c15fa39 100644
 --- a/dlls/d2d1/device.c
 +++ b/dlls/d2d1/device.c
-@@ -246,6 +246,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
- {
-     struct d2d_shape_resources *shape_resources = &render_target->shape_resources[shape_type];
-     ID3DDeviceContextState *prev_state;
-+    ID3D11Multithread *multithread;
-     ID3D11Device1 *device = render_target->d3d_device;
-     ID3D11DeviceContext1 *context;
-     ID3D11Buffer *vs_cb = render_target->vs_cb, *ps_cb = render_target->ps_cb;
-@@ -274,6 +275,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
-         EnterCriticalSection(render_target->cs);
- 
-     ID3D11Device1_GetImmediateContext1(device, &context);
-+    multithread = d2d_lock_d3d_context(context);
-     ID3D11DeviceContext1_SwapDeviceContextState(context, render_target->d3d_state, &prev_state);
- 
-     ID3D11DeviceContext1_IASetInputLayout(context, shape_resources->il);
-@@ -326,6 +328,7 @@ static void d2d_device_context_draw(struct d2d_device_context *render_target, en
-         ID3D11DeviceContext1_Draw(context, index_count, 0);
- 
-     ID3D11DeviceContext1_SwapDeviceContextState(context, prev_state, NULL);
-+    d2d_unlock_d3d_context(multithread);
-     ID3D11DeviceContext1_Release(context);
-     ID3DDeviceContextState_Release(prev_state);
- 
-@@ -539,6 +542,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+@@ -543,6 +543,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
      struct d2d_compositor_renderer *r = (struct d2d_compositor_renderer *)renderer;
      ID3D11DeviceContext1 *d3d_context;
      ID3DDeviceContextState *prev_state;
-+    ID3D11Multithread *multithread;
++    ID3D11Multithread *protect;
      D3D11_RASTERIZER_DESC rs_desc;
      D2D1_RECT_F clip;
      D3D11_RECT scissor;
-@@ -591,6 +595,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+@@ -595,6 +596,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
      if (context->cs)
          EnterCriticalSection(context->cs);
      ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
-+    multithread = d2d_lock_d3d_context(d3d_context);
++    protect = d2d_enter_d3d_context(d3d_context);
      ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, context->d3d_state, &prev_state);
      ID3D11DeviceContext1_IASetInputLayout(d3d_context, NULL);
      ID3D11DeviceContext1_VSSetShader(d3d_context, NULL, NULL, 0);
-@@ -606,6 +611,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
+@@ -610,6 +612,7 @@ static void STDMETHODCALLTYPE d2d_compositor_DrawCompositorPrimitives(struct d2d
      if (FAILED(hr = r->lpVtbl->Render(r)))
          WARN("Render failed, hr %#lx.\n", hr);
      ID3D11DeviceContext1_SwapDeviceContextState(d3d_context, prev_state, NULL);
-+    d2d_unlock_d3d_context(multithread);
++    d2d_leave_d3d_context(protect);
      ID3DDeviceContextState_Release(prev_state);
      ID3D11DeviceContext1_Release(d3d_context);
      if (context->cs)
-diff --git a/dlls/d2d1/effect_render.c b/dlls/d2d1/effect_render.c
-index e5f2bff..0d43fe6 100644
---- a/dlls/d2d1/effect_render.c
-+++ b/dlls/d2d1/effect_render.c
-@@ -2704,6 +2704,7 @@ static HRESULT d2d_device_context_draw_effect_locked(struct d2d_device_context *
-     struct fx_texture result = { 0 }, final = { 0 };
-     ID3D11RenderTargetView *rtv = NULL;
-     ID3DDeviceContextState *prev_state;
-+    ID3D11Multithread *multithread;
-     D2D1_BITMAP_PROPERTIES1 props;
-     D2D1_RECT_L want, bounds, rect;
-     struct d2d_bitmap *bitmap = NULL;
-@@ -2745,6 +2746,7 @@ static HRESULT d2d_device_context_draw_effect_locked(struct d2d_device_context *
-         return S_OK;
+@@ -7055,6 +7058,12 @@ ID3D11Multithread *d2d_enter_d3d_context(ID3D11DeviceContext1 *context)
  
-     ID3D11Device1_GetImmediateContext1(r.device, &r.dc);
-+    multithread = d2d_lock_d3d_context(r.dc);
-     ID3D11DeviceContext1_SwapDeviceContextState(r.dc, context->d3d_state, &prev_state);
- 
-     hr = fx_render_image(&r, image, &rect, &result);
-@@ -2773,6 +2775,7 @@ static HRESULT d2d_device_context_draw_effect_locked(struct d2d_device_context *
-     }
- 
-     ID3D11DeviceContext1_SwapDeviceContextState(r.dc, prev_state, NULL);
-+    d2d_unlock_d3d_context(multithread);
-     ID3DDeviceContextState_Release(prev_state);
-     ID3D11DeviceContext1_Release(r.dc);
-     fx_texture_release(&result);
+     if (FAILED(ID3D11DeviceContext1_QueryInterface(context, &IID_ID3D11Multithread, (void **)&protect)))
+         return NULL;
++    /* protection turned on in between (a composition does so) must not give a Leave without its Enter */
++    if (!ID3D11Multithread_GetMultithreadProtected(protect))
++    {
++        ID3D11Multithread_Release(protect);
++        return NULL;
++    }
+ #ifndef SG_MUTANT_D2D_NO_ENTER
+     ID3D11Multithread_Enter(protect);
+ #endif
 diff --git a/dlls/dcomp/compose.c b/dlls/dcomp/compose.c
 index 502b52b..c4fd814 100644
 --- a/dlls/dcomp/compose.c

@@ -1,0 +1,197 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] win32u, winex11, winemac: Maximize windows as Windows does on a monitor without a panel.
+
+A maximized window lies over the monitor's edges with its frame.
+
+- A window with a normal frame was taken for a fullscreen window that cannot
+  be resized, and a window manager does not maximize such a window: it was
+  restored at once. A maximized window stays resizable.
+- A window that draws its own title bar (WM_NCCALCSIZE) got its frame drawn
+  inside the monitor, with its content beside its coordinates. What is visible
+  of it is now what lies inside the frame, and it gets no title bar of the
+  window manager's for that.
+- Some of these start their client area a pixel below the monitor's edge when
+  maximized; they are recognized too, by one rule for the visible rectangle
+  and the frame's painting.
+- The frame lies outside by its size at the window's DPI, not the system's:
+  Windows 11 with a system DPI of 163 and the window at 336 puts it 21 pixels
+  outside, the frame at 336.
+
+Checked with make test-maxwm.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index a49bb03..c86c803 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -2520,14 +2520,12 @@ BOOL WINAPI NtUserDrawCaptionTemp( HWND hwnd, HDC hdc, const RECT *rect, HFONT f
+ static BOOL draws_own_caption( HWND hwnd, DWORD style, DWORD ex_style )
+ {
+     UINT dpi = get_dpi_for_window( hwnd );
+-    RECT window, client, with = {0}, without = {0};
++    RECT window, client;
+ 
+-    if ((style & WS_CAPTION) != WS_CAPTION || (style & WS_CHILD)) return FALSE;
++    if (style & WS_CHILD) return FALSE;
+     if (!get_window_rect_rel( hwnd, COORDS_SCREEN, &window, dpi ) || !get_client_rect_rel( hwnd, COORDS_SCREEN, &client, dpi ))
+         return FALSE;
+-    if (!NtUserAdjustWindowRect( &with, style, FALSE, ex_style, dpi ) ||
+-        !NtUserAdjustWindowRect( &without, style & ~WS_CAPTION, FALSE, ex_style, dpi )) return FALSE;
+-    return client.top - window.top <= max( -with.top - (int)NtUserGetSystemMetricsForDpi( SM_CYCAPTION, dpi ), -without.top );
++    return client_covers_caption( &window, &client, style, ex_style, dpi );
+ }
+ 
+ /* The programs' mode, for a window that did not say whether its frame is dark */
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 239048a..b20933e 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -364,6 +364,7 @@ extern HWND get_parent( HWND hwnd );
+ extern HWND get_hwnd_message_parent(void);
+ extern UINT get_window_dpi_awareness_context( HWND hwnd );
+ extern MINMAXINFO get_min_max_info( HWND hwnd );
++extern BOOL client_covers_caption( const RECT *window, const RECT *client, UINT style, UINT ex_style, UINT dpi );
+ extern HWND get_next_active_window( HWND hwnd, BOOL popups );
+ extern HWND get_window_relative( HWND hwnd, UINT rel );
+ /* Stained Glass OS 1657: the id under which a window's WM_SETHOTKEY hot key is registered */
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 8c0b71a..3a857a6 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2395,6 +2395,48 @@ void update_window_surface_region( HWND hwnd )
+ }
+ 
+ 
++/* Has a window with a caption style removed its caption with WM_NCCALCSIZE: does its client area start
++ * no lower than a frame without a caption would put it? */
++BOOL client_covers_caption( const RECT *window, const RECT *client, UINT style, UINT ex_style, UINT dpi )
++{
++    int caption = NtUserGetSystemMetricsForDpi( SM_CYCAPTION, dpi ), limit;
++    RECT with = {0}, without = {0};
++
++    if ((style & WS_CAPTION) != WS_CAPTION) return FALSE;
++    if (!NtUserAdjustWindowRect( &with, style, FALSE, ex_style, dpi ) ||
++        !NtUserAdjustWindowRect( &without, style & ~WS_CAPTION, FALSE, ex_style, dpi )) return FALSE;
++
++    /* The resize border such a window keeps out of its client area can be thicker than the frame
++     * without a caption is here. Maximized, some start it a pixel below the monitor's edge too. */
++    limit = -with.top - caption;
++    if (style & WS_MAXIMIZE) limit += caption / 2;
++    return client->top - window->top <= max( limit, -without.top );
++}
++
++/* A maximized window lies over the edges of its monitor (or the work area) by its frame. The window
++ * manager leaves that frame out for a window it decorates; for one without decorations it is left out
++ * here: the window manager gives it just the monitor, and with the frame in it the content would be
++ * drawn beside where the window's coordinates say it is. */
++static RECT get_maximized_visible_rect( const RECT *window, UINT style, UINT ex_style, UINT dpi )
++{
++    RECT dummy, monitor, frame = {0}, inside = *window;
++
++    /* the frame that get_min_max_info() places the window by */
++    if (!adjust_window_rect( &frame, style & ~WS_BORDER, FALSE, ex_style, dpi )) return *window;
++
++    inside.left   -= frame.left;
++    inside.top    -= frame.top;
++    inside.right  -= frame.right;
++    inside.bottom -= frame.bottom;
++    if (IsRectEmpty( &inside )) return *window;
++    monitor = monitor_info_from_rect( inside, get_thread_dpi() ).rcMonitor;
++    /* a window that chose a place inside the monitor (WM_GETMINMAXINFO) shows its frame */
++    if (window->left >= monitor.left && window->top >= monitor.top &&
++        window->right <= monitor.right && window->bottom <= monitor.bottom) return *window;
++    if (!intersect_rect( &dummy, &inside, &monitor ) || !EqualRect( &dummy, &inside )) return *window;
++    return inside;
++}
++
+ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
+ {
+     UINT dpi = get_dpi_for_window( hwnd );
+@@ -2406,28 +2448,17 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
+     if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
+     if (!adjust_window_rect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask, dpi )) return rects->window;
+ 
+-    /* A window with a caption style whose client area starts no lower than
+-     * a frame without a caption would put it has removed its caption with
+-     * WM_NCCALCSIZE and draws its own title bar, as Chromium, Electron,
+-     * WinUI and Teams do, keeping only the resize borders. Like a window
+-     * whose client area is the whole window, it gets no decorations from
+-     * the window manager, so it does not show two title bars. */
+-    if ((style & style_mask & WS_CAPTION) == WS_CAPTION)
++    /* A window that draws its own title bar, as Chromium, Electron and WinUI
++     * programs do, keeps only its resize borders. Like a window whose client
++     * area is the whole window, it gets no decorations from the window
++     * manager, so it does not show two title bars. */
++    if (client_covers_caption( &rects->window, &rects->client, style & (style_mask | WS_MAXIMIZE),
++                               ex_style & ex_style_mask, dpi ))
+     {
+-        RECT frame = {0};
+-        int limit = -rect.top - NtUserGetSystemMetricsForDpi( SM_CYCAPTION, dpi );
+-
+-        /* Maximized, such a window keeps its whole resize border out of
+-         * its client area (the frame the window manager would draw without
+-         * the caption), which is thicker than a caption-less frame here. */
+-        if (NtUserAdjustWindowRect( &frame, style & style_mask & ~WS_CAPTION, FALSE,
+-                                    ex_style & ex_style_mask, dpi ) &&
+-            rects->client.top - rects->window.top <= max( limit, -frame.top ))
+-        {
+-            TRACE( "hwnd %p, rects %s: client area covers the caption, no decorations\n",
+-                   hwnd, debugstr_window_rects( rects ) );
+-            return rects->window;
+-        }
++        TRACE( "hwnd %p, rects %s: client area covers the caption, no decorations\n",
++               hwnd, debugstr_window_rects( rects ) );
++        if (style & WS_MAXIMIZE) return get_maximized_visible_rect( &rects->window, style, ex_style, dpi );
++        return rects->window;
+     }
+ 
+     visible_rect = rects->window;
+@@ -2760,7 +2791,10 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+         {
+             MONITORINFO monitor_info = monitor_info_from_rect( new_rects->window, dpi );
+             if (is_fullscreen( &monitor_info, &new_rects->visible )) swp_flags |= WINE_SWP_FULLSCREEN;
+-            if (is_fullscreen( &monitor_info, &new_rects->window )) swp_flags &= ~WINE_SWP_RESIZABLE;
++            /* a maximized window covers the monitor with its frame too: a window manager does not maximize
++             * a window that cannot be resized */
++            if (!(win->dwStyle & WS_MAXIMIZE) && is_fullscreen( &monitor_info, &new_rects->window ))
++                swp_flags &= ~WINE_SWP_RESIZABLE;
+             monitor_rects = map_window_rects_virt_to_raw( *new_rects, dpi );
+         }
+     }
+@@ -5329,7 +5363,8 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+         adjusted_style = style;
+ 
+     get_client_rect( NtUserGetAncestor( hwnd, GA_PARENT ), &rc, get_thread_dpi() );
+-    adjust_window_rect( &rc, adjusted_style, (style & WS_POPUP) && get_menu( hwnd ), exstyle, get_system_dpi() );
++    /* the frame at the window's DPI, which is not the system's for a per-monitor aware window */
++    adjust_window_rect( &rc, adjusted_style, (style & WS_POPUP) && get_menu( hwnd ), exstyle, get_dpi_for_window( hwnd ) );
+ 
+     xinc = -rc.left;
+     yinc = -rc.top;
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 5fc5297..de2b005 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -87,6 +87,8 @@ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win
+ 
+     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
++    /* maximized and without its own frame, but with no caption left out: it draws its own title bar */
++    if (data->rects.visible.top - data->rects.window.top <= data->rects.visible.left - data->rects.window.left) return wf;
+ 
+     return get_window_features_for_style(style, ex_style, data->shaped);
+ }
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index b11acde..0a9ce0c 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -507,6 +507,8 @@ static unsigned long get_mwm_decorations_for_style( DWORD style, DWORD ex_style
+ static unsigned long get_mwm_decorations( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
+ {
+     if (EqualRect( &data->rects.window, &data->rects.visible )) return 0;
++    /* maximized and without its own frame, but with no caption left out: it draws its own title bar */
++    if (data->rects.visible.top - data->rects.window.top <= data->rects.visible.left - data->rects.window.left) return 0;
+     return get_mwm_decorations_for_style( style, ex_style );
+ }
+ 

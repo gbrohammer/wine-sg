@@ -12,8 +12,9 @@ Windows' runtimes, checked with a probe on Windows 11 24H2:
    code 0xc0000409, faulting module ucrtbase.dll, also after a handler
    returned;
  - msvcrt.dll reports STATUS_FATAL_APP_EXIT at its caller through the
-   unhandled exception filter and exits with code 3 (msvcr80 to msvcr120
-   do so when _CALL_REPORTFAULT is set);
+   unhandled exception filter and exits with code 3 (msvcr80 to msvcr100
+   do so when _CALL_REPORTFAULT is set, msvcr110 and msvcr120 fail fast
+   like the UCRT);
  - with _CALL_REPORTFAULT cleared nothing is reported and the exit code
    is 3.
 
@@ -23,10 +24,10 @@ results on Wine.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
 diff --git a/dlls/msvcrt/except.c b/dlls/msvcrt/except.c
-index bc0bbaf..468ee8a 100644
+index 150bd6a..7cbbebd 100644
 --- a/dlls/msvcrt/except.c
 +++ b/dlls/msvcrt/except.c
-@@ -677,6 +677,12 @@ __sighandler_t CDECL signal(int sig, __sighandler_t func)
+@@ -688,6 +688,12 @@ __sighandler_t CDECL signal(int sig, __sighandler_t func)
      return ret;
  }
  
@@ -40,30 +41,30 @@ index bc0bbaf..468ee8a 100644
   *		raise (MSVCRT.@)
   */
 diff --git a/dlls/msvcrt/exit.c b/dlls/msvcrt/exit.c
-index 2501e2e..b9a3461 100644
+index 107e749..c63f3ba 100644
 --- a/dlls/msvcrt/exit.c
 +++ b/dlls/msvcrt/exit.c
-@@ -246,6 +246,9 @@ void CDECL _amsg_exit(int errnum)
+@@ -246,6 +246,8 @@ void CDECL _amsg_exit(int errnum)
    _aexit_rtn(255);
  }
  
 +void WINAPI RaiseFailFastException( EXCEPTION_RECORD *, CONTEXT *, DWORD );
-+void WINAPI RtlCaptureContext( CONTEXT * );
 +
  /*********************************************************************
   *		abort (MSVCRT.@)
   */
-@@ -265,8 +268,45 @@ void CDECL abort(void)
+@@ -265,15 +267,45 @@ void CDECL abort(void)
        _cputs("\nabnormal program termination\n");
    }
  #endif
+-
 -  raise(SIGABRT);
--  /* in case raise() returns */
+-
 +  /* the SIGABRT handler runs only when the program set one; with the
 +   * default action the process does not end before the fault report */
 +  if (msvcrt_sigabrt_handled()) raise(SIGABRT);
-+#if _MSVCR_VER >= 140
-+  /* the UCRT ends the process with __fastfail(FAST_FAIL_FATAL_APP_EXIT),
+ #if _MSVCR_VER >= 110
++  /* since msvcr110 the runtime ends the process with __fastfail(FAST_FAIL_FATAL_APP_EXIT),
 +   * which Windows Error Reporting reports */
 +  if (MSVCRT_abort_behavior & _CALL_REPORTFAULT)
 +  {
@@ -81,8 +82,11 @@ index 2501e2e..b9a3461 100644
 +  /* the older runtimes report a STATUS_FATAL_APP_EXIT fault at the caller,
 +   * through the unhandled exception filter, then exit */
 +#if _MSVCR_VER >= 80
-+  if (MSVCRT_abort_behavior & _CALL_REPORTFAULT)
-+#endif
+   if (MSVCRT_abort_behavior & _CALL_REPORTFAULT)
+-    __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+ #endif
+-
+-  /* in case raise() returns */
 +  {
 +    EXCEPTION_RECORD rec;
 +    EXCEPTION_POINTERS ptrs = { &rec, NULL };
@@ -102,10 +106,10 @@ index 2501e2e..b9a3461 100644
  }
  
 diff --git a/dlls/msvcrt/msvcrt.h b/dlls/msvcrt/msvcrt.h
-index 04840cd..4bad5d3 100644
+index d2a63f1..944fcaf 100644
 --- a/dlls/msvcrt/msvcrt.h
 +++ b/dlls/msvcrt/msvcrt.h
-@@ -279,6 +279,7 @@ extern void msvcrt_free_console(void);
+@@ -277,6 +277,7 @@ extern void msvcrt_free_console(void);
  extern void msvcrt_init_args(void);
  extern void msvcrt_free_args(void);
  extern void msvcrt_init_signals(void);

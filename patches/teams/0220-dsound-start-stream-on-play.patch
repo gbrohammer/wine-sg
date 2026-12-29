@@ -15,10 +15,10 @@ New tests (dsound:stream), same results on Windows 11; dsound8 and ds3d8
 pass as before.
 ---
 diff --git a/dlls/dsound/buffer.c b/dlls/dsound/buffer.c
-index 3b4914f..7444e76 100644
+index 5e92cc2..f112d1b 100644
 --- a/dlls/dsound/buffer.c
 +++ b/dlls/dsound/buffer.c
-@@ -331,6 +331,8 @@ static HRESULT WINAPI IDirectSoundBufferImpl_Play(IDirectSoundBuffer8 *iface, DW
+@@ -310,6 +310,8 @@ static HRESULT WINAPI IDirectSoundBufferImpl_Play(IDirectSoundBuffer8 *iface, DW
  
  	ReleaseSRWLockExclusive(&This->lock);
  
@@ -28,18 +28,18 @@ index 3b4914f..7444e76 100644
  }
  
 diff --git a/dlls/dsound/dsound_private.h b/dlls/dsound/dsound_private.h
-index b1d9fac..6b98b87 100644
+index 788f84e..9580763 100644
 --- a/dlls/dsound/dsound_private.h
 +++ b/dlls/dsound/dsound_private.h
-@@ -78,6 +78,7 @@ struct DirectSoundDevice
-     PWAVEFORMATEX               pwfx, primary_pwfx;
+@@ -69,6 +69,7 @@ struct DirectSoundDevice
      LPBYTE                      buffer;
      DWORD                       writelead, buflen, ac_frames, frag_frames, playpos, pad, stopped;
+     LONG                        terminated;
 +    BOOL                        started; /* the audio client runs: from the first Play on */
      int                         nrofbuffers;
      IDirectSoundBufferImpl**    buffers;
      SRWLOCK                     buffer_list_lock;
-@@ -226,6 +227,7 @@ HRESULT DSOUND_PrimaryPlay(DirectSoundDevice *device);
+@@ -200,6 +201,7 @@ HRESULT DSOUND_PrimaryPlay(DirectSoundDevice *device);
  HRESULT DSOUND_PrimaryStop(DirectSoundDevice *device);
  LPWAVEFORMATEX DSOUND_CopyFormat(LPCWAVEFORMATEX wfex);
  HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave);
@@ -48,32 +48,34 @@ index b1d9fac..6b98b87 100644
      const DSBUFFERDESC *dsbd);
  void primarybuffer_destroy(IDirectSoundBufferImpl *This);
 diff --git a/dlls/dsound/mixer.c b/dlls/dsound/mixer.c
-index 50bb50c..8329f74 100644
+index 14747f2..c876fbb 100644
 --- a/dlls/dsound/mixer.c
 +++ b/dlls/dsound/mixer.c
-@@ -847,13 +847,16 @@ DWORD CALLBACK DSOUND_mixthread(void *p)
- 		 * Some audio drivers are retarded and won't fire after being
- 		 * stopped, add a timeout to handle this.
- 		 */
--		ret = WaitForSingleObject(dev->sleepev, dev->sleeptime);
-+		/* nothing to mix, and no events, before the stream is started */
-+		ret = WaitForSingleObject(dev->sleepev, dev->started ? dev->sleeptime : INFINITE);
- 		if (ret == WAIT_FAILED)
- 			WARN("wait returned error %lu %08lx!\n", GetLastError(), GetLastError());
- 		else if (ret != WAIT_OBJECT_0)
- 			WARN("wait returned %08lx!\n", ret);
- 		if (!dev->ref)
- 			break;
-+		if (!dev->started)
-+			continue;
+@@ -1357,7 +1357,8 @@ DWORD CALLBACK DSOUND_mixthread(void *p)
  
- 		AcquireSRWLockShared(&dev->buffer_list_lock);
- 		DSOUND_PerformMix(dev);
+         for (;;)
+         {
+-            DWORD ret = WaitForSingleObject(dev->sleepev, dev->sleeptime);
++            /* nothing to mix, and no events, before the stream is started */
++            DWORD ret = WaitForSingleObject(dev->sleepev, dev->started ? dev->sleeptime : INFINITE);
+             if (ret == WAIT_FAILED)
+                 WARN("wait returned error %lu %08lx!\n", GetLastError(), GetLastError());
+             else if (ret != WAIT_OBJECT_0)
+@@ -1365,6 +1366,9 @@ DWORD CALLBACK DSOUND_mixthread(void *p)
+             if (dev->terminated)
+                 break;
+ 
++            if (!dev->started)
++                continue;
++
+             AcquireSRWLockShared(&dev->buffer_list_lock);
+             DSOUND_PerformMix(dev);
+             ReleaseSRWLockShared(&dev->buffer_list_lock);
 diff --git a/dlls/dsound/primary.c b/dlls/dsound/primary.c
-index cc1861e..ba05bf6 100644
+index fe02137..8d3cdaa 100644
 --- a/dlls/dsound/primary.c
 +++ b/dlls/dsound/primary.c
-@@ -327,11 +327,14 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
+@@ -348,11 +348,14 @@ HRESULT DSOUND_ReopenDevice(DirectSoundDevice *device, BOOL forcewave)
      if(FAILED(hres))
          goto err_service;
  
@@ -93,7 +95,7 @@ index cc1861e..ba05bf6 100644
      }
      hres = IAudioClient_GetStreamLatency(client, &period);
      if (FAILED(hres)) {
-@@ -383,6 +386,24 @@ err:
+@@ -404,6 +407,24 @@ err:
      return hres;
  }
  
@@ -118,7 +120,7 @@ index cc1861e..ba05bf6 100644
  HRESULT DSOUND_PrimaryDestroy(DirectSoundDevice *device)
  {
  	TRACE("(%p)\n", device);
-@@ -657,6 +678,7 @@ static HRESULT WINAPI PrimaryBufferImpl_Play(IDirectSoundBuffer8 *iface, DWORD r
+@@ -678,6 +699,7 @@ static HRESULT WINAPI PrimaryBufferImpl_Play(IDirectSoundBuffer8 *iface, DWORD r
  	}
  
  	device->stopped = 0;
@@ -127,10 +129,17 @@ index cc1861e..ba05bf6 100644
  	return DS_OK;
  }
 diff --git a/dlls/dsound/tests/Makefile.in b/dlls/dsound/tests/Makefile.in
-index ac201d9..90a921a 100644
+index ac201d9..9480120 100644
 --- a/dlls/dsound/tests/Makefile.in
 +++ b/dlls/dsound/tests/Makefile.in
-@@ -8,4 +8,5 @@ SOURCES = \
+@@ -1,5 +1,6 @@
+ TESTDLL   = dsound.dll
+ IMPORTS   = dmoguids dsound msdmo ole32 version user32
++EXTRADLLFLAGS = -Wl,--allow-multiple-definition
+ 
+ SOURCES = \
+ 	capture.c \
+@@ -8,4 +9,5 @@ SOURCES = \
  	dsound.c \
  	dsound8.c \
  	duplex.c \
@@ -139,4 +148,153 @@ index ac201d9..90a921a 100644
 +	stream.c
 diff --git a/dlls/dsound/tests/stream.c b/dlls/dsound/tests/stream.c
 new file mode 100644
-index 0000000..e69de29
+index 0000000..2eca797
+--- /dev/null
++++ b/dlls/dsound/tests/stream.c
+@@ -0,0 +1,146 @@
++/*
++ * When a device's audio stream starts
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <windows.h>
++#include "mmsystem.h"
++#include "initguid.h"
++#include "mmdeviceapi.h"
++#include "audiopolicy.h"
++#include "dsound.h"
++#include "wine/test.h"
++
++/* whether this process has an active audio session on the device */
++static BOOL session_active( IAudioSessionManager2 *manager )
++{
++    IAudioSessionEnumerator *sessions;
++    BOOL active = FALSE;
++    int i, count = 0;
++    HRESULT hr;
++
++    hr = IAudioSessionManager2_GetSessionEnumerator( manager, &sessions );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    if (FAILED(hr)) return FALSE;
++    IAudioSessionEnumerator_GetCount( sessions, &count );
++    for (i = 0; i < count; i++)
++    {
++        IAudioSessionControl2 *control2;
++        IAudioSessionControl *control;
++        AudioSessionState state;
++        DWORD pid = 0;
++
++        if (FAILED(IAudioSessionEnumerator_GetSession( sessions, i, &control ))) continue;
++        if (SUCCEEDED(IAudioSessionControl_QueryInterface( control, &IID_IAudioSessionControl2, (void **)&control2 )))
++        {
++            IAudioSessionControl2_GetProcessId( control2, &pid );
++            IAudioSessionControl2_Release( control2 );
++        }
++        if (pid == GetCurrentProcessId() && SUCCEEDED(IAudioSessionControl_GetState( control, &state )) &&
++            state == AudioSessionStateActive)
++            active = TRUE;
++        IAudioSessionControl_Release( control );
++    }
++    IAudioSessionEnumerator_Release( sessions );
++    return active;
++}
++
++static void test_stream_start( IMMDevice *device, HWND hwnd, BOOL primary )
++{
++    WAVEFORMATEX format = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
++    DSBUFFERDESC desc = { sizeof(desc), DSBCAPS_GLOBALFOCUS, 44100 * 4, 0, &format };
++    IAudioSessionManager2 *manager;
++    IDirectSoundBuffer *buffer;
++    IDirectSound8 *dsound;
++    HRESULT hr;
++    ULONG ref;
++
++    winetest_push_context( primary ? "primary" : "secondary" );
++    hr = IMMDevice_Activate( device, &IID_IAudioSessionManager2, CLSCTX_INPROC_SERVER, NULL, (void **)&manager );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    ok( !session_active( manager ), "active before the device.\n" );
++
++    hr = DirectSoundCreate8( NULL, &dsound, NULL );
++    ok( hr == DS_OK, "got %#lx.\n", hr );
++    if (FAILED(hr)) goto done;
++    hr = IDirectSound8_SetCooperativeLevel( dsound, hwnd, DSSCL_PRIORITY );
++    ok( hr == DS_OK, "got %#lx.\n", hr );
++    Sleep( 200 );
++    ok( !session_active( manager ), "active with a device.\n" );
++
++    if (primary)
++    {
++        desc.dwFlags = DSBCAPS_PRIMARYBUFFER;
++        desc.dwBufferBytes = 0;
++        desc.lpwfxFormat = NULL;
++    }
++    hr = IDirectSound8_CreateSoundBuffer( dsound, &desc, &buffer, NULL );
++    ok( hr == DS_OK, "got %#lx.\n", hr );
++    Sleep( 200 );
++    ok( !session_active( manager ), "active with a stopped buffer.\n" );
++
++    hr = IDirectSoundBuffer_Play( buffer, 0, 0, DSBPLAY_LOOPING );
++    ok( hr == DS_OK, "got %#lx.\n", hr );
++    Sleep( 300 );
++    ok( session_active( manager ), "not active with a playing buffer.\n" );
++
++    hr = IDirectSoundBuffer_Stop( buffer );
++    ok( hr == DS_OK, "got %#lx.\n", hr );
++    if (!primary)
++    {
++        Sleep( 200 );
++        ok( session_active( manager ), "not active after the buffer stopped.\n" );
++    }
++
++    IDirectSoundBuffer_Release( buffer );
++    ref = IDirectSound8_Release( dsound );
++    ok( !ref, "got %lu.\n", ref );
++    Sleep( 200 );
++    ok( !session_active( manager ), "active after the device.\n" );
++done:
++    IAudioSessionManager2_Release( manager );
++    winetest_pop_context();
++}
++
++START_TEST(stream)
++{
++    IMMDeviceEnumerator *enumerator;
++    IMMDevice *device;
++    HRESULT hr;
++    HWND hwnd;
++
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    hr = CoCreateInstance( &CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator,
++                           (void **)&enumerator );
++    ok( hr == S_OK, "got %#lx.\n", hr );
++    hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint( enumerator, eRender, eMultimedia, &device );
++    IMMDeviceEnumerator_Release( enumerator );
++    if (FAILED(hr))
++    {
++        skip( "no render device.\n" );
++        CoUninitialize();
++        return;
++    }
++    hwnd = CreateWindowA( "static", "dsound stream", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, 0, 0, 0, NULL );
++    test_stream_start( device, hwnd, FALSE );
++    test_stream_start( device, hwnd, TRUE );
++    DestroyWindow( hwnd );
++    IMMDevice_Release( device );
++    CoUninitialize();
++}

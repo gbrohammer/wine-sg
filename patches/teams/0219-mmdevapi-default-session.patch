@@ -1,33 +1,19 @@
 From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
-Subject: [PATCH] mmdevapi: One default session per device, and enumerate the sessions themselves.
+Subject: [PATCH] mmdevapi: Enumerate the sessions themselves.
 
-A session asked for without a GUID was made anew each time, and the session
-enumerator, which kept GUIDs, looked each session up again in GetSession:
-for the GUID-less ones that made another session on every call, so the
-list grew with each enumeration and the states shown were those of empty
-sessions. A session without streams read as expired.
+The session enumerator kept GUIDs and looked each session up again in
+GetSession, and a session without streams read as expired.
 
-On Windows the GUID-less session is the process's default session on the
-device: every control and every stream that names no GUID shares it. The
-enumerator now hands out the sessions it listed, and a session without
+The enumerator now hands out the sessions it listed, and a session without
 streams is inactive for those who hold it.
 
 New tests (mmdevapi:session), same results on Windows 11.
 ---
 diff --git a/dlls/mmdevapi/audiosessionmanager.c b/dlls/mmdevapi/audiosessionmanager.c
-index cb4df7b..dc43686 100644
+index 8eb54cb..6e7308a 100644
 --- a/dlls/mmdevapi/audiosessionmanager.c
 +++ b/dlls/mmdevapi/audiosessionmanager.c
-@@ -28,6 +28,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(mmdevapi);
- 
- extern HRESULT get_audio_session_wrapper(const GUID *guid, IMMDevice *device,
-                                          struct audio_session_wrapper **out);
-+extern HRESULT get_enumerated_session_wrapper(struct audio_session *session,
-+                                              struct audio_session_wrapper **out);
- 
- static CRITICAL_SECTION g_sessions_lock;
- static CRITICAL_SECTION_DEBUG g_sessions_lock_debug =
-@@ -52,7 +54,7 @@ struct session_enum
+@@ -49,7 +49,7 @@ struct session_enum
  {
      IAudioSessionEnumerator IAudioSessionEnumerator_iface;
      IMMDevice *device;
@@ -36,7 +22,7 @@ index cb4df7b..dc43686 100644
      int session_count;
      LONG ref;
  };
-@@ -248,12 +250,13 @@ static HRESULT WINAPI enumerator_GetSession(IAudioSessionEnumerator *iface, int
+@@ -245,12 +245,13 @@ static HRESULT WINAPI enumerator_GetSession(IAudioSessionEnumerator *iface, int
      TRACE("%p -> %d %p.\n", iface, index, session);
  
      if (!session) return E_POINTER;
@@ -53,24 +39,25 @@ index cb4df7b..dc43686 100644
      if (FAILED(hr))
          return hr;
 diff --git a/dlls/mmdevapi/mmdevapi_private.h b/dlls/mmdevapi/mmdevapi_private.h
-index c83be2f..5425150 100644
+index 983bd6f..8535429 100644
 --- a/dlls/mmdevapi/mmdevapi_private.h
 +++ b/dlls/mmdevapi/mmdevapi_private.h
-@@ -88,7 +88,8 @@ extern void main_loop_stop(void);
- extern const WCHAR drv_keyW[];
- extern void session_volume_watch(void);
- 
+@@ -166,7 +166,9 @@ extern HRESULT get_audio_session(const GUID *sessionguid, IMMDevice *device, UIN
+                                  struct audio_session **out);
+ extern HRESULT get_audio_session_wrapper(const GUID *guid, IMMDevice *device,
+                                          struct audio_session_wrapper **out);
 -extern HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count);
-+struct audio_session;
++extern HRESULT get_enumerated_session_wrapper(struct audio_session *session,
++                                              struct audio_session_wrapper **out);
 +extern HRESULT get_audio_sessions(IMMDevice *device, struct audio_session ***ret, int *ret_count);
  
- /* topology.c (Stained Glass OS 1666) */
- extern HRESULT DeviceTopology_Create(IMMDevice *device, IDeviceTopology **ppv);
+ extern struct audio_session_wrapper *session_wrapper_create(struct audio_client *client);
+ 
 diff --git a/dlls/mmdevapi/session.c b/dlls/mmdevapi/session.c
-index a3c1d44..f751ba1 100644
+index 4c336ec..6d04659 100644
 --- a/dlls/mmdevapi/session.c
 +++ b/dlls/mmdevapi/session.c
-@@ -337,13 +337,9 @@ static HRESULT WINAPI control_GetState(IAudioSessionControl2 *iface, AudioSessio
+@@ -339,13 +339,9 @@ static HRESULT WINAPI control_GetState(IAudioSessionControl2 *iface, AudioSessio
  
      sessions_lock();
  
@@ -86,24 +73,7 @@ index a3c1d44..f751ba1 100644
          params.stream = client->stream;
          wine_unix_call(is_started, &params);
          if (params.result == S_OK) {
-@@ -996,13 +992,9 @@ HRESULT get_audio_session(const GUID *guid, IMMDevice *device, UINT channels,
- 
-     TRACE("(%s, %p, %u, %p)\n", debugstr_guid(guid), device, channels, out);
- 
--    if (!guid || IsEqualGUID(guid, &GUID_NULL)) {
--        *out = session_create(&GUID_NULL, device, channels);
--        if (!*out)
--            return E_OUTOFMEMORY;
--
--        return S_OK;
--    }
-+    /* no GUID: the process's default session on the device, one for all who ask */
-+    if (!guid)
-+        guid = &GUID_NULL;
- 
-     *out = NULL;
-     LIST_FOR_EACH_ENTRY(session, &sessions, struct audio_session, entry) {
-@@ -1040,7 +1032,19 @@ HRESULT get_audio_session_wrapper(const GUID *guid, IMMDevice *device,
+@@ -1045,7 +1041,19 @@ HRESULT get_audio_session_wrapper(const GUID *guid, IMMDevice *device,
      return S_OK;
  }
  
@@ -124,7 +94,7 @@ index a3c1d44..f751ba1 100644
  {
      struct audio_session *session;
  
-@@ -1058,7 +1062,7 @@ HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count)
+@@ -1063,7 +1071,7 @@ HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count)
      *ret_count = 0;
      LIST_FOR_EACH_ENTRY(session, &sessions, struct audio_session, entry) {
          if (session->device == device)
@@ -134,10 +104,17 @@ index a3c1d44..f751ba1 100644
      return S_OK;
  }
 diff --git a/dlls/mmdevapi/tests/Makefile.in b/dlls/mmdevapi/tests/Makefile.in
-index d7408be..6d3c843 100644
+index d7408be..6034782 100644
 --- a/dlls/mmdevapi/tests/Makefile.in
 +++ b/dlls/mmdevapi/tests/Makefile.in
-@@ -7,4 +7,5 @@ SOURCES = \
+@@ -1,5 +1,6 @@
+ TESTDLL   = mmdevapi.dll
+ IMPORTS   = ole32 version user32 advapi32 winmm
++EXTRADLLFLAGS = -Wl,--allow-multiple-definition
+ 
+ SOURCES = \
+ 	capture.c \
+@@ -7,4 +8,5 @@ SOURCES = \
  	mmdevenum.c \
  	propstore.c \
  	render.c \

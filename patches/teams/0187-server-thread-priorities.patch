@@ -15,52 +15,42 @@ it, within RLIMIT_NICE or through RealtimeKit on the system bus when
 that limit does not allow it. Realtime scheduling is not used.
 ---
 diff --git a/server/Makefile.in b/server/Makefile.in
-index 02a203c..927f590 100644
+index 2bc1bd2..1a18202 100644
 --- a/server/Makefile.in
 +++ b/server/Makefile.in
-@@ -32,6 +32,7 @@ SOURCES = \
+@@ -26,8 +26,8 @@ SOURCES = \
+ 	mutex.c \
+ 	named_pipe.c \
+ 	nssworker.c \
+-	port.c \
+ 	object.c \
++	port.c \
+ 	process.c \
+ 	procfs.c \
+ 	ptrace.c \
+@@ -35,6 +35,7 @@ SOURCES = \
  	region.c \
  	registry.c \
  	request.c \
 +	scheduler.c \
+ 	security.h \
  	semaphore.c \
  	serial.c \
- 	signal.c \
-@@ -50,6 +51,8 @@ SOURCES = \
+@@ -54,7 +55,7 @@ SOURCES = \
  	wineserver.man.in \
  	winstation.c
  
-+UNIX_CFLAGS = $(DBUS_CFLAGS)
-+
- UNIX_LIBS = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
+-UNIX_CFLAGS = $(INOTIFY_CFLAGS)
++UNIX_CFLAGS = $(INOTIFY_CFLAGS) $(DBUS_CFLAGS)
+ UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
  
  unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
-diff --git a/server/process.c b/server/process.c
-index 02c0095..d05db01 100644
---- a/server/process.c
-+++ b/server/process.c
-@@ -1997,7 +1997,14 @@ DECL_HANDLER(set_process_info)
- 
-     if ((process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
-     {
--        if (req->mask & SET_PROCESS_INFO_PRIORITY) process->priority = req->priority;
-+        if (req->mask & SET_PROCESS_INFO_PRIORITY)
-+        {
-+            struct thread *thread;
-+
-+            process->priority = req->priority;
-+            LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
-+                apply_thread_priority( thread );
-+        }
-         if (req->mask & SET_PROCESS_INFO_AFFINITY) set_process_affinity( process, req->affinity );
-         /* a process restricts itself; a restriction is never lifted */
-         if (req->mask & SET_PROCESS_INFO_CHILD_POLICY) process->child_policy |= req->child_policy;
 diff --git a/server/scheduler.c b/server/scheduler.c
 new file mode 100644
-index 0000000..b2e6261
+index 0000000..b15459f
 --- /dev/null
 +++ b/server/scheduler.c
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,193 @@
 +/*
 + * Thread priorities on the host scheduler
 + *
@@ -95,6 +85,8 @@ index 0000000..b2e6261
 +
 +#include "config.h"
 +
++#ifdef __linux__
++
 +#include <errno.h>
 +#include <stdarg.h>
 +#include <stdio.h>
@@ -116,21 +108,6 @@ index 0000000..b2e6261
 +#include "object.h"
 +#include "process.h"
 +#include "thread.h"
-+
-+/* the Windows priority of a thread, from its process's class and its own */
-+static int get_base_priority( const struct thread *thread )
-+{
-+    static const int class_base[] = { 8, 4, 8, 13, 24, 6, 10 };
-+    unsigned int class = thread->process->priority;
-+    int base = class < ARRAY_SIZE(class_base) ? class_base[class] : 8;
-+    int realtime = class == PROCESS_PRIOCLASS_REALTIME;
-+
-+    if (thread->priority == THREAD_PRIORITY_TIME_CRITICAL) return realtime ? 31 : 15;
-+    if (thread->priority == THREAD_PRIORITY_IDLE) return realtime ? 16 : 1;
-+    base += thread->priority;
-+    if (realtime) return max( 16, min( 31, base ));
-+    return max( 1, min( 15, base ));
-+}
 +
 +/* nice values for Windows priorities 1 to 15; the realtime range takes 15's */
 +static const int priority_nice[16] = { 0, 19, 15, 12, 10, 7, 5, 2, 0, -2, -5, -7, -9, -11, -13, -15 };
@@ -252,11 +229,11 @@ index 0000000..b2e6261
 +/* apply a thread's Windows priority to its host thread */
 +void apply_thread_priority( struct thread *thread )
 +{
-+    int priority, nice;
++    int nice;
 +
 +    if (thread->unix_tid == -1 || thread->state == TERMINATED) return;
-+    priority = get_base_priority( thread );
-+    nice = priority_nice[min( priority, 15 )];
++    /* without the boost of a process's first thread: it is not worth a request for every process */
++    nice = priority_nice[max( 1, min( thread->priority, 15 ))];
 +    if (nice == thread->unix_nice) return;
 +
 +    if (!setpriority( PRIO_PROCESS, thread->unix_tid, nice ) || ((errno == EACCES || errno == EPERM) &&
@@ -265,62 +242,84 @@ index 0000000..b2e6261
 +    else if (debug_level)
 +        fprintf( stderr, "wineserver: cannot set nice %d for %04x: %s\n", nice, thread->id, strerror( errno ));
 +}
++
++#endif  /* __linux__ */
 diff --git a/server/thread.c b/server/thread.c
-index 73ac7bd..0cfd67c 100644
+index 554f541..1425411 100644
 --- a/server/thread.c
 +++ b/server/thread.c
-@@ -245,6 +245,7 @@ static inline void init_thread_structure( struct thread *thread )
-     thread->exit_code       = 0;
-     thread->exit_requested  = 0;
+@@ -179,40 +179,19 @@ static const struct fd_ops thread_fd_ops =
+ 
+ static struct list thread_list = LIST_INIT(thread_list);
+ 
+-#if defined(__linux__) && defined(RLIMIT_NICE)
+-static int nice_limit;
++#ifdef __linux__
+ 
++/* the priorities are applied in scheduler.c: with setpriority where RLIMIT_NICE allows it,
++ * else through RealtimeKit */
+ void init_threading(void)
+ {
+     struct rlimit rlimit;
+ 
+-    /* if wineserver has cap_sys_nice we are unlimited, but leave -20 to the user */
+-    if (!setpriority( PRIO_PROCESS, getpid(), -20 )) nice_limit = -19;
+-    setpriority( PRIO_PROCESS, getpid(), 0 );
+-
+-    if (!nice_limit && !getrlimit( RLIMIT_NICE, &rlimit ))
++    if (!getrlimit( RLIMIT_NICE, &rlimit ))
+     {
+         rlimit.rlim_cur = rlimit.rlim_max;
+         setrlimit( RLIMIT_NICE, &rlimit );
+-        if (rlimit.rlim_max <= 40) nice_limit = 20 - rlimit.rlim_max;
+-        else if (rlimit.rlim_max == -1) nice_limit = -20;
+-        if (nice_limit >= 0 && debug_level) fprintf(stderr, "wine: RLIMIT_NICE is <= 20, unable to use setpriority safely\n");
+     }
+-    if (nice_limit < 0 && debug_level) fprintf(stderr, "wine: Using setpriority to control niceness in the [%d,%d] range\n", nice_limit, -nice_limit );
+-}
+-
+-static void apply_thread_priority( struct thread *thread )
+-{
+-    int min = -nice_limit, max = nice_limit, range = max - min, niceness;
+-    int effective_priority = get_effective_thread_priority( thread );
+-
+-    if (nice_limit >= 0) return;
+-
+-    /* FIXME: handle realtime priorities using SCHED_RR if possible */
+-    if (effective_priority >= LOW_REALTIME_PRIORITY) effective_priority = LOW_REALTIME_PRIORITY - 1;
+-    /* map an NT application band [1,15] priority to [-nice_limit, nice_limit] */
+-    niceness = (min + (effective_priority - 1) * range / 14);
+-    setpriority( PRIO_PROCESS, thread->unix_tid, niceness );
+ }
+ 
+ #elif defined(__APPLE__)
+@@ -372,6 +351,7 @@ static inline void init_thread_structure( struct thread *thread )
      thread->priority        = 0;
+     thread->base_priority   = 0;
+     thread->disable_boost   = 0;
 +    thread->unix_nice       = 0;
      thread->suspend         = 0;
      thread->dbg_hidden      = 0;
-     thread->desktop_users   = 0;
-@@ -658,7 +659,10 @@ static void set_thread_info( struct thread *thread,
-         if ((req->priority >= min && req->priority <= max) ||
-             req->priority == THREAD_PRIORITY_IDLE ||
-             req->priority == THREAD_PRIORITY_TIME_CRITICAL)
-+        {
-             thread->priority = req->priority;
-+            apply_thread_priority( thread );
-+        }
-         else
-             set_error( STATUS_INVALID_PARAMETER );
-     }
-@@ -1478,6 +1482,7 @@ DECL_HANDLER(init_first_thread)
- 
-     current->unix_pid = process->unix_pid = req->unix_pid;
-     current->unix_tid = req->unix_tid;
-+    apply_thread_priority( current );
- 
-     if (!process->parent_id)
-         process->affinity = current->affinity = get_thread_affinity( current );
-@@ -1508,6 +1513,7 @@ DECL_HANDLER(init_thread)
- 
-     current->unix_pid = current->process->unix_pid;
-     current->unix_tid = req->unix_tid;
-+    apply_thread_priority( current );
-     current->teb      = req->teb;
-     current->entry_point = req->entry;
- 
+     thread->bypass_proc_suspend = 0;
 diff --git a/server/thread.h b/server/thread.h
-index 076d28f..5fe6502 100644
+index 6ae70f2..ec20c63 100644
 --- a/server/thread.h
 +++ b/server/thread.h
-@@ -87,6 +87,7 @@ struct thread
-     client_ptr_t           entry_point;   /* entry point (in client address space) */
-     affinity_t             affinity;      /* affinity mask */
-     int                    priority;      /* priority level */
+@@ -102,6 +102,7 @@ struct thread
+     int                    priority;      /* current thread priority */
+     int                    base_priority; /* base priority level (relative to process base priority class) */
+     int                    disable_boost; /* disable thread priority boost */
 +    int                    unix_nice;     /* nice value of the host thread */
      int                    suspend;       /* suspend count */
-     int                    dbg_hidden;    /* hidden from debugger */
-     obj_handle_t           desktop;       /* desktop handle */
-@@ -109,6 +110,7 @@ extern struct thread *create_thread( int fd, struct process *process,
+     bool                   is_system;     /* system thread (kernel mode only) */
+     bool                   dbg_hidden;    /* hidden from debugger */
+@@ -126,6 +127,9 @@ extern struct thread *create_thread( int fd, struct process *process,
  extern struct thread *get_thread_from_id( thread_id_t id );
  extern struct thread *get_thread_from_handle( obj_handle_t handle, unsigned int access );
  extern struct thread *get_thread_from_tid( int tid );
++#ifdef __linux__
 +extern void apply_thread_priority( struct thread *thread );
++#endif
  extern struct thread *get_thread_from_pid( int pid );
  extern struct thread *get_wait_queue_thread( struct wait_queue_entry *entry );
  extern enum select_opcode get_wait_queue_select_op( struct wait_queue_entry *entry );

@@ -28,10 +28,10 @@ checks skip where the screen cannot be read back, as under rootless
 XWayland).
 ---
 diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
-index c420f4a..dab3bc4 100644
+index e5f1c0d..85694de 100644
 --- a/dlls/dcomp/device.c
 +++ b/dlls/dcomp/device.c
-@@ -833,11 +833,14 @@ static void commit_visual(HWND window, struct composition_visual *visual, const
+@@ -838,11 +838,14 @@ static void commit_visual(HWND window, struct composition_visual *visual, const
          IDXGISwapChain1 *chain;
          DXGI_SWAP_CHAIN_DESC1 desc;
  
@@ -445,8 +445,23 @@ index f9cd3a0..fd60eca 100644
      test_device_interfaces();
 +    test_composition();
  }
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index d280db1..1350797 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1677,7 +1677,9 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+         free( surface );
+         return res;
+     }
+-    set_window_pixel_format( surface->hwnd, -1, TRUE );
++    /* what the window paints itself stays in its window surface when the frames are blended over it */
++    if (!surface->client->blended || !is_current_process_window( surface->hwnd ))
++        set_window_pixel_format( surface->hwnd, -1, TRUE );
+ 
+     vulkan_object_init( &surface->obj.obj, host_surface );
+     surface->obj.instance = instance;
 diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
-index 8dbd760..c28aaee 100644
+index dcede1b..6197f78 100644
 --- a/dlls/winex11.drv/bitblt.c
 +++ b/dlls/winex11.drv/bitblt.c
 @@ -1621,6 +1621,9 @@ struct x11drv_window_surface
@@ -459,7 +474,7 @@ index 8dbd760..c28aaee 100644
  };
  
  static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
-@@ -1969,7 +1972,8 @@ static BOOL put_over_backdrop( struct x11drv_window_surface *surface, XImage *xi
+@@ -1996,7 +1999,8 @@ static BOOL put_over_backdrop( struct x11drv_window_surface *surface, XImage *xi
          int wy = rect->top + dirty->top + y;
          for (x = 0; x < width; x++)
          {
@@ -469,7 +484,7 @@ index 8dbd760..c28aaee 100644
              int wx = rect->left + dirty->left + x;
              if (wx >= 0 && wy >= 0 && wx < bd->width && wy < bd->height) b = bd->bits[wy * bd->width + wx];
              if (a == 0xff) buf[y * width + x] = p;
-@@ -2226,6 +2230,334 @@ static void dwm_extended_frame( struct x11drv_window_surface *surface, const BIT
+@@ -2257,6 +2261,334 @@ static void dwm_extended_frame( struct x11drv_window_surface *surface, const BIT
  #endif
  }
  
@@ -804,7 +819,7 @@ index 8dbd760..c28aaee 100644
  /***********************************************************************
   *           x11drv_surface_flush
   */
-@@ -2238,6 +2570,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -2269,6 +2601,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
      XImage *ximage = surface->image->ximage;
      const unsigned char *src = color_bits;
      unsigned char *dst = (unsigned char *)ximage->data;
@@ -813,24 +828,24 @@ index 8dbd760..c28aaee 100644
  
      /* Stained Glass OS: a Linux program's window in this one (sg_embed.c) is
       * not painted over */
-@@ -2283,6 +2617,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+@@ -2333,6 +2667,7 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
  
      if (put_baked_layered( surface, ximage, rect, dirty )) ;
      else if (put_over_backdrop( surface, ximage, rect, dirty )) ;
 +    else if ((layered = put_under_layers( surface, ximage, rect, dirty, &layers, &full ))) ;
-     else if (!put_shm_image( ximage, &surface->image->shminfo, surface->window, surface->gc, rect, dirty ))
-         XPutImage( gdi_display, surface->window, surface->gc, ximage, dirty->left,
-                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
-@@ -2294,6 +2629,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
+     else if (put_image_with_alpha( surface->window, surface->gc, ximage, &surface->image->shminfo, dirty->left,
+                                    dirty->top, rect->left + dirty->left, rect->top + dirty->top,
+                                    dirty->right - dirty->left, dirty->bottom - dirty->top )) ;
+@@ -2347,6 +2682,8 @@ static BOOL x11drv_surface_flush( struct window_surface *window_surface, const R
          OffsetRect( &shown, rect->left, rect->top );
-         vulkan_surfaces_reshow( surface->window, &shown );
+         client_surfaces_reshow( surface->window, &shown );
      }
 +    /* and the layers with alpha blended over what is under them */
 +    if (layered) compose_over_gdi( surface, rect, dirty, full, &layers );
  
-     if (shape_changed)
-     {
-@@ -2327,6 +2664,7 @@ static void x11drv_surface_destroy( struct window_surface *window_surface )
+     XFlush( gdi_display );
+ 
+@@ -2361,6 +2698,7 @@ static void x11drv_surface_destroy( struct window_surface *window_surface )
      struct x11drv_window_surface *surface = get_x11_surface( window_surface );
  
      TRACE( "freeing %p\n", surface );
@@ -838,7 +853,7 @@ index 8dbd760..c28aaee 100644
      if (surface->gc) XFreeGC( gdi_display, surface->gc );
      if (surface->image) x11drv_image_destroy( surface->image );
  }
-@@ -2441,11 +2779,17 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+@@ -2476,11 +2814,17 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
      struct window_surface *previous;
      struct x11drv_win_data *data;
      BOOL glass = !layered && NtUserGetProp( hwnd, glass_prop ), bake;
@@ -858,7 +873,7 @@ index 8dbd760..c28aaee 100644
      if ((previous = *surface) && previous->funcs == &x11drv_surface_funcs)
      {
          Window window = get_x11_surface(previous)->window;
-@@ -2486,6 +2830,7 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
+@@ -2521,6 +2865,7 @@ BOOL X11DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_re
      *surface = create_surface( data->hwnd, data->whole_window, &data->vis, surface_rect,
                                 (layered || glass || bake) ? data->use_alpha : FALSE );
      if (*surface && glass && data->use_alpha) get_x11_surface( *surface )->keep_alpha = TRUE;
@@ -867,10 +882,10 @@ index 8dbd760..c28aaee 100644
  
  done:
 diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
-index 6926929..fb367c9 100644
+index 3925f17..ab3bfb8 100644
 --- a/dlls/winex11.drv/event.c
 +++ b/dlls/winex11.drv/event.c
-@@ -1444,6 +1444,28 @@ static void handle_net_supported_notify( XPropertyEvent *event )
+@@ -1424,6 +1424,28 @@ static void handle_net_active_window( XPropertyEvent *event )
  /***********************************************************************
   *           X11DRV_PropertyNotify
   */
@@ -899,20 +914,20 @@ index 6926929..fb367c9 100644
  static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
  {
      XPropertyEvent *event = &xev->xproperty;
-@@ -1455,6 +1477,8 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
-     if (event->atom == x11drv_atom(_XEMBED_INFO)) handle_xembed_info_notify( hwnd, event );
-     if (event->atom == x11drv_atom(_NET_WM_STATE)) handle_net_wm_state_notify( hwnd, event );
+@@ -1439,6 +1461,8 @@ static BOOL X11DRV_PropertyNotify( HWND hwnd, XEvent *xev )
+     if (event->atom == x11drv_atom(WM_NORMAL_HINTS)) handle_wm_normal_hints_notify( hwnd, event );
      if (event->atom == x11drv_atom(_NET_SUPPORTED)) handle_net_supported_notify( event );
+     if (event->atom == x11drv_atom(_NET_ACTIVE_WINDOW)) handle_net_active_window( event );
 +    if (event->state == PropertyNewValue && event->atom == XInternAtom( event->display, "_WINE_ALPHA_LAYERS", False ))
 +        handle_alpha_layers_notify( hwnd, event );
  
      return TRUE;
  }
-diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
-index bfd81e9..99fa50b 100644
---- a/dlls/winex11.drv/vulkan.c
-+++ b/dlls/winex11.drv/vulkan.c
-@@ -478,22 +478,22 @@ static BOOL blend_present( struct x11drv_vulkan_surface *surface, Window window,
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index 6df040c..8fb8320 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -655,22 +655,22 @@ static BOOL blend_present( struct x11drv_client_surface *surface, Window window,
  
  /* Stained Glass OS: a window that shows a DirectComposition visual with alpha
   * (Chromium's "Intermediate D3D Window": WebView2's page, transparent where
@@ -941,8 +956,8 @@ index bfd81e9..99fa50b 100644
 +
  /* an offscreen surface's X window keeps its last frame: named on the window,
   * so the process of any window in the same top-level can compose it */
- static void layer_publish( HWND hwnd, struct x11drv_vulkan_surface *surface, BOOL on )
-@@ -508,6 +508,7 @@ static void layer_publish( HWND hwnd, struct x11drv_vulkan_surface *surface, BOO
+ static void layer_publish( HWND hwnd, struct x11drv_client_surface *surface, BOOL on )
+@@ -685,6 +685,7 @@ static void layer_publish( HWND hwnd, struct x11drv_client_surface *surface, BOO
      {
          NtUserRemoveProp( hwnd, layer_propW );
          NtUserRemoveProp( hwnd, layer_alpha_propW );
@@ -950,7 +965,7 @@ index bfd81e9..99fa50b 100644
      }
  }
  
-@@ -541,7 +542,6 @@ static void layer_rect( HWND hwnd, HWND toplevel, RECT *rect )
+@@ -718,7 +719,6 @@ static void layer_rect( HWND hwnd, HWND toplevel, RECT *rect )
      }
  }
  
@@ -958,7 +973,7 @@ index bfd81e9..99fa50b 100644
  
  struct layers
  {
-@@ -587,31 +587,98 @@ static HRGN layer_region( HWND hwnd )
+@@ -764,31 +764,98 @@ static HRGN layer_region( HWND hwnd )
      return region;
  }
  
@@ -1067,11 +1082,19 @@ index bfd81e9..99fa50b 100644
  }
  
  /* REGION (HWND's visible part, relative to RECT's corner; 0: all of RECT)
+@@ -1294,6 +1361,7 @@ struct client_surface *X11DRV_CreateClientSurface( HWND hwnd, int format, BOOL r
+                                          CWColormap | CWBorderPixel | CWBackPixel, &attr );
+         if (!surface->window) goto failed;
+         surface->depth = 32;
++        surface->client.blended = surface->alpha;
+         XMapWindow( gdi_display, surface->window );
+         TRACE( "%p: a %s, offscreen window %lx with alpha\n", hwnd, surface->blend ? "glass popup" : "layer",
+                surface->window );
 diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
-index 2f39428..9f5e285 100644
+index 576ca9f..13a4eb2 100644
 --- a/dlls/winex11.drv/x11drv.h
 +++ b/dlls/winex11.drv/x11drv.h
-@@ -300,6 +300,26 @@ struct xrender_layer
+@@ -309,6 +309,26 @@ struct xrender_layer
  };
  extern BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
                                      const struct xrender_layer *layers, unsigned int count );
@@ -1097,12 +1120,12 @@ index 2f39428..9f5e285 100644
 +extern BOOL read_window_gdi_layer( Display *display, Window window, struct xrender_layer *layer );
  extern BOOL xrender_copy_area( Drawable src, Drawable dst, Region clip, int src_x, int src_y, int dst_x, int dst_y,
                                 unsigned int width, unsigned int height );
- extern BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region );
+ extern void drawable_visual( Drawable drawable, XVisualInfo *visual );
 diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
-index 51f1fae..3cd877e 100644
+index b677e7c..3db57df 100644
 --- a/dlls/winex11.drv/xrender.c
 +++ b/dlls/winex11.drv/xrender.c
-@@ -2378,17 +2378,28 @@ BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN reg
+@@ -2374,17 +2374,28 @@ static Region x_region_from_rgn( HRGN region, const RECT *rect )
   * lower sibling's swap chain included (Teams' video). Here every such frame
   * is kept in an offscreen X window; LAYERS (bottom to top, in WINDOW's
   * coordinates) are composed on the X server -- the opaque ones copied, those
@@ -1135,7 +1158,7 @@ index 51f1fae..3cd877e 100644
      Pixmap tmp;
      unsigned int i;
  
-@@ -2401,7 +2412,9 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+@@ -2397,7 +2408,9 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
      X11DRV_expect_error( gdi_display, format_error, NULL );
      tmp = XCreatePixmap( gdi_display, window, width, height, dst_format->depth );
      tmp_pict = pXRenderCreatePicture( gdi_display, tmp, dst_format, 0, &pa );
@@ -1146,7 +1169,7 @@ index 51f1fae..3cd877e 100644
      for (i = 0; i < count; i++)
      {
          RECT r;
-@@ -2413,11 +2426,7 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+@@ -2409,11 +2422,7 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
          pXRenderFreePicture( gdi_display, src_pict );
      }
      dst_pict = pXRenderCreatePicture( gdi_display, window, dst_format, 0, &pa );
@@ -1159,16 +1182,34 @@ index 51f1fae..3cd877e 100644
      pXRenderComposite( gdi_display, PictOpSrc, tmp_pict, 0, dst_pict, 0, 0, 0, 0,
                         rect->left, rect->top, width, height );
      pXRenderFreePicture( gdi_display, dst_pict );
-@@ -2440,6 +2449,12 @@ BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
+@@ -2436,6 +2445,18 @@ BOOL xrender_copy_area( Drawable src, Drawable dst, Region clip, int src_x, int
      return FALSE;
  }
  
++BOOL xrender_compose_layers( Window window, const RECT *rect, HRGN region,
++                             const struct xrender_layer *layers, unsigned int count )
++{
++    return FALSE;
++}
++
 +BOOL xrender_compose_layers_clip( Window window, const RECT *rect, Region clip,
 +                                  const struct xrender_layer *layers, unsigned int count )
 +{
 +    return FALSE;
 +}
 +
- BOOL xrender_copy_frame( Drawable src, Window window, const RECT *rect, HRGN region )
+ const struct gdi_dc_funcs *X11DRV_XRender_Init(void)
  {
-     return FALSE;
+     TRACE("XRender support not compiled in.\n");
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 9932e9a..6f068d7 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -287,6 +287,7 @@ struct client_surface
+     LONG                               offscreen;      /* client window is offscreen */
+     RECT                               virtual_rect;   /* virtual size and position in the toplevel ancestor, relative to its visible rect */
+     RECT                               monitor_rect;   /* raw physical size and position in the toplevel ancestor, relative to its visible rect */
++    BOOL                               blended;        /* frames have alpha, the driver blends them over what the window paints */
+     BOOL                               raw;            /* use the raw physical position and size for the host client surface */
+ };
+ 

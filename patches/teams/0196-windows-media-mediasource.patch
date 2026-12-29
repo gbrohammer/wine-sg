@@ -15,14 +15,14 @@ gets IMediaSource2 to 4, IMediaSourceStatics and IMediaPlaybackSource;
 windows.media.mediaproperties.idl no longer imports it (an import cycle).
 ---
 diff --git a/dlls/windows.media/Makefile.in b/dlls/windows.media/Makefile.in
-index dbe9679..007a30b 100644
+index 21fac96..1a6afd2 100644
 --- a/dlls/windows.media/Makefile.in
 +++ b/dlls/windows.media/Makefile.in
-@@ -1,7 +1,14 @@
+@@ -1,8 +1,15 @@
  MODULE  = windows.media.dll
 -IMPORTS = combase advapi32
-+UNIXLIB = windows.media.so
 +IMPORTS = combase advapi32 shlwapi
++UNIXLIB = windows.media.so
 +UNIX_CFLAGS = $(FFMPEG_CFLAGS)
 +UNIX_LIBS = $(FFMPEG_LIBS)
  
@@ -30,9 +30,10 @@ index dbe9679..007a30b 100644
 +	async.c \
  	captions.c \
  	classes.idl \
--	main.c
-+	main.c \
+ 	main.c \
+-	transcoder.c
 +	mediasource.c \
++	transcoder.c \
 +	unixlib.c \
 +	weakref.c
 diff --git a/dlls/windows.media/async.c b/dlls/windows.media/async.c
@@ -440,17 +441,27 @@ index 0000000..042967b
 +    return S_OK;
 +}
 diff --git a/dlls/windows.media/classes.idl b/dlls/windows.media/classes.idl
-index 12424bb..2976abe 100644
+index 3f40d43..eef679d 100644
 --- a/dlls/windows.media/classes.idl
 +++ b/dlls/windows.media/classes.idl
-@@ -20,4 +20,5 @@
+@@ -22,11 +22,15 @@
+ #pragma winrt ns_prefix
  
- #pragma makedep register
+ import "windows.media.closedcaptioning.idl";
++import "windows.media.core.idl";
+ import "windows.media.transcoding.idl";
  
-+#include "windows.media.core.idl"
- #include "windows.media.closedcaptioning.idl"
+ namespace Windows.Media.ClosedCaptioning {
+     runtimeclass ClosedCaptionProperties;
+ }
++namespace Windows.Media.Core {
++    runtimeclass MediaSource;
++}
+ namespace Windows.Media.Transcoding {
+     runtimeclass MediaTranscoder;
+ }
 diff --git a/dlls/windows.media/main.c b/dlls/windows.media/main.c
-index cc25bf6..233ff7d 100644
+index a178765..6ac9994 100644
 --- a/dlls/windows.media/main.c
 +++ b/dlls/windows.media/main.c
 @@ -19,11 +19,22 @@
@@ -476,10 +487,10 @@ index cc25bf6..233ff7d 100644
  HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
  {
      /* There are no COM classes here, only runtime classes. */
-@@ -44,6 +55,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
- 
-     if (!wcscmp( buffer, RuntimeClass_Windows_Media_ClosedCaptioning_ClosedCaptionProperties ))
+@@ -46,6 +57,8 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
          IActivationFactory_QueryInterface( captions_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_Media_Transcoding_MediaTranscoder ))
+         IActivationFactory_QueryInterface( media_transcoder_factory, &IID_IActivationFactory, (void **)factory );
 +    if (!wcscmp( buffer, RuntimeClass_Windows_Media_Core_MediaSource ))
 +        IActivationFactory_QueryInterface( media_source_factory, &IID_IActivationFactory, (void **)factory );
  
@@ -487,10 +498,10 @@ index cc25bf6..233ff7d 100644
      return CLASS_E_CLASSNOTAVAILABLE;
 diff --git a/dlls/windows.media/mediasource.c b/dlls/windows.media/mediasource.c
 new file mode 100644
-index 0000000..44fe567
+index 0000000..7dadef8
 --- /dev/null
 +++ b/dlls/windows.media/mediasource.c
-@@ -0,0 +1,601 @@
+@@ -0,0 +1,594 @@
 +/* WinRT Windows.Media.Core.MediaSource Implementation
 + *
 + * This library is free software; you can redistribute it and/or
@@ -610,7 +621,7 @@ index 0000000..44fe567
 +    return S_OK;
 +}
 +
-+static HRESULT WINAPI media_source_add_OpenOperationCompleted( IMediaSource2 *iface, IInspectable *handler,
++static HRESULT WINAPI media_source_add_OpenOperationCompleted( IMediaSource2 *iface, ITypedEventHandler_MediaSource_IInspectable *handler,
 +                                                               EventRegistrationToken *token )
 +{
 +    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
@@ -698,7 +709,7 @@ index 0000000..44fe567
 +
 +DEFINE_IINSPECTABLE( media_source3, IMediaSource3, struct media_source, IMediaSource2_iface )
 +
-+static HRESULT WINAPI media_source3_add_StateChanged( IMediaSource3 *iface, IInspectable *handler, EventRegistrationToken *token )
++static HRESULT WINAPI media_source3_add_StateChanged( IMediaSource3 *iface, ITypedEventHandler_MediaSource_IInspectable *handler, EventRegistrationToken *token )
 +{
 +    FIXME( "iface %p, handler %p, token %p stub!\n", iface, handler, token );
 +    token->value = 0;
@@ -779,25 +790,18 @@ index 0000000..44fe567
 +{
 +    WCHAR path[MAX_PATH];
 +    DWORD len = ARRAY_SIZE(path);
-+    OBJECT_ATTRIBUTES attr;
-+    UNICODE_STRING nt_name;
-+    ULONG size = 256;
-+    char *buffer = NULL;
-+    NTSTATUS status;
++    char *buffer, *name;
 +
 +    if (FAILED(PathCreateFromUrlW( url, path, &len, 0 ))) return NULL;
-+    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL )) return NULL;
-+    InitializeObjectAttributes( &attr, &nt_name, 0, 0, NULL );
-+    for (;;)
++    /* the Unix name of a missing file is none either */
++    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return NULL;
++    if (!(name = wine_get_unix_file_name( path ))) return NULL;
++    if ((buffer = malloc( strlen( name ) + 6 )))
 +    {
-+        if (!(buffer = malloc( size + 5 ))) break;
-+        memcpy( buffer, "file:", 5 );
-+        if (!(status = wine_nt_to_unix_file_name( &attr, buffer + 5, &size, FILE_OPEN ))) break;
-+        free( buffer );
-+        buffer = NULL;
-+        if (status != STATUS_BUFFER_TOO_SMALL) break;
++        strcpy( buffer, "file:" );
++        strcat( buffer, name );
 +    }
-+    RtlFreeUnicodeString( &nt_name );
++    HeapFree( GetProcessHeap(), 0, name );
 +    return buffer;
 +}
 +
@@ -1093,7 +1097,7 @@ index 0000000..44fe567
 +
 +IActivationFactory *media_source_factory = &media_source_statics.IActivationFactory_iface;
 diff --git a/dlls/windows.media/private.h b/dlls/windows.media/private.h
-index f8756da..ab761b4 100644
+index ba61c8d..40e554e 100644
 --- a/dlls/windows.media/private.h
 +++ b/dlls/windows.media/private.h
 @@ -23,11 +23,16 @@
@@ -1113,18 +1117,23 @@ index f8756da..ab761b4 100644
  
  #define WIDL_using_Windows_Foundation
  #define WIDL_using_Windows_Foundation_Collections
-@@ -36,8 +41,35 @@
+@@ -36,14 +41,39 @@
  #include "windows.ui.h"
  #define WIDL_using_Windows_Media_ClosedCaptioning
  #include "windows.media.closedcaptioning.h"
-+#define WIDL_using_Windows_Storage
+-#define WIDL_using_Windows_Storage_Streams
+ #define WIDL_using_Windows_Storage
 +#define WIDL_using_Windows_Storage_Streams
 +#define WIDL_using_Windows_Media_Core
 +#define WIDL_using_Windows_Media_Playback
+ #define WIDL_using_Windows_Media_MediaProperties
+ #define WIDL_using_Windows_Media_Transcoding
+ #include "windows.media.transcoding.h"
 +#include "windows.media.core.h"
 +#include "mferror.h"
  
  extern IActivationFactory *captions_factory;
+ extern IActivationFactory *media_transcoder_factory;
 +extern IActivationFactory *media_source_factory;
 +
 +typedef HRESULT (*async_action_callback)( IInspectable *invoker );
@@ -1526,10 +1535,10 @@ index 0000000..16668bb
 +    if (weak) IWeakReference_Release( &weak->IWeakReference_iface );
 +}
 diff --git a/include/windows.media.core.idl b/include/windows.media.core.idl
-index 7eb30ca..c3d8df8 100644
+index 7eb30ca..4f913b6 100644
 --- a/include/windows.media.core.idl
 +++ b/include/windows.media.core.idl
-@@ -45,8 +45,40 @@ import "windows.storage.fileproperties.idl";
+@@ -45,8 +45,44 @@ import "windows.storage.fileproperties.idl";
  import "windows.storage.streams.idl";
  import "windows.ui.idl";
  
@@ -1556,6 +1565,10 @@ index 7eb30ca..c3d8df8 100644
 +
 +    runtimeclass MediaSource;
 +
++    declare {
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, IInspectable *>;
++    }
++
 +    [
 +        contract(Windows.Foundation.UniversalApiContract, 2.0)
 +    ]
@@ -1570,7 +1583,7 @@ index 7eb30ca..c3d8df8 100644
  
      [
          contract(Windows.Foundation.UniversalApiContract, 1.0),
-@@ -55,4 +87,91 @@ namespace Windows.Media.Core {
+@@ -55,4 +91,91 @@ namespace Windows.Media.Core {
      interface IMediaSource : IInspectable
      {
      }
@@ -1585,7 +1598,7 @@ index 7eb30ca..c3d8df8 100644
 +        requires Windows.Media.Playback.IMediaPlaybackSource,
 +                 Windows.Foundation.IClosable
 +    {
-+        [eventadd] HRESULT OpenOperationCompleted([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
++        [eventadd] HRESULT OpenOperationCompleted([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
 +        [eventremove] HRESULT OpenOperationCompleted([in] EventRegistrationToken token);
 +        [propget] HRESULT CustomProperties([out, retval] IInspectable **value);
 +        [propget] HRESULT Duration([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> **value);
@@ -1604,7 +1617,7 @@ index 7eb30ca..c3d8df8 100644
 +                 Windows.Media.Playback.IMediaPlaybackSource,
 +                 Windows.Foundation.IClosable
 +    {
-+        [eventadd] HRESULT StateChanged([in] IInspectable *handler, [out, retval] EventRegistrationToken *token);
++        [eventadd] HRESULT StateChanged([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, IInspectable *> *handler, [out, retval] EventRegistrationToken *token);
 +        [eventremove] HRESULT StateChanged([in] EventRegistrationToken token);
 +        [propget] HRESULT State([out, retval] Windows.Media.Core.MediaSourceState *value);
 +        HRESULT Reset();

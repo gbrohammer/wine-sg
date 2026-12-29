@@ -1,5 +1,5 @@
 From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
-Subject: [PATCH] mmdevapi, winepulse.drv: end the timer thread of an idle render stream
+Subject: [PATCH] winepulse.drv: End the timer thread of an idle render stream
 
 Programs keep the streams they have stopped, for example for their session
 control: a player that makes one stream per track keeps them all. Since 0228
@@ -21,39 +21,8 @@ realtime after nine tracks, and the sink's monitor had no gap in 49 s.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
-diff --git a/dlls/mmdevapi/client.c b/dlls/mmdevapi/client.c
-index 760568c..ffa1f63 100644
---- a/dlls/mmdevapi/client.c
-+++ b/dlls/mmdevapi/client.c
-@@ -1016,8 +1016,14 @@ static HRESULT WINAPI client_Start(IAudioClient3 *iface)
-     }
- 
-     params.stream = This->stream;
-+    params.timer_ended = FALSE;
-     wine_unix_call(start, &params);
- 
-+    if (params.timer_ended && This->timer_thread) {
-+        /* not waited for: it is past its last use of the stream, and ending it may need the loader lock */
-+        CloseHandle(This->timer_thread);
-+        This->timer_thread = NULL;
-+    }
-     if (SUCCEEDED(params.result) && !This->timer_thread) {
-         if ((This->timer_thread = CreateThread(NULL, 0, timer_loop_func, This, 0, NULL)))
-             SetThreadPriority(This->timer_thread, THREAD_PRIORITY_TIME_CRITICAL);
-diff --git a/dlls/mmdevapi/unixlib.h b/dlls/mmdevapi/unixlib.h
-index adf3de0..fd51a28 100644
---- a/dlls/mmdevapi/unixlib.h
-+++ b/dlls/mmdevapi/unixlib.h
-@@ -81,6 +81,7 @@ struct start_params
- {
-     stream_handle stream;
-     HRESULT result;
-+    BOOL timer_ended; /* the stream was idle and its timer thread has ended: it needs a new one */
- };
- 
- struct stop_params
 diff --git a/dlls/winepulse.drv/pulse.c b/dlls/winepulse.drv/pulse.c
-index c1d719c..16621e3 100644
+index f4533ee..c8e27f5 100644
 --- a/dlls/winepulse.drv/pulse.c
 +++ b/dlls/winepulse.drv/pulse.c
 @@ -82,6 +82,7 @@ struct pulse_stream
@@ -64,15 +33,15 @@ index c1d719c..16621e3 100644
  
      INT64 clock_lastpos, clock_written;
  
-@@ -2125,7 +2126,6 @@ static NTSTATUS pulse_release_stream(void *args)
-     if(params->timer_thread) {
+@@ -2149,7 +2150,6 @@ static NTSTATUS pulse_release_stream(void *args)
+     if(stream->timer_thread) {
          pulse_lock();
          stream->please_quit = TRUE;
 -        pulse_broadcast();  /* a stopped render stream's timer may be waiting for a start */
          pulse_unlock();
-         NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
-         NtClose(params->timer_thread);
-@@ -2481,17 +2481,14 @@ static NTSTATUS pulse_timer_loop(void *args)
+         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
+         NtClose(stream->timer_thread);
+@@ -2504,17 +2504,14 @@ static void pulse_timer_loop(void *args)
  
          /* Windows signals a stopped render stream for about 40 periods more, then the stream
           * is idle until it is started again: its program may keep it (with its session
@@ -96,14 +65,19 @@ index c1d719c..16621e3 100644
          }
          if (stream->started) stream->stopped_periods = 0;
          else stream->stopped_periods++;
-@@ -2617,7 +2614,9 @@ static NTSTATUS pulse_start(void *args)
+@@ -2639,7 +2636,14 @@ static NTSTATUS pulse_start(void *args)
      {
          stream->started = TRUE;
          stream->just_started = TRUE;
 -        pulse_broadcast();  /* wakes the timer of a stream that was idle */
 +        stream->stopped_periods = 0;
-+        params->timer_ended = stream->timer_ended;
-+        stream->timer_ended = FALSE;
++        if (stream->timer_ended)
++        {
++            /* the thread of a stream that was idle; it is past its last use of the stream */
++            NtClose(stream->timer_thread);
++            stream->timer_thread = NULL;
++            stream->timer_ended = FALSE;
++        }
      }
      pulse_unlock();
-     return STATUS_SUCCESS;
+     if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, pulse_timer_loop, stream );

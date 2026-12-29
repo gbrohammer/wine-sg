@@ -37,5 +37,8 @@ expect "ucrt-terminate: exit 0xc0000409, event code c0000409 module ucrtbase.dll
 expect "msvcrt-abort: exit 0x3, event code 40000015 module abort-probe.exe" "msvcrt abort: STATUS_FATAL_APP_EXIT reported at the caller, exit code 3"
 expect "ucrt-abort-handler: exit 0xc0000409, event code c0000409 module ucrtbase.dll" "a SIGABRT handler that returns: still a fail-fast"
 expect "ucrt-abort-nofault: exit 0x3, no event" "_CALL_REPORTFAULT cleared: exit code 3, no report"
+expect "msvcr120-abort: exit 0xc0000409, event code c0000409 module msvcr120.dll" "msvcr120 abort: a fail-fast, like the UCRT"
+expect "msvcr120-abort-handler: exit 0xc0000409, event code c0000409 module msvcr120.dll" "msvcr120, after a handler: the same"
+expect "msvcr120-abort-nofault: exit 0x3, no event" "msvcr120, _CALL_REPORTFAULT cleared: exit code 3"
 [ $RC = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL"
 exit $RC

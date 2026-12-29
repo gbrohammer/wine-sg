@@ -92,6 +92,14 @@ wireplumber.profiles = { main = { monitor.alsa = disabled monitor.alsa-midi = di
 EOF
 export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR" PULSE_RUNTIME_PATH="$XDG_RUNTIME_DIR/pulse"
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native" DBUS_SESSION_BUS_ADDRESS=disabled:
+# scratch-home.sh keeps gates off the machine's system bus. RealtimeKit is what this gate measures:
+# a bus of its own passes on calls to it and to nothing else there (no logind, NetworkManager, UDisks).
+if command -v xdg-dbus-proxy >/dev/null && [ -S /run/dbus/system_bus_socket ]; then
+    xdg-dbus-proxy unix:path=/run/dbus/system_bus_socket "$T/rtkit-bus" --filter --talk=org.freedesktop.RealtimeKit1 \
+        >/dev/null 2>&1 & PIDS="$PIDS $!"
+    i=0; while [ ! -S "$T/rtkit-bus" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$T/rtkit-bus"
+fi
 PIPEWIRE_CONFIG_DIR="$T/pw" pipewire > "$T/pw.log" 2>&1 & pw=$!; PIDS="$PIDS $pw"
 # Its main thread answers the PulseAudio protocol (flow control); it is not realtime, and under
 # this load it alone left 1-5 ms gaps a run. Wine's part is what is measured: raise it.
@@ -137,6 +145,12 @@ run() {
         [ "$(cat $q/comm 2>/dev/null)" = wineserver ] || continue
         [ "$({ tr '\0' '\n' < $q/environ; } 2>/dev/null | sed -n 's/^WINEPREFIX=//p')" = "$WINEPREFIX" ] || continue
         awk '{ sub(/^.*\) /, ""); split($0, f, " "); print f[17] }' $q/stat > "$T/server.nice.$1"
+    done
+    # how many of the program's threads the host schedules as realtime (policy 2, SCHED_RR)
+    for q in /proc/[0-9]*; do
+        case "$(cat $q/comm 2>/dev/null)" in audioload-prob*) ;; *) continue ;; esac
+        [ "$({ tr '\0' '\n' < $q/environ; } 2>/dev/null | sed -n 's/^WINEPREFIX=//p')" = "$WINEPREFIX" ] || continue
+        cat $q/task/*/stat 2>/dev/null | awk '{ sub(/^.*\) /, ""); split($0, f, " "); n += f[39] == 2 } END { print n + 0 }' > "$T/realtime.$1"
     done
     wait $probe; LOAD=""
     kill $rec 2>/dev/null; wait $rec 2>/dev/null
@@ -201,6 +215,14 @@ if [ -n "$srv" ] && [ "$srv" -lt 0 ]; then pass "the wineserver serves a Pro Aud
 elif gdbus introspect --system --dest org.freedesktop.RealtimeKit1 --object-path /org/freedesktop/RealtimeKit1 >/dev/null 2>&1 \
      || [ "$(ulimit -e)" -gt 20 ]; then fail "the wineserver stayed at nice ${srv:-?} while a Pro Audio thread played"
 else echo "SKIP  neither RealtimeKit nor RLIMIT_NICE: the wineserver cannot be raised"; fi
+
+# the program's own thread, and the two of Wine's sound driver (main loop and the stream's timer),
+# which may be threads of the Unix side without a TEB: without them realtime the sound breaks up
+rt=$(cat "$T/realtime.mmcss" 2>/dev/null)
+if [ "${rt:-0}" -ge 3 ]; then pass "the Pro Audio thread and Wine's sound threads are realtime ($rt)"
+elif gdbus introspect --system --dest org.freedesktop.RealtimeKit1 --object-path /org/freedesktop/RealtimeKit1 >/dev/null 2>&1; then
+    fail "only ${rt:-no} realtime threads: Wine's sound threads run at normal priority"
+else echo "SKIP  no RealtimeKit: no realtime threads"; fi
 
 # a time-critical thread that keeps its CPU: back to normal scheduling, the process lives on
 # (the 32-bit one: the signal comes while a WoW64 thread runs 32-bit code)

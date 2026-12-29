@@ -90,8 +90,21 @@ DISPLAY= timeout -s KILL 300 "$WINE" wineboot -i >/dev/null 2>&1
 "$WINESERVER" -w
 cp "$T/audioidle-probe.exe" "$WINEPREFIX/drive_c/"
 C="$WINEPREFIX/drive_c"
-(cd "$C" && WINEDEBUG=-all timeout -s KILL 60 "$WINE" audioidle-probe.exe > "$T/probe.out" 2>/dev/null)
-tr -d '\r' < "$T/probe.out" > "$T/out"; sed 's/^/  /' "$T/out"
+# the host threads of the probe, which hold the sound threads whichever side of Wine runs them
+host_threads() {
+    for d in /proc/[0-9]*; do
+        case "$(cat "$d/comm" 2>/dev/null)" in audioidle-prob*) ;; *) continue ;; esac
+        tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$WINEPREFIX" && { ls "$d/task" | wc -l; return; }
+    done
+}
+(cd "$C" && WINEDEBUG=-all timeout -s KILL 60 "$WINE" audioidle-probe.exe > "$T/probe.out" 2>/dev/null) &
+RUN=$!; COUNTS=
+for stage in base playing idle; do
+    i=0; while ! grep -q "^stage $stage" "$T/probe.out" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+    sleep 0.3; COUNTS="$COUNTS $(host_threads)"
+done
+wait $RUN
+{ echo "threads$COUNTS"; tr -d '\r' < "$T/probe.out"; } > "$T/out"; sed 's/^/  /' "$T/out"
 set -- $(sed -n 's/^threads //p' "$T/out")
 [ $# = 3 ] && [ "$2" -ge $(($1 + 12)) ] && pass "12 playing streams have their threads ($1 -> $2)" || fail "playing: ${*:-no output}"
 [ $# = 3 ] && [ "$3" -le $(($1 + 1)) ] && pass "stopped streams have none ($3)" || fail "stopped streams keep threads: ${*:-no output}"

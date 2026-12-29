@@ -27,25 +27,29 @@ Compared with a Windows 11 guest that had the same MediaTek radio:
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
 diff --git a/dlls/bluetoothapis/main.c b/dlls/bluetoothapis/main.c
-index 660d442..0ee4e99 100644
+index 34abf35..3584038 100644
 --- a/dlls/bluetoothapis/main.c
 +++ b/dlls/bluetoothapis/main.c
-@@ -620,8 +620,8 @@ DWORD WINAPI BluetoothGetRadioInfo(HANDLE radio, PBLUETOOTH_RADIO_INFO info)
+@@ -437,11 +437,12 @@ DWORD WINAPI BluetoothGetRadioInfo( HANDLE radio, PBLUETOOTH_RADIO_INFO info )
+         return GetLastError();
  
-     memset(info, 0, sizeof(*info));
-     info->dwSize = sizeof(*info);
--    /* the driver reports the address in BTH_ADDR order, the reverse of BLUETOOTH_ADDRESS */
--    info->address.ullLong = __builtin_bswap64(local.localInfo.address);
-+    /* on Windows BLUETOOTH_ADDRESS.ullLong is the BTH_ADDR itself (rgBytes[0] its lowest byte) */
-+    info->address.ullLong = local.localInfo.address;
-     MultiByteToWideChar(CP_UTF8, 0, local.localInfo.name, -1, info->szName, ARRAY_SIZE(info->szName));
-     info->szName[ARRAY_SIZE(info->szName) - 1] = 0;
-     info->ulClassofDevice = local.localInfo.classOfDevice;
+     if (radio_info.localInfo.flags & BDIF_ADDRESS)
+-        info->address.ullLong = RtlUlonglongByteSwap( radio_info.localInfo.address ) >> 16;
++        /* on Windows BLUETOOTH_ADDRESS.ullLong is the BTH_ADDR itself (rgBytes[0] its lowest byte) */
++        info->address.ullLong = radio_info.localInfo.address;
+     if (radio_info.localInfo.flags & BDIF_COD)
+         info->ulClassofDevice = radio_info.localInfo.classOfDevice;
+     if (radio_info.localInfo.flags & BDIF_NAME)
+-        MultiByteToWideChar( CP_ACP, 0, radio_info.localInfo.name, -1, info->szName, ARRAY_SIZE( info->szName ) );
++        MultiByteToWideChar( CP_UTF8, 0, radio_info.localInfo.name, -1, info->szName, ARRAY_SIZE( info->szName ) );
+ 
+     info->lmpSubversion = radio_info.radioInfo.lmpSubversion;
+     info->manufacturer = radio_info.radioInfo.mfg;
 diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
-index 4cbb9b2..6d83fdf 100644
+index 8d28ec4..4996213 100644
 --- a/dlls/ntoskrnl.exe/pnp.c
 +++ b/dlls/ntoskrnl.exe/pnp.c
-@@ -96,6 +96,37 @@ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WC
+@@ -95,6 +95,10 @@ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WC
      return irp_status.Status;
  }
  
@@ -53,40 +57,37 @@ index 4cbb9b2..6d83fdf 100644
 + * (IRP_MN_QUERY_DEVICE_TEXT), which Windows keeps as its DeviceDesc when no
 + * INF gives one -- a raw device's, such as the radio manager's
 + * "Generic software device" */
-+static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, WCHAR **text )
-+{
-+    IO_STACK_LOCATION *irpsp;
-+    IO_STATUS_BLOCK irp_status;
-+    KEVENT event;
-+    IRP *irp;
-+
-+    *text = NULL;
-+    device = IoGetAttachedDevice( device );
-+
-+    KeInitializeEvent( &event, NotificationEvent, FALSE );
-+    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
-+        return STATUS_NO_MEMORY;
-+
-+    irpsp = IoGetNextIrpStackLocation( irp );
-+    irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_TEXT;
-+    irpsp->Parameters.QueryDeviceText.DeviceTextType = type;
-+    irpsp->Parameters.QueryDeviceText.LocaleId = GetUserDefaultLCID();
-+
-+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-+    if (IoCallDriver( device, irp ) == STATUS_PENDING)
-+        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
-+
-+    if (!irp_status.Status) *text = (WCHAR *)irp_status.Information;
-+    return irp_status.Status;
-+}
-+
- static NTSTATUS send_pnp_irp( DEVICE_OBJECT *device, UCHAR minor )
+ static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, WCHAR **text )
  {
      IO_STACK_LOCATION *irpsp;
-@@ -402,6 +433,15 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set, DEVICE_OB
-         return;
+@@ -102,6 +106,7 @@ static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, W
+     KEVENT event;
+     IRP *irp;
+ 
++    *text = NULL;
+     device = IoGetAttachedDevice( device );
+ 
+     KeInitializeEvent( &event, NotificationEvent, FALSE );
+@@ -111,13 +116,13 @@ static NTSTATUS get_device_text( DEVICE_OBJECT *device, DEVICE_TEXT_TYPE type, W
+     irpsp = IoGetNextIrpStackLocation( irp );
+     irpsp->MinorFunction = IRP_MN_QUERY_DEVICE_TEXT;
+     irpsp->Parameters.QueryDeviceText.DeviceTextType = type;
+-    irpsp->Parameters.QueryDeviceText.LocaleId = 0;
++    irpsp->Parameters.QueryDeviceText.LocaleId = GetUserDefaultLCID();
+ 
+     irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+     if (IoCallDriver( device, irp ) == STATUS_PENDING)
+         KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
+ 
+-    *text = (WCHAR *)irp_status.Information;
++    if (!irp_status.Status) *text = (WCHAR *)irp_status.Information;
+     return irp_status.Status;
+ }
+ 
+@@ -704,6 +709,15 @@ static void enumerate_new_device( DEVICE_OBJECT *device, HDEVINFO set, DEVICE_OB
      }
  
+     wine_device->level = CONTAINING_RECORD(parent_device, struct wine_device, device_obj)->level + 1;
 +    /* no INF named it: the bus driver's description, as Windows takes it */
 +    if (!SetupDiGetDeviceRegistryPropertyW( set, &sp_device, SPDRP_DEVICEDESC, NULL, NULL, 0, NULL ) &&
 +        GetLastError() != ERROR_INSUFFICIENT_BUFFER && !get_device_text( device, DeviceTextDescription, &id ) && id)
@@ -99,49 +100,2237 @@ index 4cbb9b2..6d83fdf 100644
      start_device( device, set, &sp_device );
  }
  
+diff --git a/dlls/setupapi/devinst.c b/dlls/setupapi/devinst.c
+index 3783fa8..9bc0403 100644
+--- a/dlls/setupapi/devinst.c
++++ b/dlls/setupapi/devinst.c
+@@ -1901,6 +1901,7 @@ BOOL WINAPI SetupDiGetDeviceInstanceIdW(HDEVINFO devinfo, SP_DEVINFO_DATA *devic
+         return FALSE;
+     }
+     lstrcpyW(DeviceInstanceId, device->instanceId);
++    wcsupr(DeviceInstanceId);  /* upper case, unlike the registry key's name */
+     if (RequiredSize)
+         *RequiredSize = lstrlenW(device->instanceId) + 1;
+     return TRUE;
 diff --git a/dlls/windows.devices.bluetooth/bluetoothadapter.c b/dlls/windows.devices.bluetooth/bluetoothadapter.c
-index 99e3da3..dee0746 100644
+index c5333d3..ff1b565 100644
 --- a/dlls/windows.devices.bluetooth/bluetoothadapter.c
 +++ b/dlls/windows.devices.bluetooth/bluetoothadapter.c
-@@ -397,8 +397,8 @@ static HRESULT WINAPI adapter_GetRadioAsync( IBluetoothAdapter *iface, IAsyncOpe
-     TRACE( "iface %p, operation %p.\n", iface, operation );
+@@ -1,7 +1,6 @@
+ /* WinRT Windows.Devices.Bluetooth BluetoothAdapter Implementation
+  *
+  * Copyright (C) 2023 Mohamad Al-Jaf
+- * Copyright (C) 2026 Vibhav Pant
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -19,430 +18,482 @@
+  */
  
-     if (!operation) return E_POINTER;
--    /* the adapter id is the radio's device interface path, which is also the radio's id */
--    return bluetooth_radio_async( impl->id, operation );
-+    /* the radio is the radio manager's device with the adapter's address */
-+    return bluetooth_adapter_radio_async( impl->id, operation );
+ #include "private.h"
++#include "bthsdpdef.h"
++#include "bluetoothapis.h"
+ #include "roapi.h"
+ #include "setupapi.h"
++#include "winioctl.h"
++#include "bthdef.h"
++#include "bthioctl.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bluetooth);
+ 
+-struct bluetoothadapter_statics
++
++/* ---- completed async operations ---- */
++
++/* An IAsyncOperation<BluetoothAdapter*> that has already completed: the result is known when it is created. */
++
++struct done_op
+ {
+-    IActivationFactory IActivationFactory_iface;
+-    IBluetoothAdapterStatics IBluetoothAdapterStatics_iface;
++    IAsyncOperation_BluetoothAdapter IAsyncOperation_iface;
++    IAsyncInfo IAsyncInfo_iface;
+     LONG ref;
++    IUnknown *result;
++    IAsyncOperationCompletedHandler_BluetoothAdapter *handler;
++    BOOL closed;
+ };
+ 
+-static inline struct bluetoothadapter_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++static inline struct done_op *impl_from_op( IAsyncOperation_BluetoothAdapter *iface )
+ {
+-    return CONTAINING_RECORD( iface, struct bluetoothadapter_statics, IActivationFactory_iface );
++    return CONTAINING_RECORD( iface, struct done_op, IAsyncOperation_iface );
  }
  
- static const IBluetoothAdapterVtbl adapter_vtbl =
-@@ -498,8 +498,8 @@ static HRESULT find_adapter( const WCHAR *id, struct adapter **out )
-         adapter->IBluetoothAdapter2_iface.lpVtbl = &adapter2_vtbl;
-         adapter->IBluetoothAdapter3_iface.lpVtbl = &adapter3_vtbl;
-         adapter->ref = 1;
--        /* the driver reports the address in the byte order of the BTH_ADDR type */
--        adapter->address = __builtin_bswap64( info.localInfo.address );
+-static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++static inline struct done_op *impl_from_info( IAsyncInfo *iface )
+ {
+-    struct bluetoothadapter_statics *impl = impl_from_IActivationFactory( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    return CONTAINING_RECORD( iface, struct done_op, IAsyncInfo_iface );
++}
+ 
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, &IID_IActivationFactory ))
++static HRESULT done_op_query_interface( struct done_op *op, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsyncOperation_BluetoothAdapter ))
+     {
+-        *out = &impl->IActivationFactory_iface;
+-        IInspectable_AddRef( *out );
++        IAsyncOperation_BluetoothAdapter_AddRef( (*out = &op->IAsyncOperation_iface) );
+         return S_OK;
+     }
+-
+-    if (IsEqualGUID( iid, &IID_IBluetoothAdapterStatics ))
++    if (IsEqualGUID( iid, &IID_IAsyncInfo ))
+     {
+-        *out = &impl->IBluetoothAdapterStatics_iface;
+-        IInspectable_AddRef( *out );
++        IAsyncInfo_AddRef( (*out = &op->IAsyncInfo_iface) );
+         return S_OK;
+     }
+-
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+ }
+ 
+-static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++static ULONG done_op_add_ref( struct done_op *op )
+ {
+-    struct bluetoothadapter_statics *impl = impl_from_IActivationFactory( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+-    return ref;
++    return InterlockedIncrement( &op->ref );
+ }
+ 
+-static ULONG WINAPI factory_Release( IActivationFactory *iface )
++static ULONG done_op_release( struct done_op *op )
+ {
+-    struct bluetoothadapter_statics *impl = impl_from_IActivationFactory( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++    ULONG ref = InterlockedDecrement( &op->ref );
++
++    if (!ref)
++    {
++        if (op->handler) IAsyncOperationCompletedHandler_BluetoothAdapter_Release( op->handler );
++        if (op->result) IUnknown_Release( op->result );
++        free( op );
++    }
+     return ref;
+ }
+ 
+-static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++static HRESULT WINAPI op_QueryInterface( IAsyncOperation_BluetoothAdapter *iface, REFIID iid, void **out )
+ {
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
++    return done_op_query_interface( impl_from_op( iface ), iid, out );
+ }
+ 
+-static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++static ULONG WINAPI op_AddRef( IAsyncOperation_BluetoothAdapter *iface )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    return done_op_add_ref( impl_from_op( iface ) );
+ }
+ 
+-static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++static ULONG WINAPI op_Release( IAsyncOperation_BluetoothAdapter *iface )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    return done_op_release( impl_from_op( iface ) );
+ }
+ 
+-static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++static HRESULT WINAPI op_GetIids( IAsyncOperation_BluetoothAdapter *iface, ULONG *count, IID **iids )
+ {
+-    FIXME( "iface %p, instance %p stub!\n", iface, instance );
+-    return E_NOTIMPL;
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    **iids = IID_IAsyncOperation_BluetoothAdapter;
++    *count = 1;
++    return S_OK;
+ }
+ 
+-static const struct IActivationFactoryVtbl factory_vtbl =
++static HRESULT WINAPI op_GetRuntimeClassName( IAsyncOperation_BluetoothAdapter *iface, HSTRING *name )
+ {
+-    factory_QueryInterface,
+-    factory_AddRef,
+-    factory_Release,
+-    /* IInspectable methods */
+-    factory_GetIids,
+-    factory_GetRuntimeClassName,
+-    factory_GetTrustLevel,
+-    /* IActivationFactory methods */
+-    factory_ActivateInstance,
++    static const WCHAR class_name[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Devices.Bluetooth.BluetoothAdapter>";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI op_GetTrustLevel( IAsyncOperation_BluetoothAdapter *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI op_put_Completed( IAsyncOperation_BluetoothAdapter *iface, IAsyncOperationCompletedHandler_BluetoothAdapter *handler )
++{
++    struct done_op *op = impl_from_op( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++
++    if (op->closed) return E_ILLEGAL_METHOD_CALL;
++    if (op->handler) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    if (!handler) return S_OK;
++
++    IAsyncOperationCompletedHandler_BluetoothAdapter_AddRef( (op->handler = handler) );
++    /* already completed: the handler runs at once */
++    IAsyncOperationCompletedHandler_BluetoothAdapter_Invoke( handler, iface, Completed );
++    return S_OK;
++}
++
++static HRESULT WINAPI op_get_Completed( IAsyncOperation_BluetoothAdapter *iface, IAsyncOperationCompletedHandler_BluetoothAdapter **handler )
++{
++    struct done_op *op = impl_from_op( iface );
++
++    if (op->closed) return E_ILLEGAL_METHOD_CALL;
++    if ((*handler = op->handler)) IAsyncOperationCompletedHandler_BluetoothAdapter_AddRef( *handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI op_GetResults( IAsyncOperation_BluetoothAdapter *iface, IBluetoothAdapter **results )
++{
++    struct done_op *op = impl_from_op( iface );
++
++    if (!results) return E_POINTER;
++    if (op->closed) return E_ILLEGAL_METHOD_CALL;
++    *results = NULL;
++    if (op->result) return IUnknown_QueryInterface( op->result, &IID_IBluetoothAdapter, (void **)results );
++    return S_OK;
++}
++
++static const IAsyncOperation_BluetoothAdapterVtbl op_vtbl =
++{
++    op_QueryInterface, op_AddRef, op_Release, op_GetIids, op_GetRuntimeClassName, op_GetTrustLevel,
++    op_put_Completed, op_get_Completed, op_GetResults,
+ };
+ 
+-DEFINE_IINSPECTABLE( bluetoothadapter_statics, IBluetoothAdapterStatics, struct bluetoothadapter_statics, IActivationFactory_iface )
++static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return done_op_query_interface( impl_from_info( iface ), iid, out );
++}
+ 
+-static HRESULT WINAPI bluetoothadapter_statics_GetDeviceSelector( IBluetoothAdapterStatics *iface, HSTRING *result )
++static ULONG WINAPI info_AddRef( IAsyncInfo *iface )
+ {
+-    static const WCHAR *default_res = L"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" "
+-                                      L"AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
++    return done_op_add_ref( impl_from_info( iface ) );
++}
+ 
+-    TRACE( "iface %p, result %p.\n", iface, result );
++static ULONG WINAPI info_Release( IAsyncInfo *iface )
++{
++    return done_op_release( impl_from_info( iface ) );
++}
+ 
+-    if (!result) return E_POINTER;
+-    return WindowsCreateString( default_res, wcslen(default_res), result );
++static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    **iids = IID_IAsyncInfo;
++    *count = 1;
++    return S_OK;
+ }
+ 
+-static HRESULT bluetoothadapter_get_adapter_async( IUnknown *invoker, IUnknown *params, PROPVARIANT *result, BOOL called_async );
++static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name )
++{
++    return op_GetRuntimeClassName( &impl_from_info( iface )->IAsyncOperation_iface, name );
++}
+ 
+-static HRESULT WINAPI bluetoothadapter_statics_FromIdAsync( IBluetoothAdapterStatics *iface, HSTRING id, IAsyncOperation_BluetoothAdapter **operation )
++static HRESULT WINAPI info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level )
+ {
+-    static const WCHAR *class_name = RuntimeClass_Windows_Foundation_PropertyValue;
+-    IPropertyValueStatics *statics;
+-    IInspectable *id_propval;
+-    HSTRING_HEADER hdr;
+-    HSTRING str;
+-    HRESULT hr;
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
+ 
+-    TRACE( "iface %p, id %s, operation %p\n", iface, debugstr_hstring(id), operation );
+-#ifndef SG_MUTANT_BT_NULL_OPERATION
+-    /* Stained Glass OS (3557): no place for the operation is E_POINTER, as WinRT methods answer */
+-    if (!operation) return E_POINTER;
+-#endif
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    if (impl_from_info( iface )->closed) return E_ILLEGAL_METHOD_CALL;
++    *id = 1;
++    return S_OK;
++}
+ 
+-    if (FAILED((hr = WindowsCreateStringReference( class_name, wcslen( class_name ), &hdr, &str )))) return hr;
+-    if (FAILED((hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics )))) return hr;
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct done_op *op = impl_from_info( iface );
++    *status = op->closed ? 4 : Completed;
++    return op->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++}
+ 
+-    hr = IPropertyValueStatics_CreateString( statics, id, &id_propval );
+-    IPropertyValueStatics_Release( statics );
+-    if (FAILED(hr)) return hr;
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *code )
++{
++    struct done_op *op = impl_from_info( iface );
++    *code = op->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
++    return *code;
++}
+ 
+-    hr = async_operation_inspectable_create( &IID_IAsyncOperation_BluetoothAdapter,
+-                                             (IUnknown *)iface,
+-                                             (IUnknown *)id_propval,
+-                                             bluetoothadapter_get_adapter_async,
+-                                             (IAsyncOperation_IInspectable **)operation );
+-    IInspectable_Release( id_propval );
+-    return hr;
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
++{
++    return impl_from_info( iface )->closed ? E_ILLEGAL_METHOD_CALL : S_OK;
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_statics_GetDefaultAsync( IBluetoothAdapterStatics *iface, IAsyncOperation_BluetoothAdapter **operation )
++static HRESULT WINAPI info_Close( IAsyncInfo *iface )
+ {
+-    TRACE( "iface %p, operation %p\n", iface, operation );
+-#ifndef SG_MUTANT_BT_NULL_OPERATION
+-    /* Stained Glass OS (3557): no place for the operation is E_POINTER, as WinRT methods answer */
+-    if (!operation) return E_POINTER;
+-#endif
+-    return async_operation_inspectable_create( &IID_IAsyncOperation_BluetoothAdapter,
+-                                               (IUnknown *)iface,
+-                                               NULL,
+-                                               bluetoothadapter_get_adapter_async,
+-                                               (IAsyncOperation_IInspectable **)operation );
+-    return E_NOTIMPL;
++    impl_from_info( iface )->closed = TRUE;
++    return S_OK;
+ }
+ 
+-static const struct IBluetoothAdapterStaticsVtbl bluetoothadapter_statics_vtbl =
++static const IAsyncInfoVtbl info_vtbl =
+ {
+-    bluetoothadapter_statics_QueryInterface,
+-    bluetoothadapter_statics_AddRef,
+-    bluetoothadapter_statics_Release,
+-    /* IInspectable methods */
+-    bluetoothadapter_statics_GetIids,
+-    bluetoothadapter_statics_GetRuntimeClassName,
+-    bluetoothadapter_statics_GetTrustLevel,
+-    /* IBluetoothAdapterStatics methods */
+-    bluetoothadapter_statics_GetDeviceSelector,
+-    bluetoothadapter_statics_FromIdAsync,
+-    bluetoothadapter_statics_GetDefaultAsync,
++    info_QueryInterface, info_AddRef, info_Release, info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close,
+ };
+ 
+-static struct bluetoothadapter_statics bluetoothadapter_statics =
++/* "result" may be NULL: the operation then completes with a null object */
++static HRESULT async_BluetoothAdapter_create_completed( IUnknown *result, IAsyncOperation_BluetoothAdapter **out )
+ {
+-    {&factory_vtbl},
+-    {&bluetoothadapter_statics_vtbl},
+-    1,
+-};
++    struct done_op *op;
+ 
+-IActivationFactory *bluetoothadapter_factory = &bluetoothadapter_statics.IActivationFactory_iface;
++    *out = NULL;
++    if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
++    op->IAsyncOperation_iface.lpVtbl = &op_vtbl;
++    op->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    op->ref = 1;
++    if ((op->result = result)) IUnknown_AddRef( result );
++    *out = &op->IAsyncOperation_iface;
++    return S_OK;
++}
+ 
+-struct bluetoothadapter
++
++/* ---- BluetoothAdapter ---- */
++
++struct adapter
+ {
+     IBluetoothAdapter IBluetoothAdapter_iface;
+     IBluetoothAdapter2 IBluetoothAdapter2_iface;
+     IBluetoothAdapter3 IBluetoothAdapter3_iface;
+-    HSTRING id;
+-    HANDLE radio;
+     LONG ref;
++    WCHAR *id;
++    UINT64 address;
+ };
+ 
+-static inline struct bluetoothadapter *impl_from_IBluetoothAdapter( IBluetoothAdapter *iface )
++static inline struct adapter *impl_from_IBluetoothAdapter( IBluetoothAdapter *iface )
+ {
+-    return CONTAINING_RECORD( iface, struct bluetoothadapter, IBluetoothAdapter_iface );
++    return CONTAINING_RECORD( iface, struct adapter, IBluetoothAdapter_iface );
+ }
+ 
+-static WINAPI HRESULT bluetoothadapter_QueryInterface( IBluetoothAdapter *iface, REFIID iid, void **out )
++static HRESULT WINAPI adapter_QueryInterface( IBluetoothAdapter *iface, REFIID iid, void **out )
+ {
+-    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p\n", iface, debugstr_guid( iid ), out );
++    struct adapter *impl = impl_from_IBluetoothAdapter( iface );
+ 
+-    if (IsEqualGUID(iid, &IID_IUnknown) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, &IID_IBluetoothAdapter ))
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBluetoothAdapter ))
+     {
+-        IBluetoothAdapter_AddRef(( *out = iface ));
++        IBluetoothAdapter_AddRef( (*out = &impl->IBluetoothAdapter_iface) );
+         return S_OK;
+     }
+     if (IsEqualGUID( iid, &IID_IBluetoothAdapter2 ))
+     {
+-        IBluetoothAdapter2_AddRef(( *out = &impl->IBluetoothAdapter2_iface ));
++        IBluetoothAdapter2_AddRef( (*out = &impl->IBluetoothAdapter2_iface) );
+         return S_OK;
+     }
+     if (IsEqualGUID( iid, &IID_IBluetoothAdapter3 ))
+     {
+-        IBluetoothAdapter3_AddRef(( *out = &impl->IBluetoothAdapter3_iface ));
++        IBluetoothAdapter3_AddRef( (*out = &impl->IBluetoothAdapter3_iface) );
+         return S_OK;
+     }
+-
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     return E_NOINTERFACE;
+ }
+ 
+-static WINAPI ULONG bluetoothadapter_AddRef( IBluetoothAdapter *iface )
++static ULONG WINAPI adapter_AddRef( IBluetoothAdapter *iface )
+ {
+-    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+-    return ref;
++    return InterlockedIncrement( &impl_from_IBluetoothAdapter( iface )->ref );
+ }
+ 
+-static WINAPI ULONG bluetoothadapter_Release( IBluetoothAdapter *iface )
++static ULONG WINAPI adapter_Release( IBluetoothAdapter *iface )
+ {
+-    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
++    struct adapter *impl = impl_from_IBluetoothAdapter( iface );
+     ULONG ref = InterlockedDecrement( &impl->ref );
+ 
+-    TRACE("iface %p decreasing refcount to %lu.\n", iface, ref );
+-
+     if (!ref)
+     {
+-        WindowsDeleteString( impl->id );
+-        CloseHandle( impl->radio );
++        free( impl->id );
+         free( impl );
+     }
+     return ref;
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_GetIids( IBluetoothAdapter *iface, ULONG *iid_count, IID **iids )
++static HRESULT WINAPI adapter_GetIids( IBluetoothAdapter *iface, ULONG *count, IID **iids )
+ {
+-    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
+-
+-    if (!iid_count || !iids) return E_POINTER;
++    if (!count || !iids) return E_POINTER;
+     if (!(*iids = CoTaskMemAlloc( 3 * sizeof(IID) ))) return E_OUTOFMEMORY;
+     (*iids)[0] = IID_IBluetoothAdapter;
+     (*iids)[1] = IID_IBluetoothAdapter2;
+     (*iids)[2] = IID_IBluetoothAdapter3;
+-    *iid_count = 3;
++    *count = 3;
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_GetRuntimeClassName( IBluetoothAdapter *iface, HSTRING *class_name )
++static HRESULT WINAPI adapter_GetRuntimeClassName( IBluetoothAdapter *iface, HSTRING *name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    if (!name) return E_POINTER;
++    return WindowsCreateString( RuntimeClass_Windows_Devices_Bluetooth_BluetoothAdapter,
++                                wcslen( RuntimeClass_Windows_Devices_Bluetooth_BluetoothAdapter ), name );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_GetTrustLevel( IBluetoothAdapter *iface, TrustLevel *trust_level )
++static HRESULT WINAPI adapter_GetTrustLevel( IBluetoothAdapter *iface, TrustLevel *level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_get_DeviceId( IBluetoothAdapter *iface, HSTRING *id )
++static HRESULT WINAPI adapter_get_DeviceId( IBluetoothAdapter *iface, HSTRING *value )
+ {
+-    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
+-    TRACE( "iface %p, id %p\n", iface, id );
+-    return WindowsDuplicateString( impl->id, id );
++    struct adapter *impl = impl_from_IBluetoothAdapter( iface );
++
++    if (!value) return E_POINTER;
++    return WindowsCreateString( impl->id, wcslen( impl->id ), value );
+ }
+ 
+-static HRESULT WINAPI bluetoothadpter_get_BluetoothAddress( IBluetoothAdapter *iface, UINT64 *addr )
++static HRESULT WINAPI adapter_get_BluetoothAddress( IBluetoothAdapter *iface, UINT64 *value )
+ {
+-    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
+-    BLUETOOTH_RADIO_INFO info = {0};
+-    DWORD ret;
++    if (!value) return E_POINTER;
++    *value = impl_from_IBluetoothAdapter( iface )->address;
++    return S_OK;
++}
+ 
+-    TRACE( "iface %p, addr %p\n", iface, addr );
++/* BlueZ adapters speak both classic and LE, and can be central or peripheral */
++static HRESULT adapter_flag( boolean *value, boolean flag )
++{
++    if (!value) return E_POINTER;
++    *value = flag;
++    return S_OK;
++}
+ 
+-    info.dwSize = sizeof( info );
+-    ret = BluetoothGetRadioInfo( impl->radio, &info );
+-    if (!ret)
+-        *addr = info.address.ullLong;
+-    return HRESULT_FROM_WIN32( ret );
++static HRESULT WINAPI adapter_get_IsClassicSupported( IBluetoothAdapter *iface, boolean *value )
++{
++    return adapter_flag( value, TRUE );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_get_IsClassicSupported( IBluetoothAdapter *iface, boolean *value )
++static HRESULT WINAPI adapter_get_IsLowEnergySupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    return adapter_flag( value, TRUE );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_get_IsLowEnergySupported( IBluetoothAdapter *iface, boolean *value )
++static HRESULT WINAPI adapter_get_IsPeripheralRoleSupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME("iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    return adapter_flag( value, TRUE );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_get_IsPeripheralRoleSupported( IBluetoothAdapter *iface, boolean *value )
++static HRESULT WINAPI adapter_get_IsCentralRoleSupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    return adapter_flag( value, TRUE );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_get_IsCentralRoleSupported( IBluetoothAdapter *iface, boolean *value )
++static HRESULT WINAPI adapter_get_IsAdvertisementOffloadSupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    return adapter_flag( value, FALSE );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_get_IsAdvertisementOffloadSupported( IBluetoothAdapter *iface, boolean *value )
++/* the interface of the radio manager's devices, whose path is a Radio's id */
++static const GUID GUID_RADIO_MANAGER_INTERFACE = { 0xa8804298, 0x2d5f, 0x42e3, { 0x95, 0x31, 0x9c, 0x8c, 0x39, 0xeb, 0x29, 0xce } };
++
++/* the id of the radio with this address, NULL when there is none */
++static HSTRING find_radio_id( UINT64 address )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    char buffer[sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) + MAX_PATH * sizeof(WCHAR)];
++    SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer;
++    SP_DEVICE_INTERFACE_DATA data = { sizeof(data) };
++    HSTRING id = NULL;
++    HDEVINFO devinfo;
++    DWORD i;
++
++    devinfo = SetupDiGetClassDevsW( &GUID_RADIO_MANAGER_INTERFACE, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE );
++    if (devinfo == INVALID_HANDLE_VALUE) return NULL;
++
++    detail->cbSize = sizeof(*detail);
++    for (i = 0; !id && SetupDiEnumDeviceInterfaces( devinfo, NULL, &GUID_RADIO_MANAGER_INTERFACE, i, &data ); i++)
++    {
++        BTH_LOCAL_RADIO_INFO info;
++        HANDLE device;
++        DWORD size;
++
++        if (!SetupDiGetDeviceInterfaceDetailW( devinfo, &data, detail, sizeof(buffer), NULL, NULL )) continue;
++        device = CreateFileW( detail->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                              NULL, OPEN_EXISTING, 0, NULL );
++        if (device == INVALID_HANDLE_VALUE) continue;
++        if (DeviceIoControl( device, IOCTL_BTH_GET_LOCAL_INFO, NULL, 0, &info, sizeof(info), &size, NULL ) &&
++            info.localInfo.address == address)
++            WindowsCreateString( detail->DevicePath, wcslen( detail->DevicePath ), &id );
++        CloseHandle( device );
++    }
++    SetupDiDestroyDeviceInfoList( devinfo );
++    return id;
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter_GetRadioAsync( IBluetoothAdapter *iface, IAsyncOperation_Radio **async_op )
++static HRESULT WINAPI adapter_GetRadioAsync( IBluetoothAdapter *iface, IAsyncOperation_Radio **operation )
+ {
+-    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
+-    IActivationFactory *factory;
++    struct adapter *impl = impl_from_IBluetoothAdapter( iface );
+     IRadioStatics *statics;
+-    HSTRING class_name;
++    HSTRING str;
+     HRESULT hr;
+ 
+-    TRACE( "iface %p, async_op %p.\n", iface, async_op );
++    TRACE( "iface %p, operation %p.\n", iface, operation );
+ 
+-    if (!async_op) return E_POINTER;
+-    /* the adapter id is the radio's device interface path, which is also the Radio's id */
++    if (!operation) return E_POINTER;
+     if (FAILED(hr = WindowsCreateString( RuntimeClass_Windows_Devices_Radios_Radio,
+-                                         wcslen( RuntimeClass_Windows_Devices_Radios_Radio ), &class_name )))
++                                         wcslen( RuntimeClass_Windows_Devices_Radios_Radio ), &str )))
+         return hr;
+-    hr = RoGetActivationFactory( class_name, &IID_IActivationFactory, (void **)&factory );
+-    WindowsDeleteString( class_name );
+-    if (FAILED(hr)) return hr;
+-    hr = IActivationFactory_QueryInterface( factory, &IID_IRadioStatics, (void **)&statics );
+-    IActivationFactory_Release( factory );
++    hr = RoGetActivationFactory( str, &IID_IRadioStatics, (void **)&statics );
++    WindowsDeleteString( str );
+     if (FAILED(hr)) return hr;
+-    hr = IRadioStatics_FromIdAsync( statics, impl->id, async_op );
++
++    /* the radio is the radio manager's device with the adapter's address */
++    str = find_radio_id( impl->address );
++    hr = IRadioStatics_FromIdAsync( statics, str, operation );
++    WindowsDeleteString( str );
+     IRadioStatics_Release( statics );
+     return hr;
+ }
+ 
+-static const IBluetoothAdapterVtbl bluetoothadapter_vtbl =
+-{
+-    /* IUnknown */
+-    bluetoothadapter_QueryInterface,
+-    bluetoothadapter_AddRef,
+-    bluetoothadapter_Release,
+-    /* IInspectable */
+-    bluetoothadapter_GetIids,
+-    bluetoothadapter_GetRuntimeClassName,
+-    bluetoothadapter_GetTrustLevel,
+-    /* IBluetoothAdapter */
+-    bluetoothadapter_get_DeviceId,
+-    bluetoothadpter_get_BluetoothAddress,
+-    bluetoothadapter_get_IsClassicSupported,
+-    bluetoothadapter_get_IsLowEnergySupported,
+-    bluetoothadapter_get_IsPeripheralRoleSupported,
+-    bluetoothadapter_get_IsCentralRoleSupported,
+-    bluetoothadapter_get_IsAdvertisementOffloadSupported,
+-    bluetoothadapter_GetRadioAsync,
++static const IBluetoothAdapterVtbl adapter_vtbl =
++{
++    adapter_QueryInterface, adapter_AddRef, adapter_Release, adapter_GetIids, adapter_GetRuntimeClassName,
++    adapter_GetTrustLevel, adapter_get_DeviceId, adapter_get_BluetoothAddress, adapter_get_IsClassicSupported,
++    adapter_get_IsLowEnergySupported, adapter_get_IsPeripheralRoleSupported, adapter_get_IsCentralRoleSupported,
++    adapter_get_IsAdvertisementOffloadSupported, adapter_GetRadioAsync,
+ };
+ 
+-DEFINE_IINSPECTABLE( bluetoothadapter2, IBluetoothAdapter2, struct bluetoothadapter, IBluetoothAdapter_iface )
++DEFINE_IINSPECTABLE( adapter2, IBluetoothAdapter2, struct adapter, IBluetoothAdapter_iface )
+ 
+ /* GUESSED: BlueZ controllers are LE Secure Connections and BR/EDR Secure Connections capable
+  * (kernel 4.x and later); the host's real capability is not queried. */
+-static HRESULT WINAPI bluetoothadapter2_get_AreClassicSecureConnectionsSupported( IBluetoothAdapter2 *iface, boolean *value )
++static HRESULT WINAPI adapter2_get_AreClassicSecureConnectionsSupported( IBluetoothAdapter2 *iface, boolean *value )
+ {
+     TRACE( "iface %p, value %p.\n", iface, value );
+-    if (!value) return E_POINTER;
+-    *value = TRUE;
+-    return S_OK;
++    return adapter_flag( value, TRUE );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter2_get_AreLowEnergySecureConnectionsSupported( IBluetoothAdapter2 *iface, boolean *value )
++static HRESULT WINAPI adapter2_get_AreLowEnergySecureConnectionsSupported( IBluetoothAdapter2 *iface, boolean *value )
+ {
+     TRACE( "iface %p, value %p.\n", iface, value );
+-    if (!value) return E_POINTER;
+-    *value = TRUE;
+-    return S_OK;
++    return adapter_flag( value, TRUE );
+ }
+ 
+-static const IBluetoothAdapter2Vtbl bluetoothadapter2_vtbl =
++static const IBluetoothAdapter2Vtbl adapter2_vtbl =
+ {
+-    /* IUnknown */
+-    bluetoothadapter2_QueryInterface,
+-    bluetoothadapter2_AddRef,
+-    bluetoothadapter2_Release,
+-    /* IInspectable */
+-    bluetoothadapter2_GetIids,
+-    bluetoothadapter2_GetRuntimeClassName,
+-    bluetoothadapter2_GetTrustLevel,
+-    /* IBluetoothAdapter2 */
+-    bluetoothadapter2_get_AreClassicSecureConnectionsSupported,
+-    bluetoothadapter2_get_AreLowEnergySecureConnectionsSupported,
++    adapter2_QueryInterface, adapter2_AddRef, adapter2_Release, adapter2_GetIids, adapter2_GetRuntimeClassName,
++    adapter2_GetTrustLevel, adapter2_get_AreClassicSecureConnectionsSupported,
++    adapter2_get_AreLowEnergySecureConnectionsSupported,
+ };
+ 
+-DEFINE_IINSPECTABLE( bluetoothadapter3, IBluetoothAdapter3, struct bluetoothadapter, IBluetoothAdapter_iface )
++DEFINE_IINSPECTABLE( adapter3, IBluetoothAdapter3, struct adapter, IBluetoothAdapter_iface )
+ 
+-/* Extended advertising is not offered; GUESSED: the legacy advertising payload limit of 31 bytes. */
+-static HRESULT WINAPI bluetoothadapter3_get_IsExtendedAdvertisingSupported( IBluetoothAdapter3 *iface, boolean *value )
++/* Extended advertising is not offered (adapter_get_IsAdvertisementOffloadSupported says no
++ * likewise); GUESSED: the legacy advertising payload limit of 31 bytes. */
++static HRESULT WINAPI adapter3_get_IsExtendedAdvertisingSupported( IBluetoothAdapter3 *iface, boolean *value )
+ {
+     TRACE( "iface %p, value %p.\n", iface, value );
+-    if (!value) return E_POINTER;
+-    *value = FALSE;
+-    return S_OK;
++    return adapter_flag( value, FALSE );
+ }
+ 
+-static HRESULT WINAPI bluetoothadapter3_get_MaxAdvertisementDataLength( IBluetoothAdapter3 *iface, UINT32 *value )
++static HRESULT WINAPI adapter3_get_MaxAdvertisementDataLength( IBluetoothAdapter3 *iface, UINT32 *value )
+ {
+     TRACE( "iface %p, value %p.\n", iface, value );
+     if (!value) return E_POINTER;
+@@ -450,102 +501,235 @@ static HRESULT WINAPI bluetoothadapter3_get_MaxAdvertisementDataLength( IBluetoo
+     return S_OK;
+ }
+ 
+-static const IBluetoothAdapter3Vtbl bluetoothadapter3_vtbl =
++static const IBluetoothAdapter3Vtbl adapter3_vtbl =
+ {
+-    /* IUnknown */
+-    bluetoothadapter3_QueryInterface,
+-    bluetoothadapter3_AddRef,
+-    bluetoothadapter3_Release,
+-    /* IInspectable */
+-    bluetoothadapter3_GetIids,
+-    bluetoothadapter3_GetRuntimeClassName,
+-    bluetoothadapter3_GetTrustLevel,
+-    /* IBluetoothAdapter3 */
+-    bluetoothadapter3_get_IsExtendedAdvertisingSupported,
+-    bluetoothadapter3_get_MaxAdvertisementDataLength,
++    adapter3_QueryInterface, adapter3_AddRef, adapter3_Release, adapter3_GetIids, adapter3_GetRuntimeClassName,
++    adapter3_GetTrustLevel, adapter3_get_IsExtendedAdvertisingSupported, adapter3_get_MaxAdvertisementDataLength,
+ };
+ 
+-static HRESULT create_bluetoothadapter( const WCHAR *path, IBluetoothAdapter **out )
++/* The first present radio interface (or the one named "id") as an adapter; NULL when there is none. */
++static HRESULT find_adapter( const WCHAR *id, struct adapter **out )
+ {
+-    struct bluetoothadapter *impl;
+-    HRESULT hr;
++    char buffer[sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) + MAX_PATH * sizeof(WCHAR)];
++    SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer;
++    SP_DEVICE_INTERFACE_DATA data = { sizeof(data) };
++    HDEVINFO devinfo;
++    DWORD i;
+ 
+-    if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
+-    impl->IBluetoothAdapter_iface.lpVtbl = &bluetoothadapter_vtbl;
+-    impl->IBluetoothAdapter2_iface.lpVtbl = &bluetoothadapter2_vtbl;
+-    impl->IBluetoothAdapter3_iface.lpVtbl = &bluetoothadapter3_vtbl;
+-    impl->radio = CreateFileW( path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL );
+-    if (impl->radio == INVALID_HANDLE_VALUE)
+-    {
+-        free( impl );
+-        return HRESULT_FROM_WIN32( GetLastError() );
+-    }
+-    if (FAILED((hr = WindowsCreateString( path, wcslen( path ), &impl->id ))))
++    *out = NULL;
++    devinfo = SetupDiGetClassDevsW( &GUID_BLUETOOTH_RADIO_INTERFACE, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE );
++    if (devinfo == INVALID_HANDLE_VALUE) return S_OK;
++
++    detail->cbSize = sizeof(*detail);
++    for (i = 0; SetupDiEnumDeviceInterfaces( devinfo, NULL, &GUID_BLUETOOTH_RADIO_INTERFACE, i, &data ); i++)
+     {
+-        CloseHandle( impl->radio );
+-        free( impl );
+-        return hr;
++        BTH_LOCAL_RADIO_INFO info;
++        struct adapter *adapter;
++        HANDLE device;
++        DWORD size;
++        BOOL ok;
++
++        if (!SetupDiGetDeviceInterfaceDetailW( devinfo, &data, detail, sizeof(buffer), NULL, NULL )) continue;
++        if (id && wcsicmp( id, detail->DevicePath )) continue;
++
++        device = CreateFileW( detail->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                              NULL, OPEN_EXISTING, 0, NULL );
++        if (device == INVALID_HANDLE_VALUE) continue;
++        ok = DeviceIoControl( device, IOCTL_BTH_GET_LOCAL_INFO, NULL, 0, &info, sizeof(info), &size, NULL );
++        CloseHandle( device );
++        if (!ok) continue;
++
++        if (!(adapter = calloc( 1, sizeof(*adapter) )) || !(adapter->id = wcsdup( detail->DevicePath )))
++        {
++            free( adapter );
++            SetupDiDestroyDeviceInfoList( devinfo );
++            return E_OUTOFMEMORY;
++        }
++        adapter->IBluetoothAdapter_iface.lpVtbl = &adapter_vtbl;
++        adapter->IBluetoothAdapter2_iface.lpVtbl = &adapter2_vtbl;
++        adapter->IBluetoothAdapter3_iface.lpVtbl = &adapter3_vtbl;
++        adapter->ref = 1;
 +        /* the BTH_ADDR is the address as Windows gives it, 0x907abe9c5ef0 for 90:7A:BE:9C:5E:F0 */
 +        adapter->address = info.localInfo.address;
-         *out = adapter;
-         break;
++        *out = adapter;
++        break;
      }
-diff --git a/dlls/windows.devices.bluetooth/private.h b/dlls/windows.devices.bluetooth/private.h
-index b06f8c7..707c28b 100644
---- a/dlls/windows.devices.bluetooth/private.h
-+++ b/dlls/windows.devices.bluetooth/private.h
-@@ -40,6 +40,7 @@
- extern IActivationFactory *bluetoothadapter_factory;
- extern IActivationFactory *radio_factory;
- extern HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation );
-+extern HRESULT bluetooth_adapter_radio_async( const WCHAR *adapter_path, IAsyncOperation_Radio **operation );
- extern IActivationFactory *bluetoothledevice_factory;
- extern IActivationFactory *bluetoothleappearance_factory;
+-    impl->ref = 1;
+-    *out = &impl->IBluetoothAdapter_iface;
++    SetupDiDestroyDeviceInfoList( devinfo );
+     return S_OK;
+ }
  
-diff --git a/dlls/windows.devices.bluetooth/radio.c b/dlls/windows.devices.bluetooth/radio.c
-index 61c55ee..43ff3cb 100644
---- a/dlls/windows.devices.bluetooth/radio.c
-+++ b/dlls/windows.devices.bluetooth/radio.c
-@@ -42,7 +42,8 @@ struct done_op
+-static HRESULT bluetoothadapter_get_adapter_async( IUnknown *invoker, IUnknown *params, PROPVARIANT *result, BOOL called_async )
++struct bluetoothadapter
+ {
+-    char buffer[sizeof( SP_DEVICE_INTERFACE_DETAIL_DATA_W ) + MAX_PATH * sizeof( WCHAR )];
+-    SP_DEVICE_INTERFACE_DETAIL_DATA_W *iface_detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer;
+-    SP_DEVICE_INTERFACE_DATA iface_data;
+-    const WCHAR *adapter_id = NULL;
+-    HSTRING adapter_id_hstr = NULL;
+-    UINT32 adapter_id_size = 0;
+-    HRESULT hr = S_OK;
+-    HDEVINFO devinfo;
+-    DWORD idx = 0;
++    IActivationFactory IActivationFactory_iface;
++    IBluetoothAdapterStatics IBluetoothAdapterStatics_iface;
++    LONG ref;
++};
++
++static inline struct bluetoothadapter *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct bluetoothadapter, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct bluetoothadapter *impl = impl_from_IActivationFactory( iface );
+ 
+-    if (!called_async) return STATUS_PENDING;
+-    if (params)
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
+     {
+-        IPropertyValue *id_propval;
+-
+-        if (FAILED((hr = IUnknown_QueryInterface( params, &IID_IPropertyValue, (void **)&id_propval )))) return hr;
+-        hr = IPropertyValue_GetString( id_propval, &adapter_id_hstr );
+-        IPropertyValue_Release( id_propval );
+-        if (FAILED(hr)) return hr;
+-        adapter_id = WindowsGetStringRawBuffer( adapter_id_hstr, &adapter_id_size );
+-        adapter_id_size *= sizeof( WCHAR );
++        *out = &impl->IActivationFactory_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
+     }
+ 
+-    iface_detail->cbSize = sizeof( *iface_detail );
+-    iface_data.cbSize = sizeof( iface_data );
++    if (IsEqualGUID( iid, &IID_IBluetoothAdapterStatics ))
++    {
++        *out = &impl->IBluetoothAdapterStatics_iface;
++        IInspectable_AddRef( *out );
++        return S_OK;
++    }
+ 
+-    /* Windows.Devices.Bluetooth uses the GUID_BLUETOOTH_RADIO_INTERFACE interface class guid for radio devices. */
+-    devinfo = SetupDiGetClassDevsW( &GUID_BLUETOOTH_RADIO_INTERFACE, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE );
+-    if (devinfo == INVALID_HANDLE_VALUE)
+-        return HRESULT_FROM_WIN32( GetLastError() );
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
+ 
+-    while (SetupDiEnumDeviceInterfaces( devinfo, NULL, &GUID_BLUETOOTH_RADIO_INTERFACE, idx++, &iface_data ))
+-    {
+-        IBluetoothAdapter *adapter = NULL;
+-        DWORD path_size;
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    struct bluetoothadapter *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
+ 
+-        if (!SetupDiGetDeviceInterfaceDetailW( devinfo, &iface_data, iface_detail, sizeof( buffer ), &path_size, NULL ))
+-            continue;
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    struct bluetoothadapter *impl = impl_from_IActivationFactory( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
+ 
+-        if (adapter_id)
+-        {
+-            path_size -= (offsetof( SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath ) + sizeof( WCHAR ));
+-            if (adapter_id_size != path_size || wcsicmp( iface_detail->DevicePath, adapter_id )) continue;
+-        }
+-        if (SUCCEEDED((hr = create_bluetoothadapter( iface_detail->DevicePath, &adapter ))))
+-        {
+-            result->vt = VT_UNKNOWN;
+-            result->punkVal = (IUnknown *)adapter;
+-        }
+-        break;
+-    }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    TRACE( "iface %p, iid_count %p, iids %p.\n", iface, iid_count, iids );
+ 
+-    WindowsDeleteString( adapter_id_hstr );
+-    SetupDiDestroyDeviceInfoList( devinfo );
++    if (!iid_count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    **iids = IID_IActivationFactory;
++    *iid_count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    TRACE( "iface %p, class_name %p.\n", iface, class_name );
++
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( RuntimeClass_Windows_Devices_Bluetooth_BluetoothAdapter,
++                                wcslen( RuntimeClass_Windows_Devices_Bluetooth_BluetoothAdapter ), class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    TRACE( "iface %p, trust_level %p.\n", iface, trust_level );
++
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* BluetoothAdapter has no default constructor, only the statics */
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    if (!instance) return E_POINTER;
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( bluetoothadapter_statics, IBluetoothAdapterStatics, struct bluetoothadapter, IActivationFactory_iface )
++
++static HRESULT WINAPI bluetoothadapter_statics_GetDeviceSelector( IBluetoothAdapterStatics *iface, HSTRING *result )
++{
++    static const WCHAR *default_res = L"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" "
++                                      L"AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++
++    if (!result) return E_POINTER;
++    return WindowsCreateString( default_res, wcslen(default_res), result );
++}
++
++static HRESULT WINAPI bluetoothadapter_statics_FromIdAsync( IBluetoothAdapterStatics *iface, HSTRING id, IAsyncOperation_BluetoothAdapter **operation )
++{
++    struct adapter *adapter;
++    HRESULT hr;
++
++    TRACE( "iface %p, id %s, operation %p.\n", iface, debugstr_hstring(id), operation );
++
++    if (!operation) return E_POINTER;
++    /* an id that is not a radio gives a null adapter, not an error */
++    if (FAILED(hr = find_adapter( WindowsGetStringRawBuffer( id, NULL ), &adapter ))) return hr;
++    hr = async_BluetoothAdapter_create_completed( adapter ? (IUnknown *)&adapter->IBluetoothAdapter_iface : NULL, operation );
++    if (adapter) IBluetoothAdapter_Release( &adapter->IBluetoothAdapter_iface );
+     return hr;
+ }
++
++static HRESULT WINAPI bluetoothadapter_statics_GetDefaultAsync( IBluetoothAdapterStatics *iface, IAsyncOperation_BluetoothAdapter **operation )
++{
++
++    struct adapter *adapter;
++    HRESULT hr;
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (!operation) return E_POINTER;
++    /* no Bluetooth radio: the adapter is null */
++    if (FAILED(hr = find_adapter( NULL, &adapter ))) return hr;
++    hr = async_BluetoothAdapter_create_completed( adapter ? (IUnknown *)&adapter->IBluetoothAdapter_iface : NULL, operation );
++    if (adapter) IBluetoothAdapter_Release( &adapter->IBluetoothAdapter_iface );
++    return hr;
++}
++
++static const struct IBluetoothAdapterStaticsVtbl bluetoothadapter_statics_vtbl =
++{
++    bluetoothadapter_statics_QueryInterface,
++    bluetoothadapter_statics_AddRef,
++    bluetoothadapter_statics_Release,
++    /* IInspectable methods */
++    bluetoothadapter_statics_GetIids,
++    bluetoothadapter_statics_GetRuntimeClassName,
++    bluetoothadapter_statics_GetTrustLevel,
++    /* IBluetoothAdapterStatics methods */
++    bluetoothadapter_statics_GetDeviceSelector,
++    bluetoothadapter_statics_FromIdAsync,
++    bluetoothadapter_statics_GetDefaultAsync,
++};
++
++static struct bluetoothadapter bluetoothadapter_statics =
++{
++    {&factory_vtbl},
++    {&bluetoothadapter_statics_vtbl},
++    1,
++};
++
++IActivationFactory *bluetoothadapter_factory = &bluetoothadapter_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.devices.bluetooth/tests/bluetooth.c b/dlls/windows.devices.bluetooth/tests/bluetooth.c
+index e0a2d92..0ef4393 100644
+--- a/dlls/windows.devices.bluetooth/tests/bluetooth.c
++++ b/dlls/windows.devices.bluetooth/tests/bluetooth.c
+@@ -1124,9 +1124,12 @@ static void test_Radio(void)
+     IAsyncInfo *info;
+     AsyncStatus status;
+     IRadio *radio;
++    ULONG count;
++    IID *iids;
+     UINT32 size, index, copied;
++    IRadio *many[4];
+     boolean found, has;
+-    HRESULT hr;
++    HRESULT hr, hr2;
+ 
+     hr = WindowsCreateString( radio_name, wcslen( radio_name ), &str );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+@@ -1185,12 +1188,21 @@ static void test_Radio(void)
+     ok( !radio, "got radio %p.\n", radio );
+     hr = IVectorView_Radio_IndexOf( radios, (IRadio *)0xdeadbeef, &index, &found );
+     ok( hr == S_OK && !found && !index, "got hr %#lx, found %d, index %u.\n", hr, found, index );
+-    if (size)
++    memset( many, 0, sizeof(many) );
++    hr = IVectorView_Radio_GetMany( radios, 0, ARRAY_SIZE(many), many, &copied );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ok( copied == min( size, ARRAY_SIZE(many) ), "got copied %u for size %u.\n", copied, size );
++    for (index = 0; index < copied; index++) IRadio_Release( many[index] );
++    hr = IVectorView_Radio_GetIids( radios, &count, &iids );
++    ok( hr == S_OK && count == 3, "got hr %#lx, count %lu.\n", hr, count );
++    if (SUCCEEDED(hr))
+     {
+-        hr = IVectorView_Radio_GetMany( radios, 0, 1, (IRadio **)&inspectable, &copied );
+-        ok( hr == S_OK && copied == 1, "got hr %#lx, copied %u.\n", hr, copied );
+-        if (copied) IRadio_Release( (IRadio *)inspectable );
++        ok( IsEqualGUID( &iids[0], &IID_IVectorView_Radio ), "got %s.\n", debugstr_guid( &iids[0] ) );
++        ok( IsEqualGUID( &iids[1], &IID_IIterable_Radio ), "got %s.\n", debugstr_guid( &iids[1] ) );
++        ok( IsEqualGUID( &iids[2], &IID_IWeakReferenceSource ), "got %s.\n", debugstr_guid( &iids[2] ) );
++        CoTaskMemFree( iids );
+     }
++    check_interface( radios, &IID_IWeakReferenceSource );
+     hr = IVectorView_Radio_QueryInterface( radios, &IID_IIterable_Radio, (void **)&iterable );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     hr = IIterable_Radio_First( iterable, &iterator );
+@@ -1208,6 +1220,11 @@ static void test_Radio(void)
+         ok( hr == S_OK && kind == RadioKind_Bluetooth, "got hr %#lx, kind %d.\n", hr, kind );
+         hr = IRadio_get_State( radio, &state );
+         ok( hr == S_OK && state != RadioState_Disabled, "got hr %#lx, state %d.\n", hr, state );
++        hr = IRadio_get_Name( radio, &str );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Bluetooth" ), "got name %s.\n", debugstr_hstring( str ) );
++        WindowsDeleteString( str );
++        check_interface( radio, &IID_IWeakReferenceSource );
+         IRadio_Release( radio );
+         hr = IIterator_Radio_MoveNext( iterator, &has );
+         ok( hr == S_OK, "got hr %#lx.\n", hr );
+@@ -1220,17 +1237,31 @@ static void test_Radio(void)
+ 
+     hr = WindowsCreateString( L"\\\\?\\bogus-radio", 15, &bogus );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
++    /* an id that names nothing fails the operation; the result is left alone */
+     hr = IRadioStatics_FromIdAsync( statics, bogus, &radio_op );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+     await_inspectable( __LINE__, radio_op, &IID_IAsyncOperationCompletedHandler_Radio );
+     wait_async( radio_op );
++    hr = IAsyncOperation_Radio_QueryInterface( radio_op, &IID_IAsyncInfo, (void **)&info );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IAsyncInfo_get_Status( info, &status );
++    ok( hr == S_OK && status == Error, "got hr %#lx, status %d.\n", hr, status );
++    hr = IAsyncInfo_get_ErrorCode( info, &hr2 );
++    ok( hr == S_OK && hr2 == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx, error %#lx.\n", hr, hr2 );
++    IAsyncInfo_Release( info );
+     radio = (IRadio *)0xdeadbeef;
+     hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
+-    ok( hr == S_OK && !radio, "got hr %#lx, radio %p.\n", hr, radio );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx.\n", hr );
++    ok( radio == (IRadio *)0xdeadbeef, "got radio %p.\n", radio );
+     IAsyncOperation_Radio_Release( radio_op );
+     WindowsDeleteString( bogus );
+     hr = IRadioStatics_FromIdAsync( statics, NULL, &radio_op );
+-    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    wait_async( radio_op );
++    radio = (IRadio *)0xdeadbeef;
++    hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx.\n", hr );
++    IAsyncOperation_Radio_Release( radio_op );
+     IRadioStatics_Release( statics );
+     IActivationFactory_Release( factory );
+ 
+diff --git a/dlls/windows.devices.radios/Makefile.in b/dlls/windows.devices.radios/Makefile.in
+index a3cfa3e..e4bc589 100644
+--- a/dlls/windows.devices.radios/Makefile.in
++++ b/dlls/windows.devices.radios/Makefile.in
+@@ -2,9 +2,7 @@ MODULE  = windows.devices.radios.dll
+ IMPORTS = combase setupapi
+ 
+ SOURCES = \
+-	async.c \
+-	async_private.idl \
+ 	classes.idl \
+ 	main.c \
+ 	radio.c \
+-	vector.c
++	weakref.c
+diff --git a/dlls/windows.devices.radios/async.c b/dlls/windows.devices.radios/async.c
+deleted file mode 100644
+index 2d9246c..0000000
+--- a/dlls/windows.devices.radios/async.c
++++ /dev/null
+@@ -1,667 +0,0 @@
+-/* WinRT IAsync* implementation
+- *
+- * Copyright 2022 Bernhard Kölbl for CodeWeavers
+- * Copyright 2022 Rémi Bernon for CodeWeavers
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+- */
+-
+-#define WIDL_using_Wine_Internal
+-#include "private.h"
+-#include "initguid.h"
+-#include "async_private.h"
+-
+-#include "wine/debug.h"
+-
+-WINE_DEFAULT_DEBUG_CHANNEL(combase);
+-
+-#define Closed 4
+-#define HANDLER_NOT_SET ((void *)~(ULONG_PTR)0)
+-
+-struct async_info
+-{
+-    IAsyncInfoImpl IAsyncInfoImpl_iface;
+-    IAsyncInfo IAsyncInfo_iface;
+-    IInspectable *IInspectable_outer;
+-    LONG ref;
+-
+-    async_operation_callback callback;
+-    TP_WORK *async_run_work;
+-    IUnknown *invoker;
+-    IUnknown *param;
+-
+-    CRITICAL_SECTION cs;
+-    IAsyncOperationCompletedHandlerImpl *handler;
+-    PROPVARIANT result;
+-    AsyncStatus status;
+-    HRESULT hr;
+-};
+-
+-static inline struct async_info *impl_from_IAsyncInfoImpl( IAsyncInfoImpl *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct async_info, IAsyncInfoImpl_iface );
+-}
+-
+-static HRESULT WINAPI async_impl_QueryInterface( IAsyncInfoImpl *iface, REFIID iid, void **out )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+-
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, &IID_IAsyncInfoImpl ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IAsyncInfoImpl_iface) );
+-        return S_OK;
+-    }
+-
+-    if (IsEqualGUID( iid, &IID_IAsyncInfo ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IAsyncInfo_iface) );
+-        return S_OK;
+-    }
+-
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI async_impl_AddRef( IAsyncInfoImpl *iface )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p, ref %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static ULONG WINAPI async_impl_Release( IAsyncInfoImpl *iface )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-    TRACE( "iface %p, ref %lu.\n", iface, ref );
+-
+-    if (!ref)
+-    {
+-        if (impl->handler && impl->handler != HANDLER_NOT_SET) IAsyncOperationCompletedHandlerImpl_Release( impl->handler );
+-        IAsyncInfo_Close( &impl->IAsyncInfo_iface );
+-        if (impl->param) IUnknown_Release( impl->param );
+-        if (impl->invoker) IUnknown_Release( impl->invoker );
+-        PropVariantClear( &impl->result );
+-        impl->cs.DebugInfo->Spare[0] = 0;
+-        DeleteCriticalSection( &impl->cs );
+-        free( impl );
+-    }
+-
+-    return ref;
+-}
+-
+-static HRESULT WINAPI async_impl_put_Completed( IAsyncInfoImpl *iface, IAsyncOperationCompletedHandlerImpl *handler )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "iface %p, handler %p.\n", iface, handler );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
+-    else if (impl->handler != HANDLER_NOT_SET) hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;
+-    else if ((impl->handler = handler))
+-    {
+-        IAsyncOperationCompletedHandlerImpl_AddRef( impl->handler );
+-
+-        if (impl->status > Started)
+-        {
+-            IInspectable *operation = impl->IInspectable_outer;
+-            AsyncStatus status = impl->status;
+-            impl->handler = NULL; /* Prevent concurrent invoke. */
+-            LeaveCriticalSection( &impl->cs );
+-
+-            IAsyncOperationCompletedHandlerImpl_Invoke( handler, operation, status );
+-            IAsyncOperationCompletedHandlerImpl_Release( handler );
+-
+-            return S_OK;
+-        }
+-    }
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static HRESULT WINAPI async_impl_get_Completed( IAsyncInfoImpl *iface, IAsyncOperationCompletedHandlerImpl **handler )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "iface %p, handler %p.\n", iface, handler );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
+-    if (impl->handler == NULL || impl->handler == HANDLER_NOT_SET) *handler = NULL;
+-    else IAsyncOperationCompletedHandlerImpl_AddRef( (*handler = impl->handler) );
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static HRESULT WINAPI async_impl_get_Result( IAsyncInfoImpl *iface, PROPVARIANT *result )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-    HRESULT hr = E_ILLEGAL_METHOD_CALL;
+-
+-    TRACE( "iface %p, result %p.\n", iface, result );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Completed || impl->status == Error)
+-    {
+-        PropVariantCopy( result, &impl->result );
+-        hr = impl->hr;
+-    }
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static BOOL async_info_complete( struct async_info *impl, BOOL called_async )
+-{
+-    IInspectable *operation = impl->IInspectable_outer;
+-    PROPVARIANT result = {0};
+-    HRESULT hr;
+-
+-    hr = impl->callback( impl->invoker, impl->param, &result, called_async );
+-    if (!called_async && hr == STATUS_PENDING) return FALSE;
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status != Closed) impl->status = FAILED(hr) ? Error : Completed;
+-    PropVariantCopy( &impl->result, &result );
+-    impl->hr = hr;
+-
+-    if (impl->handler != NULL && impl->handler != HANDLER_NOT_SET)
+-    {
+-        IAsyncOperationCompletedHandlerImpl *handler = impl->handler;
+-        AsyncStatus status = impl->status;
+-        impl->handler = NULL; /* Prevent concurrent invoke. */
+-        LeaveCriticalSection( &impl->cs );
+-
+-        IAsyncOperationCompletedHandlerImpl_Invoke( handler, operation, status );
+-        IAsyncOperationCompletedHandlerImpl_Release( handler );
+-    }
+-    else LeaveCriticalSection( &impl->cs );
+-
+-    /* release refcount acquired in Start */
+-    IInspectable_Release( operation );
+-
+-    PropVariantClear( &result );
+-    return TRUE;
+-}
+-
+-static HRESULT WINAPI async_impl_Start( IAsyncInfoImpl *iface )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-
+-    TRACE( "iface %p.\n", iface );
+-
+-    /* keep the async alive in the callback */
+-    IInspectable_AddRef( impl->IInspectable_outer );
+-    if (!async_info_complete( impl, FALSE )) SubmitThreadpoolWork( impl->async_run_work );
+-
+-    return S_OK;
+-}
+-
+-static const struct IAsyncInfoImplVtbl async_impl_vtbl =
+-{
+-    /* IUnknown methods */
+-    async_impl_QueryInterface,
+-    async_impl_AddRef,
+-    async_impl_Release,
+-    /* IAsyncInfoImpl */
+-    async_impl_put_Completed,
+-    async_impl_get_Completed,
+-    async_impl_get_Result,
+-    async_impl_Start,
+-};
+-
+-DEFINE_IINSPECTABLE_OUTER( async_info, IAsyncInfo, struct async_info, IInspectable_outer )
+-
+-static HRESULT WINAPI async_info_get_Id( IAsyncInfo *iface, UINT32 *id )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfo( iface );
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "iface %p, id %p.\n", iface, id );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
+-    *id = 1;
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static HRESULT WINAPI async_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfo( iface );
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "iface %p, status %p.\n", iface, status );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
+-    *status = impl->status;
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static HRESULT WINAPI async_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error_code )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfo( iface );
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "iface %p, error_code %p.\n", iface, error_code );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Closed) *error_code = hr = E_ILLEGAL_METHOD_CALL;
+-    else *error_code = impl->hr;
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfo( iface );
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "iface %p.\n", iface );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Closed) hr = E_ILLEGAL_METHOD_CALL;
+-    else if (impl->status == Started) impl->status = Canceled;
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static HRESULT WINAPI async_info_Close( IAsyncInfo *iface )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfo( iface );
+-    HRESULT hr = S_OK;
+-
+-    TRACE( "iface %p.\n", iface );
+-
+-    EnterCriticalSection( &impl->cs );
+-    if (impl->status == Started)
+-        hr = E_ILLEGAL_STATE_CHANGE;
+-    else if (impl->status != Closed)
+-    {
+-        CloseThreadpoolWork( impl->async_run_work );
+-        impl->async_run_work = NULL;
+-        impl->status = Closed;
+-    }
+-    LeaveCriticalSection( &impl->cs );
+-
+-    return hr;
+-}
+-
+-static const struct IAsyncInfoVtbl async_info_vtbl =
+-{
+-    /* IUnknown methods */
+-    async_info_QueryInterface,
+-    async_info_AddRef,
+-    async_info_Release,
+-    /* IInspectable methods */
+-    async_info_GetIids,
+-    async_info_GetRuntimeClassName,
+-    async_info_GetTrustLevel,
+-    /* IAsyncInfo */
+-    async_info_get_Id,
+-    async_info_get_Status,
+-    async_info_get_ErrorCode,
+-    async_info_Cancel,
+-    async_info_Close,
+-};
+-
+-static void CALLBACK async_info_callback( TP_CALLBACK_INSTANCE *instance, void *iface, TP_WORK *work )
+-{
+-    struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+-
+-    async_info_complete( impl, TRUE );
+-}
+-
+-static HRESULT async_info_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+-                                  IInspectable *outer, IAsyncInfoImpl **out )
+-{
+-    struct async_info *impl;
+-    HRESULT hr;
+-
+-    if (!(impl = calloc( 1, sizeof(struct async_info) ))) return E_OUTOFMEMORY;
+-    impl->IAsyncInfoImpl_iface.lpVtbl = &async_impl_vtbl;
+-    impl->IAsyncInfo_iface.lpVtbl = &async_info_vtbl;
+-    impl->IInspectable_outer = outer;
+-    impl->ref = 1;
+-
+-    impl->callback = callback;
+-    impl->handler = HANDLER_NOT_SET;
+-    impl->status = Started;
+-    if (!(impl->async_run_work = CreateThreadpoolWork( async_info_callback, &impl->IAsyncInfoImpl_iface, NULL )))
+-    {
+-        hr = HRESULT_FROM_WIN32( GetLastError() );
+-        free( impl );
+-        return hr;
+-    }
+-
+-    if ((impl->invoker = invoker)) IUnknown_AddRef( impl->invoker );
+-    if ((impl->param = param)) IUnknown_AddRef( impl->param );
+-
+-    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+-    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)( __FILE__ ": async_info.cs" );
+-
+-    *out = &impl->IAsyncInfoImpl_iface;
+-    return S_OK;
+-}
+-
+-struct async_inspectable
+-{
+-    IAsyncOperation_IInspectable IAsyncOperation_IInspectable_iface;
+-    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+-    LONG ref;
+-    const GUID *iid;
+-};
+-
+-static inline struct async_inspectable *impl_from_IAsyncOperation_IInspectable( IAsyncOperation_IInspectable *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct async_inspectable, IAsyncOperation_IInspectable_iface );
+-}
+-
+-static HRESULT WINAPI async_inspectable_QueryInterface( IAsyncOperation_IInspectable *iface, REFIID iid, void **out )
+-{
+-    struct async_inspectable *impl = impl_from_IAsyncOperation_IInspectable( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+-
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, impl->iid ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IAsyncOperation_IInspectable_iface) );
+-        return S_OK;
+-    }
+-
+-    return IAsyncInfoImpl_QueryInterface( impl->IAsyncInfoImpl_inner, iid, out );
+-}
+-
+-static ULONG WINAPI async_inspectable_AddRef( IAsyncOperation_IInspectable *iface )
+-{
+-    struct async_inspectable *impl = impl_from_IAsyncOperation_IInspectable( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p, ref %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static ULONG WINAPI async_inspectable_Release( IAsyncOperation_IInspectable *iface )
+-{
+-    struct async_inspectable *impl = impl_from_IAsyncOperation_IInspectable( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-    TRACE( "iface %p, ref %lu.\n", iface, ref );
+-
+-    if (!ref)
+-    {
+-        /* guard against re-entry if inner releases an outer iface */
+-        InterlockedIncrement( &impl->ref );
+-        IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );
+-        free( impl );
+-    }
+-
+-    return ref;
+-}
+-
+-static HRESULT WINAPI async_inspectable_GetIids( IAsyncOperation_IInspectable *iface, ULONG *iid_count, IID **iids )
+-{
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI async_inspectable_GetRuntimeClassName( IAsyncOperation_IInspectable *iface, HSTRING *class_name )
+-{
+-    return WindowsCreateString( L"Windows.Foundation.IAsyncOperation`1<IInspectable>",
+-                                ARRAY_SIZE(L"Windows.Foundation.IAsyncOperation`1<IInspectable>"),
+-                                class_name );
+-}
+-
+-static HRESULT WINAPI async_inspectable_GetTrustLevel( IAsyncOperation_IInspectable *iface, TrustLevel *trust_level )
+-{
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI async_inspectable_put_Completed( IAsyncOperation_IInspectable *iface, IAsyncOperationCompletedHandler_IInspectable *bool_handler )
+-{
+-    IAsyncOperationCompletedHandlerImpl *handler = (IAsyncOperationCompletedHandlerImpl *)bool_handler;
+-    struct async_inspectable *impl = impl_from_IAsyncOperation_IInspectable( iface );
+-    TRACE( "iface %p, handler %p.\n", iface, handler );
+-    return IAsyncInfoImpl_put_Completed( impl->IAsyncInfoImpl_inner, handler );
+-}
+-
+-static HRESULT WINAPI async_inspectable_get_Completed( IAsyncOperation_IInspectable *iface, IAsyncOperationCompletedHandler_IInspectable **bool_handler )
+-{
+-    IAsyncOperationCompletedHandlerImpl **handler = (IAsyncOperationCompletedHandlerImpl **)bool_handler;
+-    struct async_inspectable *impl = impl_from_IAsyncOperation_IInspectable( iface );
+-    TRACE( "iface %p, handler %p.\n", iface, handler );
+-    return IAsyncInfoImpl_get_Completed( impl->IAsyncInfoImpl_inner, handler );
+-}
+-
+-static HRESULT WINAPI async_inspectable_GetResults( IAsyncOperation_IInspectable *iface, IInspectable **results )
+-{
+-    struct async_inspectable *impl = impl_from_IAsyncOperation_IInspectable( iface );
+-    PROPVARIANT result = {.vt = VT_UNKNOWN};
+-    HRESULT hr;
+-
+-    TRACE( "iface %p, results %p.\n", iface, results );
+-
+-    if (SUCCEEDED(hr = IAsyncInfoImpl_get_Result( impl->IAsyncInfoImpl_inner, &result )))
+-    {
+-        if ((*results = (IInspectable *)result.punkVal)) IInspectable_AddRef( *results );
+-        PropVariantClear( &result );
+-    }
+-
+-    return hr;
+-}
+-
+-static const struct IAsyncOperation_IInspectableVtbl async_inspectable_vtbl =
+-{
+-    /* IUnknown methods */
+-    async_inspectable_QueryInterface,
+-    async_inspectable_AddRef,
+-    async_inspectable_Release,
+-    /* IInspectable methods */
+-    async_inspectable_GetIids,
+-    async_inspectable_GetRuntimeClassName,
+-    async_inspectable_GetTrustLevel,
+-    /* IAsyncOperation<IInspectable> */
+-    async_inspectable_put_Completed,
+-    async_inspectable_get_Completed,
+-    async_inspectable_GetResults,
+-};
+-
+-HRESULT async_operation_inspectable_create( const GUID *iid, IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+-                                            IAsyncOperation_IInspectable **out )
+-{
+-    struct async_inspectable *impl;
+-    HRESULT hr;
+-
+-    *out = NULL;
+-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+-    impl->IAsyncOperation_IInspectable_iface.lpVtbl = &async_inspectable_vtbl;
+-    impl->ref = 1;
+-    impl->iid = iid;
+-
+-    if (FAILED(hr = async_info_create( invoker, param, callback, (IInspectable *)&impl->IAsyncOperation_IInspectable_iface, &impl->IAsyncInfoImpl_inner )) ||
+-        FAILED(hr = IAsyncInfoImpl_Start( impl->IAsyncInfoImpl_inner )))
+-    {
+-        if (impl->IAsyncInfoImpl_inner) IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );
+-        free( impl );
+-        return hr;
+-    }
+-
+-    *out = &impl->IAsyncOperation_IInspectable_iface;
+-    TRACE( "created IAsyncOperation_IInspectable %p\n", *out );
+-    return S_OK;
+-}
+-
+-struct async_action
+-{
+-    IAsyncAction IAsyncAction_iface;
+-    IAsyncInfoImpl *IAsyncInfoImpl_inner;
+-    LONG ref;
+-};
+-
+-static inline struct async_action *impl_from_IAsyncAction( IAsyncAction *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct async_action, IAsyncAction_iface );
+-}
+-
+-static HRESULT WINAPI async_action_QueryInterface( IAsyncAction *iface, REFIID iid, void **out )
+-{
+-    struct async_action *impl = impl_from_IAsyncAction( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+-
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, &IID_IAsyncAction ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IAsyncAction_iface) );
+-        return S_OK;
+-    }
+-
+-    return IAsyncInfoImpl_QueryInterface( impl->IAsyncInfoImpl_inner, iid, out );
+-}
+-
+-static ULONG WINAPI async_action_AddRef( IAsyncAction *iface )
+-{
+-    struct async_action *impl = impl_from_IAsyncAction( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p, ref %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static ULONG WINAPI async_action_Release( IAsyncAction *iface )
+-{
+-    struct async_action *impl = impl_from_IAsyncAction( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-    TRACE( "iface %p, ref %lu.\n", iface, ref );
+-
+-    if (!ref)
+-    {
+-        /* guard against re-entry if inner releases an outer iface */
+-        InterlockedIncrement( &impl->ref );
+-        IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );
+-        free( impl );
+-    }
+-
+-    return ref;
+-}
+-
+-static HRESULT WINAPI async_action_GetIids( IAsyncAction *iface, ULONG *iid_count, IID **iids )
+-{
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI async_action_GetRuntimeClassName( IAsyncAction *iface, HSTRING *class_name )
+-{
+-    return WindowsCreateString( L"Windows.Foundation.IAsyncOperation`1<Boolean>",
+-                                ARRAY_SIZE(L"Windows.Foundation.IAsyncOperation`1<Boolean>"),
+-                                class_name );
+-}
+-
+-static HRESULT WINAPI async_action_GetTrustLevel( IAsyncAction *iface, TrustLevel *trust_level )
+-{
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI async_action_put_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler *bool_handler )
+-{
+-    IAsyncOperationCompletedHandlerImpl *handler = (IAsyncOperationCompletedHandlerImpl *)bool_handler;
+-    struct async_action *impl = impl_from_IAsyncAction( iface );
+-    TRACE( "iface %p, handler %p.\n", iface, handler );
+-    return IAsyncInfoImpl_put_Completed( impl->IAsyncInfoImpl_inner, handler );
+-}
+-
+-static HRESULT WINAPI async_action_get_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler **bool_handler )
+-{
+-    IAsyncOperationCompletedHandlerImpl **handler = (IAsyncOperationCompletedHandlerImpl **)bool_handler;
+-    struct async_action *impl = impl_from_IAsyncAction( iface );
+-    TRACE( "iface %p, handler %p.\n", iface, handler );
+-    return IAsyncInfoImpl_get_Completed( impl->IAsyncInfoImpl_inner, handler );
+-}
+-
+-static HRESULT WINAPI async_action_GetResults( IAsyncAction *iface )
+-{
+-    struct async_action *impl = impl_from_IAsyncAction( iface );
+-    PROPVARIANT result;
+-    HRESULT hr;
+-
+-    TRACE( "iface %p.\n", iface );
+-
+-    PropVariantInit( &result );
+-    hr = IAsyncInfoImpl_get_Result( impl->IAsyncInfoImpl_inner, &result );
+-    PropVariantClear( &result );
+-    return hr;
+-}
+-
+-static const struct IAsyncActionVtbl async_action_vtbl =
+-{
+-    /* IUnknown methods */
+-    async_action_QueryInterface,
+-    async_action_AddRef,
+-    async_action_Release,
+-    /* IInspectable methods */
+-    async_action_GetIids,
+-    async_action_GetRuntimeClassName,
+-    async_action_GetTrustLevel,
+-    /* IAsyncOperation<boolean> */
+-    async_action_put_Completed,
+-    async_action_get_Completed,
+-    async_action_GetResults,
+-};
+-
+-HRESULT async_action_create( IUnknown *invoker, async_operation_callback callback, IAsyncAction **out )
+-{
+-    struct async_action *impl;
+-    HRESULT hr;
+-
+-    *out = NULL;
+-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+-    impl->IAsyncAction_iface.lpVtbl = &async_action_vtbl;
+-    impl->ref = 1;
+-
+-    if (FAILED(hr = async_info_create( invoker, NULL, callback, (IInspectable *)&impl->IAsyncAction_iface, &impl->IAsyncInfoImpl_inner )) ||
+-        FAILED(hr = IAsyncInfoImpl_Start( impl->IAsyncInfoImpl_inner )))
+-    {
+-        if (impl->IAsyncInfoImpl_inner) IAsyncInfoImpl_Release( impl->IAsyncInfoImpl_inner );
+-        free( impl );
+-        return hr;
+-    }
+-
+-    *out = &impl->IAsyncAction_iface;
+-    TRACE( "created IAsyncAction %p\n", *out );
+-    return S_OK;
+-}
+diff --git a/dlls/windows.devices.radios/async_private.idl b/dlls/windows.devices.radios/async_private.idl
+deleted file mode 100644
+index 40ea63c..0000000
+--- a/dlls/windows.devices.radios/async_private.idl
++++ /dev/null
+@@ -1,46 +0,0 @@
+-/*
+- * Copyright 2022 Rémi Bernon for CodeWeavers
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+- */
+-
+-#pragma makedep header
+-
+-#ifdef __WIDL__
+-#pragma winrt ns_prefix
+-#endif
+-
+-import "propidl.idl";
+-import "inspectable.idl";
+-import "asyncinfo.idl";
+-import "windowscontracts.idl";
+-
+-namespace Wine.Internal {
+-    /* type-pruning version of AsyncOperationCompletedHandlerImpl<T> */
+-    delegate HRESULT AsyncOperationCompletedHandlerImpl([in] IInspectable *async, [in] AsyncStatus status);
+-
+-    [
+-        uuid(d81ab70d-82e0-481c-983d-401225d98a2c)
+-    ]
+-    interface IAsyncInfoImpl : IUnknown
+-    {
+-        [propput] HRESULT Completed([in] AsyncOperationCompletedHandlerImpl *handler);
+-        [propget] HRESULT Completed([out, retval] AsyncOperationCompletedHandlerImpl **handler);
+-        [propget] HRESULT Result([out, retval] PROPVARIANT *result);
+-        HRESULT Start();
+-    }
+-
+-    typedef HRESULT (*async_operation_callback)( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async );
+-}
+diff --git a/dlls/windows.devices.radios/main.c b/dlls/windows.devices.radios/main.c
+index 162615f..71a43e7 100644
+--- a/dlls/windows.devices.radios/main.c
++++ b/dlls/windows.devices.radios/main.c
+@@ -19,251 +19,11 @@
+ 
+ #include "initguid.h"
+ #include "private.h"
+-#include "roapi.h"
+ 
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(radios);
+ 
+-struct radio_statics
+-{
+-    IActivationFactory IActivationFactory_iface;
+-    IRadioStatics IRadioStatics_iface;
+-    LONG ref;
+-};
+-
+-static inline struct radio_statics *impl_from_IActivationFactory( IActivationFactory *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct radio_statics, IActivationFactory_iface );
+-}
+-
+-static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+-{
+-    struct radio_statics *impl = impl_from_IActivationFactory( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+-
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, &IID_IActivationFactory ))
+-    {
+-        *out = &impl->IActivationFactory_iface;
+-        IInspectable_AddRef( *out );
+-        return S_OK;
+-    }
+-
+-    if (IsEqualGUID( iid, &IID_IRadioStatics ))
+-    {
+-        *out = &impl->IRadioStatics_iface;
+-        IInspectable_AddRef( *out );
+-        return S_OK;
+-    }
+-
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
+-{
+-    struct radio_statics *impl = impl_from_IActivationFactory( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static ULONG WINAPI factory_Release( IActivationFactory *iface )
+-{
+-    struct radio_statics *impl = impl_from_IActivationFactory( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
+-{
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
+-{
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+-{
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+-{
+-    FIXME( "iface %p, instance %p stub!\n", iface, instance );
+-    return E_NOTIMPL;
+-}
+-
+-static const struct IActivationFactoryVtbl factory_vtbl =
+-{
+-    /* IUnknown methods */
+-    factory_QueryInterface,
+-    factory_AddRef,
+-    factory_Release,
+-    /* IInspectable methods */
+-    factory_GetIids,
+-    factory_GetRuntimeClassName,
+-    factory_GetTrustLevel,
+-    /* IActivationFactory methods */
+-    factory_ActivateInstance,
+-};
+-
+-DEFINE_IINSPECTABLE( radio_statics, IRadioStatics, struct radio_statics, IActivationFactory_iface )
+-
+-static HRESULT get_radios_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+-{
+-    struct vector_iids iids =
+-    {
+-        .iterable = &IID_IIterable_Radio,
+-        .iterator = &IID_IIterator_Radio,
+-        .vector = &IID_IVector_IInspectable,
+-        .view = &IID_IVectorView_Radio,
+-    };
+-    IVector_IInspectable *vector;
+-    IVectorView_Radio *view;
+-    UINT32 count;
+-    HRESULT hr;
+-
+-    if (!called_async) return STATUS_PENDING;
+-    if (FAILED(hr = vector_create( &iids, (void **)&vector ))) return hr;
+-    if (FAILED(hr = radio_append_radios( NULL, vector, &count )))
+-    {
+-        IVector_IInspectable_Release( vector );
+-        return hr;
+-    }
+-
+-    hr = IVector_IInspectable_GetView( vector, (IVectorView_IInspectable **)&view );
+-    IVector_IInspectable_Release( vector );
+-    if (FAILED(hr)) return hr;
+-
+-    result->vt = VT_UNKNOWN;
+-    result->punkVal = (IUnknown *)view;
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI radio_statics_GetRadiosAsync( IRadioStatics *iface, IAsyncOperation_IVectorView_Radio **value )
+-{
+-    TRACE( "iface %p, value %p\n", iface, value );
+-
+-    if (!value) return E_POINTER;
+-    return async_operation_inspectable_create( &IID_IAsyncOperation_IVectorView_Radio, NULL, NULL, get_radios_async, (IAsyncOperation_IInspectable **)value );
+-}
+-
+-/* The selector of the radio device interfaces (GUID_BLUETOOTH_RADIO_INTERFACE, the class the adapters use). */
+-static HRESULT WINAPI radio_statics_GetDeviceSelector( IRadioStatics *iface, HSTRING *selector )
+-{
+-    static const WCHAR text[] = L"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" "
+-                                L"AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
+-
+-    TRACE( "iface %p, selector %p.\n", iface, selector );
+-
+-    if (!selector) return E_POINTER;
+-#ifdef SG_MUTANT_RADIO_SELECTOR
+-    return WindowsCreateString( text, 0, selector );
+-#endif
+-    return WindowsCreateString( text, ARRAY_SIZE(text) - 1, selector );
+-}
+-
+-static HRESULT from_id_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+-{
+-    IPropertyValue *id_propval;
+-    IRadio *radio;
+-    HSTRING id;
+-    HRESULT hr;
+-
+-    if (!called_async) return STATUS_PENDING;
+-    if (FAILED(hr = IUnknown_QueryInterface( param, &IID_IPropertyValue, (void **)&id_propval ))) return hr;
+-    hr = IPropertyValue_GetString( id_propval, &id );
+-    IPropertyValue_Release( id_propval );
+-    if (FAILED(hr)) return hr;
+-
+-    /* no such radio: the operation completes with a null Radio */
+-    if (SUCCEEDED(hr = radio_from_id( WindowsGetStringRawBuffer( id, NULL ), &radio )) && radio)
+-    {
+-        result->vt = VT_UNKNOWN;
+-        result->punkVal = (IUnknown *)radio;
+-    }
+-    WindowsDeleteString( id );
+-    return hr;
+-}
+-
+-static HRESULT WINAPI radio_statics_FromIdAsync( IRadioStatics *iface, HSTRING id, IAsyncOperation_Radio **value )
+-{
+-    IPropertyValueStatics *statics;
+-    IInspectable *id_propval;
+-    HSTRING class_name;
+-    HRESULT hr;
+-
+-    TRACE( "iface %p, id %s, value %p.\n", iface, debugstr_hstring( id ), value );
+-
+-    if (!value) return E_POINTER;
+-    if (!id) return E_INVALIDARG;
+-
+-    if (FAILED(hr = WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue,
+-                                         wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &class_name )))
+-        return hr;
+-    hr = RoGetActivationFactory( class_name, &IID_IPropertyValueStatics, (void **)&statics );
+-    WindowsDeleteString( class_name );
+-    if (FAILED(hr)) return hr;
+-    hr = IPropertyValueStatics_CreateString( statics, id, &id_propval );
+-    IPropertyValueStatics_Release( statics );
+-    if (FAILED(hr)) return hr;
+-
+-    hr = async_operation_inspectable_create( &IID_IAsyncOperation_Radio, (IUnknown *)iface, (IUnknown *)id_propval,
+-                                             from_id_async, (IAsyncOperation_IInspectable **)value );
+-    IInspectable_Release( id_propval );
+-    return hr;
+-}
+-
+-static HRESULT WINAPI radio_statics_RequestAccessAsync( IRadioStatics *iface, IAsyncOperation_RadioAccessStatus **value )
+-{
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    if (!value) return E_POINTER;
+-    /* there is no per-app radio privacy setting here */
+-#ifdef SG_MUTANT_RADIO_ACCESS
+-    return radio_access_status_async( RadioAccessStatus_DeniedBySystem, value );
+-#endif
+-    return radio_access_status_async( RadioAccessStatus_Allowed, value );
+-}
+-
+-static const struct IRadioStaticsVtbl radio_statics_vtbl =
+-{
+-    /* IUnknown methods */
+-    radio_statics_QueryInterface,
+-    radio_statics_AddRef,
+-    radio_statics_Release,
+-    /* IInspectable methods */
+-    radio_statics_GetIids,
+-    radio_statics_GetRuntimeClassName,
+-    radio_statics_GetTrustLevel,
+-    /* IRadioStatics methods */
+-    radio_statics_GetRadiosAsync,
+-    radio_statics_GetDeviceSelector,
+-    radio_statics_FromIdAsync,
+-    radio_statics_RequestAccessAsync,
+-};
+-
+-static struct radio_statics radio_statics =
+-{
+-    {&factory_vtbl},
+-    {&radio_statics_vtbl},
+-    1,
+-};
+-
+-static IActivationFactory *radio_factory = &radio_statics.IActivationFactory_iface;
+-
+ HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
+ {
+     FIXME( "clsid %s, riid %s, out %p stub!\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
+diff --git a/dlls/windows.devices.radios/private.h b/dlls/windows.devices.radios/private.h
+index c3edf00..5d505d8 100644
+--- a/dlls/windows.devices.radios/private.h
++++ b/dlls/windows.devices.radios/private.h
+@@ -35,23 +35,24 @@
+ #define WIDL_using_Windows_Devices_Radios
+ #include "windows.devices.radios.h"
+ 
+-#include "async_private.h"
++#include "weakreference.h"
+ 
+-struct vector_iids
++extern IActivationFactory *radio_factory;
++
++/* weakref.c: IWeakReferenceSource for an object */
++struct weak_ref
+ {
+-    const GUID *vector;
+-    const GUID *view;
+-    const GUID *iterable;
+-    const GUID *iterator;
++    IWeakReferenceSource IWeakReferenceSource_iface;
++    IWeakReference IWeakReference_iface;
++    LONG strong;
++    LONG weak;
++    IInspectable *outer;
++    void (*free_object)( struct weak_ref *weak );
+ };
+-extern HRESULT vector_create( const struct vector_iids *iids, void **out );
+-
+-extern HRESULT radio_access_status_async( RadioAccessStatus status, IAsyncOperation_RadioAccessStatus **out );
+-extern HRESULT radio_append_radios( const WCHAR *only, IVector_IInspectable *vector, UINT32 *count );
+-extern HRESULT radio_from_id( const WCHAR *path, IRadio **out );
+-
+-extern HRESULT async_operation_inspectable_create( const GUID *iid, IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+-                                                   IAsyncOperation_IInspectable **out );
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) );
++ULONG weak_ref_strong_addref( struct weak_ref *weak );
++ULONG weak_ref_strong_release( struct weak_ref *weak );
++void weak_ref_drop( struct weak_ref *weak );
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.devices.radios/radio.c b/dlls/windows.devices.radios/radio.c
+index 3f3b356..ad1784e 100644
+--- a/dlls/windows.devices.radios/radio.c
++++ b/dlls/windows.devices.radios/radio.c
+@@ -18,34 +18,33 @@
+  */
+ 
+ #include "private.h"
+-#include "initguid.h"
+ #include "bthsdpdef.h"
+ #include "bluetoothapis.h"
+ #include "setupapi.h"
+ #include "winioctl.h"
+ #include "bthdef.h"
+-#include "bthioctl.h"
+ #include "bthledef.h"
++#include "bthioctl.h"
+ #include "wine/winebth.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(radios);
+ 
+-/* Only Bluetooth radios are known here (the Wi-Fi and mobile broadband radios of
+- * Windows have no counterpart), so Radio.Kind is always Bluetooth. */
++/* This DLL only knows Bluetooth radios (the Wi-Fi and mobile broadband radios of
++ * Windows have no counterpart here), so Radio.Kind is always Bluetooth. */
+ 
+ /* ---- completed async operations ---- */
+ 
+-/* IAsyncOperation<RadioAccessStatus>, already completed (the operations with a Radio or a vector of
+- * radios are the shared async_operation_inspectable_create ones). It is written on the layout of
+- * IAsyncOperation<Radio>, which IAsyncOperation<RadioAccessStatus> shares (only the type of
+- * GetResults and of the handler differ). */
++/* One implementation serves IAsyncOperation<Radio>, IAsyncOperation<RadioAccessStatus> and
++ * IAsyncOperation<IVectorView<Radio>>: their vtables have the same layout (only the pointer
++ * type of GetResults and of the handler differ). */
+ 
+ struct done_op
  {
      IAsyncOperation_Radio IAsyncOperation_iface;
      IAsyncInfo IAsyncInfo_iface;
@@ -151,7 +2340,7 @@ index 61c55ee..43ff3cb 100644
      const IID *op_iid;
      const IID *result_iid;      /* NULL: the result is an enum value */
      const WCHAR *class_name;
-@@ -75,23 +76,45 @@ static HRESULT done_op_query_interface( struct done_op *op, REFIID iid, void **o
+@@ -78,23 +77,45 @@ static HRESULT done_op_query_interface( struct done_op *op, REFIID iid, void **o
          IAsyncInfo_AddRef( (*out = &op->IAsyncInfo_iface) );
          return S_OK;
      }
@@ -199,7 +2388,7 @@ index 61c55ee..43ff3cb 100644
  static HRESULT WINAPI op_QueryInterface( IAsyncOperation_Radio *iface, REFIID iid, void **out )
  {
      return done_op_query_interface( impl_from_op( iface ), iid, out );
-@@ -99,7 +122,7 @@ static HRESULT WINAPI op_QueryInterface( IAsyncOperation_Radio *iface, REFIID ii
+@@ -102,7 +123,7 @@ static HRESULT WINAPI op_QueryInterface( IAsyncOperation_Radio *iface, REFIID ii
  
  static ULONG WINAPI op_AddRef( IAsyncOperation_Radio *iface )
  {
@@ -208,7 +2397,7 @@ index 61c55ee..43ff3cb 100644
  }
  
  static ULONG WINAPI op_Release( IAsyncOperation_Radio *iface )
-@@ -109,11 +132,7 @@ static ULONG WINAPI op_Release( IAsyncOperation_Radio *iface )
+@@ -112,11 +133,7 @@ static ULONG WINAPI op_Release( IAsyncOperation_Radio *iface )
  
  static HRESULT WINAPI op_GetIids( IAsyncOperation_Radio *iface, ULONG *count, IID **iids )
  {
@@ -221,7 +2410,7 @@ index 61c55ee..43ff3cb 100644
  }
  
  static HRESULT WINAPI op_GetRuntimeClassName( IAsyncOperation_Radio *iface, HSTRING *name )
-@@ -142,7 +161,7 @@ static HRESULT WINAPI op_put_Completed( IAsyncOperation_Radio *iface, IAsyncOper
+@@ -145,7 +162,7 @@ static HRESULT WINAPI op_put_Completed( IAsyncOperation_Radio *iface, IAsyncOper
  
      IAsyncOperationCompletedHandler_Radio_AddRef( (op->handler = handler) );
      /* already completed: the handler runs at once */
@@ -230,7 +2419,7 @@ index 61c55ee..43ff3cb 100644
      return S_OK;
  }
  
-@@ -162,6 +181,8 @@ static HRESULT WINAPI op_GetResults( IAsyncOperation_Radio *iface, void **result
+@@ -165,6 +182,8 @@ static HRESULT WINAPI op_GetResults( IAsyncOperation_Radio *iface, void **result
  
      if (!results) return E_POINTER;
      if (op->closed) return E_ILLEGAL_METHOD_CALL;
@@ -239,7 +2428,7 @@ index 61c55ee..43ff3cb 100644
      if (!op->result_iid)
      {
          *(RadioAccessStatus *)results = op->value;
-@@ -185,7 +206,7 @@ static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void *
+@@ -188,7 +207,7 @@ static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void *
  
  static ULONG WINAPI info_AddRef( IAsyncInfo *iface )
  {
@@ -248,7 +2437,7 @@ index 61c55ee..43ff3cb 100644
  }
  
  static ULONG WINAPI info_Release( IAsyncInfo *iface )
-@@ -195,11 +216,7 @@ static ULONG WINAPI info_Release( IAsyncInfo *iface )
+@@ -198,11 +217,7 @@ static ULONG WINAPI info_Release( IAsyncInfo *iface )
  
  static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids )
  {
@@ -261,7 +2450,7 @@ index 61c55ee..43ff3cb 100644
  }
  
  static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name )
-@@ -224,15 +241,16 @@ static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
+@@ -227,15 +242,16 @@ static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
  static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
  {
      struct done_op *op = impl_from_info( iface );
@@ -281,7 +2470,7 @@ index 61c55ee..43ff3cb 100644
  }
  
  static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
-@@ -261,7 +279,7 @@ static HRESULT done_op_create( const IID *op_iid, const IID *result_iid, const W
+@@ -264,7 +280,7 @@ static HRESULT done_op_create( const IID *op_iid, const IID *result_iid, const W
      if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
      op->IAsyncOperation_iface.lpVtbl = &op_vtbl;
      op->IAsyncInfo_iface.lpVtbl = &info_vtbl;
@@ -290,18 +2479,48 @@ index 61c55ee..43ff3cb 100644
      op->op_iid = op_iid;
      op->result_iid = result_iid;
      op->class_name = class_name;
-@@ -315,6 +333,10 @@ static BOOL query_radio( const WCHAR *path, BTH_LOCAL_RADIO_INFO *info )
+@@ -274,14 +290,27 @@ static HRESULT done_op_create( const IID *op_iid, const IID *result_iid, const W
+     return S_OK;
  }
  
- /* All present radios (device interface paths; "only" restricts to one path). */
+-/* IAsyncOperation<RadioAccessStatus> (RequestAccessAsync, SetStateAsync): completed at once */
+-HRESULT radio_access_status_async( RadioAccessStatus status, IAsyncOperation_RadioAccessStatus **out )
++static HRESULT status_op_create( RadioAccessStatus status, IAsyncOperation_RadioAccessStatus **out )
+ {
+     return done_op_create( &IID_IAsyncOperation_RadioAccessStatus, NULL,
+                            L"Windows.Foundation.IAsyncOperation`1<Windows.Devices.Radios.RadioAccessStatus>",
+                            NULL, status, (void **)out );
+ }
+ 
++static HRESULT radio_op_create( IUnknown *radio, IAsyncOperation_Radio **out )
++{
++    return done_op_create( &IID_IAsyncOperation_Radio, &IID_IRadio,
++                           L"Windows.Foundation.IAsyncOperation`1<Windows.Devices.Radios.Radio>",
++                           radio, 0, (void **)out );
++}
++
++static HRESULT view_op_create( IUnknown *view, IAsyncOperation_IVectorView_Radio **out )
++{
++    return done_op_create( &IID_IAsyncOperation_IVectorView_Radio, &IID_IVectorView_Radio,
++                           L"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.Devices.Radios.Radio>>",
++                           view, 0, (void **)out );
++}
++
+ 
+ /* ---- the radio devices ---- */
+ 
+@@ -304,6 +333,10 @@ static BOOL query_radio( const WCHAR *path, BTH_LOCAL_RADIO_INFO *info )
+     return ok;
+ }
+ 
 +/* Windows' radio class: the interface of the radio manager's device for each
 + * radio (SWD\RADIO\BLUETOOTH_<address>, made by winebth), which is a Radio's id */
 +static const GUID GUID_RADIO_MANAGER_INTERFACE = { 0xa8804298, 0x2d5f, 0x42e3, { 0x95, 0x31, 0x9c, 0x8c, 0x39, 0xeb, 0x29, 0xce } };
 +
+ /* All present radios (device interface paths; "only" restricts to one path). */
  static HRESULT enum_radios( const WCHAR *only, WCHAR ***paths, UINT32 *count )
  {
-     char buffer[sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) + MAX_PATH * sizeof(WCHAR)];
-@@ -327,11 +349,11 @@ static HRESULT enum_radios( const WCHAR *only, WCHAR ***paths, UINT32 *count )
+@@ -317,11 +350,11 @@ static HRESULT enum_radios( const WCHAR *only, WCHAR ***paths, UINT32 *count )
  
      *paths = NULL;
      *count = 0;
@@ -315,7 +2534,7 @@ index 61c55ee..43ff3cb 100644
      {
          BTH_LOCAL_RADIO_INFO info;
          WCHAR **new_list;
-@@ -374,7 +396,7 @@ struct handler_entry
+@@ -364,7 +397,7 @@ struct handler_entry
  struct radio
  {
      IRadio IRadio_iface;
@@ -324,7 +2543,7 @@ index 61c55ee..43ff3cb 100644
      WCHAR *path;
  
      CRITICAL_SECTION cs;
-@@ -400,6 +422,11 @@ static HRESULT WINAPI radio_QueryInterface( IRadio *iface, REFIID iid, void **ou
+@@ -390,6 +423,11 @@ static HRESULT WINAPI radio_QueryInterface( IRadio *iface, REFIID iid, void **ou
          IRadio_AddRef( (*out = &impl->IRadio_iface) );
          return S_OK;
      }
@@ -336,7 +2555,7 @@ index 61c55ee..43ff3cb 100644
      WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
      *out = NULL;
      return E_NOINTERFACE;
-@@ -407,13 +434,18 @@ static HRESULT WINAPI radio_QueryInterface( IRadio *iface, REFIID iid, void **ou
+@@ -397,13 +435,18 @@ static HRESULT WINAPI radio_QueryInterface( IRadio *iface, REFIID iid, void **ou
  
  static ULONG WINAPI radio_AddRef( IRadio *iface )
  {
@@ -357,7 +2576,7 @@ index 61c55ee..43ff3cb 100644
      UINT32 i;
  
      if (!ref)
-@@ -424,17 +456,19 @@ static ULONG WINAPI radio_Release( IRadio *iface )
+@@ -414,17 +457,19 @@ static ULONG WINAPI radio_Release( IRadio *iface )
          impl->cs.DebugInfo->Spare[0] = 0;
          DeleteCriticalSection( &impl->cs );
          free( impl->path );
@@ -381,7 +2600,16 @@ index 61c55ee..43ff3cb 100644
      return S_OK;
  }
  
-@@ -569,18 +603,15 @@ static HRESULT WINAPI radio_get_State( IRadio *iface, RadioState *value )
+@@ -500,7 +545,7 @@ static HRESULT WINAPI radio_SetStateAsync( IRadio *iface, RadioState state, IAsy
+         }
+         if (status == RadioAccessStatus_Allowed && before != state) radio_fire_state_changed( impl );
+     }
+-    return radio_access_status_async( status, operation );
++    return status_op_create( status, operation );
+ }
+ 
+ static HRESULT WINAPI radio_add_StateChanged( IRadio *iface, ITypedEventHandler_Radio_IInspectable *handler,
+@@ -559,18 +604,15 @@ static HRESULT WINAPI radio_get_State( IRadio *iface, RadioState *value )
      return S_OK;
  }
  
@@ -403,7 +2631,7 @@ index 61c55ee..43ff3cb 100644
  }
  
  static HRESULT WINAPI radio_get_Kind( IRadio *iface, RadioKind *value )
-@@ -611,13 +642,65 @@ static HRESULT radio_create( const WCHAR *path, struct radio **out )
+@@ -601,48 +643,554 @@ static HRESULT radio_create( const WCHAR *path, struct radio **out )
          return E_OUTOFMEMORY;
      }
      radio->IRadio_iface.lpVtbl = &radio_vtbl;
@@ -415,17 +2643,40 @@ index 61c55ee..43ff3cb 100644
      return S_OK;
  }
  
+-/* The present radios as Radio objects, appended to "vector" ("only": the one radio with that id). */
+-HRESULT radio_append_radios( const WCHAR *only, IVector_IInspectable *vector, UINT32 *count )
++/* The radio with the device id "path" as a completed operation: a null radio when there is none. */
++static HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation )
+ {
+     WCHAR **paths;
+-    UINT32 n, i;
++    UINT32 count;
++    struct radio *radio = NULL;
+     HRESULT hr;
+ 
+-    *count = 0;
+-    if (FAILED(hr = enum_radios( only, &paths, &n ))) return hr;
+-    for (i = 0; i < n && SUCCEEDED(hr); i++)
++    if (FAILED(hr = enum_radios( path, &paths, &count ))) return hr;
++    if (count && FAILED(hr = radio_create( paths[0], &radio ))) goto done;
++    hr = radio_op_create( radio ? (IUnknown *)&radio->IRadio_iface : NULL, operation );
++    if (radio) IRadio_Release( &radio->IRadio_iface );
++done:
++    while (count) free( paths[--count] );
++    free( paths );
++    return hr;
++}
++
 +/* Radio.FromIdAsync: an id that names no radio (or none at all) fails the
 + * operation with ERROR_FILE_NOT_FOUND, as on Windows */
-+HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation );
-+
 +static HRESULT radio_from_id_async( const WCHAR *path, IAsyncOperation_Radio **operation )
 +{
 +    HRESULT hr;
 +
 +    if (FAILED(hr = bluetooth_radio_async( path, operation ))) return hr;
 +    if (!path || !path[0] || !impl_from_op( *operation )->result)
-+    {
+     {
+-        struct radio *radio;
 +        HDEVINFO set = SetupDiCreateDeviceInfoList( NULL, NULL );
 +        SP_DEVICE_INTERFACE_DATA data = { sizeof(data) };
 +
@@ -439,252 +2690,1392 @@ index 61c55ee..43ff3cb 100644
 +    }
 +    return S_OK;
 +}
+ 
+-        if (FAILED(hr = radio_create( paths[i], &radio ))) break;
+-        hr = IVector_IInspectable_Append( vector, (IInspectable *)&radio->IRadio_iface );
+-        IRadio_Release( &radio->IRadio_iface );
+-        if (SUCCEEDED(hr)) (*count)++;
 +
-+/* BluetoothAdapter.GetRadioAsync: the radio with the adapter's address */
-+HRESULT bluetooth_adapter_radio_async( const WCHAR *adapter_path, IAsyncOperation_Radio **operation )
++/* ---- IVectorView<Radio> and its iterator ---- */
++
++struct radio_view
 +{
-+    BTH_LOCAL_RADIO_INFO adapter, info;
-+    struct radio *radio = NULL;
-+    WCHAR **paths;
-+    UINT32 count, i;
-+    HRESULT hr;
++    IVectorView_Radio IVectorView_Radio_iface;
++    IIterable_Radio IIterable_Radio_iface;
++    struct weak_ref weak;
++    IRadio **radios;
++    UINT32 count;
++};
 +
-+    if (FAILED(hr = enum_radios( NULL, &paths, &count ))) return hr;
-+    if (query_radio( adapter_path, &adapter ))
-+    {
-+        for (i = 0; i < count; i++)
-+        {
-+            if (!query_radio( paths[i], &info ) || info.localInfo.address != adapter.localInfo.address) continue;
-+            if (FAILED(hr = radio_create( paths[i], &radio ))) goto done;
-+            break;
-+        }
-+    }
-+    hr = radio_op_create( radio ? (IUnknown *)&radio->IRadio_iface : NULL, operation );
-+    if (radio) IRadio_Release( &radio->IRadio_iface );
-+done:
-+    while (count) free( paths[--count] );
-+    free( paths );
-+    return hr;
++struct radio_iterator
++{
++    IIterator_Radio IIterator_Radio_iface;
++    LONG ref;
++    struct radio_view *view;
++    UINT32 index;
++};
++
++static inline struct radio_iterator *impl_from_IIterator_Radio( IIterator_Radio *iface )
++{
++    return CONTAINING_RECORD( iface, struct radio_iterator, IIterator_Radio_iface );
 +}
 +
- /* The radio with the device id "path" as a completed operation: a null radio when there is none. */
- HRESULT bluetooth_radio_async( const WCHAR *path, IAsyncOperation_Radio **operation )
- {
-@@ -643,7 +726,7 @@ struct radio_view
- {
-     IVectorView_Radio IVectorView_Radio_iface;
-     IIterable_Radio IIterable_Radio_iface;
--    LONG ref;
-+    struct weak_ref weak;
-     IRadio **radios;
-     UINT32 count;
- };
-@@ -787,37 +870,49 @@ static HRESULT WINAPI view_QueryInterface( IVectorView_Radio *iface, REFIID iid,
-         IIterable_Radio_AddRef( (*out = &impl->IIterable_Radio_iface) );
-         return S_OK;
++static HRESULT WINAPI iterator_QueryInterface( IIterator_Radio *iface, REFIID iid, void **out )
++{
++    struct radio_iterator *impl = impl_from_IIterator_Radio( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_Radio ))
++    {
++        IIterator_Radio_AddRef( (*out = &impl->IIterator_Radio_iface) );
++        return S_OK;
      }
+-    for (i = 0; i < n; i++) free( paths[i] );
+-    free( paths );
+-    return hr;
++    *out = NULL;
++    return E_NOINTERFACE;
+ }
+ 
+-/* The radio with the id "path" (its device interface path); *out is NULL when there is none. */
+-HRESULT radio_from_id( const WCHAR *path, IRadio **out )
++static ULONG WINAPI iterator_AddRef( IIterator_Radio *iface )
+ {
+-    struct radio *radio = NULL;
++    return InterlockedIncrement( &impl_from_IIterator_Radio( iface )->ref );
++}
++
++static ULONG WINAPI iterator_Release( IIterator_Radio *iface )
++{
++    struct radio_iterator *impl = impl_from_IIterator_Radio( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IVectorView_Radio_Release( &impl->view->IVectorView_Radio_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetIids( IIterator_Radio *iface, ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    **iids = IID_IIterator_Radio;
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_Radio *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.IIterator`1<Windows.Devices.Radios.Radio>";
++    if (!name) return E_POINTER;
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_Radio *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_Current( IIterator_Radio *iface, IRadio **value )
++{
++    struct radio_iterator *impl = impl_from_IIterator_Radio( iface );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (impl->index >= impl->view->count) return E_BOUNDS;
++    IRadio_AddRef( (*value = impl->view->radios[impl->index]) );
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_Radio *iface, boolean *value )
++{
++    struct radio_iterator *impl = impl_from_IIterator_Radio( iface );
++
++    if (!value) return E_POINTER;
++    *value = impl->index < impl->view->count;
++#ifdef SG_MUTANT_RADIO_HASCURRENT
++    *value = TRUE;
++#endif
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( IIterator_Radio *iface, boolean *value )
++{
++    struct radio_iterator *impl = impl_from_IIterator_Radio( iface );
++
++    if (!value) return E_POINTER;
++    if (impl->index < impl->view->count) impl->index++;
++    *value = impl->index < impl->view->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_GetMany( IIterator_Radio *iface, UINT32 size, IRadio **items, UINT32 *copied )
++{
++    struct radio_iterator *impl = impl_from_IIterator_Radio( iface );
++    UINT32 n = 0;
++
++    if (!copied) return E_POINTER;
++    while (n < size && impl->index < impl->view->count)
++        IRadio_AddRef( (items[n++] = impl->view->radios[impl->index++]) );
++    *copied = n;
++    return S_OK;
++}
++
++static const IIterator_RadioVtbl iterator_vtbl =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, iterator_GetIids, iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++static inline struct radio_view *impl_from_IVectorView_Radio( IVectorView_Radio *iface )
++{
++    return CONTAINING_RECORD( iface, struct radio_view, IVectorView_Radio_iface );
++}
++
++static HRESULT WINAPI view_QueryInterface( IVectorView_Radio *iface, REFIID iid, void **out )
++{
++    struct radio_view *impl = impl_from_IVectorView_Radio( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVectorView_Radio ))
++    {
++        IVectorView_Radio_AddRef( (*out = &impl->IVectorView_Radio_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IIterable_Radio ))
++    {
++        IIterable_Radio_AddRef( (*out = &impl->IIterable_Radio_iface) );
++        return S_OK;
++    }
 +    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
 +    {
 +        IWeakReferenceSource_AddRef( (*out = &impl->weak.IWeakReferenceSource_iface) );
 +        return S_OK;
 +    }
-     *out = NULL;
-     return E_NOINTERFACE;
- }
- 
- static ULONG WINAPI view_AddRef( IVectorView_Radio *iface )
- {
--    return InterlockedIncrement( &impl_from_IVectorView_Radio( iface )->ref );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI view_AddRef( IVectorView_Radio *iface )
++{
 +    return weak_ref_strong_addref( &impl_from_IVectorView_Radio( iface )->weak );
 +}
 +
 +static void view_free( struct weak_ref *weak )
 +{
 +    free( CONTAINING_RECORD( weak, struct radio_view, weak ) );
- }
- 
- static ULONG WINAPI view_Release( IVectorView_Radio *iface )
- {
-     struct radio_view *impl = impl_from_IVectorView_Radio( iface );
--    ULONG ref = InterlockedDecrement( &impl->ref );
++}
++
++static ULONG WINAPI view_Release( IVectorView_Radio *iface )
++{
++    struct radio_view *impl = impl_from_IVectorView_Radio( iface );
 +    ULONG ref = weak_ref_strong_release( &impl->weak );
-     UINT32 i;
- 
-     if (!ref)
-     {
-         for (i = 0; i < impl->count; i++) IRadio_Release( impl->radios[i] );
-         free( impl->radios );
--        free( impl );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->count; i++) IRadio_Release( impl->radios[i] );
++        free( impl->radios );
 +        weak_ref_drop( &impl->weak );
-     }
-     return ref;
- }
- 
++    }
++    return ref;
++}
++
 +/* as Windows lists them */
- static HRESULT WINAPI view_GetIids( IVectorView_Radio *iface, ULONG *count, IID **iids )
- {
-     if (!count || !iids) return E_POINTER;
--    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++static HRESULT WINAPI view_GetIids( IVectorView_Radio *iface, ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
 +    if (!(*iids = CoTaskMemAlloc( 3 * sizeof(IID) ))) return E_OUTOFMEMORY;
-     (*iids)[0] = IID_IVectorView_Radio;
-     (*iids)[1] = IID_IIterable_Radio;
--    *count = 2;
++    (*iids)[0] = IID_IVectorView_Radio;
++    (*iids)[1] = IID_IIterable_Radio;
 +    (*iids)[2] = IID_IWeakReferenceSource;
 +    *count = 3;
-     return S_OK;
- }
- 
-@@ -1002,9 +1097,10 @@ static ULONG WINAPI factory_Release( IActivationFactory *iface )
- static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
- {
-     if (!count || !iids) return E_POINTER;
--    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
--    **iids = IID_IRadioStatics;
--    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI view_GetRuntimeClassName( IVectorView_Radio *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.IVectorView`1<Windows.Devices.Radios.Radio>";
++    if (!name) return E_POINTER;
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI view_GetTrustLevel( IVectorView_Radio *iface, TrustLevel *level )
++{
++    if (!level) return E_POINTER;
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI view_GetAt( IVectorView_Radio *iface, UINT32 index, IRadio **value )
++{
++    struct radio_view *impl = impl_from_IVectorView_Radio( iface );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++#ifndef SG_MUTANT_RADIO_BOUNDS
++    if (index >= impl->count) return E_BOUNDS;
++#endif
++    IRadio_AddRef( (*value = impl->radios[index]) );
++    return S_OK;
++}
++
++static HRESULT WINAPI view_get_Size( IVectorView_Radio *iface, UINT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IVectorView_Radio( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI view_IndexOf( IVectorView_Radio *iface, IRadio *element, UINT32 *index, boolean *found )
++{
++    struct radio_view *impl = impl_from_IVectorView_Radio( iface );
++    UINT32 i;
++
++    if (!index || !found) return E_POINTER;
++    *index = 0;
++    *found = FALSE;
++    for (i = 0; i < impl->count; i++)
++    {
++        if (impl->radios[i] != element) continue;
++        *index = i;
++        *found = TRUE;
++        break;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI view_GetMany( IVectorView_Radio *iface, UINT32 start, UINT32 size, IRadio **items, UINT32 *copied )
++{
++    struct radio_view *impl = impl_from_IVectorView_Radio( iface );
++    UINT32 n = 0;
++
++    if (!copied) return E_POINTER;
++    *copied = 0;
++    if (start > impl->count) return E_BOUNDS;
++    while (n < size && start + n < impl->count)
++    {
++        IRadio_AddRef( (items[n] = impl->radios[start + n]) );
++        n++;
++    }
++    *copied = n;
++    return S_OK;
++}
++
++static const IVectorView_RadioVtbl view_vtbl =
++{
++    view_QueryInterface, view_AddRef, view_Release, view_GetIids, view_GetRuntimeClassName, view_GetTrustLevel,
++    view_GetAt, view_get_Size, view_IndexOf, view_GetMany,
++};
++
++static inline struct radio_view *impl_from_IIterable_Radio( IIterable_Radio *iface )
++{
++    return CONTAINING_RECORD( iface, struct radio_view, IIterable_Radio_iface );
++}
++
++static HRESULT WINAPI iterable_QueryInterface( IIterable_Radio *iface, REFIID iid, void **out )
++{
++    return view_QueryInterface( &impl_from_IIterable_Radio( iface )->IVectorView_Radio_iface, iid, out );
++}
++
++static ULONG WINAPI iterable_AddRef( IIterable_Radio *iface )
++{
++    return view_AddRef( &impl_from_IIterable_Radio( iface )->IVectorView_Radio_iface );
++}
++
++static ULONG WINAPI iterable_Release( IIterable_Radio *iface )
++{
++    return view_Release( &impl_from_IIterable_Radio( iface )->IVectorView_Radio_iface );
++}
++
++static HRESULT WINAPI iterable_GetIids( IIterable_Radio *iface, ULONG *count, IID **iids )
++{
++    return view_GetIids( &impl_from_IIterable_Radio( iface )->IVectorView_Radio_iface, count, iids );
++}
++
++static HRESULT WINAPI iterable_GetRuntimeClassName( IIterable_Radio *iface, HSTRING *name )
++{
++    return view_GetRuntimeClassName( &impl_from_IIterable_Radio( iface )->IVectorView_Radio_iface, name );
++}
++
++static HRESULT WINAPI iterable_GetTrustLevel( IIterable_Radio *iface, TrustLevel *level )
++{
++    return view_GetTrustLevel( &impl_from_IIterable_Radio( iface )->IVectorView_Radio_iface, level );
++}
++
++static HRESULT WINAPI iterable_First( IIterable_Radio *iface, IIterator_Radio **value )
++{
++    struct radio_view *view = impl_from_IIterable_Radio( iface );
++    struct radio_iterator *iterator;
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!(iterator = calloc( 1, sizeof(*iterator) ))) return E_OUTOFMEMORY;
++    iterator->IIterator_Radio_iface.lpVtbl = &iterator_vtbl;
++    iterator->ref = 1;
++    IVectorView_Radio_AddRef( &(iterator->view = view)->IVectorView_Radio_iface );
++    *value = &iterator->IIterator_Radio_iface;
++    return S_OK;
++}
++
++static const IIterable_RadioVtbl iterable_vtbl =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, iterable_GetIids, iterable_GetRuntimeClassName,
++    iterable_GetTrustLevel, iterable_First,
++};
++
++
++/* ---- Radio statics ---- */
++
++struct radio_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IRadioStatics IRadioStatics_iface;
++    LONG ref;
++};
++
++static inline struct radio_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct radio_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct radio_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        IInspectable_AddRef( (*out = &impl->IActivationFactory_iface) );
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_IRadioStatics ))
++    {
++        IInspectable_AddRef( (*out = &impl->IRadioStatics_iface) );
++        return S_OK;
++    }
++    WARN( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return InterlockedIncrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return InterlockedDecrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    if (!count || !iids) return E_POINTER;
 +    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
 +    (*iids)[0] = IID_IActivationFactory;
 +    (*iids)[1] = IID_IRadioStatics;
 +    *count = 2;
-     return S_OK;
- }
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    if (!class_name) return E_POINTER;
++    return WindowsCreateString( RuntimeClass_Windows_Devices_Radios_Radio,
++                                wcslen( RuntimeClass_Windows_Devices_Radios_Radio ), class_name );
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    if (!trust_level) return E_POINTER;
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* Radio has no default constructor, only the statics */
++    if (!instance) return E_POINTER;
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release,
++    factory_GetIids, factory_GetRuntimeClassName, factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( radio_statics, IRadioStatics, struct radio_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI radio_statics_GetRadiosAsync( IRadioStatics *iface, IAsyncOperation_IVectorView_Radio **operation )
++{
++    struct radio_view *view;
+     WCHAR **paths;
+-    UINT32 count;
++    UINT32 count, i;
+     HRESULT hr;
  
-@@ -1058,7 +1154,7 @@ static HRESULT WINAPI radio_statics_GetRadiosAsync( IRadioStatics *iface, IAsync
-     }
-     view->IVectorView_Radio_iface.lpVtbl = &view_vtbl;
-     view->IIterable_Radio_iface.lpVtbl = &iterable_vtbl;
--    view->ref = 1;
+-    *out = NULL;
+-    if (FAILED(hr = enum_radios( path, &paths, &count ))) return hr;
+-    if (count && SUCCEEDED(hr = radio_create( paths[0], &radio ))) *out = &radio->IRadio_iface;
+-    while (count) free( paths[--count] );
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (!operation) return E_POINTER;
++    if (FAILED(hr = enum_radios( NULL, &paths, &count ))) return hr;
++    if (!(view = calloc( 1, sizeof(*view) )) || !(view->radios = calloc( count + 1, sizeof(*view->radios) )))
++    {
++        free( view );
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    view->IVectorView_Radio_iface.lpVtbl = &view_vtbl;
++    view->IIterable_Radio_iface.lpVtbl = &iterable_vtbl;
 +    weak_ref_init( &view->weak, (IInspectable *)&view->IVectorView_Radio_iface, view_free );
-     for (i = 0; i < count; i++)
-     {
-         struct radio *radio;
-@@ -1074,10 +1170,11 @@ done:
++    for (i = 0; i < count; i++)
++    {
++        struct radio *radio;
++
++        if (FAILED(hr = radio_create( paths[i], &radio ))) break;
++        view->radios[view->count++] = &radio->IRadio_iface;
++    }
++    if (SUCCEEDED(hr)) hr = view_op_create( (IUnknown *)&view->IVectorView_Radio_iface, operation );
++    IVectorView_Radio_Release( &view->IVectorView_Radio_iface );
++done:
++    for (i = 0; i < count; i++) free( paths[i] );
+     free( paths );
      return hr;
  }
- 
--/* The selector of the radio device interfaces (the same class the adapters use). */
++
 +/* The selector of the radios: the radio manager's devices' class. */
- static HRESULT WINAPI radio_statics_GetDeviceSelector( IRadioStatics *iface, HSTRING *selector )
- {
--    static const WCHAR text[] = L"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" "
++static HRESULT WINAPI radio_statics_GetDeviceSelector( IRadioStatics *iface, HSTRING *selector )
++{
 +    /* as Windows gives it, with no space before AND */
 +    static const WCHAR text[] = L"System.Devices.InterfaceClassGuid:=\"{A8804298-2D5F-42E3-9531-9C8C39EB29CE}\""
-                                 L"AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
- 
-     TRACE( "iface %p, selector %p.\n", iface, selector );
-@@ -1094,8 +1191,7 @@ static HRESULT WINAPI radio_statics_FromIdAsync( IRadioStatics *iface, HSTRING i
-     TRACE( "iface %p, id %s, operation %p.\n", iface, debugstr_hstring( id ), operation );
- 
-     if (!operation) return E_POINTER;
--    if (!id) return E_INVALIDARG;
--    return bluetooth_radio_async( WindowsGetStringRawBuffer( id, NULL ), operation );
++                                L"AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
++
++    TRACE( "iface %p, selector %p.\n", iface, selector );
++
++    if (!selector) return E_POINTER;
++#ifdef SG_MUTANT_RADIO_SELECTOR
++    return WindowsCreateString( text, 0, selector );
++#endif
++    return WindowsCreateString( text, ARRAY_SIZE(text) - 1, selector );
++}
++
++static HRESULT WINAPI radio_statics_FromIdAsync( IRadioStatics *iface, HSTRING id, IAsyncOperation_Radio **operation )
++{
++    TRACE( "iface %p, id %s, operation %p.\n", iface, debugstr_hstring( id ), operation );
++
++    if (!operation) return E_POINTER;
 +    return radio_from_id_async( WindowsGetStringRawBuffer( id, NULL ), operation );
- }
- 
- static HRESULT WINAPI radio_statics_RequestAccessAsync( IRadioStatics *iface, IAsyncOperation_RadioAccessStatus **operation )
-diff --git a/dlls/windows.devices.bluetooth/tests/bluetooth.c b/dlls/windows.devices.bluetooth/tests/bluetooth.c
-index 96600f8..39492fc 100644
---- a/dlls/windows.devices.bluetooth/tests/bluetooth.c
-+++ b/dlls/windows.devices.bluetooth/tests/bluetooth.c
-@@ -132,8 +132,9 @@ static void test_Radio(void)
-     IID *iids;
-     ULONG count;
-     UINT32 size, index, copied;
-+    IRadio *many[4];
-     boolean found, has;
++}
++
++static HRESULT WINAPI radio_statics_RequestAccessAsync( IRadioStatics *iface, IAsyncOperation_RadioAccessStatus **operation )
++{
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++
++    if (!operation) return E_POINTER;
++    /* there is no per-app radio privacy setting here */
++#ifdef SG_MUTANT_RADIO_ACCESS
++    return status_op_create( RadioAccessStatus_DeniedBySystem, operation );
++#endif
++    return status_op_create( RadioAccessStatus_Allowed, operation );
++}
++
++static const struct IRadioStaticsVtbl radio_statics_vtbl =
++{
++    radio_statics_QueryInterface, radio_statics_AddRef, radio_statics_Release,
++    radio_statics_GetIids, radio_statics_GetRuntimeClassName, radio_statics_GetTrustLevel,
++    radio_statics_GetRadiosAsync, radio_statics_GetDeviceSelector, radio_statics_FromIdAsync,
++    radio_statics_RequestAccessAsync,
++};
++
++static struct radio_statics radio_statics =
++{
++    {&factory_vtbl},
++    {&radio_statics_vtbl},
++    1,
++};
++
++IActivationFactory *radio_factory = &radio_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.devices.radios/vector.c b/dlls/windows.devices.radios/vector.c
+deleted file mode 100644
+index 5053b1c..0000000
+--- a/dlls/windows.devices.radios/vector.c
++++ /dev/null
+@@ -1,675 +0,0 @@
+-/* DeviceInformationCollection implementation
+- *
+- * Copyright 2021 Rémi Bernon for CodeWeavers
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+- */
+-
+-#include "private.h"
+-
+-#include "wine/debug.h"
+-
+-WINE_DEFAULT_DEBUG_CHANNEL(combase);
+-
+-struct iterator
+-{
+-    IIterator_IInspectable IIterator_IInspectable_iface;
+-    const GUID *iid;
+-    LONG ref;
+-
+-    IVectorView_IInspectable *view;
+-    UINT32 index;
+-    UINT32 size;
+-};
+-
+-static inline struct iterator *impl_from_IIterator_IInspectable( IIterator_IInspectable *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct iterator, IIterator_IInspectable_iface );
+-}
+-
+-static HRESULT WINAPI iterator_QueryInterface( IIterator_IInspectable *iface, REFIID iid, void **out )
+-{
+-    struct iterator *impl = impl_from_IIterator_IInspectable( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+-
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, impl->iid ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IIterator_IInspectable_iface) );
+-        return S_OK;
+-    }
+-
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI iterator_AddRef( IIterator_IInspectable *iface )
+-{
+-    struct iterator *impl = impl_from_IIterator_IInspectable( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static ULONG WINAPI iterator_Release( IIterator_IInspectable *iface )
+-{
+-    struct iterator *impl = impl_from_IIterator_IInspectable( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-
+-    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+-
+-    if (!ref)
+-    {
+-        IVectorView_IInspectable_Release( impl->view );
+-        free( impl );
+-    }
+-
+-    return ref;
+-}
+-
+-static HRESULT WINAPI iterator_GetIids( IIterator_IInspectable *iface, ULONG *iid_count, IID **iids )
+-{
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_IInspectable *iface, HSTRING *class_name )
+-{
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI iterator_GetTrustLevel( IIterator_IInspectable *iface, TrustLevel *trust_level )
+-{
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI iterator_get_Current( IIterator_IInspectable *iface, IInspectable **value )
+-{
+-    struct iterator *impl = impl_from_IIterator_IInspectable( iface );
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-    return IVectorView_IInspectable_GetAt( impl->view, impl->index, value );
+-}
+-
+-static HRESULT WINAPI iterator_get_HasCurrent( IIterator_IInspectable *iface, boolean *value )
+-{
+-    struct iterator *impl = impl_from_IIterator_IInspectable( iface );
+-
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    *value = impl->index < impl->size;
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI iterator_MoveNext( IIterator_IInspectable *iface, boolean *value )
+-{
+-    struct iterator *impl = impl_from_IIterator_IInspectable( iface );
+-
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    if (impl->index < impl->size) impl->index++;
+-    return IIterator_IInspectable_get_HasCurrent( iface, value );
+-}
+-
+-static HRESULT WINAPI iterator_GetMany( IIterator_IInspectable *iface, UINT32 items_size,
+-                                        IInspectable **items, UINT *count )
+-{
+-    struct iterator *impl = impl_from_IIterator_IInspectable( iface );
+-    TRACE( "iface %p, items_size %u, items %p, count %p.\n", iface, items_size, items, count );
+-    return IVectorView_IInspectable_GetMany( impl->view, impl->index, items_size, items, count );
+-}
+-
+-static const IIterator_IInspectableVtbl iterator_vtbl =
+-{
+-    iterator_QueryInterface,
+-    iterator_AddRef,
+-    iterator_Release,
+-    /* IInspectable methods */
+-    iterator_GetIids,
+-    iterator_GetRuntimeClassName,
+-    iterator_GetTrustLevel,
+-    /* IIterator<IInspectable*> methods */
+-    iterator_get_Current,
+-    iterator_get_HasCurrent,
+-    iterator_MoveNext,
+-    iterator_GetMany,
+-};
+-
+-struct vector_view
+-{
+-    IVectorView_IInspectable IVectorView_IInspectable_iface;
+-    IIterable_IInspectable IIterable_IInspectable_iface;
+-    struct vector_iids iids;
+-    LONG ref;
+-
+-    UINT32 size;
+-    IInspectable *elements[1];
+-};
+-
+-static inline struct vector_view *impl_from_IVectorView_IInspectable( IVectorView_IInspectable *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct vector_view, IVectorView_IInspectable_iface );
+-}
+-
+-static HRESULT WINAPI vector_view_QueryInterface( IVectorView_IInspectable *iface, REFIID iid, void **out )
+-{
+-    struct vector_view *impl = impl_from_IVectorView_IInspectable( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+-
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, impl->iids.view ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IVectorView_IInspectable_iface) );
+-        return S_OK;
+-    }
+-
+-    if (IsEqualGUID( iid, impl->iids.iterable ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IIterable_IInspectable_iface) );
+-        return S_OK;
+-    }
+-
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI vector_view_AddRef( IVectorView_IInspectable *iface )
+-{
+-    struct vector_view *impl = impl_from_IVectorView_IInspectable( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static ULONG WINAPI vector_view_Release( IVectorView_IInspectable *iface )
+-{
+-    struct vector_view *impl = impl_from_IVectorView_IInspectable( iface );
+-    ULONG i, ref = InterlockedDecrement( &impl->ref );
+-
+-    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+-
+-    if (!ref)
+-    {
+-        for (i = 0; i < impl->size; ++i) IInspectable_Release( impl->elements[i] );
+-        free( impl );
+-    }
+-
+-    return ref;
+-}
+-
+-static HRESULT WINAPI vector_view_GetIids( IVectorView_IInspectable *iface, ULONG *iid_count, IID **iids )
+-{
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI vector_view_GetRuntimeClassName( IVectorView_IInspectable *iface, HSTRING *class_name )
+-{
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI vector_view_GetTrustLevel( IVectorView_IInspectable *iface, TrustLevel *trust_level )
+-{
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI vector_view_GetAt( IVectorView_IInspectable *iface, UINT32 index, IInspectable **value )
+-{
+-    struct vector_view *impl = impl_from_IVectorView_IInspectable( iface );
+-
+-    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+-
+-    *value = NULL;
+-    if (index >= impl->size) return E_BOUNDS;
+-
+-    IInspectable_AddRef( (*value = impl->elements[index]) );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_view_get_Size( IVectorView_IInspectable *iface, UINT32 *value )
+-{
+-    struct vector_view *impl = impl_from_IVectorView_IInspectable( iface );
+-
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    *value = impl->size;
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_view_IndexOf( IVectorView_IInspectable *iface, IInspectable *element,
+-                                           UINT32 *index, BOOLEAN *found )
+-{
+-    struct vector_view *impl = impl_from_IVectorView_IInspectable( iface );
+-    ULONG i;
+-
+-    TRACE( "iface %p, element %p, index %p, found %p.\n", iface, element, index, found );
+-
+-    for (i = 0; i < impl->size; ++i) if (impl->elements[i] == element) break;
+-    if ((*found = (i < impl->size))) *index = i;
+-    else *index = 0;
+-
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_view_GetMany( IVectorView_IInspectable *iface, UINT32 start_index,
+-                                           UINT32 items_size, IInspectable **items, UINT *count )
+-{
+-    struct vector_view *impl = impl_from_IVectorView_IInspectable( iface );
+-    UINT32 i;
+-
+-    TRACE( "iface %p, start_index %u, items_size %u, items %p, count %p.\n",
+-           iface, start_index, items_size, items, count );
+-
+-    if (start_index >= impl->size) return E_BOUNDS;
+-
+-    for (i = start_index; i < impl->size; ++i)
+-    {
+-        if (i - start_index >= items_size) break;
+-        IInspectable_AddRef( (items[i - start_index] = impl->elements[i]) );
+-    }
+-    *count = i - start_index;
+-
+-    return S_OK;
+-}
+-
+-static const struct IVectorView_IInspectableVtbl vector_view_vtbl =
+-{
+-    vector_view_QueryInterface,
+-    vector_view_AddRef,
+-    vector_view_Release,
+-    /* IInspectable methods */
+-    vector_view_GetIids,
+-    vector_view_GetRuntimeClassName,
+-    vector_view_GetTrustLevel,
+-    /* IVectorView<IInspectable*> methods */
+-    vector_view_GetAt,
+-    vector_view_get_Size,
+-    vector_view_IndexOf,
+-    vector_view_GetMany,
+-};
+-
+-DEFINE_IINSPECTABLE_( iterable_view, IIterable_IInspectable, struct vector_view, view_impl_from_IIterable_IInspectable,
+-                      IIterable_IInspectable_iface, &impl->IVectorView_IInspectable_iface )
+-
+-static HRESULT WINAPI iterable_view_First( IIterable_IInspectable *iface, IIterator_IInspectable **value )
+-{
+-    struct vector_view *impl = view_impl_from_IIterable_IInspectable( iface );
+-    struct iterator *iter;
+-
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    if (!(iter = calloc( 1, sizeof(struct iterator) ))) return E_OUTOFMEMORY;
+-    iter->IIterator_IInspectable_iface.lpVtbl = &iterator_vtbl;
+-    iter->iid = impl->iids.iterator;
+-    iter->ref = 1;
+-
+-    IVectorView_IInspectable_AddRef( (iter->view = &impl->IVectorView_IInspectable_iface) );
+-    iter->size = impl->size;
+-
+-    *value = &iter->IIterator_IInspectable_iface;
+-    return S_OK;
+-}
+-
+-static const struct IIterable_IInspectableVtbl iterable_view_vtbl =
+-{
+-    iterable_view_QueryInterface,
+-    iterable_view_AddRef,
+-    iterable_view_Release,
+-    /* IInspectable methods */
+-    iterable_view_GetIids,
+-    iterable_view_GetRuntimeClassName,
+-    iterable_view_GetTrustLevel,
+-    /* IIterable<T> methods */
+-    iterable_view_First,
+-};
+-
+-struct vector
+-{
+-    IVector_IInspectable IVector_IInspectable_iface;
+-    IIterable_IInspectable IIterable_IInspectable_iface;
+-    struct vector_iids iids;
+-    LONG ref;
+-
+-    UINT32 size;
+-    UINT32 capacity;
+-    IInspectable **elements;
+-};
+-
+-static inline struct vector *impl_from_IVector_IInspectable( IVector_IInspectable *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct vector, IVector_IInspectable_iface );
+-}
+-
+-static HRESULT WINAPI vector_QueryInterface( IVector_IInspectable *iface, REFIID iid, void **out )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-
+-    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
+-
+-    if (IsEqualGUID( iid, &IID_IUnknown ) ||
+-        IsEqualGUID( iid, &IID_IInspectable ) ||
+-        IsEqualGUID( iid, &IID_IAgileObject ) ||
+-        IsEqualGUID( iid, impl->iids.vector ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IVector_IInspectable_iface) );
+-        return S_OK;
+-    }
+-
+-    if (IsEqualGUID( iid, impl->iids.iterable ))
+-    {
+-        IInspectable_AddRef( (*out = &impl->IIterable_IInspectable_iface) );
+-        return S_OK;
+-    }
+-
+-    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI vector_AddRef( IVector_IInspectable *iface )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-    ULONG ref = InterlockedIncrement( &impl->ref );
+-    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
+-    return ref;
+-}
+-
+-static ULONG WINAPI vector_Release( IVector_IInspectable *iface )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-    ULONG ref = InterlockedDecrement( &impl->ref );
+-
+-    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+-
+-    if (!ref)
+-    {
+-        IVector_IInspectable_Clear( iface );
+-        free( impl );
+-    }
+-
+-    return ref;
+-}
+-
+-static HRESULT WINAPI vector_GetIids( IVector_IInspectable *iface, ULONG *iid_count, IID **iids )
+-{
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI vector_GetRuntimeClassName( IVector_IInspectable *iface, HSTRING *class_name )
+-{
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI vector_GetTrustLevel( IVector_IInspectable *iface, TrustLevel *trust_level )
+-{
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI vector_GetAt( IVector_IInspectable *iface, UINT32 index, IInspectable **value )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-
+-    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+-
+-    *value = NULL;
+-    if (index >= impl->size) return E_BOUNDS;
+-
+-    IInspectable_AddRef( (*value = impl->elements[index]) );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_get_Size( IVector_IInspectable *iface, UINT32 *value )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-    *value = impl->size;
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_GetView( IVector_IInspectable *iface, IVectorView_IInspectable **value )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-    struct vector_view *view;
+-    ULONG i;
+-
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    if (!(view = calloc( 1, offsetof( struct vector_view, elements[impl->size] ) ))) return E_OUTOFMEMORY;
+-    view->IVectorView_IInspectable_iface.lpVtbl = &vector_view_vtbl;
+-    view->IIterable_IInspectable_iface.lpVtbl = &iterable_view_vtbl;
+-    view->iids = impl->iids;
+-    view->ref = 1;
+-
+-    for (i = 0; i < impl->size; ++i) IInspectable_AddRef( (view->elements[view->size++] = impl->elements[i]) );
+-
+-    *value = &view->IVectorView_IInspectable_iface;
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_IndexOf( IVector_IInspectable *iface, IInspectable *element, UINT32 *index, BOOLEAN *found )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-    ULONG i;
+-
+-    TRACE( "iface %p, element %p, index %p, found %p.\n", iface, element, index, found );
+-
+-    for (i = 0; i < impl->size; ++i) if (impl->elements[i] == element) break;
+-    if ((*found = (i < impl->size))) *index = i;
+-    else *index = 0;
+-
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_SetAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-
+-    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+-
+-    if (index >= impl->size) return E_BOUNDS;
+-    IInspectable_Release( impl->elements[index] );
+-    IInspectable_AddRef( (impl->elements[index] = value) );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_InsertAt( IVector_IInspectable *iface, UINT32 index, IInspectable *value )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-    IInspectable **tmp = impl->elements;
+-
+-    TRACE( "iface %p, index %u, value %p.\n", iface, index, value );
+-
+-    if (impl->size == impl->capacity)
+-    {
+-        impl->capacity = max( 32, impl->capacity * 3 / 2 );
+-        if (!(impl->elements = realloc( impl->elements, impl->capacity * sizeof(*impl->elements) )))
+-        {
+-            impl->elements = tmp;
+-            return E_OUTOFMEMORY;
+-        }
+-    }
+-
+-    memmove( impl->elements + index + 1, impl->elements + index, (impl->size++ - index) * sizeof(*impl->elements) );
+-    IInspectable_AddRef( (impl->elements[index] = value) );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_RemoveAt( IVector_IInspectable *iface, UINT32 index )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-
+-    TRACE( "iface %p, index %u.\n", iface, index );
+-
+-    if (index >= impl->size) return E_BOUNDS;
+-    IInspectable_Release( impl->elements[index] );
+-    memmove( impl->elements + index, impl->elements + index + 1, (--impl->size - index) * sizeof(*impl->elements) );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_Append( IVector_IInspectable *iface, IInspectable *value )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    return IVector_IInspectable_InsertAt( iface, impl->size, value );
+-}
+-
+-static HRESULT WINAPI vector_RemoveAtEnd( IVector_IInspectable *iface )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-
+-    TRACE( "iface %p.\n", iface );
+-
+-    if (impl->size) IInspectable_Release( impl->elements[--impl->size] );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_Clear( IVector_IInspectable *iface )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-
+-    TRACE( "iface %p.\n", iface );
+-
+-    while (impl->size) IVector_IInspectable_RemoveAtEnd( iface );
+-    free( impl->elements );
+-    impl->capacity = 0;
+-    impl->elements = NULL;
+-
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_GetMany( IVector_IInspectable *iface, UINT32 start_index,
+-                                      UINT32 items_size, IInspectable **items, UINT *count )
+-{
+-    struct vector *impl = impl_from_IVector_IInspectable( iface );
+-    UINT32 i;
+-
+-    TRACE( "iface %p, start_index %u, items_size %u, items %p, count %p.\n",
+-           iface, start_index, items_size, items, count );
+-
+-    if (start_index >= impl->size) return E_BOUNDS;
+-
+-    for (i = start_index; i < impl->size; ++i)
+-    {
+-        if (i - start_index >= items_size) break;
+-        IInspectable_AddRef( (items[i - start_index] = impl->elements[i]) );
+-    }
+-    *count = i - start_index;
+-
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI vector_ReplaceAll( IVector_IInspectable *iface, UINT32 count, IInspectable **items )
+-{
 -    HRESULT hr;
-+    HRESULT hr, hr2;
- 
-     hr = WindowsCreateString( radio_name, wcslen( radio_name ), &str );
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
-@@ -193,13 +194,21 @@ static void test_Radio(void)
-     ok( !radio, "got radio %p.\n", radio );
-     hr = IVectorView_Radio_IndexOf( radios, (IRadio *)0xdeadbeef, &index, &found );
-     ok( hr == S_OK && !found && !index, "got hr %#lx, found %d, index %u.\n", hr, found, index );
--    hr = IVectorView_Radio_GetMany( radios, 0, 4, (IRadio **)&inspectable, &copied );
-+    memset( many, 0, sizeof(many) );
-+    hr = IVectorView_Radio_GetMany( radios, 0, ARRAY_SIZE(many), many, &copied );
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
--    ok( copied == min( size, 4 ), "got copied %u for size %u.\n", copied, size );
--    if (copied) IRadio_Release( (IRadio *)inspectable );
-+    ok( copied == min( size, ARRAY_SIZE(many) ), "got copied %u for size %u.\n", copied, size );
-+    for (index = 0; index < copied; index++) IRadio_Release( many[index] );
-     hr = IVectorView_Radio_GetIids( radios, &count, &iids );
--    ok( hr == S_OK && count == 2, "got hr %#lx, count %lu.\n", hr, count );
--    if (SUCCEEDED(hr)) CoTaskMemFree( iids );
-+    ok( hr == S_OK && count == 3, "got hr %#lx, count %lu.\n", hr, count );
-+    if (SUCCEEDED(hr))
+-    ULONG i;
+-
+-    TRACE( "iface %p, count %u, items %p.\n", iface, count, items );
+-
+-    hr = IVector_IInspectable_Clear( iface );
+-    for (i = 0; i < count && SUCCEEDED(hr); ++i) hr = IVector_IInspectable_Append( iface, items[i] );
+-    return hr;
+-}
+-
+-static const struct IVector_IInspectableVtbl vector_vtbl =
+-{
+-    vector_QueryInterface,
+-    vector_AddRef,
+-    vector_Release,
+-    /* IInspectable methods */
+-    vector_GetIids,
+-    vector_GetRuntimeClassName,
+-    vector_GetTrustLevel,
+-    /* IVector<IInspectable*> methods */
+-    vector_GetAt,
+-    vector_get_Size,
+-    vector_GetView,
+-    vector_IndexOf,
+-    vector_SetAt,
+-    vector_InsertAt,
+-    vector_RemoveAt,
+-    vector_Append,
+-    vector_RemoveAtEnd,
+-    vector_Clear,
+-    vector_GetMany,
+-    vector_ReplaceAll,
+-};
+-
+-DEFINE_IINSPECTABLE( iterable, IIterable_IInspectable, struct vector, IVector_IInspectable_iface )
+-
+-static HRESULT WINAPI iterable_First( IIterable_IInspectable *iface, IIterator_IInspectable **value )
+-{
+-    struct vector *impl = impl_from_IIterable_IInspectable( iface );
+-    IIterable_IInspectable *iterable;
+-    IVectorView_IInspectable *view;
+-    HRESULT hr;
+-
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    if (FAILED(hr = IVector_IInspectable_GetView( &impl->IVector_IInspectable_iface, &view ))) return hr;
+-
+-    hr = IVectorView_IInspectable_QueryInterface( view, impl->iids.iterable, (void **)&iterable );
+-    IVectorView_IInspectable_Release( view );
+-    if (FAILED(hr)) return hr;
+-
+-    hr = IIterable_IInspectable_First( iterable, value );
+-    IIterable_IInspectable_Release( iterable );
+-    return hr;
+-}
+-
+-static const struct IIterable_IInspectableVtbl iterable_vtbl =
+-{
+-    iterable_QueryInterface,
+-    iterable_AddRef,
+-    iterable_Release,
+-    /* IInspectable methods */
+-    iterable_GetIids,
+-    iterable_GetRuntimeClassName,
+-    iterable_GetTrustLevel,
+-    /* IIterable<T> methods */
+-    iterable_First,
+-};
+-
+-HRESULT vector_create( const struct vector_iids *iids, void **out )
+-{
+-    struct vector *impl;
+-
+-    TRACE( "iid %s, out %p.\n", debugstr_guid( iids->vector ), out );
+-
+-    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+-    impl->IVector_IInspectable_iface.lpVtbl = &vector_vtbl;
+-    impl->IIterable_IInspectable_iface.lpVtbl = &iterable_vtbl;
+-    impl->iids = *iids;
+-    impl->ref = 1;
+-
+-    *out = &impl->IVector_IInspectable_iface;
+-    TRACE( "created %p\n", *out );
+-    return S_OK;
+-}
+diff --git a/dlls/windows.devices.radios/weakref.c b/dlls/windows.devices.radios/weakref.c
+new file mode 100644
+index 0000000..b5d03cc
+--- /dev/null
++++ b/dlls/windows.devices.radios/weakref.c
+@@ -0,0 +1,159 @@
++/*
++ * Weak references for the runtime objects
++ *
++ * Copyright 2026 Ge-org Brohammer
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(bluetooth);
++
++/* An object keeps a struct weak_ref: its strong count, and a weak count that
++ * the strong references hold one of. The memory goes when both reach zero. */
++
++static inline struct weak_ref *impl_from_IWeakReference( IWeakReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReference_iface );
++}
++
++static HRESULT WINAPI weak_reference_QueryInterface( IWeakReference *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IWeakReference ))
 +    {
-+        ok( IsEqualGUID( &iids[0], &IID_IVectorView_Radio ), "got %s.\n", debugstr_guid( &iids[0] ) );
-+        ok( IsEqualGUID( &iids[1], &IID_IIterable_Radio ), "got %s.\n", debugstr_guid( &iids[1] ) );
-+        ok( IsEqualGUID( &iids[2], &IID_IWeakReferenceSource ), "got %s.\n", debugstr_guid( &iids[2] ) );
-+        CoTaskMemFree( iids );
++        IWeakReference_AddRef( (*out = &impl->IWeakReference_iface) );
++        return S_OK;
 +    }
-+    check_interface( radios, &IID_IWeakReferenceSource );
-     hr = IVectorView_Radio_QueryInterface( radios, &IID_IIterable_Radio, (void **)&iterable );
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
-     hr = IIterable_Radio_First( iterable, &iterator );
-@@ -217,6 +226,11 @@ static void test_Radio(void)
-         ok( hr == S_OK && kind == RadioKind_Bluetooth, "got hr %#lx, kind %d.\n", hr, kind );
-         hr = IRadio_get_State( radio, &state );
-         ok( hr == S_OK && state != RadioState_Disabled, "got hr %#lx, state %d.\n", hr, state );
-+        hr = IRadio_get_Name( radio, &str );
-+        ok( hr == S_OK, "got hr %#lx.\n", hr );
-+        ok( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Bluetooth" ), "got name %s.\n", debugstr_hstring( str ) );
-+        WindowsDeleteString( str );
-+        check_interface( radio, &IID_IWeakReferenceSource );
-         IRadio_Release( radio );
-         hr = IIterator_Radio_MoveNext( iterator, &has );
-         ok( hr == S_OK, "got hr %#lx.\n", hr );
-@@ -229,16 +243,30 @@ static void test_Radio(void)
- 
-     hr = WindowsCreateString( L"\\\\?\\bogus-radio", 15, &bogus );
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
-+    /* an id that names nothing fails the operation; the result is left alone */
-     hr = IRadioStatics_FromIdAsync( statics, bogus, &radio_op );
-     ok( hr == S_OK, "got hr %#lx.\n", hr );
-     wait_async( radio_op );
-+    hr = IAsyncOperation_Radio_QueryInterface( radio_op, &IID_IAsyncInfo, (void **)&info );
-+    ok( hr == S_OK, "got hr %#lx.\n", hr );
-+    hr = IAsyncInfo_get_Status( info, &status );
-+    ok( hr == S_OK && status == Error, "got hr %#lx, status %d.\n", hr, status );
-+    hr = IAsyncInfo_get_ErrorCode( info, &hr2 );
-+    ok( hr == S_OK && hr2 == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx, error %#lx.\n", hr, hr2 );
-+    IAsyncInfo_Release( info );
-     radio = (IRadio *)0xdeadbeef;
-     hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
--    ok( hr == S_OK && !radio, "got hr %#lx, radio %p.\n", hr, radio );
-+    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx.\n", hr );
-+    ok( radio == (IRadio *)0xdeadbeef, "got radio %p.\n", radio );
-     IAsyncOperation_Radio_Release( radio_op );
-     WindowsDeleteString( bogus );
-     hr = IRadioStatics_FromIdAsync( statics, NULL, &radio_op );
--    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
-+    ok( hr == S_OK, "got hr %#lx.\n", hr );
-+    wait_async( radio_op );
-+    radio = (IRadio *)0xdeadbeef;
-+    hr = IAsyncOperation_Radio_GetResults( radio_op, &radio );
-+    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got hr %#lx.\n", hr );
-+    IAsyncOperation_Radio_Release( radio_op );
-     IRadioStatics_Release( statics );
-     IActivationFactory_Release( factory );
- 
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI weak_reference_AddRef( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    return InterlockedIncrement( &impl->weak );
++}
++
++static ULONG WINAPI weak_reference_Release( IWeakReference *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->weak );
++    if (!ref) impl->free_object( impl );
++    return ref;
++}
++
++static HRESULT WINAPI weak_reference_Resolve( IWeakReference *iface, REFIID iid, IInspectable **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReference( iface );
++    LONG ref;
++    HRESULT hr;
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    *out = NULL;
++    do
++    {
++        if (!(ref = impl->strong)) return S_OK;
++    } while (InterlockedCompareExchange( &impl->strong, ref + 1, ref ) != ref);
++
++    hr = IInspectable_QueryInterface( impl->outer, iid, (void **)out );
++    IInspectable_Release( impl->outer );
++    return hr;
++}
++
++static const struct IWeakReferenceVtbl weak_reference_vtbl =
++{
++    weak_reference_QueryInterface,
++    weak_reference_AddRef,
++    weak_reference_Release,
++    /* IWeakReference methods */
++    weak_reference_Resolve,
++};
++
++static inline struct weak_ref *impl_from_IWeakReferenceSource( IWeakReferenceSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct weak_ref, IWeakReferenceSource_iface );
++}
++
++static HRESULT WINAPI weak_reference_source_QueryInterface( IWeakReferenceSource *iface, REFIID iid, void **out )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI weak_reference_source_AddRef( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_AddRef( impl->outer );
++}
++
++static ULONG WINAPI weak_reference_source_Release( IWeakReferenceSource *iface )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++    return IInspectable_Release( impl->outer );
++}
++
++static HRESULT WINAPI weak_reference_source_GetWeakReference( IWeakReferenceSource *iface, IWeakReference **ref )
++{
++    struct weak_ref *impl = impl_from_IWeakReferenceSource( iface );
++
++    TRACE( "iface %p, ref %p.\n", iface, ref );
++
++    IWeakReference_AddRef( (*ref = &impl->IWeakReference_iface) );
++    return S_OK;
++}
++
++static const struct IWeakReferenceSourceVtbl weak_reference_source_vtbl =
++{
++    weak_reference_source_QueryInterface,
++    weak_reference_source_AddRef,
++    weak_reference_source_Release,
++    /* IWeakReferenceSource methods */
++    weak_reference_source_GetWeakReference,
++};
++
++void weak_ref_init( struct weak_ref *weak, IInspectable *outer, void (*free_object)( struct weak_ref * ) )
++{
++    weak->IWeakReferenceSource_iface.lpVtbl = &weak_reference_source_vtbl;
++    weak->IWeakReference_iface.lpVtbl = &weak_reference_vtbl;
++    weak->strong = 1;
++    weak->weak = 1;
++    weak->outer = outer;
++    weak->free_object = free_object;
++}
++
++ULONG weak_ref_strong_addref( struct weak_ref *weak )
++{
++    return InterlockedIncrement( &weak->strong );
++}
++
++/* returns the strong count; at zero the caller frees what the object holds, then calls weak_ref_drop */
++ULONG weak_ref_strong_release( struct weak_ref *weak )
++{
++    return InterlockedDecrement( &weak->strong );
++}
++
++void weak_ref_drop( struct weak_ref *weak )
++{
++    IWeakReference_Release( &weak->IWeakReference_iface );
++}
 diff --git a/dlls/winebth.sys/winebth.c b/dlls/winebth.sys/winebth.c
-index 0405fe3..6c037b4 100644
+index 960b3fa..a9ae82a 100644
 --- a/dlls/winebth.sys/winebth.c
 +++ b/dlls/winebth.sys/winebth.c
-@@ -78,8 +78,47 @@ struct bluetooth_radio
-     WCHAR *hw_name;
-     UNICODE_STRING bthport_symlink_name;
-     UNICODE_STRING bthradio_symlink_name;
+@@ -87,6 +87,7 @@ struct bluetooth_radio
+ 
+     /* Guarded by device_list_cs */
+     LIST_ENTRY irp_list;
 +    DEVICE_OBJECT *swd_obj;      /* its radio manager device */
+ };
+ 
+ struct bluetooth_remote_device
+@@ -135,9 +136,32 @@ struct bluetooth_gatt_characteristic
+     BTH_LE_GATT_CHARACTERISTIC_VALUE *value;
  };
  
 +/* Stained Glass OS: Windows' radio manager gives each radio a software device
 + * SWD\RADIO\BLUETOOTH_<address> with an interface of the radio class
 + * {a8804298-2d5f-42e3-9531-9c8c39eb29ce}, which Windows.Devices.Radios.Radio
 + * selects and takes its ids from. Here winebth makes that device beside each
-+ * radio (FILE_DEVICE_UNKNOWN, to tell it apart); the requests sent to it are
-+ * the radio's. */
++ * radio; the requests sent to it are the radio's. */
 +DEFINE_GUID( GUID_RADIO_MANAGER_INTERFACE, 0xa8804298, 0x2d5f, 0x42e3, 0x95, 0x31, 0x9c, 0x8c, 0x39, 0xeb, 0x29, 0xce );
 +
 +/* BLUETOOTH_ADDRESS as winebth keeps it holds the address's bytes most
@@ -702,11 +4093,23 @@ index 0405fe3..6c037b4 100644
 +    BTH_ADDR address;
 +};
 +
-+static BOOL is_radio_swd( DEVICE_OBJECT *device )
-+{
-+    return device->DeviceType == FILE_DEVICE_UNKNOWN;
-+}
-+
+ enum bluetooth_pdo_ext_type
+ {
+     BLUETOOTH_PDO_EXT_RADIO,
++    BLUETOOTH_PDO_EXT_RADIO_SWD,
+     BLUETOOTH_PDO_EXT_REMOTE_DEVICE,
+     BLUETOOTH_PDO_EXT_GATT_SERVICE,
+ };
+@@ -147,11 +171,22 @@ struct bluetooth_pdo_ext
+     enum bluetooth_pdo_ext_type type;
+     union {
+         struct bluetooth_radio radio;
++        struct radio_swd radio_swd;
+         struct bluetooth_remote_device remote_device;
+         struct bluetooth_gatt_service gatt_service;
+     };
+ };
+ 
 +/* the radio of a radio manager device, while it is there; caller holds device_list_cs */
 +static struct bluetooth_radio *swd_radio( struct radio_swd *swd )
 +{
@@ -717,61 +4120,60 @@ index 0405fe3..6c037b4 100644
 +    return NULL;
 +}
 +
- static NTSTATUS WINAPI dispatch_bluetooth( DEVICE_OBJECT *device, IRP *irp )
+ static NTSTATUS WINAPI dispatch_auth( DEVICE_OBJECT *device, IRP *irp )
  {
-     struct bluetooth_radio *ext = (struct bluetooth_radio *)device->DeviceExtension;
-@@ -90,6 +129,20 @@ static NTSTATUS WINAPI dispatch_bluetooth( DEVICE_OBJECT *device, IRP *irp )
- 
-     TRACE( "device %p irp %p code %#lx\n", device, irp, code );
- 
-+    /* a radio manager device's requests are its radio's */
-+    if (is_radio_swd( device ))
-+    {
-+        EnterCriticalSection( &device_list_cs );
-+        ext = swd_radio( device->DeviceExtension );
-+        LeaveCriticalSection( &device_list_cs );
-+        if (!ext)
-+        {
-+            irp->IoStatus.Status = STATUS_NO_SUCH_DEVICE;
-+            IoCompleteRequest( irp, IO_NO_INCREMENT );
-+            return STATUS_NO_SUCH_DEVICE;
-+        }
-+    }
-+
-     switch (code)
-     {
-     case IOCTL_BTH_GET_LOCAL_INFO:
-@@ -108,7 +161,7 @@ static NTSTATUS WINAPI dispatch_bluetooth( DEVICE_OBJECT *device, IRP *irp )
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+@@ -450,7 +485,7 @@ static NTSTATUS bluetooth_radio_dispatch( DEVICE_OBJECT *device, struct bluetoot
          if (ext->props_mask & WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS)
          {
              info->localInfo.flags |= BDIF_ADDRESS;
--            info->localInfo.address = RtlUlonglongByteSwap( ext->props.address.ullLong );
+-            info->localInfo.address = RtlUlonglongByteSwap( ext->props.address.ullLong ) >> 16;
 +            info->localInfo.address = radio_bth_addr( &ext->props.address );
          }
          if (ext->props_mask & WINEBLUETOOTH_RADIO_PROPERTY_NAME)
          {
-@@ -303,6 +356,20 @@ static void add_bluetooth_radio( struct winebluetooth_watcher_event_radio_added
+@@ -837,6 +872,19 @@ static NTSTATUS WINAPI dispatch_bluetooth( DEVICE_OBJECT *device, IRP *irp )
+     {
+     case BLUETOOTH_PDO_EXT_RADIO:
+         return bluetooth_radio_dispatch( device, &ext->radio, irp );
++    case BLUETOOTH_PDO_EXT_RADIO_SWD:
++    {
++        /* a radio manager device's requests are its radio's */
++        struct bluetooth_radio *radio;
++
++        EnterCriticalSection( &device_list_cs );
++        radio = swd_radio( &ext->radio_swd );
++        LeaveCriticalSection( &device_list_cs );
++        if (radio) return bluetooth_radio_dispatch( radio->device_obj, radio, irp );
++        irp->IoStatus.Status = STATUS_NO_SUCH_DEVICE;
++        IoCompleteRequest( irp, IO_NO_INCREMENT );
++        return STATUS_NO_SUCH_DEVICE;
++    }
+     case BLUETOOTH_PDO_EXT_REMOTE_DEVICE:
+         return bluetooth_remote_device_dispatch( device, &ext->remote_device, irp );
+     case BLUETOOTH_PDO_EXT_GATT_SERVICE:
+@@ -989,6 +1037,20 @@ static void add_bluetooth_radio( struct winebluetooth_watcher_event_radio_added
  
-     InitializeCriticalSection( &device->props_cs );
+     InitializeListHead( &ext->radio.irp_list );
  
++    ext->radio.swd_obj = NULL;
 +    swprintf( name, ARRAY_SIZE( name ), L"\\Device\\WINEBTH-RADIO-SWD-%d", radio_index - 1 );
 +    RtlInitUnicodeString( &string, name );
-+    if (!IoCreateDevice( driver_obj, sizeof( struct radio_swd ), &string, FILE_DEVICE_UNKNOWN, 0, FALSE,
-+                         &device->swd_obj ))
++    if (!IoCreateDevice( driver_obj, sizeof( *ext ), &string, FILE_DEVICE_UNKNOWN, 0, FALSE, &ext->radio.swd_obj ))
 +    {
-+        struct radio_swd *swd = device->swd_obj->DeviceExtension;
++        struct bluetooth_pdo_ext *swd_ext = ext->radio.swd_obj->DeviceExtension;
 +
-+        swd->radio = device;
++        swd_ext->type = BLUETOOTH_PDO_EXT_RADIO_SWD;
++        swd_ext->radio_swd.radio = &ext->radio;
 +        if (event.props_mask & WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS)
-+            swd->address = radio_bth_addr( &event.props.address );
-+        device->swd_obj->Flags &= ~DO_DEVICE_INITIALIZING;
++            swd_ext->radio_swd.address = radio_bth_addr( &event.props.address );
++        ext->radio.swd_obj->Flags &= ~DO_DEVICE_INITIALIZING;
 +    }
-+    else device->swd_obj = NULL;
 +
-     EnterCriticalSection( &device_list_cs );
-     list_add_tail( &device_list, &device->entry );
+     list_add_tail( &device_list, &ext->radio.entry );
      LeaveCriticalSection( &device_list_cs );
-@@ -426,7 +493,7 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+ 
+@@ -1850,7 +1912,7 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
  
              EnterCriticalSection( &device_list_cs );
              devices = ExAllocatePool(
@@ -780,7 +4182,7 @@ index 0405fe3..6c037b4 100644
              if (devices == NULL)
              {
                  LeaveCriticalSection( &device_list_cs );
-@@ -438,6 +505,11 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+@@ -1862,6 +1924,11 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
              {
                  devices->Objects[i++] = radio->device_obj;
                  call_fastcall_func1( ObfReferenceObject, radio->device_obj );
@@ -792,7 +4194,7 @@ index 0405fe3..6c037b4 100644
              }
              LeaveCriticalSection( &device_list_cs );
  
-@@ -467,6 +539,7 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+@@ -1893,6 +1960,7 @@ static NTSTATUS WINAPI fdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
                  assert( !device->removed );
                  winebluetooth_radio_free( device->radio );
                  list_remove( &device->entry );
@@ -800,18 +4202,18 @@ index 0405fe3..6c037b4 100644
                  IoDeleteDevice( device->device_obj );
              }
              LeaveCriticalSection( &device_list_cs );
-@@ -519,7 +592,7 @@ static void bluetooth_radio_set_properties( DEVICE_OBJECT *obj,
+@@ -2026,7 +2094,7 @@ static void bluetooth_radio_set_properties( DEVICE_OBJECT *obj,
  {
      if (mask & WINEBLUETOOTH_RADIO_PROPERTY_ADDRESS)
      {
--        BTH_ADDR addr = RtlUlonglongByteSwap( props->address.ullLong );
+-        BTH_ADDR addr = RtlUlonglongByteSwap( props->address.ullLong ) >> 16;
 +        BTH_ADDR addr = radio_bth_addr( &props->address );
          IoSetDevicePropertyData( obj, &DEVPKEY_BluetoothRadio_Address, LOCALE_NEUTRAL, 0,
                                   DEVPROP_TYPE_UINT64, sizeof( addr ), &addr );
      }
-@@ -554,6 +627,22 @@ static NTSTATUS WINAPI pdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+@@ -2317,6 +2385,22 @@ static NTSTATUS WINAPI radio_pdo_pnp( DEVICE_OBJECT *device_obj, struct bluetoot
          case IRP_MN_QUERY_ID:
-             ret = query_id( device, irp, stack->Parameters.QueryId.IdType );
+             ret = radio_query_id( device, irp, stack->Parameters.QueryId.IdType );
              break;
 +        case IRP_MN_QUERY_DEVICE_TEXT:
 +            /* as Windows' inbox driver describes an adapter */
@@ -832,15 +4234,24 @@ index 0405fe3..6c037b4 100644
          case IRP_MN_QUERY_CAPABILITIES:
          {
              DEVICE_CAPABILITIES *caps = stack->Parameters.DeviceCapabilities.Capabilities;
-@@ -614,10 +703,99 @@ static NTSTATUS WINAPI pdo_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
+@@ -2380,9 +2464,6 @@ static NTSTATUS WINAPI radio_pdo_pnp( DEVICE_OBJECT *device_obj, struct bluetoot
+             LeaveCriticalSection( &device_list_cs );
+             ret = STATUS_SUCCESS;
+             break;
+-        case IRP_MN_QUERY_DEVICE_TEXT:
+-            WARN("Unhandled IRP_MN_QUERY_DEVICE_TEXT text type %u.\n", stack->Parameters.QueryDeviceText.DeviceTextType);
+-            break;
+         default:
+             FIXME( "Unhandled minor function %s.\n", debugstr_minor_function_code( stack->MinorFunction ) );
+             break;
+@@ -2421,6 +2502,93 @@ static NTSTATUS auth_pnp( DEVICE_OBJECT *device, IRP *irp )
      return ret;
  }
  
 +/* the radio manager device: SWD\RADIO\BLUETOOTH_<address>, raw, with the radio class interface */
-+static NTSTATUS WINAPI swd_pnp( DEVICE_OBJECT *device_obj, IRP *irp )
++static NTSTATUS swd_pnp( DEVICE_OBJECT *device_obj, struct radio_swd *swd, IRP *irp )
 +{
 +    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
-+    struct radio_swd *swd = device_obj->DeviceExtension;
 +    NTSTATUS ret = irp->IoStatus.Status;
 +    struct string_buffer buf = {0};
 +
@@ -892,6 +4303,7 @@ index 0405fe3..6c037b4 100644
 +            caps->Removable = TRUE;
 +            caps->SurpriseRemovalOK = TRUE;
 +            caps->RawDeviceOK = TRUE;
++            caps->UniqueID = TRUE;  /* the instance id has the radio's address and no parent prefix */
 +            ret = STATUS_SUCCESS;
 +            break;
 +        }
@@ -925,10 +4337,13 @@ index 0405fe3..6c037b4 100644
 +
  static NTSTATUS WINAPI bluetooth_pnp( DEVICE_OBJECT *device, IRP *irp )
  {
-     if (device == bus_fdo)
-         return fdo_pnp( device, irp );
-+    if (is_radio_swd( device ))
-+        return swd_pnp( device, irp );
-     return pdo_pnp( device, irp );
- }
- 
+     struct bluetooth_pdo_ext *ext;
+@@ -2435,6 +2603,8 @@ static NTSTATUS WINAPI bluetooth_pnp( DEVICE_OBJECT *device, IRP *irp )
+     {
+     case BLUETOOTH_PDO_EXT_RADIO:
+         return radio_pdo_pnp( device, &ext->radio, irp );
++    case BLUETOOTH_PDO_EXT_RADIO_SWD:
++        return swd_pnp( device, &ext->radio_swd, irp );
+     case BLUETOOTH_PDO_EXT_REMOTE_DEVICE:
+         return remote_device_pdo_pnp( device, &ext->remote_device, irp );
+     case BLUETOOTH_PDO_EXT_GATT_SERVICE:

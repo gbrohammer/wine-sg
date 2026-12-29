@@ -29,43 +29,45 @@ return entry of void functions.
 The new test passes on Windows 11 and on Wine (452 checks).
 ---
 diff --git a/dlls/d3dcompiler_43/compiler.c b/dlls/d3dcompiler_43/compiler.c
-index 101b294..c23a75f 100644
+index a269e0a..8fa9ce1 100644
 --- a/dlls/d3dcompiler_43/compiler.c
 +++ b/dlls/d3dcompiler_43/compiler.c
-@@ -570,6 +570,28 @@ HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filen
-     option->value = true;
- #endif
+@@ -332,6 +332,30 @@ HRESULT WINAPI D3DCompile2(const void *data, SIZE_T data_size, const char *filen
+     else
+         shader_blob = &dummy_blob;
  
 +#if D3D_COMPILER_VERSION >= 47
 +    /* a library: each exported function compiled on its own */
 +    if (is_library_profile(profile))
 +    {
-+        struct vkd3d_shader_code text;
++        ID3DBlob *text, *messages = NULL;
 +
-+        compile_info.target_type = VKD3D_SHADER_TARGET_NONE;
-+        if ((ret = vkd3d_shader_preprocess(&compile_info, &text, &messages)))
++        if (messages_blob)
++            *messages_blob = NULL;
++        if (FAILED(hr = preprocess_shader(data, data_size, filename, macros, include, &text, &messages)))
 +        {
-+            ERR("Failed to preprocess shader, vkd3d result %d.\n", ret);
-+            if (messages && messages_blob && SUCCEEDED(D3DCreateBlob(strlen(messages) + 1, messages_blob)))
-+                memcpy(ID3D10Blob_GetBufferPointer(*messages_blob), messages, strlen(messages) + 1);
-+            vkd3d_shader_free_messages(messages);
-+            return hresult_from_vkd3d_result(ret);
++            if (messages_blob)
++                *messages_blob = messages;
++            else if (messages)
++                ID3D10Blob_Release(messages);
++            return hr;
 +        }
-+        vkd3d_shader_free_messages(messages);
-+        hr = compile_library(text.code, text.size, profile, flags, shader_blob, messages_blob);
-+        vkd3d_shader_free_shader_code(&text);
-+        return hr;
++        if (messages)
++            ID3D10Blob_Release(messages);
++        hr = compile_library(ID3D10Blob_GetBufferPointer(text), ID3D10Blob_GetBufferSize(text),
++                profile, flags, shader_blob, messages_blob);
++        ID3D10Blob_Release(text);
 +    }
++    else
 +#endif
-+
-     ret = vkd3d_shader_compile(&compile_info, &byte_code, &messages);
- 
-     if (ret)
+     hr = vkd3d_D3DCompile2VKD3D(data, data_size, filename, macros, include, entry_point, profile, flags, effect_flags,
+             secondary_flags, secondary_data, secondary_data_size, shader_blob, messages_blob, D3D_COMPILER_VERSION);
+     if (SUCCEEDED(hr) && shader_blob == &dummy_blob)
 diff --git a/dlls/d3dcompiler_43/d3dcompiler_private.h b/dlls/d3dcompiler_43/d3dcompiler_private.h
-index a1759da..a4d1168 100644
+index 588a224..9e19d18 100644
 --- a/dlls/d3dcompiler_43/d3dcompiler_private.h
 +++ b/dlls/d3dcompiler_43/d3dcompiler_private.h
-@@ -516,6 +516,10 @@ struct bwriter_shader *SlAssembleShader(const char *text, char **messages);
+@@ -514,6 +514,10 @@ struct bwriter_shader *SlAssembleShader(const char *text, char **messages);
  HRESULT shader_write_bytecode(const struct bwriter_shader *shader, uint32_t **result, uint32_t *size);
  void SlDeleteShader(struct bwriter_shader *shader);
  
@@ -76,6 +78,15 @@ index a1759da..a4d1168 100644
  #define DXBC_HEADER_SIZE (8 * sizeof(uint32_t))
  
  #define MAKE_TAG(ch0, ch1, ch2, ch3) \
+@@ -527,6 +531,8 @@ void SlDeleteShader(struct bwriter_shader *shader);
+ #define TAG_PCSG MAKE_TAG('P', 'C', 'S', 'G')
+ #define TAG_RDEF MAKE_TAG('R', 'D', 'E', 'F')
+ #define TAG_SDBG MAKE_TAG('S', 'D', 'B', 'G')
++#define TAG_SHDR MAKE_TAG('S', 'H', 'D', 'R')
++#define TAG_SHEX MAKE_TAG('S', 'H', 'E', 'X')
+ #define TAG_STAT MAKE_TAG('S', 'T', 'A', 'T')
+ #define TAG_XNAP MAKE_TAG('X', 'N', 'A', 'P')
+ #define TAG_XNAS MAKE_TAG('X', 'N', 'A', 'S')
 diff --git a/dlls/d3dcompiler_43/libcompiler.c b/dlls/d3dcompiler_43/libcompiler.c
 new file mode 100644
 index 0000000..f422f71
@@ -1290,8 +1301,662 @@ index 0000000..f422f71
 +    TRACE("Compiled %u functions, hr %#lx.\n", function_count, hr);
 +    return hr;
 +}
+diff --git a/dlls/d3dcompiler_43/libreflection.c b/dlls/d3dcompiler_43/libreflection.c
+new file mode 100644
+index 0000000..a7c4a19
+--- /dev/null
++++ b/dlls/d3dcompiler_43/libreflection.c
+@@ -0,0 +1,648 @@
++/*
++ * Direct3D shader libraries: reflection
++ *
++ * Copyright 2026 Stained Glass OS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "d3dcompiler_private.h"
++#include "d3d11shader.h"
++/* only these are defined here: the rest is in reflection.c */
++#include "initguid.h"
++#include "d3d12shader.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(d3dcompiler);
++
++HRESULT WINAPI vkd3d_D3DReflectVKD3D(const void *data, SIZE_T data_size,
++        REFIID iid, void **reflection, unsigned int version);
++
++/* Shader library reflection: a function's reflection is that of its LIBF section, with the
++ * parameters of its LFS0 section. */
++
++#define TAG_LIBF MAKE_TAG('L', 'I', 'B', 'F')
++#define TAG_LIBH MAKE_TAG('L', 'I', 'B', 'H')
++#define TAG_LFS0 MAKE_TAG('L', 'F', 'S', '0')
++
++struct d3dcompiler_function_parameter
++{
++    ID3D12FunctionParameterReflection ID3D12FunctionParameterReflection_iface;
++    D3D12_PARAMETER_DESC desc;
++};
++
++struct d3dcompiler_function_reflection
++{
++    ID3D12FunctionReflection ID3D12FunctionReflection_iface;
++    ID3D12ShaderReflection *shader;
++    char *name;
++    char *strings;      /* the LFS0 section, for the parameters' names */
++    struct d3dcompiler_function_parameter *params;  /* the return value's entry first, if any */
++    UINT param_count;
++    BOOL has_aon9;      /* a Direct3D 9 shader too: 4_0_level_9_x */
++    BOOL has_return_entry, has_return;
++};
++
++struct d3dcompiler_library_reflection
++{
++    ID3D12LibraryReflection ID3D12LibraryReflection_iface;
++    LONG refcount;
++    char *creator;
++    UINT flags;
++    struct d3dcompiler_function_reflection *functions;
++    UINT function_count;
++};
++
++/* What a function that is not there answers with. */
++static HRESULT STDMETHODCALLTYPE null_type_GetDesc(ID3D12ShaderReflectionType *iface, D3D12_SHADER_TYPE_DESC *desc)
++{
++    return E_FAIL;
++}
++
++static ID3D12ShaderReflectionType * STDMETHODCALLTYPE null_type_GetMemberTypeByIndex(
++        ID3D12ShaderReflectionType *iface, UINT index)
++{
++    return iface;
++}
++
++static ID3D12ShaderReflectionType * STDMETHODCALLTYPE null_type_GetMemberTypeByName(
++        ID3D12ShaderReflectionType *iface, const char *name)
++{
++    return iface;
++}
++
++static const char * STDMETHODCALLTYPE null_type_GetMemberTypeName(ID3D12ShaderReflectionType *iface, UINT index)
++{
++    return "$Invalid";
++}
++
++static HRESULT STDMETHODCALLTYPE null_type_IsEqual(ID3D12ShaderReflectionType *iface, ID3D12ShaderReflectionType *type)
++{
++    return E_FAIL;
++}
++
++static ID3D12ShaderReflectionType * STDMETHODCALLTYPE null_type_GetSubType(ID3D12ShaderReflectionType *iface)
++{
++    return iface;
++}
++
++static UINT STDMETHODCALLTYPE null_type_GetNumInterfaces(ID3D12ShaderReflectionType *iface)
++{
++    return 0;
++}
++
++static const struct ID3D12ShaderReflectionTypeVtbl null_type_vtbl =
++{
++    null_type_GetDesc,
++    null_type_GetMemberTypeByIndex,
++    null_type_GetMemberTypeByName,
++    null_type_GetMemberTypeName,
++    null_type_IsEqual,
++    null_type_GetSubType,
++    null_type_GetSubType,           /* GetBaseClass */
++    null_type_GetNumInterfaces,
++    null_type_GetMemberTypeByIndex, /* GetInterfaceByIndex */
++    null_type_IsEqual,              /* IsOfType */
++    null_type_IsEqual,              /* ImplementsInterface */
++};
++static ID3D12ShaderReflectionType null_type = {&null_type_vtbl};
++
++static ID3D12ShaderReflectionConstantBuffer null_constant_buffer;
++
++static HRESULT STDMETHODCALLTYPE null_variable_GetDesc(ID3D12ShaderReflectionVariable *iface,
++        D3D12_SHADER_VARIABLE_DESC *desc)
++{
++    return E_FAIL;
++}
++
++static ID3D12ShaderReflectionType * STDMETHODCALLTYPE null_variable_GetType(ID3D12ShaderReflectionVariable *iface)
++{
++    return &null_type;
++}
++
++static ID3D12ShaderReflectionConstantBuffer * STDMETHODCALLTYPE null_variable_GetBuffer(
++        ID3D12ShaderReflectionVariable *iface)
++{
++    return &null_constant_buffer;
++}
++
++static UINT STDMETHODCALLTYPE null_variable_GetInterfaceSlot(ID3D12ShaderReflectionVariable *iface, UINT index)
++{
++    return ~0u;
++}
++
++static const struct ID3D12ShaderReflectionVariableVtbl null_variable_vtbl =
++{
++    null_variable_GetDesc,
++    null_variable_GetType,
++    null_variable_GetBuffer,
++    null_variable_GetInterfaceSlot,
++};
++static ID3D12ShaderReflectionVariable null_variable = {&null_variable_vtbl};
++
++static HRESULT STDMETHODCALLTYPE null_constant_buffer_GetDesc(ID3D12ShaderReflectionConstantBuffer *iface,
++        D3D12_SHADER_BUFFER_DESC *desc)
++{
++    return E_FAIL;
++}
++
++static ID3D12ShaderReflectionVariable * STDMETHODCALLTYPE null_constant_buffer_GetVariableByIndex(
++        ID3D12ShaderReflectionConstantBuffer *iface, UINT index)
++{
++    return &null_variable;
++}
++
++static ID3D12ShaderReflectionVariable * STDMETHODCALLTYPE null_constant_buffer_GetVariableByName(
++        ID3D12ShaderReflectionConstantBuffer *iface, const char *name)
++{
++    return &null_variable;
++}
++
++static const struct ID3D12ShaderReflectionConstantBufferVtbl null_constant_buffer_vtbl =
++{
++    null_constant_buffer_GetDesc,
++    null_constant_buffer_GetVariableByIndex,
++    null_constant_buffer_GetVariableByName,
++};
++static ID3D12ShaderReflectionConstantBuffer null_constant_buffer = {&null_constant_buffer_vtbl};
++
++static HRESULT STDMETHODCALLTYPE null_parameter_GetDesc(ID3D12FunctionParameterReflection *iface,
++        D3D12_PARAMETER_DESC *desc)
++{
++    TRACE("iface %p, desc %p.\n", iface, desc);
++    return E_FAIL;
++}
++
++static HRESULT STDMETHODCALLTYPE function_parameter_GetDesc(ID3D12FunctionParameterReflection *iface,
++        D3D12_PARAMETER_DESC *desc)
++{
++    struct d3dcompiler_function_parameter *param = CONTAINING_RECORD(iface,
++            struct d3dcompiler_function_parameter, ID3D12FunctionParameterReflection_iface);
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    if (!desc)
++        return E_INVALIDARG;
++    *desc = param->desc;
++    return S_OK;
++}
++
++static const struct ID3D12FunctionParameterReflectionVtbl null_parameter_vtbl = {null_parameter_GetDesc};
++static const struct ID3D12FunctionParameterReflectionVtbl function_parameter_vtbl = {function_parameter_GetDesc};
++static ID3D12FunctionParameterReflection null_parameter = {&null_parameter_vtbl};
++
++static inline struct d3dcompiler_function_reflection *impl_from_ID3D12FunctionReflection(ID3D12FunctionReflection *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3dcompiler_function_reflection, ID3D12FunctionReflection_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE function_reflection_GetDesc(ID3D12FunctionReflection *iface, D3D12_FUNCTION_DESC *desc)
++{
++    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
++    ID3D12ShaderReflection *shader = function->shader;
++    D3D12_SHADER_DESC shader_desc;
++    HRESULT hr;
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    if (!shader)
++        return E_FAIL;
++    if (!desc)
++        return E_INVALIDARG;
++    if (FAILED(hr = shader->lpVtbl->GetDesc(shader, &shader_desc)))
++        return hr;
++
++    memset(desc, 0, sizeof(*desc));
++    desc->Version = shader_desc.Version;
++    desc->Creator = shader_desc.Creator;
++    desc->Flags = shader_desc.Flags;
++    desc->ConstantBuffers = shader_desc.ConstantBuffers;
++    desc->BoundResources = shader_desc.BoundResources;
++    desc->InstructionCount = shader_desc.InstructionCount;
++    desc->TempRegisterCount = shader_desc.TempRegisterCount;
++    desc->TempArrayCount = shader_desc.TempArrayCount;
++    desc->DefCount = shader_desc.DefCount;
++    desc->DclCount = shader_desc.DclCount;
++    desc->TextureNormalInstructions = shader_desc.TextureNormalInstructions;
++    desc->TextureLoadInstructions = shader_desc.TextureLoadInstructions;
++    desc->TextureCompInstructions = shader_desc.TextureCompInstructions;
++    desc->TextureBiasInstructions = shader_desc.TextureBiasInstructions;
++    desc->TextureGradientInstructions = shader_desc.TextureGradientInstructions;
++    desc->FloatInstructionCount = shader_desc.FloatInstructionCount;
++    desc->IntInstructionCount = shader_desc.IntInstructionCount;
++    desc->UintInstructionCount = shader_desc.UintInstructionCount;
++    desc->StaticFlowControlCount = shader_desc.StaticFlowControlCount;
++    desc->DynamicFlowControlCount = shader_desc.DynamicFlowControlCount;
++    desc->MacroInstructionCount = shader_desc.MacroInstructionCount;
++    desc->ArrayInstructionCount = shader_desc.ArrayInstructionCount;
++    desc->MovInstructionCount = shader->lpVtbl->GetMovInstructionCount(shader);
++    desc->MovcInstructionCount = shader->lpVtbl->GetMovcInstructionCount(shader);
++    desc->ConversionInstructionCount = shader->lpVtbl->GetConversionInstructionCount(shader);
++    desc->BitwiseInstructionCount = shader->lpVtbl->GetBitwiseInstructionCount(shader);
++    shader->lpVtbl->GetMinFeatureLevel(shader, &desc->MinFeatureLevel);
++    desc->RequiredFeatureFlags = shader->lpVtbl->GetRequiresFlags(shader);
++    desc->Name = function->name;
++    desc->FunctionParameterCount = function->param_count - (function->has_return_entry ? 1 : 0);
++    desc->HasReturn = function->has_return;
++    desc->Has10Level9VertexShader = FALSE;
++    desc->Has10Level9PixelShader = function->has_aon9;
++    return S_OK;
++}
++
++static ID3D12ShaderReflectionConstantBuffer * STDMETHODCALLTYPE function_reflection_GetConstantBufferByIndex(
++        ID3D12FunctionReflection *iface, UINT index)
++{
++    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
++
++    TRACE("iface %p, index %u.\n", iface, index);
++
++    if (!function->shader)
++        return &null_constant_buffer;
++    return function->shader->lpVtbl->GetConstantBufferByIndex(function->shader, index);
++}
++
++static ID3D12ShaderReflectionConstantBuffer * STDMETHODCALLTYPE function_reflection_GetConstantBufferByName(
++        ID3D12FunctionReflection *iface, const char *name)
++{
++    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
++
++    TRACE("iface %p, name %s.\n", iface, debugstr_a(name));
++
++    if (!function->shader)
++        return &null_constant_buffer;
++    return function->shader->lpVtbl->GetConstantBufferByName(function->shader, name);
++}
++
++static HRESULT STDMETHODCALLTYPE function_reflection_GetResourceBindingDesc(ID3D12FunctionReflection *iface,
++        UINT index, D3D12_SHADER_INPUT_BIND_DESC *desc)
++{
++    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
++
++    TRACE("iface %p, index %u, desc %p.\n", iface, index, desc);
++
++    if (!function->shader)
++        return E_FAIL;
++    return function->shader->lpVtbl->GetResourceBindingDesc(function->shader, index, desc);
++}
++
++static ID3D12ShaderReflectionVariable * STDMETHODCALLTYPE function_reflection_GetVariableByName(
++        ID3D12FunctionReflection *iface, const char *name)
++{
++    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
++
++    TRACE("iface %p, name %s.\n", iface, debugstr_a(name));
++
++    if (!function->shader)
++        return &null_variable;
++    return function->shader->lpVtbl->GetVariableByName(function->shader, name);
++}
++
++static HRESULT STDMETHODCALLTYPE function_reflection_GetResourceBindingDescByName(ID3D12FunctionReflection *iface,
++        const char *name, D3D12_SHADER_INPUT_BIND_DESC *desc)
++{
++    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
++
++    TRACE("iface %p, name %s, desc %p.\n", iface, debugstr_a(name), desc);
++
++    if (!function->shader)
++        return E_FAIL;
++    return function->shader->lpVtbl->GetResourceBindingDescByName(function->shader, name, desc);
++}
++
++/* Index -1 is the return value. */
++static ID3D12FunctionParameterReflection * STDMETHODCALLTYPE function_reflection_GetFunctionParameter(
++        ID3D12FunctionReflection *iface, INT index)
++{
++    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
++    INT first = function->has_return_entry ? -1 : 0;
++
++    TRACE("iface %p, index %d.\n", iface, index);
++
++    if (!function->shader || index < first || index - first >= (INT)function->param_count)
++        return &null_parameter;
++    return &function->params[index - first].ID3D12FunctionParameterReflection_iface;
++}
++
++static const struct ID3D12FunctionReflectionVtbl function_reflection_vtbl =
++{
++    function_reflection_GetDesc,
++    function_reflection_GetConstantBufferByIndex,
++    function_reflection_GetConstantBufferByName,
++    function_reflection_GetResourceBindingDesc,
++    function_reflection_GetVariableByName,
++    function_reflection_GetResourceBindingDescByName,
++    function_reflection_GetFunctionParameter,
++};
++
++static struct d3dcompiler_function_reflection null_function = {{&function_reflection_vtbl}};
++
++static inline struct d3dcompiler_library_reflection *impl_from_ID3D12LibraryReflection(ID3D12LibraryReflection *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3dcompiler_library_reflection, ID3D12LibraryReflection_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE library_reflection_QueryInterface(ID3D12LibraryReflection *iface,
++        REFIID riid, void **out)
++{
++    TRACE("iface %p, riid %s, out %p.\n", iface, debugstr_guid(riid), out);
++
++    /* not IUnknown */
++    if (IsEqualGUID(riid, &IID_ID3D11LibraryReflection) || IsEqualGUID(riid, &IID_ID3D12LibraryReflection))
++    {
++        ID3D12LibraryReflection_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE library_reflection_AddRef(ID3D12LibraryReflection *iface)
++{
++    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
++    ULONG refcount = InterlockedIncrement(&library->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++    return refcount;
++}
++
++static void library_reflection_destroy(struct d3dcompiler_library_reflection *library)
++{
++    unsigned int i;
++
++    for (i = 0; i < library->function_count; ++i)
++    {
++        struct d3dcompiler_function_reflection *function = &library->functions[i];
++
++        if (function->shader)
++            function->shader->lpVtbl->Release(function->shader);
++        free(function->name);
++        free(function->strings);
++        free(function->params);
++    }
++    free(library->functions);
++    free(library->creator);
++    free(library);
++}
++
++static ULONG STDMETHODCALLTYPE library_reflection_Release(ID3D12LibraryReflection *iface)
++{
++    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
++    ULONG refcount = InterlockedDecrement(&library->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++        library_reflection_destroy(library);
++    return refcount;
++}
++
++static HRESULT STDMETHODCALLTYPE library_reflection_GetDesc(ID3D12LibraryReflection *iface, D3D12_LIBRARY_DESC *desc)
++{
++    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
++
++    TRACE("iface %p, desc %p.\n", iface, desc);
++
++    if (!desc)
++        return E_INVALIDARG;
++    desc->Creator = library->creator;
++    desc->Flags = library->flags;
++    desc->FunctionCount = library->function_count;
++    return S_OK;
++}
++
++static ID3D12FunctionReflection * STDMETHODCALLTYPE library_reflection_GetFunctionByIndex(
++        ID3D12LibraryReflection *iface, INT index)
++{
++    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
++
++    TRACE("iface %p, index %d.\n", iface, index);
++
++    if (index < 0 || index >= (INT)library->function_count)
++        return &null_function.ID3D12FunctionReflection_iface;
++    return &library->functions[index].ID3D12FunctionReflection_iface;
++}
++
++static const struct ID3D12LibraryReflectionVtbl library_reflection_vtbl =
++{
++    library_reflection_QueryInterface,
++    library_reflection_AddRef,
++    library_reflection_Release,
++    library_reflection_GetDesc,
++    library_reflection_GetFunctionByIndex,
++};
++
++static const char *library_string(const char *data, size_t size, uint32_t offset)
++{
++    size_t i;
++
++    if (!offset || offset >= size)
++        return NULL;
++    for (i = offset; i < size; ++i)
++    {
++        if (!data[i])
++            return data + offset;
++    }
++    return NULL;
++}
++
++/* LFS0: the count, the offset of the entries, then twelve values for each parameter, the return value first. */
++static HRESULT parse_lfs0(struct d3dcompiler_function_reflection *function, const struct vkd3d_shader_code *section)
++{
++    const char *data = section->code;
++    uint32_t count, offset, i;
++    const uint32_t *entry;
++    unsigned int n = 0;
++
++    if (section->size < 8)
++        return E_FAIL;
++    count = ((const uint32_t *)data)[0];
++    offset = ((const uint32_t *)data)[1];
++    if (offset > section->size || count > (section->size - offset) / (12 * sizeof(uint32_t)))
++        return E_FAIL;
++    if (!(function->strings = malloc(section->size)))
++        return E_OUTOFMEMORY;
++    memcpy(function->strings, data, section->size);
++    data = function->strings;
++    if (!(function->params = calloc(count, sizeof(*function->params))))
++        return E_OUTOFMEMORY;
++
++    for (i = 0; i < count; ++i)
++    {
++        D3D12_PARAMETER_DESC *desc = &function->params[n].desc;
++        const char *name;
++
++        entry = (const uint32_t *)(data + offset) + 12 * i;
++        name = library_string(data, section->size, entry[0]);
++        /* the return value's entry, without a type for a void function */
++        if (!i && name && !strcmp(name, function->name) && (entry[7] == D3D_PF_OUT || !entry[7]))
++        {
++            function->has_return_entry = TRUE;
++            function->has_return = entry[7] == D3D_PF_OUT;
++        }
++        desc->Name = name;
++        desc->SemanticName = library_string(data, section->size, entry[1]);
++        desc->Type = entry[2];
++        desc->Class = entry[3];
++        desc->Rows = entry[4];
++        desc->Columns = entry[5];
++        desc->InterpolationMode = entry[6];
++        desc->Flags = entry[7];
++        desc->FirstInRegister = entry[8];
++        desc->FirstInComponent = entry[9];
++        desc->FirstOutRegister = entry[10];
++        desc->FirstOutComponent = entry[11];
++        function->params[n].ID3D12FunctionParameterReflection_iface.lpVtbl = &function_parameter_vtbl;
++        ++n;
++    }
++    function->param_count = n;
++    return S_OK;
++}
++
++static HRESULT parse_library_function(struct d3dcompiler_function_reflection *function, const char *name,
++        const struct vkd3d_shader_code *code, const IID *iid)
++{
++    struct vkd3d_shader_dxbc_desc desc;
++    unsigned int i;
++    HRESULT hr;
++
++    function->ID3D12FunctionReflection_iface.lpVtbl = &function_reflection_vtbl;
++    if (!(function->name = strdup(name)))
++        return E_OUTOFMEMORY;
++
++    /* the D3D11 and D3D12 interfaces have the same methods */
++    if (FAILED(hr = vkd3d_D3DReflectVKD3D(code->code, code->size, iid,
++            (void **)&function->shader, D3D_COMPILER_VERSION)))
++        return hr;
++
++    if (vkd3d_shader_parse_dxbc(code, 0, &desc, NULL) < 0)
++        return E_FAIL;
++    hr = E_FAIL;
++    for (i = 0; i < desc.section_count; ++i)
++    {
++        if (desc.sections[i].tag == TAG_LFS0)
++            hr = parse_lfs0(function, &desc.sections[i].data);
++        else if (desc.sections[i].tag == TAG_Aon9)
++            function->has_aon9 = TRUE;
++    }
++    vkd3d_shader_free_dxbc(&desc);
++    return hr;
++}
++
++static HRESULT parse_library(struct d3dcompiler_library_reflection *library, const void *data, SIZE_T size,
++        const IID *iid)
++{
++    const struct vkd3d_shader_code code = {.code = data, .size = size};
++    const struct vkd3d_shader_dxbc_section_desc *header = NULL;
++    struct vkd3d_shader_dxbc_desc desc;
++    unsigned int i, function = 0;
++    uint32_t count, offset;
++    const char *string;
++    HRESULT hr = S_OK;
++
++    if (vkd3d_shader_parse_dxbc(&code, 0, &desc, NULL) < 0)
++        return E_FAIL;
++
++    for (i = 0; i < desc.section_count; ++i)
++    {
++        if (desc.sections[i].tag == TAG_LIBH)
++            header = &desc.sections[i];
++    }
++    if (!header || header->data.size < 20)
++    {
++        WARN("Not a shader library.\n");
++        vkd3d_shader_free_dxbc(&desc);
++        return E_FAIL;
++    }
++
++    /* LIBH: (1, creator, flags, function count, offset of the (flags, name) pairs) */
++    string = library_string(header->data.code, header->data.size, ((const uint32_t *)header->data.code)[1]);
++    library->creator = strdup(string ? string : "");
++    library->flags = ((const uint32_t *)header->data.code)[2];
++    count = ((const uint32_t *)header->data.code)[3];
++    offset = ((const uint32_t *)header->data.code)[4];
++    if (!library->creator || offset > header->data.size
++            || count > (header->data.size - offset) / (2 * sizeof(uint32_t))
++            || !(library->functions = calloc(count, sizeof(*library->functions))))
++    {
++        vkd3d_shader_free_dxbc(&desc);
++        return E_FAIL;
++    }
++
++    for (i = 0; SUCCEEDED(hr) && i < desc.section_count; ++i)
++    {
++        const uint32_t *entry;
++
++        if (desc.sections[i].tag != TAG_LIBF)
++            continue;
++        if (function >= count)
++        {
++            hr = E_FAIL;
++            break;
++        }
++        entry = (const uint32_t *)((const char *)header->data.code + offset) + 2 * function;
++        if (!(string = library_string(header->data.code, header->data.size, entry[1])))
++        {
++            hr = E_FAIL;
++            break;
++        }
++        library->function_count = ++function;
++        hr = parse_library_function(&library->functions[function - 1], string, &desc.sections[i].data, iid);
++    }
++    if (SUCCEEDED(hr) && function != count)
++        hr = E_FAIL;
++
++    vkd3d_shader_free_dxbc(&desc);
++    return hr;
++}
++
++HRESULT WINAPI D3DReflectLibrary(const void *data, SIZE_T size, REFIID riid, void **reflector)
++{
++    struct d3dcompiler_library_reflection *object;
++    const IID *iid;
++    HRESULT hr;
++
++    TRACE("data %p, size %Iu, riid %s, reflector %p.\n", data, size, debugstr_guid(riid), reflector);
++
++    if (!data || !reflector)
++        return E_INVALIDARG;
++    *reflector = NULL;
++    if (IsEqualGUID(riid, &IID_ID3D11LibraryReflection))
++        iid = &IID_ID3D11ShaderReflection;
++    else if (IsEqualGUID(riid, &IID_ID3D12LibraryReflection))
++        iid = &IID_ID3D12ShaderReflection;
++    else
++    {
++        WARN("Unsupported interface %s.\n", debugstr_guid(riid));
++        return E_INVALIDARG;
++    }
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++    object->ID3D12LibraryReflection_iface.lpVtbl = &library_reflection_vtbl;
++    object->refcount = 1;
++
++    if (FAILED(hr = parse_library(object, data, size, iid)))
++    {
++        WARN("Failed to parse the library, hr %#lx.\n", hr);
++        library_reflection_destroy(object);
++        return hr;
++    }
++
++    TRACE("Created library reflection %p with %u functions.\n", object, object->function_count);
++    *reflector = &object->ID3D12LibraryReflection_iface;
++    return S_OK;
++}
 diff --git a/dlls/d3dcompiler_43/linker.c b/dlls/d3dcompiler_43/linker.c
-index 0a37643..ebe075a 100644
+index 9609bec..ebda159 100644
 --- a/dlls/d3dcompiler_43/linker.c
 +++ b/dlls/d3dcompiler_43/linker.c
 @@ -385,11 +385,20 @@ static HRESULT parse_lfs0(struct module_function *function, const char *data, SI
@@ -1433,577 +2098,9 @@ index 0a37643..ebe075a 100644
                      tokens[2], &dst, NULL))
                  return FALSE;
              if (opcode == SM4_OP_DCL_SAMPLER)
-diff --git a/dlls/d3dcompiler_43/reflection.c b/dlls/d3dcompiler_43/reflection.c
-index 1da03ca..eacc5a4 100644
---- a/dlls/d3dcompiler_43/reflection.c
-+++ b/dlls/d3dcompiler_43/reflection.c
-@@ -136,6 +136,7 @@ struct d3dcompiler_shader_reflection
-     UINT flags;
-     UINT version;
-     BOOL has_aon9;              /* a Direct3D 9 shader too: 4_0_level_9_x */
-+    BOOL rd11;                  /* RDEF has the Shader Model 5 layout, as libraries have for 4_0 too */
-     UINT64 requires_flags;      /* from SFI0 */
-     UINT bound_resource_count;
-     UINT constant_buffer_count;
-@@ -1349,7 +1350,7 @@ static HRESULT d3dcompiler_parse_type(struct d3dcompiler_shader_reflection_type
-     member_offset = read_u32(&ptr);
-     TRACE("Member Offset %u.\n", member_offset);
- 
--    if ((type->reflection->target & D3DCOMPILER_SHADER_TARGET_VERSION_MASK) >= 0x500)
-+    if (type->reflection->rd11)
-         skip_u32_unknown(&ptr, 4);
- 
-     if (desc->Members)
-@@ -1375,7 +1376,7 @@ static HRESULT d3dcompiler_parse_type(struct d3dcompiler_shader_reflection_type
-     }
- 
- #if D3D_COMPILER_VERSION
--    if ((type->reflection->target & D3DCOMPILER_SHADER_TARGET_VERSION_MASK) >= 0x500)
-+    if (type->reflection->rd11)
-     {
-         offset = read_u32(&ptr);
-         if (!copy_name(data + offset, &type->name))
-@@ -1500,7 +1501,7 @@ static HRESULT d3dcompiler_parse_variables(struct d3dcompiler_shader_reflection_
-             goto err_out;
-         }
- 
--        if ((cb->reflection->target & D3DCOMPILER_SHADER_TARGET_VERSION_MASK) >= 0x500)
-+        if (cb->reflection->rd11)
-             skip_u32_unknown(&ptr, 4);
-     }
- 
-@@ -1575,7 +1576,8 @@ static HRESULT d3dcompiler_parse_rdef(struct d3dcompiler_shader_reflection *r, c
-     TRACE("Creator: %s.\n", debugstr_a(creator));
- 
-     /* todo: Parse RD11 */
--    if (target_version >= 0x500)
-+    r->rd11 = target_version >= 0x500 || (data_size >= 32 && !memcmp(data + 28, "RD11", 4));
-+    if (r->rd11)
-     {
-         skip_u32_unknown(&ptr, 8);
-     }
-@@ -2113,3 +2115,518 @@ HRESULT WINAPI D3DReflect(const void *data, SIZE_T data_size, REFIID riid, void
-     return S_OK;
- }
- #endif
-+
-+#if D3D_COMPILER_VERSION >= 47
-+
-+/* Shader library reflection: a function's reflection is that of its LIBF section, with the
-+ * parameters of its LFS0 section. */
-+
-+#define TAG_LIBF MAKE_TAG('L', 'I', 'B', 'F')
-+#define TAG_LIBH MAKE_TAG('L', 'I', 'B', 'H')
-+#define TAG_LFS0 MAKE_TAG('L', 'F', 'S', '0')
-+
-+struct d3dcompiler_function_parameter
-+{
-+    ID3D12FunctionParameterReflection ID3D12FunctionParameterReflection_iface;
-+    D3D12_PARAMETER_DESC desc;
-+};
-+
-+struct d3dcompiler_function_reflection
-+{
-+    ID3D12FunctionReflection ID3D12FunctionReflection_iface;
-+    struct d3dcompiler_shader_reflection *shader;
-+    char *name;
-+    char *strings;      /* the LFS0 section, for the parameters' names */
-+    struct d3dcompiler_function_parameter *params;  /* the return value's entry first, if any */
-+    UINT param_count;
-+    BOOL has_return_entry, has_return;
-+};
-+
-+struct d3dcompiler_library_reflection
-+{
-+    ID3D12LibraryReflection ID3D12LibraryReflection_iface;
-+    LONG refcount;
-+    char *creator;
-+    UINT flags;
-+    struct d3dcompiler_function_reflection *functions;
-+    UINT function_count;
-+};
-+
-+static HRESULT STDMETHODCALLTYPE null_parameter_GetDesc(ID3D12FunctionParameterReflection *iface,
-+        D3D12_PARAMETER_DESC *desc)
-+{
-+    TRACE("iface %p, desc %p.\n", iface, desc);
-+    return E_FAIL;
-+}
-+
-+static HRESULT STDMETHODCALLTYPE function_parameter_GetDesc(ID3D12FunctionParameterReflection *iface,
-+        D3D12_PARAMETER_DESC *desc)
-+{
-+    struct d3dcompiler_function_parameter *param = CONTAINING_RECORD(iface,
-+            struct d3dcompiler_function_parameter, ID3D12FunctionParameterReflection_iface);
-+
-+    TRACE("iface %p, desc %p.\n", iface, desc);
-+
-+    if (!desc)
-+        return E_INVALIDARG;
-+    *desc = param->desc;
-+    return S_OK;
-+}
-+
-+static const struct ID3D12FunctionParameterReflectionVtbl null_parameter_vtbl = {null_parameter_GetDesc};
-+static const struct ID3D12FunctionParameterReflectionVtbl function_parameter_vtbl = {function_parameter_GetDesc};
-+static ID3D12FunctionParameterReflection null_parameter = {&null_parameter_vtbl};
-+
-+static inline struct d3dcompiler_function_reflection *impl_from_ID3D12FunctionReflection(ID3D12FunctionReflection *iface)
-+{
-+    return CONTAINING_RECORD(iface, struct d3dcompiler_function_reflection, ID3D12FunctionReflection_iface);
-+}
-+
-+static HRESULT STDMETHODCALLTYPE function_reflection_GetDesc(ID3D12FunctionReflection *iface, D3D12_FUNCTION_DESC *desc)
-+{
-+    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
-+    struct d3dcompiler_shader_reflection *r = function->shader;
-+
-+    TRACE("iface %p, desc %p.\n", iface, desc);
-+
-+    if (!r)
-+        return E_FAIL;
-+    if (!desc)
-+        return E_INVALIDARG;
-+
-+    memset(desc, 0, sizeof(*desc));
-+    desc->Version = r->version;
-+    desc->Creator = r->creator;
-+    desc->Flags = r->flags;
-+    desc->ConstantBuffers = r->constant_buffer_count;
-+    desc->BoundResources = r->bound_resource_count;
-+    desc->InstructionCount = r->instruction_count;
-+    desc->TempRegisterCount = r->temp_register_count;
-+    desc->TempArrayCount = r->temp_array_count;
-+    desc->DefCount = r->def_count;
-+    desc->DclCount = r->dcl_count;
-+    desc->TextureNormalInstructions = r->texture_normal_instructions;
-+    desc->TextureLoadInstructions = r->texture_load_instructions;
-+    desc->TextureCompInstructions = r->texture_comp_instructions;
-+    desc->TextureBiasInstructions = r->texture_bias_instructions;
-+    desc->TextureGradientInstructions = r->texture_gradient_instructions;
-+    desc->FloatInstructionCount = r->float_instruction_count;
-+    desc->IntInstructionCount = r->int_instruction_count;
-+    desc->UintInstructionCount = r->uint_instruction_count;
-+    desc->StaticFlowControlCount = r->static_flow_control_count;
-+    desc->DynamicFlowControlCount = r->dynamic_flow_control_count;
-+    desc->MacroInstructionCount = r->macro_instruction_count;
-+    desc->ArrayInstructionCount = r->array_instruction_count;
-+    desc->MovInstructionCount = r->mov_instruction_count;
-+    desc->MovcInstructionCount = r->movc_instruction_count;
-+    desc->ConversionInstructionCount = r->conversion_instruction_count;
-+    desc->BitwiseInstructionCount = r->bitwise_instruction_count;
-+    d3dcompiler_shader_reflection_GetMinFeatureLevel(&r->ID3D11ShaderReflection_iface, &desc->MinFeatureLevel);
-+    desc->RequiredFeatureFlags = r->requires_flags;
-+    desc->Name = function->name;
-+    desc->FunctionParameterCount = function->param_count - (function->has_return_entry ? 1 : 0);
-+    desc->HasReturn = function->has_return;
-+    desc->Has10Level9VertexShader = FALSE;
-+    desc->Has10Level9PixelShader = r->has_aon9;
-+    return S_OK;
-+}
-+
-+static ID3D12ShaderReflectionConstantBuffer * STDMETHODCALLTYPE function_reflection_GetConstantBufferByIndex(
-+        ID3D12FunctionReflection *iface, UINT index)
-+{
-+    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
-+
-+    TRACE("iface %p, index %u.\n", iface, index);
-+
-+    if (!function->shader)
-+        return (ID3D12ShaderReflectionConstantBuffer *)&null_constant_buffer.ID3D11ShaderReflectionConstantBuffer_iface;
-+    return (ID3D12ShaderReflectionConstantBuffer *)d3dcompiler_shader_reflection_GetConstantBufferByIndex(
-+            &function->shader->ID3D11ShaderReflection_iface, index);
-+}
-+
-+static ID3D12ShaderReflectionConstantBuffer * STDMETHODCALLTYPE function_reflection_GetConstantBufferByName(
-+        ID3D12FunctionReflection *iface, const char *name)
-+{
-+    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
-+
-+    TRACE("iface %p, name %s.\n", iface, debugstr_a(name));
-+
-+    if (!function->shader)
-+        return (ID3D12ShaderReflectionConstantBuffer *)&null_constant_buffer.ID3D11ShaderReflectionConstantBuffer_iface;
-+    return (ID3D12ShaderReflectionConstantBuffer *)d3dcompiler_shader_reflection_GetConstantBufferByName(
-+            &function->shader->ID3D11ShaderReflection_iface, name);
-+}
-+
-+static HRESULT STDMETHODCALLTYPE function_reflection_GetResourceBindingDesc(ID3D12FunctionReflection *iface,
-+        UINT index, D3D12_SHADER_INPUT_BIND_DESC *desc)
-+{
-+    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
-+
-+    TRACE("iface %p, index %u, desc %p.\n", iface, index, desc);
-+
-+    if (!function->shader)
-+        return E_FAIL;
-+    return d3dcompiler_shader_reflection_GetResourceBindingDesc(&function->shader->ID3D11ShaderReflection_iface,
-+            index, (D3D11_SHADER_INPUT_BIND_DESC *)desc);
-+}
-+
-+static ID3D12ShaderReflectionVariable * STDMETHODCALLTYPE function_reflection_GetVariableByName(
-+        ID3D12FunctionReflection *iface, const char *name)
-+{
-+    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
-+
-+    TRACE("iface %p, name %s.\n", iface, debugstr_a(name));
-+
-+    if (!function->shader)
-+        return (ID3D12ShaderReflectionVariable *)&null_variable.ID3D11ShaderReflectionVariable_iface;
-+    return (ID3D12ShaderReflectionVariable *)d3dcompiler_shader_reflection_GetVariableByName(
-+            &function->shader->ID3D11ShaderReflection_iface, name);
-+}
-+
-+static HRESULT STDMETHODCALLTYPE function_reflection_GetResourceBindingDescByName(ID3D12FunctionReflection *iface,
-+        const char *name, D3D12_SHADER_INPUT_BIND_DESC *desc)
-+{
-+    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
-+
-+    TRACE("iface %p, name %s, desc %p.\n", iface, debugstr_a(name), desc);
-+
-+    if (!function->shader)
-+        return E_FAIL;
-+    return d3dcompiler_shader_reflection_GetResourceBindingDescByName(&function->shader->ID3D11ShaderReflection_iface,
-+            name, (D3D11_SHADER_INPUT_BIND_DESC *)desc);
-+}
-+
-+/* Index -1 is the return value. */
-+static ID3D12FunctionParameterReflection * STDMETHODCALLTYPE function_reflection_GetFunctionParameter(
-+        ID3D12FunctionReflection *iface, INT index)
-+{
-+    struct d3dcompiler_function_reflection *function = impl_from_ID3D12FunctionReflection(iface);
-+    INT first = function->has_return_entry ? -1 : 0;
-+
-+    TRACE("iface %p, index %d.\n", iface, index);
-+
-+    if (!function->shader || index < first || index - first >= (INT)function->param_count)
-+        return &null_parameter;
-+    return &function->params[index - first].ID3D12FunctionParameterReflection_iface;
-+}
-+
-+static const struct ID3D12FunctionReflectionVtbl function_reflection_vtbl =
-+{
-+    function_reflection_GetDesc,
-+    function_reflection_GetConstantBufferByIndex,
-+    function_reflection_GetConstantBufferByName,
-+    function_reflection_GetResourceBindingDesc,
-+    function_reflection_GetVariableByName,
-+    function_reflection_GetResourceBindingDescByName,
-+    function_reflection_GetFunctionParameter,
-+};
-+
-+static struct d3dcompiler_function_reflection null_function = {{&function_reflection_vtbl}};
-+
-+static inline struct d3dcompiler_library_reflection *impl_from_ID3D12LibraryReflection(ID3D12LibraryReflection *iface)
-+{
-+    return CONTAINING_RECORD(iface, struct d3dcompiler_library_reflection, ID3D12LibraryReflection_iface);
-+}
-+
-+static HRESULT STDMETHODCALLTYPE library_reflection_QueryInterface(ID3D12LibraryReflection *iface,
-+        REFIID riid, void **out)
-+{
-+    TRACE("iface %p, riid %s, out %p.\n", iface, debugstr_guid(riid), out);
-+
-+    /* not IUnknown */
-+    if (IsEqualGUID(riid, &IID_ID3D11LibraryReflection) || IsEqualGUID(riid, &IID_ID3D12LibraryReflection))
-+    {
-+        ID3D12LibraryReflection_AddRef(iface);
-+        *out = iface;
-+        return S_OK;
-+    }
-+
-+    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(riid));
-+    *out = NULL;
-+    return E_NOINTERFACE;
-+}
-+
-+static ULONG STDMETHODCALLTYPE library_reflection_AddRef(ID3D12LibraryReflection *iface)
-+{
-+    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
-+    ULONG refcount = InterlockedIncrement(&library->refcount);
-+
-+    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
-+    return refcount;
-+}
-+
-+static void library_reflection_destroy(struct d3dcompiler_library_reflection *library)
-+{
-+    unsigned int i;
-+
-+    for (i = 0; i < library->function_count; ++i)
-+    {
-+        struct d3dcompiler_function_reflection *function = &library->functions[i];
-+
-+        if (function->shader)
-+            d3dcompiler_shader_reflection_Release(&function->shader->ID3D11ShaderReflection_iface);
-+        free(function->name);
-+        free(function->strings);
-+        free(function->params);
-+    }
-+    free(library->functions);
-+    free(library->creator);
-+    free(library);
-+}
-+
-+static ULONG STDMETHODCALLTYPE library_reflection_Release(ID3D12LibraryReflection *iface)
-+{
-+    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
-+    ULONG refcount = InterlockedDecrement(&library->refcount);
-+
-+    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
-+
-+    if (!refcount)
-+        library_reflection_destroy(library);
-+    return refcount;
-+}
-+
-+static HRESULT STDMETHODCALLTYPE library_reflection_GetDesc(ID3D12LibraryReflection *iface, D3D12_LIBRARY_DESC *desc)
-+{
-+    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
-+
-+    TRACE("iface %p, desc %p.\n", iface, desc);
-+
-+    if (!desc)
-+        return E_INVALIDARG;
-+    desc->Creator = library->creator;
-+    desc->Flags = library->flags;
-+    desc->FunctionCount = library->function_count;
-+    return S_OK;
-+}
-+
-+static ID3D12FunctionReflection * STDMETHODCALLTYPE library_reflection_GetFunctionByIndex(
-+        ID3D12LibraryReflection *iface, INT index)
-+{
-+    struct d3dcompiler_library_reflection *library = impl_from_ID3D12LibraryReflection(iface);
-+
-+    TRACE("iface %p, index %d.\n", iface, index);
-+
-+    if (index < 0 || index >= (INT)library->function_count)
-+        return &null_function.ID3D12FunctionReflection_iface;
-+    return &library->functions[index].ID3D12FunctionReflection_iface;
-+}
-+
-+static const struct ID3D12LibraryReflectionVtbl library_reflection_vtbl =
-+{
-+    library_reflection_QueryInterface,
-+    library_reflection_AddRef,
-+    library_reflection_Release,
-+    library_reflection_GetDesc,
-+    library_reflection_GetFunctionByIndex,
-+};
-+
-+static const char *library_string(const char *data, size_t size, uint32_t offset)
-+{
-+    size_t i;
-+
-+    if (!offset || offset >= size)
-+        return NULL;
-+    for (i = offset; i < size; ++i)
-+    {
-+        if (!data[i])
-+            return data + offset;
-+    }
-+    return NULL;
-+}
-+
-+/* LFS0: the count, the offset of the entries, then twelve values for each parameter, the return value first. */
-+static HRESULT parse_lfs0(struct d3dcompiler_function_reflection *function, const struct vkd3d_shader_code *section)
-+{
-+    const char *data = section->code;
-+    uint32_t count, offset, i;
-+    const uint32_t *entry;
-+    unsigned int n = 0;
-+
-+    if (section->size < 8)
-+        return E_FAIL;
-+    count = ((const uint32_t *)data)[0];
-+    offset = ((const uint32_t *)data)[1];
-+    if (offset > section->size || count > (section->size - offset) / (12 * sizeof(uint32_t)))
-+        return E_FAIL;
-+    if (!(function->strings = malloc(section->size)))
-+        return E_OUTOFMEMORY;
-+    memcpy(function->strings, data, section->size);
-+    data = function->strings;
-+    if (!(function->params = calloc(count, sizeof(*function->params))))
-+        return E_OUTOFMEMORY;
-+
-+    for (i = 0; i < count; ++i)
-+    {
-+        D3D12_PARAMETER_DESC *desc = &function->params[n].desc;
-+        const char *name;
-+
-+        entry = (const uint32_t *)(data + offset) + 12 * i;
-+        name = library_string(data, section->size, entry[0]);
-+        /* the return value's entry, without a type for a void function */
-+        if (!i && name && !strcmp(name, function->name) && (entry[7] == D3D_PF_OUT || !entry[7]))
-+        {
-+            function->has_return_entry = TRUE;
-+            function->has_return = entry[7] == D3D_PF_OUT;
-+        }
-+        desc->Name = name;
-+        desc->SemanticName = library_string(data, section->size, entry[1]);
-+        desc->Type = entry[2];
-+        desc->Class = entry[3];
-+        desc->Rows = entry[4];
-+        desc->Columns = entry[5];
-+        desc->InterpolationMode = entry[6];
-+        desc->Flags = entry[7];
-+        desc->FirstInRegister = entry[8];
-+        desc->FirstInComponent = entry[9];
-+        desc->FirstOutRegister = entry[10];
-+        desc->FirstOutComponent = entry[11];
-+        function->params[n].ID3D12FunctionParameterReflection_iface.lpVtbl = &function_parameter_vtbl;
-+        ++n;
-+    }
-+    function->param_count = n;
-+    return S_OK;
-+}
-+
-+static HRESULT parse_library_function(struct d3dcompiler_function_reflection *function, const char *name,
-+        const struct vkd3d_shader_code *code, enum D3DCOMPILER_REFLECTION_VERSION version)
-+{
-+    struct d3dcompiler_shader_reflection *shader;
-+    struct vkd3d_shader_dxbc_desc desc;
-+    unsigned int i;
-+    HRESULT hr;
-+
-+    function->ID3D12FunctionReflection_iface.lpVtbl = &function_reflection_vtbl;
-+    if (!(function->name = strdup(name)))
-+        return E_OUTOFMEMORY;
-+
-+    if (!(shader = calloc(1, sizeof(*shader))))
-+        return E_OUTOFMEMORY;
-+    shader->ID3D11ShaderReflection_iface.lpVtbl = &d3dcompiler_shader_reflection_vtbl;
-+    shader->refcount = 1;
-+    shader->interface_version = version;
-+    if (FAILED(hr = d3dcompiler_shader_reflection_init(shader, code->code, code->size)))
-+    {
-+        free(shader);
-+        return hr;
-+    }
-+    function->shader = shader;
-+
-+    if (vkd3d_shader_parse_dxbc(code, 0, &desc, NULL) < 0)
-+        return E_FAIL;
-+    hr = E_FAIL;
-+    for (i = 0; i < desc.section_count; ++i)
-+    {
-+        if (desc.sections[i].tag == TAG_LFS0)
-+            hr = parse_lfs0(function, &desc.sections[i].data);
-+    }
-+    vkd3d_shader_free_dxbc(&desc);
-+    return hr;
-+}
-+
-+static HRESULT parse_library(struct d3dcompiler_library_reflection *library, const void *data, SIZE_T size,
-+        enum D3DCOMPILER_REFLECTION_VERSION version)
-+{
-+    const struct vkd3d_shader_code code = {.code = data, .size = size};
-+    const struct vkd3d_shader_dxbc_section_desc *header = NULL;
-+    struct vkd3d_shader_dxbc_desc desc;
-+    unsigned int i, function = 0;
-+    uint32_t count, offset;
-+    const char *string;
-+    HRESULT hr = S_OK;
-+
-+    if (vkd3d_shader_parse_dxbc(&code, 0, &desc, NULL) < 0)
-+        return E_FAIL;
-+
-+    for (i = 0; i < desc.section_count; ++i)
-+    {
-+        if (desc.sections[i].tag == TAG_LIBH)
-+            header = &desc.sections[i];
-+    }
-+    if (!header || header->data.size < 20)
-+    {
-+        WARN("Not a shader library.\n");
-+        vkd3d_shader_free_dxbc(&desc);
-+        return E_FAIL;
-+    }
-+
-+    /* LIBH: (1, creator, flags, function count, offset of the (flags, name) pairs) */
-+    string = library_string(header->data.code, header->data.size, ((const uint32_t *)header->data.code)[1]);
-+    library->creator = strdup(string ? string : "");
-+    library->flags = ((const uint32_t *)header->data.code)[2];
-+    count = ((const uint32_t *)header->data.code)[3];
-+    offset = ((const uint32_t *)header->data.code)[4];
-+    if (!library->creator || offset > header->data.size
-+            || count > (header->data.size - offset) / (2 * sizeof(uint32_t))
-+            || !(library->functions = calloc(count, sizeof(*library->functions))))
-+    {
-+        vkd3d_shader_free_dxbc(&desc);
-+        return E_FAIL;
-+    }
-+
-+    for (i = 0; SUCCEEDED(hr) && i < desc.section_count; ++i)
-+    {
-+        const uint32_t *entry;
-+
-+        if (desc.sections[i].tag != TAG_LIBF)
-+            continue;
-+        if (function >= count)
-+        {
-+            hr = E_FAIL;
-+            break;
-+        }
-+        entry = (const uint32_t *)((const char *)header->data.code + offset) + 2 * function;
-+        if (!(string = library_string(header->data.code, header->data.size, entry[1])))
-+        {
-+            hr = E_FAIL;
-+            break;
-+        }
-+        library->function_count = ++function;
-+        hr = parse_library_function(&library->functions[function - 1], string, &desc.sections[i].data, version);
-+    }
-+    if (SUCCEEDED(hr) && function != count)
-+        hr = E_FAIL;
-+
-+    vkd3d_shader_free_dxbc(&desc);
-+    return hr;
-+}
-+
-+HRESULT WINAPI D3DReflectLibrary(const void *data, SIZE_T size, REFIID riid, void **reflector)
-+{
-+    struct d3dcompiler_library_reflection *object;
-+    enum D3DCOMPILER_REFLECTION_VERSION version;
-+    HRESULT hr;
-+
-+    TRACE("data %p, size %Iu, riid %s, reflector %p.\n", data, size, debugstr_guid(riid), reflector);
-+
-+    if (!data || !reflector)
-+        return E_INVALIDARG;
-+    *reflector = NULL;
-+    if (IsEqualGUID(riid, &IID_ID3D11LibraryReflection))
-+        version = D3DCOMPILER_REFLECTION_VERSION_D3D11;
-+    else if (IsEqualGUID(riid, &IID_ID3D12LibraryReflection))
-+        version = D3DCOMPILER_REFLECTION_VERSION_D3D12;
-+    else
-+    {
-+        WARN("Unsupported interface %s.\n", debugstr_guid(riid));
-+        return E_INVALIDARG;
-+    }
-+
-+    if (!(object = calloc(1, sizeof(*object))))
-+        return E_OUTOFMEMORY;
-+    object->ID3D12LibraryReflection_iface.lpVtbl = &library_reflection_vtbl;
-+    object->refcount = 1;
-+
-+    if (FAILED(hr = parse_library(object, data, size, version)))
-+    {
-+        WARN("Failed to parse the library, hr %#lx.\n", hr);
-+        library_reflection_destroy(object);
-+        return hr;
-+    }
-+
-+    TRACE("Created library reflection %p with %u functions.\n", object, object->function_count);
-+    *reflector = &object->ID3D12LibraryReflection_iface;
-+    return S_OK;
-+}
-+
-+#endif
 diff --git a/dlls/d3dcompiler_43/tests/library.c b/dlls/d3dcompiler_43/tests/library.c
 new file mode 100644
-index 0000000..0cc4d77
+index 0000000..094ff51
 --- /dev/null
 +++ b/dlls/d3dcompiler_43/tests/library.c
 @@ -0,0 +1,365 @@
@@ -2028,8 +2125,8 @@ index 0000000..0cc4d77
 + */
 +
 +#define COBJMACROS
-+#include "initguid.h"
 +#include "d3dcompiler.h"
++#include "initguid.h"
 +#include "d3d12shader.h"
 +#include "wine/test.h"
 +
@@ -2373,17 +2470,18 @@ index 0000000..0cc4d77
 +    test_constant_buffer_offset();
 +}
 diff --git a/dlls/d3dcompiler_47/Makefile.in b/dlls/d3dcompiler_47/Makefile.in
-index ab5da88..ee30591 100644
+index 4891ec9..2624f2e 100644
 --- a/dlls/d3dcompiler_47/Makefile.in
 +++ b/dlls/d3dcompiler_47/Makefile.in
-@@ -14,6 +14,7 @@ SOURCES = \
+@@ -15,6 +15,8 @@ SOURCES = \
  	blob.c \
  	bytecodewriter.c \
  	compiler.c \
 +	libcompiler.c \
++	libreflection.c \
  	linker.c \
  	reflection.c \
- 	utils.c \
+ 	utils.c
 diff --git a/dlls/d3dcompiler_47/d3dcompiler_47.spec b/dlls/d3dcompiler_47/d3dcompiler_47.spec
 index 333dde2..81a409a 100644
 --- a/dlls/d3dcompiler_47/d3dcompiler_47.spec
@@ -2408,13 +2506,14 @@ index 765f516..80f9064 100644
 +	library.c \
  	reflection.c
 diff --git a/include/d3d11shader.h b/include/d3d11shader.h
-index 1de51f0..92fe792 100644
+index a091558..842a71d 100644
 --- a/include/d3d11shader.h
 +++ b/include/d3d11shader.h
-@@ -305,6 +305,89 @@ typedef struct _D3D11_PARAMETER_DESC
-     UINT FirstOutComponent;
- } D3D11_PARAMETER_DESC;
+@@ -309,7 +309,90 @@ DECLARE_INTERFACE_(ID3D11Linker, IUnknown)
  
+ #define D3D_RETURN_PARAMETER_INDEX (-1)
+ 
+-DEFINE_GUID(IID_ID3D11LinkingNode, 0xd80dd70c, 0x8d2f, 0x4751, 0x94, 0xa1, 0x3, 0xc7, 0x9b, 0x35, 0x56, 0xdb);
 +typedef struct _D3D11_LIBRARY_DESC
 +{
 +    const char *Creator;
@@ -2498,12 +2597,15 @@ index 1de51f0..92fe792 100644
 +};
 +#undef INTERFACE
 +
- DEFINE_GUID(IID_ID3D11LinkingNode, 0xd80dd70c, 0x8d2f, 0x4751, 0x94, 0xa1, 0x03, 0xc7, 0x9b, 0x35, 0x56, 0xdb);
++DEFINE_GUID(IID_ID3D11LinkingNode, 0xd80dd70c, 0x8d2f, 0x4751, 0x94, 0xa1, 0x03, 0xc7, 0x9b, 0x35, 0x56, 0xdb);
  
  #define INTERFACE ID3D11LinkingNode
-@@ -340,6 +423,19 @@ DECLARE_INTERFACE_(ID3D11FunctionLinkingGraph, IUnknown)
+ DECLARE_INTERFACE_(ID3D11LinkingNode, IUnknown)
+@@ -340,7 +423,21 @@ DECLARE_INTERFACE_(ID3D11FunctionLinkingGraph, IUnknown)
+     STDMETHOD(GenerateHlsl)(THIS_ UINT flags, ID3DBlob **buffer) PURE;
+ };
  #undef INTERFACE
- 
++
  #if !defined(__cplusplus) || defined(CINTERFACE)
 +#define ID3D11FunctionParameterReflection_GetDesc(p,a) (p)->lpVtbl->GetDesc(p,a)
 +#define ID3D11FunctionReflection_GetDesc(p,a) (p)->lpVtbl->GetDesc(p,a)
@@ -2533,3 +2635,49 @@ index 14e5990..bf26f65 100644
  
  #ifdef __cplusplus
  }
+diff --git a/libs/vkd3d/libs/vkd3d-utils/reflection.c b/libs/vkd3d/libs/vkd3d-utils/reflection.c
+index d0d7886..23dc260 100644
+--- a/libs/vkd3d/libs/vkd3d-utils/reflection.c
++++ b/libs/vkd3d/libs/vkd3d-utils/reflection.c
+@@ -1554,7 +1554,9 @@ static HRESULT parse_rdef(struct d3d12_reflection *reflection, const struct vkd3
+         return E_INVALIDARG;
+     }
+ 
+-    if (header->major_version >= 5)
++    /* The functions of a 4_0 library have the Shader Model 5 layout too. */
++    if (header->major_version >= 5 || (section->size >= sizeof(*header) + sizeof(*rd11)
++            && (rd11 = get_data_ptr(section, sizeof(*header), 1, sizeof(*rd11))) && rd11->magic == TAG_RD11))
+     {
+         if (!(rd11 = get_data_ptr(section, sizeof(*header), 1, sizeof(*rd11))))
+             return E_INVALIDARG;
+@@ -1759,6 +1761,21 @@ static HRESULT parse_stat(struct d3d12_reflection *r, const struct vkd3d_shader_
+     return S_OK;
+ }
+ 
++/* The functions of a shader library: their code has no signatures and is not a complete shader. */
++static bool is_library_function(const struct vkd3d_shader_dxbc_desc *dxbc_desc)
++{
++    for (unsigned int i = 0; i < dxbc_desc->section_count; ++i)
++    {
++        const struct vkd3d_shader_dxbc_section_desc *section = &dxbc_desc->sections[i];
++        const uint32_t *shader_version;
++
++        if ((section->tag == TAG_SHDR || section->tag == TAG_SHEX)
++                && (shader_version = get_data_ptr(&section->data, 0, 1, sizeof(*shader_version))))
++            return (*shader_version >> 16) == 0xfff0;
++    }
++    return false;
++}
++
+ static HRESULT d3d12_reflection_init(struct d3d12_reflection *reflection,
+         const IID *iid, const void *data, size_t data_size, unsigned int version)
+ {
+@@ -1792,7 +1809,7 @@ static HRESULT d3d12_reflection_init(struct d3d12_reflection *reflection,
+         return D3DERR_INVALIDCALL;
+     }
+ 
+-    if ((ret = vkd3d_shader_scan(&compile_info, NULL)) < 0)
++    if (!is_library_function(&dxbc_desc) && (ret = vkd3d_shader_scan(&compile_info, NULL)) < 0)
+     {
+         vkd3d_shader_free_dxbc(&dxbc_desc);
+         return hresult_from_vkd3d_result(ret);

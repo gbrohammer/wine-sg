@@ -25,8 +25,37 @@ reached the top-level 60-830 ms late, and the caret's blink every third
 time; after, 545 of 545 changes within one sample. 2759 waits: all frames
 completed, 2757 within 17 ms, none timed out.
 ---
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 1350797..1295ed3 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2171,6 +2171,12 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         struct surface *surface = swapchain->surface;
+         RECT client_rect;
+ 
++#ifndef SG_MUTANT_VK_NO_FRAME_WAIT
++        /* the frame has to be in the client surface before it is copied from there */
++        if (swapchain_res >= VK_SUCCESS && surface->client->offscreen && !surface->client->layered &&
++            driver_funcs->p_vulkan_surface_wait_frame)
++            driver_funcs->p_vulkan_surface_wait_frame( surface->client );
++#endif
+         client_surface_present( surface->client );
+ 
+         if (swapchain_res < VK_SUCCESS) continue;
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index 9e5d97d..3a9f625 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -914,6 +914,7 @@ static void x11drv_client_surface_destroy( struct client_surface *client )
+ 
+     TRACE( "%s\n", debugstr_client_surface( client ) );
+ 
++    vulkan_surface_unwatch_frames( surface );
+     surface_forget_shown( surface );
+     layer_publish( hwnd, surface, FALSE );
+     if (surface->blend || surface->alpha)  /* 0615: our own offscreen window with alpha */
 diff --git a/dlls/winex11.drv/vulkan.c b/dlls/winex11.drv/vulkan.c
-index 99fa50b..1a3db5a 100644
+index 1c1b9cf..23718a6 100644
 --- a/dlls/winex11.drv/vulkan.c
 +++ b/dlls/winex11.drv/vulkan.c
 @@ -29,6 +29,7 @@
@@ -36,42 +65,18 @@ index 99fa50b..1a3db5a 100644
 +#include <poll.h>
  
  #include "ntstatus.h"
- #define WIN32_NO_STATUS
-@@ -39,6 +40,8 @@
- #include <X11/Xatom.h>
+ #include "windef.h"
+@@ -37,6 +38,8 @@
+ #include "wine/debug.h"
  #include "x11drv.h"
  #include "xcomposite.h"
 +#include <xcb/xcb.h>
 +#include <xcb/present.h>
  
+ #define WINE_VULKAN_NO_X11_TYPES
  #include "wine/vulkan.h"
- #include "wine/vulkan_driver.h"
-@@ -87,6 +90,11 @@ struct x11drv_vulkan_surface
-     /* the X window frames went to last, and its depth (see target_window_depth) */
-     Window target_window;
-     int target_depth;
-+    /* reports when a presented frame is in WINDOW (see wait_frame_landed) */
-+    xcb_connection_t *present_conn;
-+    xcb_special_event_t *present_events;
-+    UINT64 frames_presented;
-+    UINT64 frames_completed;
- };
- 
- /* Stained Glass OS (wine-sg 1523): a child window's frames are rendered
-@@ -712,8 +720,11 @@ static HRGN exclude_alpha_layers_above( HWND hwnd, HWND toplevel, HRGN region, c
-     return region;
- }
- 
-+static void (*pxcb_disconnect)( xcb_connection_t * );
-+
- static void vulkan_surface_destroy( HWND hwnd, struct x11drv_vulkan_surface *surface )
- {
-+    if (surface->present_conn) pxcb_disconnect( surface->present_conn );
-     surface_forget_shown( surface );
-     layer_publish( hwnd, surface, FALSE );
-     if (surface->blend || surface->alpha)
-@@ -911,6 +922,104 @@ static void X11DRV_vulkan_surface_update( HWND hwnd, void *private )
-     vulkan_surface_update_offscreen( hwnd, surface );
+@@ -65,6 +68,113 @@ static VkResult X11DRV_vulkan_surface_create( struct client_surface *client, con
+     return VK_SUCCESS;
  }
  
 +/* A frame given to vkQueuePresentKHR is not yet in the surface's X window when
@@ -82,7 +87,8 @@ index 99fa50b..1a3db5a 100644
 + * caret, a click's highlight, a typed character) only when something presented
 + * or painted again -- up to seconds later. The Present extension sends one
 + * CompleteNotify for each frame put into the window; counted on a connection
-+ * of the surface's own, the frames given are waited for, at most 100 ms. */
++ * of the surface's own, the frames given are waited for, at most 100 ms.
++ * That happens before win32u takes its lock to present the client surface. */
 +static xcb_connection_t *(*pxcb_connect)( const char *, int * );
 +static void (*pxcb_disconnect)( xcb_connection_t * );
 +static int (*pxcb_connection_has_error)( xcb_connection_t * );
@@ -119,7 +125,7 @@ index 99fa50b..1a3db5a 100644
 +    return TRUE;
 +}
 +
-+static void watch_frames( struct x11drv_vulkan_surface *surface )
++static void watch_frames( struct x11drv_client_surface *surface )
 +{
 +    uint32_t eid;
 +
@@ -138,8 +144,9 @@ index 99fa50b..1a3db5a 100644
 +    TRACE( "watching frames in %lx\n", surface->window );
 +}
 +
-+static void wait_frame_landed( struct x11drv_vulkan_surface *surface )
++static void X11DRV_vulkan_surface_wait_frame( struct client_surface *client )
 +{
++    struct x11drv_client_surface *surface = impl_from_client_surface( client );
 +    xcb_generic_event_t *event;
 +    ULONGLONG end;
 +
@@ -172,16 +179,55 @@ index 99fa50b..1a3db5a 100644
 +    }
 +}
 +
- static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult result )
++void vulkan_surface_unwatch_frames( struct x11drv_client_surface *surface )
++{
++    if (surface->present_conn) pxcb_disconnect( surface->present_conn );
++    surface->present_conn = NULL;
++    surface->present_events = NULL;
++}
++
+ static VkBool32 X11DRV_get_physical_device_presentation_support( struct vulkan_physical_device *physical_device, uint32_t index )
  {
-     struct x11drv_vulkan_surface *surface = private;
-@@ -925,6 +1034,9 @@ static void X11DRV_vulkan_surface_presented( HWND hwnd, void *private, VkResult
-     vulkan_surface_update_offscreen( hwnd, surface );
+     struct vulkan_instance *instance = physical_device->instance;
+@@ -92,6 +202,7 @@ static void X11DRV_map_device_extensions( struct vulkan_device_extensions *exten
+ static const struct vulkan_driver_funcs x11drv_vulkan_driver_funcs =
+ {
+     .p_vulkan_surface_create = X11DRV_vulkan_surface_create,
++    .p_vulkan_surface_wait_frame = X11DRV_vulkan_surface_wait_frame,
+     .p_get_physical_device_presentation_support = X11DRV_get_physical_device_presentation_support,
+     .p_map_instance_extensions = X11DRV_map_instance_extensions,
+     .p_map_device_extensions = X11DRV_map_device_extensions,
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 28f3616..1ba6984 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -506,9 +506,16 @@ struct x11drv_client_surface
+     int shown_target_depth; /* the depth of SHOWN_ON (7786) */
+     Window target_window;  /* the X window frames went to last, and its visual (7786) */
+     XVisualInfo target_visual;
++
++    /* reports when a frame presented with Vulkan is in WINDOW (vulkan.c) */
++    struct xcb_connection_t *present_conn;
++    struct xcb_special_event *present_events;
++    UINT64 frames_presented;
++    UINT64 frames_completed;
+ };
  
-     if (!surface->offscreen) return;
-+#ifndef SG_MUTANT_VK_NO_FRAME_WAIT
-+    if (result >= VK_SUCCESS) wait_frame_landed( surface );
-+#endif
-     if (!(hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE ))) return;
-     /* a top-level without an X window (another process's hidden one, such as
-      * a hidden WebView host): nothing shows the frame */
+ extern struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client );
++extern void vulkan_surface_unwatch_frames( struct x11drv_client_surface *surface );
+ extern void client_surfaces_reshow( Window window, const RECT *rect );
+ extern void client_surfaces_window_changed( HWND hwnd );
+ extern LRESULT client_surface_reshow_window( HWND hwnd );
+diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
+index d2209a3..f714d1d 100644
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -362,6 +362,8 @@ struct vulkan_driver_funcs
+     VkBool32 (*p_get_physical_device_presentation_support)(struct vulkan_physical_device *, uint32_t);
+     void (*p_map_instance_extensions)( struct vulkan_instance_extensions *extensions );
+     void (*p_map_device_extensions)( struct vulkan_device_extensions *extensions );
++    /* optional: wait until a frame presented to an offscreen client surface is in it */
++    void (*p_vulkan_surface_wait_frame)( struct client_surface *client );
+ };
+ 
+ #endif /* WINE_UNIX_LIB */

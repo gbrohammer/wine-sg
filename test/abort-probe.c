@@ -13,6 +13,16 @@ static void __cdecl handler(int s) { printf("handler %d\n", s); fflush(stdout); 
 static int child(const char *what)
 {
     HMODULE u = LoadLibraryA("ucrtbase.dll"), m = LoadLibraryA("msvcrt.dll");
+    if (!strncmp(what, "msvcr1", 6))
+    {
+        char name[32]; HMODULE r;
+        sprintf(name, "%.8s_clr0400.dll", what);
+        if (!(r = LoadLibraryA(name))) { sprintf(name, "%.8s.dll", what); r = LoadLibraryA(name); }
+        if (!r) return 99;
+        if (strstr(what, "handler")) ((SF)GetProcAddress(r, "signal"))(SIGABRT, (void *)handler);
+        if (strstr(what, "nofault")) ((AB)GetProcAddress(r, "_set_abort_behavior"))(0, 2);
+        ((VF)GetProcAddress(r, "abort"))();
+    }
     if (!strcmp(what, "msvcrt-abort")) ((VF)GetProcAddress(m, "abort"))();
     if (!strcmp(what, "ucrt-terminate")) ((VF)GetProcAddress(u, "terminate"))();
     if (!strcmp(what, "ucrt-abort-handler")) ((SF)GetProcAddress(u, "signal"))(SIGABRT, (void *)handler);
@@ -53,5 +63,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1) return child(argv[1]);
     run("ucrt-abort"); run("ucrt-terminate"); run("msvcrt-abort"); run("ucrt-abort-handler"); run("ucrt-abort-nofault");
+    run("msvcr100-abort"); run("msvcr100-abort-handler"); run("msvcr100-abort-nofault");
+    run("msvcr120-abort"); run("msvcr120-abort-handler"); run("msvcr120-abort-nofault");
     return 0;
 }
