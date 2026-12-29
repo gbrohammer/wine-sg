@@ -1,0 +1,635 @@
+From: Ge-org Brohammer <ge-org.brohammer@datamars.com>
+Subject: [PATCH] dcomp: Draw targets as of the last commit, and present without locks.
+
+A target is drawn again when one of its contents has a new frame. That walked
+the tree as the program was changing it, so a program that moves many visuals
+one after another before it commits showed some at their new places and the
+others at their old ones. Each commit now records what the target shows, and
+pictures are drawn from that until the next one, as on Windows 11.
+
+A present waits until the display took an earlier frame. It was made with the
+device's lock and the program's Direct3D context locked, so the program waited
+too wherever it used either. It is now made when no lock is held.
+
+Checked with make test-swaphandle.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/dlls/dcomp/compose.c b/dlls/dcomp/compose.c
+index 9c447ed5..d0ec28cd 100644
+--- a/dlls/dcomp/compose.c
++++ b/dlls/dcomp/compose.c
+@@ -105,7 +105,7 @@ struct dc_composer
+     ID3D11Texture2D *drawn_buffer;
+ };
+ 
+-#define MAX_DIRTY_RECTS 16
++#define MAX_DIRTY_RECTS DC_MAX_DIRTY_RECTS
+ 
+ static void composer_forget_drawn(struct dc_composer *composer)
+ {
+@@ -569,10 +569,10 @@ static void draw_layer(struct dc_composer *composer, const struct dc_layer *laye
+     ID3D11ShaderResourceView_Release(view);
+ }
+ 
+-/* Draws LAYERS, lowest first, into the composer's swap chain for WINDOW and presents it; returns
+- * the swap chain to show (the caller releases it), or NULL. */
+-IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const struct dc_layer *layers,
+-        unsigned int count)
++/* Draws LAYERS, lowest first, into the composer's swap chain for WINDOW; TRUE if there is a new picture,
++ * which the caller hands to dc_present once it holds no lock. */
++BOOL dc_composer_draw(struct dc_composer *composer, HWND window, const struct dc_layer *layers,
++        unsigned int count, struct dc_present *present)
+ {
+     static const float clear[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+     ID3D11RenderTargetView *target_view = NULL;
+@@ -583,17 +583,15 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     D3D11_VIEWPORT viewport;
+     ID3D11Texture2D **foreign = NULL;
+     D3D11_RECT dirty[MAX_DIRTY_RECTS];
+-    DXGI_PRESENT_PARAMETERS params = {0};
+     unsigned int dirty_count = 0, k;
+     BOOL partial;
+-    IUnknown *ret = NULL;
+     unsigned int i;
+     RECT rect;
+ 
+     for (i = 0; i < count && !device; ++i) device = layers[i].device;
+     if (!device) device = composer->device;
+     if (!device || !GetClientRect(window, &rect) || rect.right <= 0 || rect.bottom <= 0)
+-        return NULL;
++        return FALSE;
+ 
+     if (composer->device != device)
+     {
+@@ -602,18 +600,18 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+         {
+             ERR("Failed to set up drawing the surfaces of window %p.\n", window);
+             composer_release_device(composer);
+-            return NULL;
++            return FALSE;
+         }
+     }
+     if (FAILED(composer_update_chain(composer, rect.right, rect.bottom)))
+-        return NULL;
++        return FALSE;
+     if (FAILED(IDXGISwapChain1_GetBuffer(composer->chain, 0, &IID_ID3D11Texture2D, (void **)&buffer)))
+-        return NULL;
++        return FALSE;
+     ID3D11Device_CreateRenderTargetView(composer->device, (ID3D11Resource *)buffer, NULL, &target_view);
+     if (!target_view)
+     {
+         ID3D11Texture2D_Release(buffer);
+-        return NULL;
++        return FALSE;
+     }
+     partial = composer_dirty_rects(composer, layers, count, buffer, dirty, &dirty_count);
+     composer_remember_drawn(composer, layers, count, buffer);
+@@ -622,7 +620,7 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     {
+         /* nothing that shows changed */
+         ID3D11RenderTargetView_Release(target_view);
+-        return NULL;
++        return FALSE;
+     }
+ 
+     for (i = 0; i < ARRAY_SIZE(composer->copies); ++i) composer->copies[i].used = FALSE;
+@@ -681,16 +679,31 @@ IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const stru
+     if (previous) ID3DDeviceContextState_Release(previous);
+     ID3D11RenderTargetView_Release(target_view);
+ 
++    dc_unlock_device_context(multithread);
++    present->chain = composer->chain;
++    IDXGISwapChain1_AddRef(present->chain);
++    present->partial = partial;
++    present->dirty_count = dirty_count;
+     if (partial)
+     {
+         /* D3D11_RECT is a RECT */
+-        params.DirtyRectsCount = dirty_count;
+-        params.pDirtyRects = (RECT *)dirty;
++        memcpy(present->dirty, dirty, dirty_count * sizeof(*dirty));
+         TRACE("%u dirty rectangles, the first %s.\n", dirty_count, wine_dbgstr_rect((RECT *)&dirty[0]));
+     }
+-    IDXGISwapChain1_Present1(composer->chain, 0, 0, partial ? &params : NULL);
+-    dc_unlock_device_context(multithread);
+-    IDXGISwapChain1_QueryInterface(composer->chain, &IID_IUnknown, (void **)&ret);
+     free(foreign);
+-    return ret;
++    return TRUE;
++}
++
++/* Presents a picture dc_composer_draw drew. The caller holds no lock: a present waits until the display
++ * took an earlier picture, and the program would wait with it wherever it uses its device meanwhile. */
++void dc_present(struct dc_present *present)
++{
++    DXGI_PRESENT_PARAMETERS params = {0};
++
++    if (!present->chain) return;
++    params.DirtyRectsCount = present->dirty_count;
++    params.pDirtyRects = present->dirty;
++    IDXGISwapChain1_Present1(present->chain, 0, 0, present->partial ? &params : NULL);
++    IDXGISwapChain1_Release(present->chain);
++    present->chain = NULL;
+ }
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index bf484947..1a240cf9 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -103,11 +103,23 @@ struct dc_layer
+                                  * in a shared visual (by that visual's name) goes here */
+ };
+ 
++extern LONG dc_animations_evaluated;    /* counts the animations' values asked for */
++
+ struct dc_composer;
+ struct dc_composer *dc_composer_create(void);
+ void dc_composer_destroy(struct dc_composer *composer);
+-IUnknown *dc_composer_draw(struct dc_composer *composer, HWND window, const struct dc_layer *layers,
+-        unsigned int count);
++#define DC_MAX_DIRTY_RECTS 16
++/* A picture drawn, to be presented once no lock is held: that waits for the display. */
++struct dc_present
++{
++    IDXGISwapChain1 *chain;     /* referenced; NULL if there is nothing to present */
++    BOOL partial;
++    unsigned int dirty_count;
++    RECT dirty[DC_MAX_DIRTY_RECTS];
++};
++BOOL dc_composer_draw(struct dc_composer *composer, HWND window, const struct dc_layer *layers,
++        unsigned int count, struct dc_present *present);
++void dc_present(struct dc_present *present);
+ HWND dc_surface_get_window(IUnknown *content);
+ HRESULT dc_visual_open_target(IDCompositionVisual *visual, HANDLE handle, IUnknown **device,
+         IDCompositionTarget **target);
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 6a5f5fc6..a7c7fb3d 100644
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -142,6 +142,31 @@ struct composition_visual
+     struct composition_device *device;   /* the device that made it (referenced) */
+ };
+ 
++/* What a target shows, resolved from its tree at Commit. Until the next one its pictures are drawn from this:
++ * the program changes the tree step by step meanwhile, and none of that shows before it commits. */
++struct frame_layer
++{
++    IUnknown *content;      /* a surface, referenced; NULL for a Windows.UI.Composition target's tree */
++    WCHAR shared_name[64];  /* the name of that target's shared visual */
++    D2D_MATRIX_3X2_F matrix;
++    D2D_RECT_F clip;
++    struct dc_rounded_clip rounded;
++    float opacity;
++    BOOL linear, nearest;
++};
++
++struct composed_frame
++{
++    struct frame_layer *layers;
++    unsigned int count, capacity;
++    BOOL valid;
++    BOOL animated;          /* values depend on the time: resolved again for each picture */
++    HWND window;            /* where the tree was shown */
++    D2D_MATRIX_3X2_F base;
++};
++
++static void frame_reset(struct composed_frame *frame);
++
+ struct composition_target
+ {
+     IDCompositionTarget IDCompositionTarget_iface;
+@@ -152,6 +177,7 @@ struct composition_target
+     struct composition_target *next;
+     struct shared_watch *watch;   /* a target for a visual shared by another process */
+     struct dc_composer *composer; /* draws the tree when its contents are surfaces */
++    struct composed_frame frame;
+     BOOL window_target;           /* made by the partner interface's CreateWindowTarget */
+ };
+ 
+@@ -1173,6 +1199,7 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+         LeaveCriticalSection(&device->cs);
+         if (target->root)
+             IDCompositionVisual2_Release(&target->root->IDCompositionVisual2_iface);
++        frame_reset(&target->frame);
+         dc_composer_destroy(target->composer);
+         IDCompositionDevice_Release(&device->IDCompositionDevice_iface);
+         free(target);
+@@ -1309,7 +1336,7 @@ static BOOL tree_has_shared_target(const struct composition_visual *visual, stru
+         unsigned int depth);
+ static BOOL tree_has_layers(const struct composition_visual *visual, unsigned int *count, unsigned int depth);
+ static BOOL compose_target(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
+-        LONGLONG now, struct shared_watch *watch);
++        LONGLONG now, struct shared_watch *watch, struct dc_present *present);
+ 
+ static BOOL CALLBACK register_container_class(INIT_ONCE *once, void *param, void **context)
+ {
+@@ -1383,6 +1410,12 @@ static void embed_window(struct shared_watch *watch, HWND window, HWND source)
+         ShowWindow(source, SW_SHOWNA);
+ }
+ 
++/* Can the frame resolved at the last Commit be drawn, in WINDOW with MATRIX? */
++static BOOL frame_current(const struct composed_frame *frame, HWND window, const D2D_MATRIX_3X2_F *matrix)
++{
++    return frame->valid && !frame->animated && frame->window == window && !memcmp(&frame->base, matrix, sizeof(*matrix));
++}
++
+ static DWORD WINAPI shared_watch_thread(void *arg)
+ {
+     struct shared_watch *watch = arg;
+@@ -1415,6 +1448,7 @@ static DWORD WINAPI shared_watch_thread(void *arg)
+         TRACE("watch of %s: window %p, root %p.\n", debugstr_w(watch->state->wake_name), window, root);
+         if (window && IsWindow(window))
+         {
++            struct dc_present present = {0};
+             unsigned int contents = 0;
+             BOOL composed = FALSE;
+ 
+@@ -1424,10 +1458,12 @@ static DWORD WINAPI shared_watch_thread(void *arg)
+              * swap chain here. So is one with several contents, or with a surface handle's picture. */
+             EnterCriticalSection(&device->cs);
+             if (watch->target && watch->target->root == root
+-                    && (tree_has_shared_target(root, watch, 0) || tree_has_layers(root, &contents, 0)))
+-                composed = compose_target(watch->target, window, &matrix, now.QuadPart, watch);
++                    && (frame_current(&watch->target->frame, window, &matrix)
++                            || tree_has_shared_target(root, watch, 0) || tree_has_layers(root, &contents, 0)))
++                composed = compose_target(watch->target, window, &matrix, now.QuadPart, watch, &present);
+             else if (watch->target && watch->target->composer)
+             {
++                frame_reset(&watch->target->frame);
+                 dc_composer_destroy(watch->target->composer);
+                 watch->target->composer = NULL;
+             }
+@@ -1437,6 +1473,7 @@ static DWORD WINAPI shared_watch_thread(void *arg)
+             watch->embed_window = watch->embed_source = NULL;
+             if (!composed) commit_visual(window, root, &matrix, now.QuadPart, watch);
+             LeaveCriticalSection(&device->cs);
++            dc_present(&present);
+             if (watch->embed_source) embed_window(watch, watch->embed_window, watch->embed_source);
+         }
+         IDCompositionVisual2_Release(&root->IDCompositionVisual2_iface);
+@@ -1600,14 +1637,39 @@ static struct dc_layer *layer_list_add(struct layer_list *list)
+     return &list->layers[list->count];
+ }
+ 
++static void frame_reset(struct composed_frame *frame)
++{
++    unsigned int i;
++
++    for (i = 0; i < frame->count; ++i)
++        if (frame->layers[i].content) IUnknown_Release(frame->layers[i].content);
++    free(frame->layers);
++    memset(frame, 0, sizeof(*frame));
++}
++
++static struct frame_layer *frame_add(struct composed_frame *frame)
++{
++    if (frame->count == frame->capacity)
++    {
++        unsigned int capacity = max(8, frame->capacity * 2);
++        struct frame_layer *layers;
++
++        if (!(layers = realloc(frame->layers, capacity * sizeof(*layers)))) return NULL;
++        frame->layers = layers;
++        frame->capacity = capacity;
++    }
++    memset(&frame->layers[frame->count], 0, sizeof(frame->layers[0]));
++    return &frame->layers[frame->count++];
++}
++
+ static void collect_visual(HWND window, struct composition_visual *visual, const D2D_MATRIX_3X2_F *parent_matrix,
+-        LONGLONG now, struct layer_list *list, D2D_RECT_F clip, struct dc_rounded_clip rounded, float opacity,
++        LONGLONG now, struct composed_frame *frame, D2D_RECT_F clip, struct dc_rounded_clip rounded, float opacity,
+         BOOL linear, struct shared_watch *watch)
+ {
+     float radius_x[4], radius_y[4];
+-    D2D_MATRIX_3X2_F matrix, placement;
++    D2D_MATRIX_3X2_F matrix;
+     D2D_RECT_F rect, bounds;
+-    struct dc_layer *layer;
++    struct frame_layer *layer;
+     unsigned int i;
+ 
+     place_visual(window, visual, parent_matrix, now, watch, &matrix);
+@@ -1651,46 +1713,72 @@ static void collect_visual(HWND window, struct composition_visual *visual, const
+ 
+     if (visual->content)
+     {
+-        if (!(layer = layer_list_add(list)))
+-            return;
+-        if ((layer->texture = dc_surface_get_texture(visual->content, &layer->device, &layer->width, &layer->height,
+-                &layer->opaque)))
+-        {
+-            layer->content = visual->content;
+-            layer->generation = dc_surface_generation(visual->content);
+-            layer->matrix = matrix;
+-            layer->clip = clip;
+-            layer->rounded = rounded;
+-            layer->opacity = opacity;
+-            layer->linear = linear;
+-            if (dc_surface_get_placement(visual->content, &placement))
+-            {
+-                dc_matrix_multiply(&placement, &matrix, &layer->matrix);
+-                /* a swap chain's scaled frame is smooth unless the visual says otherwise */
+-                if ((placement._11 != 1.0f || placement._22 != 1.0f)
+-                        && visual->interpolation != DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+-                    layer->linear = TRUE;
+-            }
+-            ++list->count;
+-        }
+-        /* the surface is shown in the tree's picture, not by a swap chain of its own */
+-        dc_surface_hide_presenter(visual->content);
++        if (!(layer = frame_add(frame))) return;
++        layer->content = visual->content;
++        IUnknown_AddRef(layer->content);
++        layer->matrix = matrix;
++        layer->clip = clip;
++        layer->rounded = rounded;
++        layer->opacity = opacity;
++        layer->linear = linear;
++        layer->nearest = visual->interpolation == DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+     }
+     /* A Windows.UI.Composition target of this process opened from the visual's handle shows its tree
+      * in the visual (a window's system backdrop, under its content): drawn when the layers are. */
+     if (visual->shared && (!watch || wcscmp(visual->shared->wake_name, watch->state->wake_name))
+-            && composition_has_shared_target(visual->shared->wake_name) && (layer = layer_list_add(list)))
++            && (layer = frame_add(frame)))
+     {
++        lstrcpynW(layer->shared_name, visual->shared->wake_name, ARRAY_SIZE(layer->shared_name));
+         layer->matrix = matrix;
+         layer->clip = clip;
+         layer->rounded = rounded;
+         layer->opacity = opacity;
+         layer->linear = linear;
+-        layer->shared_name = visual->shared->wake_name;
+-        ++list->count;
+     }
+     for (i = 0; i < visual->child_count; ++i)
+-        collect_visual(window, visual->children[i], &matrix, now, list, clip, rounded, opacity, linear, watch);
++        collect_visual(window, visual->children[i], &matrix, now, frame, clip, rounded, opacity, linear, watch);
++}
++
++/* The layers of a frame, with the pictures its surfaces show now. */
++static void frame_get_layers(const struct composed_frame *frame, struct layer_list *list)
++{
++    D2D_MATRIX_3X2_F placement;
++    struct dc_layer *layer;
++    unsigned int i;
++
++    for (i = 0; i < frame->count; ++i)
++    {
++        const struct frame_layer *source = &frame->layers[i];
++
++        if (!source->content && !composition_has_shared_target(source->shared_name)) continue;
++        if (!(layer = layer_list_add(list))) return;
++        layer->matrix = source->matrix;
++        layer->clip = source->clip;
++        layer->rounded = source->rounded;
++        layer->opacity = source->opacity;
++        layer->linear = source->linear;
++        if (!source->content)
++        {
++            layer->shared_name = source->shared_name;
++            ++list->count;
++            continue;
++        }
++        if ((layer->texture = dc_surface_get_texture(source->content, &layer->device, &layer->width, &layer->height,
++                &layer->opaque)))
++        {
++            layer->content = source->content;
++            layer->generation = dc_surface_generation(source->content);
++            if (dc_surface_get_placement(source->content, &placement))
++            {
++                dc_matrix_multiply(&placement, &source->matrix, &layer->matrix);
++                /* a swap chain's scaled frame is smooth unless the visual says otherwise */
++                if ((placement._11 != 1.0f || placement._22 != 1.0f) && !source->nearest) layer->linear = TRUE;
++            }
++            ++list->count;
++        }
++        /* the surface is shown in the tree's picture, not by a swap chain of its own */
++        dc_surface_hide_presenter(source->content);
++    }
+ }
+ 
+ /* Does the tree show a Windows.UI.Composition target of this process in a shared visual? */
+@@ -1768,9 +1856,6 @@ static void draw_shared_layers(HWND window, struct layer_list *list, ID3D11Devic
+     list->count = j;
+ }
+ 
+-/* Draws a target whose contents are surfaces into one picture, in WINDOW with MATRIX (a target for a
+- * shared visual: where that visual is); FALSE if the tree is not one. */
+-
+ /* Surfaces made from surface handles have no device of the program's: they are drawn on the device
+  * of the other surfaces of the tree. */
+ static void move_handle_layers(struct layer_list *list)
+@@ -1821,32 +1906,52 @@ static void mark_shown_layers(HWND window, const struct layer_list *list)
+     }
+ }
+ 
+-static BOOL compose_target(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
++/* Resolves what a target shows from its tree as it is now, for WINDOW with MATRIX; FALSE if the tree is
++ * not one whose contents are surfaces. */
++static BOOL target_resolve(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
+         LONGLONG now, struct shared_watch *watch)
+ {
+     const D2D_RECT_F everywhere = { -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX };
+     const struct dc_rounded_clip no_rounding = {0};
+-    struct layer_list list = {0};
++    struct composed_frame frame = {0};
+     BOOL has_content = FALSE;
+-    IUnknown *chain;
++    LONG evaluated;
++
++    if (!target->root || !tree_composable(target->root, &has_content) || (!has_content && !target->composer)
++            || (!target->composer && !(target->composer = dc_composer_create())))
++    {
++        frame_reset(&target->frame);
++        dc_composer_destroy(target->composer);
++        target->composer = NULL;
++        return FALSE;
++    }
++    evaluated = ReadNoFence(&dc_animations_evaluated);
++    collect_visual(window, target->root, matrix, now, &frame, everywhere, no_rounding, 1.0f, FALSE, watch);
++    frame.animated = ReadNoFence(&dc_animations_evaluated) != evaluated;
++    frame.window = window;
++    frame.base = *matrix;
++    frame.valid = TRUE;
++    /* the surfaces both frames show stay */
++    frame_reset(&target->frame);
++    target->frame = frame;
++    return TRUE;
++}
++
++/* Draws a target whose contents are surfaces into one picture, in WINDOW with MATRIX (a target for a
++ * shared visual: where that visual is); FALSE if the tree is not one. */
++static BOOL compose_target(struct composition_target *target, HWND window, const D2D_MATRIX_3X2_F *matrix,
++        LONGLONG now, struct shared_watch *watch, struct dc_present *present)
++{
++    struct layer_list list = {0};
+     unsigned int i;
+ 
+ #ifdef SG_MUTANT_DCOMP_NO_COMPOSE
+     return FALSE;
+ #endif
+-    if (!tree_composable(target->root, &has_content) || (!has_content && !target->composer))
+-    {
+-        if (target->composer)
+-        {
+-            dc_composer_destroy(target->composer);
+-            target->composer = NULL;
+-        }
+-        return FALSE;
+-    }
+-    if (!target->composer && !(target->composer = dc_composer_create()))
++    if (!frame_current(&target->frame, window, matrix) && !target_resolve(target, window, matrix, now, watch))
+         return FALSE;
+ 
+-    collect_visual(window, target->root, matrix, now, &list, everywhere, no_rounding, 1.0f, FALSE, watch);
++    frame_get_layers(&target->frame, &list);
+     if (!watch)
+         for (i = 0; i < list.count; ++i)
+             if (list.layers[i].shared_name) shared_host_set(list.layers[i].shared_name, target);
+@@ -1854,11 +1959,9 @@ static BOOL compose_target(struct composition_target *target, HWND window, const
+     move_handle_layers(&list);
+     mark_shown_layers(window, &list);
+     TRACE("target %p, window %p: %u surfaces.\n", target, window, list.count);
+-    if ((chain = dc_composer_draw(target->composer, window, list.layers, list.count)))
+-    {
+-        show_swap_chain(window, chain, 0.0f, 0.0f);
+-        IUnknown_Release(chain);
+-    }
++    /* the caller presents the picture when it holds no lock */
++    if (dc_composer_draw(target->composer, window, list.layers, list.count, present))
++        show_swap_chain(window, (IUnknown *)present->chain, 0.0f, 0.0f);
+     for (i = 0; i < list.count; ++i)
+     {
+         ID3D11Texture2D_Release(list.layers[i].texture);
+@@ -1953,6 +2056,8 @@ static void device_redraw(struct composition_device *device)
+ {
+     static const D2D_MATRIX_3X2_F identity = { { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
+     struct composition_target *target;
++    struct dc_present presents[8] = {0};
++    unsigned int count = 0, i;
+     LARGE_INTEGER now;
+ 
+     QueryPerformanceCounter(&now);
+@@ -1961,10 +2066,17 @@ static void device_redraw(struct composition_device *device)
+     {
+         if (target->watch)
+             SetEvent(target->watch->kick);
+-        else if (target->root && !compose_target(target, target->window, &identity, now.QuadPart, NULL))
+-            commit_visual(target->window, target->root, &identity, now.QuadPart, NULL);
++        else if (target->root)
++        {
++            /* one more than fit is presented under the lock */
++            if (count == ARRAY_SIZE(presents)) dc_present(&presents[--count]);
++            if (!compose_target(target, target->window, &identity, now.QuadPart, NULL, &presents[count]))
++                commit_visual(target->window, target->root, &identity, now.QuadPart, NULL);
++            else if (presents[count].chain) ++count;
++        }
+     }
+     LeaveCriticalSection(&device->cs);
++    for (i = 0; i < count; ++i) dc_present(&presents[i]);
+ }
+ 
+ /* The surfaces of the tree show what they hold now. */
+@@ -1978,11 +2090,28 @@ static void commit_surfaces(const struct composition_visual *visual, unsigned in
+         commit_surfaces(visual->children[i], depth + 1);
+ }
+ 
++/* A target for a shared visual is drawn by its watch thread, some time after the commit. */
++static void target_commit_watched(struct composition_target *target, LONGLONG now)
++{
++    struct shared_watch *watch = target->watch;
++    HWND window = (HWND)(ULONG_PTR)watch->state->window;
++    D2D_MATRIX_3X2_F matrix = watch->state->matrix;
++    unsigned int contents = 0;
++
++    if (window && target->root && (tree_has_shared_target(target->root, watch, 0)
++            || tree_has_layers(target->root, &contents, 0)))
++        target_resolve(target, window, &matrix, now, watch);
++    else
++        frame_reset(&target->frame);
++}
++
+ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+ {
+     struct composition_device *device = impl_from_IDCompositionDevice(iface);
+     struct composition_target *target;
+     static const D2D_MATRIX_3X2_F identity = { { { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } } };
++    struct dc_present presents[8] = {0};
++    unsigned int count = 0, i;
+     LARGE_INTEGER now;
+ 
+     TRACE("iface %p.\n", iface);
+@@ -1995,17 +2124,29 @@ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
+     device->confirmed_batch = device->current_batch ? device->current_batch + 1 : 2;
+     device->current_batch = device->confirmed_batch + 1;
+     for (target = device->targets; target; target = target->next)
++    {
+         if (target->root) commit_surfaces(target->root, 0);
++        /* the tree as it is now is what shows until the next commit */
++        if (!target->watch) target->frame.valid = FALSE;
++        else target_commit_watched(target, now.QuadPart);
++    }
+     for (target = device->targets; target; target = target->next)
+     {
+         if (target->watch)
+             SetEvent(target->watch->kick);
+-        else if (target->root && !compose_target(target, target->window, &identity, now.QuadPart, NULL))
+-            commit_visual(target->window, target->root, &identity, now.QuadPart, NULL);
++        else if (target->root)
++        {
++            /* one more than fit is presented under the lock */
++            if (count == ARRAY_SIZE(presents)) dc_present(&presents[--count]);
++            if (!compose_target(target, target->window, &identity, now.QuadPart, NULL, &presents[count]))
++                commit_visual(target->window, target->root, &identity, now.QuadPart, NULL);
++            else if (presents[count].chain) ++count;
++        }
+     }
+     device->frame_id++;
+     if (device->commit_event) SetEvent(device->commit_event);
+     LeaveCriticalSection(&device->cs);
++    for (i = 0; i < count; ++i) dc_present(&presents[i]);
+     return S_OK;
+ }
+ 
+@@ -2592,6 +2733,7 @@ const WCHAR *shared_visual_state_name(const void *state)
+ /* the target committed: the watch that composes the tree it is shown in draws it again */
+ void shared_visual_wake_host(const void *state)
+ {
++    struct dc_present present = {0};
+     const struct shared_visual_state *shared = state;
+     WCHAR name[64];
+     HANDLE event;
+@@ -2625,8 +2767,9 @@ void shared_visual_wake_host(const void *state)
+     if (!target) return;
+     QueryPerformanceCounter(&now);
+     EnterCriticalSection(&target->device->cs);
+-    if (target->root && target->composer) compose_target(target, target->window, &identity, now.QuadPart, NULL);
++    if (target->root && target->composer) compose_target(target, target->window, &identity, now.QuadPart, NULL, &present);
+     LeaveCriticalSection(&target->device->cs);
++    dc_present(&present);
+     IDCompositionTarget_Release(&target->IDCompositionTarget_iface);
+ }
+ 
+diff --git a/dlls/dcomp/objects.c b/dlls/dcomp/objects.c
+index 25b4b342..586abf71 100644
+--- a/dlls/dcomp/objects.c
++++ b/dlls/dcomp/objects.c
+@@ -301,6 +301,8 @@ static float segment_value(const struct segment *segment, double t)
+     }
+ }
+ 
++LONG dc_animations_evaluated;
++
+ float dc_animation_value(IDCompositionAnimation *iface, LONGLONG now)
+ {
+     struct dc_animation *animation = impl_from_animation(iface);
+@@ -310,6 +312,7 @@ float dc_animation_value(IDCompositionAnimation *iface, LONGLONG now)
+ 
+     if (!animation || !animation->count)
+         return 0.0f;
++    InterlockedIncrement(&dc_animations_evaluated);
+     if (!animation->begin_set)
+     {
+         animation->begin_set = TRUE;

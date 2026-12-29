@@ -48,6 +48,28 @@ static void uncommitted(IDCompositionDesktopDevice *dc, IDCompositionVisual2 *ro
     fill(&part, 1, 0, 0); surf->EndDraw(); present(c, 90); look("left half red, drawn"); dc->Commit(); look("left half red, committed");
     fill(NULL, 0, 1, 0); dc->Commit(); present(c, 90); look("green, committed while drawn"); surf->EndDraw(); present(c, 90); look("green, drawn"); dc->Commit(); look("green, committed after");
 }
+// the tree shows as it was at Commit, also when it is drawn again for a new frame of one of its contents
+static void uncommitted_tree(IDCompositionDesktopDevice *dc, IDCompositionVisual2 *root, IDXGISwapChain1 *c, IUnknown *s)
+{
+    IDCompositionVisual2 *below, *above, *more; D2D_RECT_F clip = { 0, 0, 50, 50 }; D2D_MATRIX_3X2_F half = { .5f, 0, 0, .5f, 0, 0 };
+    IDCompositionSurface *blue;
+    dc->CreateVisual(&below); dc->CreateVisual(&above); dc->CreateVisual(&more); root->AddVisual(below, TRUE, NULL); root->AddVisual(above, TRUE, below);
+    dc->CreateSurface(100, 100, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surf); fill(NULL, 0, 0, 1); surf->EndDraw(); blue = surf;
+    dc->CreateSurface(100, 100, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &surf); fill(NULL, 0, 1, 0); surf->EndDraw();
+    printf("== changes to the tree\n"); below->SetContent(s); above->SetContent(surf); more->SetContent(blue); more->SetOffsetX(50); more->SetOffsetY(50);
+    dc->Commit(); present(c, 90); look("shown");
+#define STEP(what, change) change; present(c, 90); look(what ", not committed"); dc->Commit(); look(what ", committed")
+    STEP("moved", above->SetOffsetX(50); above->SetOffsetY(50));
+    STEP("clipped", above->SetClip(clip));
+    STEP("moved back", above->SetOffsetX(0.0f); above->SetOffsetY(0.0f));
+    STEP("not clipped", above->SetClip((IDCompositionClip *)NULL));
+    STEP("half the size", above->SetTransform(half));
+    STEP("other content", above->SetContent(blue));
+    STEP("removed", root->RemoveVisual(above));
+    STEP("another added", root->AddVisual(more, TRUE, below));
+    STEP("child moved with its parent", root->SetOffsetX(20));
+    root->SetOffsetX(0.0f); surf->Release(); blue->Release(); above->Release(); below->Release(); more->Release();
+}
 int main(int argc, char **argv)
 {
     IDXGIDevice *dxgi; IDXGIAdapter *ad; DXGI_SWAP_CHAIN_DESC1 d = {}; HRESULT hr; WNDCLASSA wc = {}; ID3D11DeviceContext *c0;
@@ -82,7 +104,7 @@ int main(int argc, char **argv)
         m._11 = m._22 = 1; m._31 = m._32 = 0; c2->SetMatrixTransform(&m);
         printf("resize %#lx\n", c->ResizeBuffers(2, 180, 180, DXGI_FORMAT_UNKNOWN, 0)); look("resized to 180, not presented"); present(c, 90); look("180x180");
         v->SetContent(NULL); dc->Commit();
-        if (!direct) { uncommitted(dc, v, c, s); v->RemoveAllVisuals(); dc->Commit(); }
+        if (!direct) { uncommitted(dc, v, c, s); v->RemoveAllVisuals(); dc->Commit(); uncommitted_tree(dc, v, c, s); v->RemoveAllVisuals(); dc->Commit(); }
     }
     printf("done\n"); return 0;
 }
